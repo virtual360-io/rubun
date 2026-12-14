@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600;1,9..144,600;1,9..144,700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=6" />
+  <link rel="stylesheet" href="./styles.css?v=7" />
 </head>
 <body id="top">
   <div class="page-backdrop" aria-hidden="true"></div>
@@ -154,13 +154,13 @@
             <div class="receipt-metrics">
               <div class="receipt-stat">
                 <div class="receipt-stat-val emerald tabular">+22.7%</div>
-                <div class="receipt-stat-label" data-i18n="rStat1Label">HTML Mix RPS (c=6)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">7.55 → 9.26 RPS (-19.9% CPU)</div>
+                <div class="receipt-stat-label" data-i18n="rStat1Label">HTML Mix throughput (c=6)</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">-19.9% CPU · -19.8% p95</div>
               </div>
               <div class="receipt-stat">
                 <div class="receipt-stat-val emerald tabular">+14.6%</div>
-                <div class="receipt-stat-label" data-i18n="rStat2Label">Prod Mix RPS (c=12)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">10.11 → 11.58 RPS (-13.7% CPU)</div>
+                <div class="receipt-stat-label" data-i18n="rStat2Label">Prod Mix throughput (c=12)</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">-13.7% CPU/req · 3w×3t</div>
               </div>
               <div class="receipt-stat">
                 <div class="receipt-stat-val brand tabular">-20.4%</div>
@@ -410,8 +410,8 @@
             </div>
             <div class="dataset-scope" data-i18n="dsAboardScope">1,330 Ruby files · 577 ERB views · 6.6 GB SQLite DB · rubun v0.4.2 +YJIT</div>
             <div class="dataset-metrics">
-              <span class="dataset-chip tabular" data-i18n="dsAboardC1">+22.7% HTML RPS</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC2">+14.6% Prod RPS</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC1">+22.7% HTML throughput</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC2">+14.6% Prod throughput</span>
               <span class="dataset-chip tabular" data-i18n="dsAboardC3">-20.4% p50</span>
               <span class="dataset-chip tabular" data-i18n="dsAboardC4">-30.2% ERB Views</span>
               <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">-28.3% Non-DB</span>
@@ -457,11 +457,11 @@
               </div>
             </div>
 
-            <!-- Multi-Worker Throughput (RPS Front-and-Center) -->
+            <!-- Multi-Worker Throughput (Percentage Comparison) -->
             <div class="rps-section">
               <div class="rps-head">
                 <span class="rps-title" data-i18n="rpsSectionTitle">Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)</span>
-                <span class="rps-steady-note tabular" data-i18n="rpsSteadyNote">Steady-state HTML c=6: 7.39 → 9.53 RPS (+29.0%)</span>
+                <span class="rps-steady-note tabular" data-i18n="rpsSteadyNote">Steady-state HTML c=6: +29.0% throughput</span>
               </div>
               <div id="aboard-rps-grid" class="rps-grid"></div>
             </div>
@@ -494,7 +494,7 @@
             <div id="aboard-summary" class="aboard-summary-card"></div>
 
             <div class="amdahl-box" data-i18n-html="aboardAmdahl">
-              <strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.2% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-28% to -37%</strong> (and ERB Views by <strong>-30.2%</strong> median, up to <strong>-56.5%</strong>) translates to <strong>-17.3%</strong> median end-to-end latency (<strong>-20.4%</strong> weighted) and <strong>+14.4% to +22.7% RPS</strong> under multi-worker concurrency.
+              <strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.2% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-28% to -37%</strong> (and ERB Views by <strong>-30.2%</strong> median, up to <strong>-56.5%</strong>) translates to <strong>-17.3%</strong> median end-to-end latency (<strong>-20.4%</strong> weighted) and <strong>+14.4% to +22.7% throughput</strong> under multi-worker concurrency.
             </div>
 
             <div class="tradeoff-grid">
@@ -877,6 +877,6 @@ bundle exec rubun status
     </div>
   </footer>
 
-  <script src="./app.js?v=6" defer></script>
+  <script src="./app.js?v=7" defer></script>
 </body>
 </html>

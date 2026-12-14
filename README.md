@@ -39,13 +39,13 @@ Measured on **`aboard`** (an internal Rails 8.1 application — 1,330 Ruby files
 
 #### Multi-Worker Throughput (3 Puma workers × 3 threads, deterministic fixed-queue)
 
-| Mix / Concurrency | CRuby 4.0.10 `+YJIT` | `rubun v0.4.2 +YJIT` | Throughput Δ | CPU / req Δ |
-| :--- | ---: | ---: | ---: | ---: |
-| **HTML Mix (`c=6`)** | 7.55 RPS | **9.26 RPS** | **+22.7% RPS** | `394.4ms → 315.8ms` (**-19.9%**) · p95 `3,143ms → 2,521ms` (**-19.8%**) |
-| **Production Mix (`c=12`)** | 10.11 RPS | **11.58 RPS** | **+14.6% RPS** | `291.2ms → 251.3ms` (**-13.7%**) |
-| **Production Mix (`c=6`)** | 10.03 RPS | **11.48 RPS** | **+14.4% RPS** | `293.1ms → 255.5ms` (**-12.8%**) |
+| Mix / Concurrency | Throughput Δ (vs CRuby `+YJIT`) | CPU / req Δ | p95 Latency Δ |
+| :--- | ---: | ---: | ---: |
+| **HTML Mix (`c=6`)** | **+22.7%** (`1.23×`) | **-19.9%** | **-19.8%** |
+| **Production Mix (`c=12`)** | **+14.6%** (`1.15×`) | **-13.7%** | — |
+| **Production Mix (`c=6`)** | **+14.4%** (`1.14×`) | **-12.8%** | — |
 
-*(In the 3-cycle steady-state HTML mix at `c=6`, throughput reached `7.39` → **`9.53 RPS`**, **`+29.0%`** RPS.)*
+*(In the 3-cycle steady-state HTML mix at `c=6`, throughput reached **`+29.0%`** vs CRuby `+YJIT`.)*
 
 #### 36-Route Latency & Non-DB Ruby/Views Breakdown (3-cycle median)
 
@@ -62,7 +62,7 @@ Measured on **`aboard`** (an internal Rails 8.1 application — 1,330 Ruby files
 | **Healthcheck** | 1 | **+1.6%** *(1.5ms)* | **0.0%** | **+1.6%** | 0.0% |
 | **All Routes (Median)** | **36** | **-17.3%** *(Weighted: **-20.4%**)* | **-28.3%** | **-30.6%** | — |
 
-> **Amdahl's Law note:** On the 6.6 GB SQLite database, ~51% of median HTML request time is spent inside `libsqlite3` queries, which is why cutting non-DB Ruby/Views by **-28% to -37%** (and ERB Views by **-30.2%** median, up to **-56.5%**) yields **-17.3%** median end-to-end latency (**-20.4%** weighted) and **+14.4% to +22.7% RPS** under multi-worker concurrency.
+> **Amdahl's Law note:** On the 6.6 GB SQLite database, ~51% of median HTML request time is spent inside `libsqlite3` queries, which is why cutting non-DB Ruby/Views by **-28% to -37%** (and ERB Views by **-30.2%** median, up to **-56.5%**) yields **-17.3%** median end-to-end latency (**-20.4%** weighted) and **+14.4% to +22.7% throughput** under multi-worker concurrency.
 
 #### Build, Warmup, Boot & Memory (6.6 GB DB, 3 workers)
 
