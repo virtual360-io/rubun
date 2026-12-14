@@ -2,11 +2,10 @@
   const ABOARD_RPS_MIXES = [
     {
       id: "html_c6",
-      crubyRps: 7.55,
-      rubunRps: 9.26,
+      rubunPct: 122.7,
       rpsGain: "+22.7%",
-      cpuLine: "394.4ms → 315.8ms (-19.9%)",
-      p95Line: "3,143ms → 2,521ms (-19.8%)",
+      cpuDelta: "-19.9%",
+      p95Delta: "-19.8%",
       name: {
         en: "HTML Mix (c=6)",
         "pt-BR": "Mix HTML (c=6)"
@@ -14,11 +13,10 @@
     },
     {
       id: "prod_c12",
-      crubyRps: 10.11,
-      rubunRps: 11.58,
+      rubunPct: 114.6,
       rpsGain: "+14.6%",
-      cpuLine: "291.2ms → 251.3ms (-13.7%)",
-      p95Line: null,
+      cpuDelta: "-13.7%",
+      p95Delta: null,
       name: {
         en: "Production Mix (c=12)",
         "pt-BR": "Mix Produção (c=12)"
@@ -26,11 +24,10 @@
     },
     {
       id: "prod_c6",
-      crubyRps: 10.03,
-      rubunRps: 11.48,
+      rubunPct: 114.4,
       rpsGain: "+14.4%",
-      cpuLine: "293.1ms → 255.5ms (-12.8%)",
-      p95Line: null,
+      cpuDelta: "-12.8%",
+      p95Delta: null,
       name: {
         en: "Production Mix (c=6)",
         "pt-BR": "Mix Produção (c=6)"
@@ -283,10 +280,10 @@
       receiptTitle: "rubun v0.4.2 // rails 8.1 receipt",
       receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
       receiptParity: "36/36 parity OK · 0 errors",
-      rStat1Label: "HTML Mix RPS (c=6)",
-      rStat1Sub: "7.55 → 9.26 RPS (-19.9% CPU)",
-      rStat2Label: "Prod Mix RPS (c=12)",
-      rStat2Sub: "10.11 → 11.58 RPS (-13.7% CPU)",
+      rStat1Label: "HTML Mix throughput (c=6)",
+      rStat1Sub: "-19.9% CPU · -19.8% p95",
+      rStat2Label: "Prod Mix throughput (c=12)",
+      rStat2Sub: "-13.7% CPU/req · 3w×3t",
       rStat3Label: "Prod-weighted p50",
       rStat3Sub: "35/36 faster (-19.5% CPU)",
       rStat4Label: "ERB views (20 HTML)",
@@ -358,8 +355,8 @@
       dsInspect: "Click to inspect →",
       dsAboardSub: "An internal Rails 8.1 application",
       dsAboardScope: "1,330 Ruby files · 577 ERB views · 6.6 GB SQLite DB · rubun v0.4.2 +YJIT",
-      dsAboardC1: "+22.7% HTML RPS",
-      dsAboardC2: "+14.6% Prod RPS",
+      dsAboardC1: "+22.7% HTML throughput",
+      dsAboardC2: "+14.6% Prod throughput",
       dsAboardC3: "-20.4% p50",
       dsAboardC4: "-30.2% ERB Views",
       dsAboardC5: "-28.3% Non-DB",
@@ -374,10 +371,9 @@
       aboardLegendCpu: "Non-DB Ruby/Views Δ",
       aboardLegendInstr: "End-to-End p50 Δ",
       rpsSectionTitle: "Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)",
-      rpsSteadyNote: "Steady-state HTML c=6: 7.39 → 9.53 RPS (+29.0%)",
+      rpsSteadyNote: "Steady-state HTML c=6: +29.0% throughput",
       rpsBaselineLbl: "CRuby+YJIT",
       rpsRubunLbl: "rubun v0.4.2",
-      rpsUnit: "RPS",
       rpsCpuLabel: "CPU/req:",
       rpsP95Label: "p95:",
       abK1Kicker: "Prod-Weighted p50",
@@ -404,7 +400,7 @@
       abSummaryNonDb: "Non-DB: -28.3%",
       abSummaryBest: "Best p50: -30.6%",
       aboardAmdahl:
-        "<strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.2% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-28% to -37%</strong> (and ERB Views by <strong>-30.2%</strong> median, up to <strong>-56.5%</strong>) translates to <strong>-17.3%</strong> median end-to-end latency (<strong>-20.4%</strong> weighted) and <strong>+14.4% to +22.7% RPS</strong> under multi-worker concurrency.",
+        "<strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.2% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-28% to -37%</strong> (and ERB Views by <strong>-30.2%</strong> median, up to <strong>-56.5%</strong>) translates to <strong>-17.3%</strong> median end-to-end latency (<strong>-20.4%</strong> weighted) and <strong>+14.4% to +22.7% throughput</strong> under multi-worker concurrency.",
       abT1Kicker: "AOT Bundle (v0.4.2, 8 Cores)",
       abT1Val: "47.7s cold",
       abT1Note: "1,330 Ruby (962 app + 368 in 6 gems) + 577 ERB → 5,148 AOT methods (44.2%)",
@@ -612,10 +608,10 @@
       receiptTitle: "rubun v0.4.2 // recibo rails 8.1",
       receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
       receiptParity: "Paridade 36/36 OK · 0 erros",
-      rStat1Label: "RPS Mix HTML (c=6)",
-      rStat1Sub: "7.55 → 9.26 RPS (-19.9% CPU)",
-      rStat2Label: "RPS Mix Prod (c=12)",
-      rStat2Sub: "10.11 → 11.58 RPS (-13.7% CPU)",
+      rStat1Label: "Vazão Mix HTML (c=6)",
+      rStat1Sub: "-19.9% CPU · -19.8% p95",
+      rStat2Label: "Vazão Mix Prod (c=12)",
+      rStat2Sub: "-13.7% CPU/req · 3w×3t",
       rStat3Label: "p50 ponderado (prod)",
       rStat3Sub: "35/36 mais rápidas (-19.5% CPU)",
       rStat4Label: "Views ERB (20 HTML)",
@@ -687,8 +683,8 @@
       dsInspect: "Clique para ver →",
       dsAboardSub: "Uma aplicação Rails 8.1 interna",
       dsAboardScope: "1.330 arquivos Ruby · 577 views ERB · banco SQLite 6.6 GB · rubun v0.4.2 +YJIT",
-      dsAboardC1: "+22.7% RPS HTML",
-      dsAboardC2: "+14.6% RPS Prod",
+      dsAboardC1: "+22.7% vazão HTML",
+      dsAboardC2: "+14.6% vazão Prod",
       dsAboardC3: "-20.4% p50",
       dsAboardC4: "-30.2% Views ERB",
       dsAboardC5: "-28.3% Sem DB",
@@ -703,10 +699,9 @@
       aboardLegendCpu: "Redução Ruby/Views sem DB Δ",
       aboardLegendInstr: "Redução p50 ponta-a-ponta Δ",
       rpsSectionTitle: "Vazão Multi-Worker (3 Puma workers × 3 threads · Fila Fixa Determinística)",
-      rpsSteadyNote: "Regime permanente HTML c=6: 7.39 → 9.53 RPS (+29.0%)",
+      rpsSteadyNote: "Regime permanente HTML c=6: +29.0% de vazão",
       rpsBaselineLbl: "CRuby+YJIT",
       rpsRubunLbl: "rubun v0.4.2",
-      rpsUnit: "RPS",
       rpsCpuLabel: "CPU/req:",
       rpsP95Label: "p95:",
       abK1Kicker: "p50 Ponderado (Prod)",
@@ -733,7 +728,7 @@
       abSummaryNonDb: "Sem DB: -28.3%",
       abSummaryBest: "Melhor p50: -30.6%",
       aboardAmdahl:
-        "<strong>Lei de Amdahl em banco SQLite de 6.6 GB:</strong> ~51.2% do tempo mediano de uma requisição HTML fica dentro de queries da <code>libsqlite3</code>. Por isso reduzir o tempo de Ruby e Views sem DB em <strong>-28% a -37%</strong> (e Views ERB em <strong>-30.2%</strong> mediano, até <strong>-56.5%</strong>) resulta em <strong>-17.3%</strong> de latência ponta-a-ponta mediana (<strong>-20.4%</strong> ponderada) e <strong>+14.4% a +22.7% em RPS</strong> sob concorrência multi-worker.",
+        "<strong>Lei de Amdahl em banco SQLite de 6.6 GB:</strong> ~51.2% do tempo mediano de uma requisição HTML fica dentro de queries da <code>libsqlite3</code>. Por isso reduzir o tempo de Ruby e Views sem DB em <strong>-28% a -37%</strong> (e Views ERB em <strong>-30.2%</strong> mediano, até <strong>-56.5%</strong>) resulta em <strong>-17.3%</strong> de latência ponta-a-ponta mediana (<strong>-20.4%</strong> ponderada) e <strong>+14.4% a +22.7% de vazão</strong> sob concorrência multi-worker.",
       abT1Kicker: "Bundle AOT (v0.4.2, 8 Cores)",
       abT1Val: "47.7s frio",
       abT1Note: "1.330 Ruby (962 app + 368 em 6 gems) + 577 ERB → 5.148 métodos AOT (44.2%)",
@@ -962,16 +957,16 @@
     grid.innerHTML = ABOARD_RPS_MIXES.map((mix) => {
       const mixName = mix.name[currentLang] || mix.name.en;
       const rubunWidth = 96;
-      const crubyWidth = Math.max(12, (mix.crubyRps / mix.rubunRps) * rubunWidth);
-      const p95Chip = mix.p95Line
-        ? `<span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Line}</strong></span>`
+      const crubyWidth = Math.max(12, (100 / mix.rubunPct) * rubunWidth);
+      const p95Chip = mix.p95Delta
+        ? `<span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Delta}</strong></span>`
         : "";
 
       return `
         <div class="rps-card">
           <div class="rps-card-top">
             <span class="rps-mix-name">${mixName}</span>
-            <span class="speedup-badge tabular">${mix.rpsGain} ${t("rpsUnit")}</span>
+            <span class="speedup-badge tabular">${mix.rpsGain}</span>
           </div>
           <div class="rps-bars">
             <div class="rps-bar-row">
@@ -979,18 +974,18 @@
               <div class="bar-track">
                 <div class="bar-fill cruby" style="width: ${crubyWidth.toFixed(1)}%"></div>
               </div>
-              <span class="rps-bar-val tabular">${mix.crubyRps.toFixed(2)} ${t("rpsUnit")}</span>
+              <span class="rps-bar-val tabular">100%</span>
             </div>
             <div class="rps-bar-row">
               <span class="rps-bar-label is-rubun">${t("rpsRubunLbl")}</span>
               <div class="bar-track">
                 <div class="bar-fill rubun" style="width: ${rubunWidth}%"></div>
               </div>
-              <span class="rps-bar-val is-rubun tabular">${mix.rubunRps.toFixed(2)} ${t("rpsUnit")}</span>
+              <span class="rps-bar-val is-rubun tabular">${mix.rubunPct.toFixed(1)}%</span>
             </div>
           </div>
           <div class="rps-sub-metrics tabular">
-            <span>${t("rpsCpuLabel")} <strong class="rps-sub-chip">${mix.cpuLine}</strong></span>
+            <span>${t("rpsCpuLabel")} <strong class="rps-sub-chip">${mix.cpuDelta}</strong></span>
             ${p95Chip}
           </div>
         </div>
