@@ -1,44 +1,87 @@
 (() => {
+  const ABOARD_RPS_MIXES = [
+    {
+      id: "html_c6",
+      crubyRps: 7.55,
+      rubunRps: 9.26,
+      rpsGain: "+22.7%",
+      cpuLine: "394.4ms → 315.8ms (-19.9%)",
+      p95Line: "3,143ms → 2,521ms (-19.8%)",
+      name: {
+        en: "HTML Mix (c=6)",
+        "pt-BR": "Mix HTML (c=6)"
+      }
+    },
+    {
+      id: "prod_c12",
+      crubyRps: 10.11,
+      rubunRps: 11.58,
+      rpsGain: "+14.6%",
+      cpuLine: "291.2ms → 251.3ms (-13.7%)",
+      p95Line: null,
+      name: {
+        en: "Production Mix (c=12)",
+        "pt-BR": "Mix Produção (c=12)"
+      }
+    },
+    {
+      id: "prod_c6",
+      crubyRps: 10.03,
+      rubunRps: 11.48,
+      rpsGain: "+14.4%",
+      cpuLine: "293.1ms → 255.5ms (-12.8%)",
+      p95Line: null,
+      name: {
+        en: "Production Mix (c=6)",
+        "pt-BR": "Mix Produção (c=6)"
+      }
+    }
+  ];
+
   const ABOARD_CATEGORIES = [
     {
       id: "html_erb",
       routes: 20,
-      cpuPct: 35.4,
-      instrPct: 40.1,
-      peakCpuPct: 55.2,
+      p50Str: "-16.6%",
+      p50Mag: 16.6,
+      nonDbStr: "-27.1%",
+      nonDbMag: 27.1,
+      viewsStr: "-30.2%",
+      bestStr: "-29.5%",
+      bestCpuStr: "-33.5%",
+      sqliteStr: "51.2%",
       name: {
         en: "HTML / ERB Views",
         "pt-BR": "Views HTML / ERB"
       }
     },
     {
-      id: "healthcheck",
-      routes: 1,
-      cpuPct: 41.3,
-      instrPct: 36.4,
-      peakCpuPct: null,
-      name: {
-        en: "Healthcheck",
-        "pt-BR": "Healthcheck"
-      }
-    },
-    {
       id: "internal_polling",
       routes: 4,
-      cpuPct: 28.2,
-      instrPct: 29.0,
-      peakCpuPct: 36.7,
+      p50Str: "-24.3%",
+      p50Mag: 24.3,
+      nonDbStr: "-37.2%",
+      nonDbMag: 37.2,
+      viewsStr: null,
+      bestStr: "-30.6%",
+      bestCpuStr: "-30.9%",
+      sqliteStr: "18.4%",
       name: {
-        en: "Internal API / Polling",
-        "pt-BR": "API Interna / Polling"
+        en: "Internal Polling / API",
+        "pt-BR": "Polling Interno / API"
       }
     },
     {
       id: "json_rpc",
       routes: 7,
-      cpuPct: 26.9,
-      instrPct: 27.4,
-      peakCpuPct: 42.3,
+      p50Str: "-19.6%",
+      p50Mag: 19.6,
+      nonDbStr: "-30.2%",
+      nonDbMag: 30.2,
+      viewsStr: null,
+      bestStr: "-28.1%",
+      bestCpuStr: null,
+      sqliteStr: "30.9%",
       name: {
         en: "JSON-RPC Endpoints",
         "pt-BR": "Endpoints JSON-RPC"
@@ -47,12 +90,33 @@
     {
       id: "rest_json",
       routes: 4,
-      cpuPct: 20.1,
-      instrPct: 26.6,
-      peakCpuPct: 24.5,
+      p50Str: "-17.6%",
+      p50Mag: 17.6,
+      nonDbStr: "-29.8%",
+      nonDbMag: 29.8,
+      viewsStr: null,
+      bestStr: "-28.4%",
+      bestCpuStr: null,
+      sqliteStr: "27.8%",
       name: {
         en: "REST JSON API",
         "pt-BR": "API REST JSON"
+      }
+    },
+    {
+      id: "healthcheck",
+      routes: 1,
+      p50Str: "+1.6% (1.5ms)",
+      p50Mag: 0,
+      nonDbStr: "0.0%",
+      nonDbMag: 0,
+      viewsStr: null,
+      bestStr: "+1.6%",
+      bestCpuStr: null,
+      sqliteStr: "0.0%",
+      name: {
+        en: "Healthcheck",
+        "pt-BR": "Healthcheck"
       }
     }
   ];
@@ -215,18 +279,18 @@
       heroCallout:
         "<strong>Full honesty:</strong> I know <strong>NOTHING about compilers</strong>. This is 100% vibecoded and tested only in labs. Clone it, inspect <code>--keep-rs</code>, run the benchmarks — <strong>never put production traffic on it.</strong>",
 
-      // Hero Receipt Card (pure aboard metrics + clearly labeled ci_rails_app CLI workflow)
-      receiptTitle: "rubun // rails 8.1 receipt",
-      receiptDataset: "aboard · 36 routes · +YJIT A/B",
-      receiptParity: "36/36 parity OK",
-      rStat1Label: "Median CPU time",
-      rStat1Sub: "-33.2% retired instructions",
-      rStat2Label: "ERB views CPU",
-      rStat2Sub: "Up to -55.2% best route",
-      rStat3Label: "Cold boot time",
-      rStat3Sub: "5.25s → 3.73s (+YJIT)",
-      rStat4Label: "Peak RSS memory",
-      rStat4Sub: "439.7 → 397.5 MB (-42.2 MB)",
+      // Hero Receipt Card (pure aboard GCP metrics + clearly labeled ci_rails_app CLI workflow)
+      receiptTitle: "rubun v0.4.2 // rails 8.1 receipt",
+      receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
+      receiptParity: "36/36 parity OK · 0 errors",
+      rStat1Label: "HTML Mix RPS (c=6)",
+      rStat1Sub: "7.55 → 9.26 RPS (-19.9% CPU)",
+      rStat2Label: "Prod Mix RPS (c=12)",
+      rStat2Sub: "10.11 → 11.58 RPS (-13.7% CPU)",
+      rStat3Label: "Prod-weighted p50",
+      rStat3Sub: "35/36 faster (-19.5% CPU)",
+      rStat4Label: "ERB views (20 HTML)",
+      rStat4Sub: "Up to -56.5% best route",
       termHeader: "# bench/ci_rails_app (reproducible local workflow)",
       termCmd1: "bundle exec rubun build",
       termOut2: "✓ cold -O 3 build in 0.68s → rubun/ci_rails_app_aot.so",
@@ -289,15 +353,16 @@
       benchTitle: "Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.",
       benchLead:
         "Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (this repo’s reproducible synthetic Rails 8.1 + SQLite app).",
-      dsAboardPill: "Internal App · 36 Routes · 36/36 Parity",
+      dsAboardPill: "Official GCP · 3w×3t · 36/36 Parity",
       dsViewing: "● Viewing",
       dsInspect: "Click to inspect →",
       dsAboardSub: "An internal Rails 8.1 application",
-      dsAboardScope: "~950 Ruby files · ~570 ERB views · ~5 GB SQLite DB · RAILS_ENV=production",
-      dsAboardC1: "-29.9% median CPU",
-      dsAboardC2: "-35.4% ERB CPU",
-      dsAboardC3: "-28.8% boot",
-      dsAboardC4: "-42.2 MB RSS",
+      dsAboardScope: "1,330 Ruby files · 577 ERB views · 6.6 GB SQLite DB · rubun v0.4.2 +YJIT",
+      dsAboardC1: "+22.7% HTML RPS",
+      dsAboardC2: "+14.6% Prod RPS",
+      dsAboardC3: "-20.4% p50",
+      dsAboardC4: "-30.2% ERB Views",
+      dsAboardC5: "-28.3% Non-DB",
       dsCiPill: "Reproducible CI App · 9 Routes",
       dsCiSub: "Isolated synthetic Rails 8.1 + SQLite app",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Median of 3 A/B rounds",
@@ -305,29 +370,55 @@
       dsCiC2: "0.03s rebuild",
       dsCiC3: "-14.3% Minitest",
       dsCiC4: "9/9 routes RPS",
-      aboardTopDesc: "An internal Rails 8.1 application · 36 routes · CRuby 4.0.10 +YJIT vs rubun +YJIT",
-      aboardLegendCpu: "Median CPU time reduction",
-      aboardLegendInstr: "Median retired instructions reduction",
-      abK1Kicker: "Median CPU (36 Routes)",
-      abK1Val: "-29.9%",
-      abK1Note: "-33.2% instructions · up to -55.2% best route",
-      abK2Kicker: "Boot Time (+YJIT)",
-      abK2Val: "5.25s → 3.73s",
-      abK2Note: "-28.8% faster cold app boot",
-      abK3Kicker: "Peak RSS (+YJIT)",
-      abK3Val: "439.7 → 397.5 MB",
-      abK3Note: "-42.2 MB (-9.6% lower peak memory)",
-      abK4Kicker: "Payload Parity",
+      aboardTopDesc: "An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.2 +YJIT",
+      aboardLegendCpu: "Non-DB Ruby/Views Δ",
+      aboardLegendInstr: "End-to-End p50 Δ",
+      rpsSectionTitle: "Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)",
+      rpsSteadyNote: "Steady-state HTML c=6: 7.39 → 9.53 RPS (+29.0%)",
+      rpsBaselineLbl: "CRuby+YJIT",
+      rpsRubunLbl: "rubun v0.4.2",
+      rpsUnit: "RPS",
+      rpsCpuLabel: "CPU/req:",
+      rpsP95Label: "p95:",
+      abK1Kicker: "Prod-Weighted p50",
+      abK1Val: "-20.4%",
+      abK1Note: "-17.3% median · -19.5% CPU · 35/36 faster",
+      abK2Kicker: "ERB Views (views_ms)",
+      abK2Val: "-30.2%",
+      abK2Note: "20 HTML routes · up to -56.5% best route",
+      abK3Kicker: "Non-DB Ruby / Views",
+      abK3Val: "-28.3%",
+      abK3Note: "Median (total − SQLite) across 36 routes",
+      abK4Kicker: "HTTP 200 Parity",
       abK4Val: "36 / 36 OK",
-      abK4Note: "0 response diffs across all 36 routes",
+      abK4Note: "0 errors across 3 Latin-square + 2 fixed-queue cycles",
       abRouteSingular: "route",
       abRoutePlural: "routes",
-      abBarCpu: "CPU time",
-      abBarInstr: "Instructions",
-      abUpTo: "up to",
-      abCpuSuffix: "CPU",
+      abBarNonDb: "Non-DB",
+      abBarP50: "Total p50",
+      abViewsLbl: "Views:",
+      abSqliteLbl: "SQLite:",
+      abBestP50Lbl: "Best p50:",
+      abSummaryTitle: "All Routes (Median · 36 routes)",
+      abSummaryP50: "p50: -17.3% (Weighted: -20.4%)",
+      abSummaryNonDb: "Non-DB: -28.3%",
+      abSummaryBest: "Best p50: -30.6%",
+      aboardAmdahl:
+        "<strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.2% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-28% to -37%</strong> (and ERB Views by <strong>-30.2%</strong> median, up to <strong>-56.5%</strong>) translates to <strong>-17.3%</strong> median end-to-end latency (<strong>-20.4%</strong> weighted) and <strong>+14.4% to +22.7% RPS</strong> under multi-worker concurrency.",
+      abT1Kicker: "AOT Bundle (v0.4.2, 8 Cores)",
+      abT1Val: "47.7s cold",
+      abT1Note: "1,330 Ruby (962 app + 368 in 6 gems) + 577 ERB → 5,148 AOT methods (44.2%)",
+      abT2Kicker: "Warmup (108 Reqs / 36 Routes)",
+      abT2Val: "19.36s → 16.52s",
+      abT2Note: "-14.7% faster cold route warmup",
+      abT3Kicker: "Cluster Boot (3w×3t +YJIT)",
+      abT3Val: "5.86s → 6.36s",
+      abT3Note: "+0.50s loading 34 MB AOT .so on preload",
+      abT4Kicker: "Cluster RSS (q_prod c=6, 3w)",
+      abT4Val: "2,107 → 2,289 MiB",
+      abT4Note: "+182 MiB (+8.6%) across 3 Puma workers",
       aboardFootnote:
-        "Dataset note: aboard is an internal Rails 8.1 application (~950 Ruby files, ~570 ERB views, ~5 GB SQLite DB) benchmarked in RAILS_ENV=production comparing CRuby 4.0.10 +YJIT vs rubun +YJIT across all 36 routes (36/36 payload parity OK, 0 diffs).",
+        "Official isolated GCP dataset: aboard is an internal Rails 8.1 application (1,330 Ruby files, 577 ERB views, 6.6 GB SQLite DB) benchmarked on n2-standard-8 (x86_64 Linux, 3 Puma workers × 3 threads, RAILS_ENV=production) comparing CRuby 4.0.10 +YJIT vs rubun v0.4.2 +YJIT across 3 Latin-square cycles + 2 deterministic fixed-queue cycles (0 errors, 36/36 HTTP 200 parity). Healthcheck stays neutral at 1.5ms (+1.6%).",
       tabAll: "All 9 Routes",
       tabErb: "ERB Heavy (4)",
       tabApi: "JSON API & System (5)",
@@ -467,7 +558,7 @@
         "Every layer — the <code>ruby-prism</code> AST walker, Rust crate splitter, C <code>&lt;ruby.h&gt;</code> struct-offset probe, NEON/SSE2 escaping kernels, and CFUNC watchpoints — was built by steering AI coding agents.",
       h3Title: "3. Tested Only in Experimental Labs",
       h3Body:
-        "Verified on <code>aboard</code> (36/36 payload parity), our automated regression suites, and the synthetic Rails 8.1 benchmark app <code>bench/ci_rails_app</code>. Never battle-hardened under chaotic real-world production traffic or adversarial inputs.",
+        "Verified on <code>aboard</code> (GCP <code>n2-standard-8</code>, 36/36 HTTP 200 parity, 0 errors), our automated regression suites, and the synthetic Rails 8.1 benchmark app <code>bench/ci_rails_app</code>. Never battle-hardened under chaotic real-world production traffic or adversarial inputs.",
       h4Title: "4. Seriously: DO NOT USE IN PRODUCTION",
       h4Body:
         "Clone it, benchmark it, pass <code>--keep-rs</code> to inspect the generated Rust, laugh at edge cases, and open wild PRs. Just please don’t bet your production users on it!",
@@ -518,17 +609,17 @@
         "<strong>Transparência total:</strong> eu <strong>NÃO entendo NADA de compiladores</strong>. Isso é 100% vibecodado e testado apenas em laboratório. Clone, inspecione o <code>--keep-rs</code>, rode benchmarks — <strong>jamais coloque tráfego de produção nisso.</strong>",
 
       // Hero Receipt Card
-      receiptTitle: "rubun // recibo rails 8.1",
-      receiptDataset: "aboard · 36 rotas · A/B +YJIT",
-      receiptParity: "Paridade 36/36 OK",
-      rStat1Label: "Tempo mediano de CPU",
-      rStat1Sub: "-33.2% instruções executadas",
-      rStat2Label: "CPU em views ERB",
-      rStat2Sub: "Até -55.2% na melhor rota",
-      rStat3Label: "Tempo de boot a frio",
-      rStat3Sub: "5.25s → 3.73s (+YJIT)",
-      rStat4Label: "Pico de memória RSS",
-      rStat4Sub: "439.7 → 397.5 MB (-42.2 MB)",
+      receiptTitle: "rubun v0.4.2 // recibo rails 8.1",
+      receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
+      receiptParity: "Paridade 36/36 OK · 0 erros",
+      rStat1Label: "RPS Mix HTML (c=6)",
+      rStat1Sub: "7.55 → 9.26 RPS (-19.9% CPU)",
+      rStat2Label: "RPS Mix Prod (c=12)",
+      rStat2Sub: "10.11 → 11.58 RPS (-13.7% CPU)",
+      rStat3Label: "p50 ponderado (prod)",
+      rStat3Sub: "35/36 mais rápidas (-19.5% CPU)",
+      rStat4Label: "Views ERB (20 HTML)",
+      rStat4Sub: "Até -56.5% na melhor rota",
       termHeader: "# bench/ci_rails_app (fluxo local reproduzível)",
       termCmd1: "bundle exec rubun build",
       termOut2: "✓ build frio -O 3 em 0.68s → rubun/ci_rails_app_aot.so",
@@ -591,15 +682,16 @@
       benchTitle: "Medido contra CRuby 4.0.10 + YJIT — em escala real e CI reproduzível.",
       benchLead:
         "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> puro em dois conjuntos: <strong><code>aboard</code></strong> (uma aplicação Rails 8.1 interna em 36 rotas) e <strong><code>bench/ci_rails_app</code></strong> (o app Rails 8.1 + SQLite sintético reproduzível deste repositório).",
-      dsAboardPill: "App Interno · 36 Rotas · Paridade 36/36",
+      dsAboardPill: "GCP Oficial · 3w×3t · Paridade 36/36",
       dsViewing: "● Visualizando",
       dsInspect: "Clique para ver →",
       dsAboardSub: "Uma aplicação Rails 8.1 interna",
-      dsAboardScope: "~950 arquivos Ruby · ~570 views ERB · ~5 GB banco SQLite · RAILS_ENV=production",
-      dsAboardC1: "-29.9% CPU mediano",
-      dsAboardC2: "-35.4% CPU em ERB",
-      dsAboardC3: "-28.8% boot",
-      dsAboardC4: "-42.2 MB RSS",
+      dsAboardScope: "1.330 arquivos Ruby · 577 views ERB · banco SQLite 6.6 GB · rubun v0.4.2 +YJIT",
+      dsAboardC1: "+22.7% RPS HTML",
+      dsAboardC2: "+14.6% RPS Prod",
+      dsAboardC3: "-20.4% p50",
+      dsAboardC4: "-30.2% Views ERB",
+      dsAboardC5: "-28.3% Sem DB",
       dsCiPill: "App CI Reproduzível · 9 Rotas",
       dsCiSub: "App Rails 8.1 + SQLite sintético isolado",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Mediana de 3 rodadas A/B",
@@ -607,29 +699,55 @@
       dsCiC2: "rebuild 0.03s",
       dsCiC3: "-14.3% Minitest",
       dsCiC4: "9/9 rotas RPS",
-      aboardTopDesc: "Uma aplicação Rails 8.1 interna · 36 rotas · CRuby 4.0.10 +YJIT vs rubun +YJIT",
-      aboardLegendCpu: "Redução mediana de tempo de CPU",
-      aboardLegendInstr: "Redução mediana de instruções executadas",
-      abK1Kicker: "CPU Mediano (36 Rotas)",
-      abK1Val: "-29.9%",
-      abK1Note: "-33.2% instruções · até -55.2% na melhor rota",
-      abK2Kicker: "Tempo de Boot (+YJIT)",
-      abK2Val: "5.25s → 3.73s",
-      abK2Note: "-28.8% mais rápido no boot a frio",
-      abK3Kicker: "Pico de RSS (+YJIT)",
-      abK3Val: "439.7 → 397.5 MB",
-      abK3Note: "-42.2 MB (-9.6% menos memória de pico)",
-      abK4Kicker: "Paridade de Payload",
+      aboardTopDesc: "Uma aplicação Rails 8.1 interna · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.2 +YJIT",
+      aboardLegendCpu: "Redução Ruby/Views sem DB Δ",
+      aboardLegendInstr: "Redução p50 ponta-a-ponta Δ",
+      rpsSectionTitle: "Vazão Multi-Worker (3 Puma workers × 3 threads · Fila Fixa Determinística)",
+      rpsSteadyNote: "Regime permanente HTML c=6: 7.39 → 9.53 RPS (+29.0%)",
+      rpsBaselineLbl: "CRuby+YJIT",
+      rpsRubunLbl: "rubun v0.4.2",
+      rpsUnit: "RPS",
+      rpsCpuLabel: "CPU/req:",
+      rpsP95Label: "p95:",
+      abK1Kicker: "p50 Ponderado (Prod)",
+      abK1Val: "-20.4%",
+      abK1Note: "-17.3% mediano · -19.5% CPU · 35/36 mais rápidas",
+      abK2Kicker: "Views ERB (views_ms)",
+      abK2Val: "-30.2%",
+      abK2Note: "20 rotas HTML · até -56.5% na melhor rota",
+      abK3Kicker: "Ruby / Views sem DB",
+      abK3Val: "-28.3%",
+      abK3Note: "Mediana (total − SQLite) nas 36 rotas",
+      abK4Kicker: "Paridade HTTP 200",
       abK4Val: "36 / 36 OK",
-      abK4Note: "0 diffs de resposta nas 36 rotas",
+      abK4Note: "0 erros em 3 ciclos quadrado latino + 2 fila fixa",
       abRouteSingular: "rota",
       abRoutePlural: "rotas",
-      abBarCpu: "Tempo CPU",
-      abBarInstr: "Instruções",
-      abUpTo: "até",
-      abCpuSuffix: "CPU",
+      abBarNonDb: "Sem DB",
+      abBarP50: "p50 Total",
+      abViewsLbl: "Views:",
+      abSqliteLbl: "SQLite:",
+      abBestP50Lbl: "Melhor p50:",
+      abSummaryTitle: "Todas as Rotas (Mediana · 36 rotas)",
+      abSummaryP50: "p50: -17.3% (Ponderado: -20.4%)",
+      abSummaryNonDb: "Sem DB: -28.3%",
+      abSummaryBest: "Melhor p50: -30.6%",
+      aboardAmdahl:
+        "<strong>Lei de Amdahl em banco SQLite de 6.6 GB:</strong> ~51.2% do tempo mediano de uma requisição HTML fica dentro de queries da <code>libsqlite3</code>. Por isso reduzir o tempo de Ruby e Views sem DB em <strong>-28% a -37%</strong> (e Views ERB em <strong>-30.2%</strong> mediano, até <strong>-56.5%</strong>) resulta em <strong>-17.3%</strong> de latência ponta-a-ponta mediana (<strong>-20.4%</strong> ponderada) e <strong>+14.4% a +22.7% em RPS</strong> sob concorrência multi-worker.",
+      abT1Kicker: "Bundle AOT (v0.4.2, 8 Cores)",
+      abT1Val: "47.7s frio",
+      abT1Note: "1.330 Ruby (962 app + 368 em 6 gems) + 577 ERB → 5.148 métodos AOT (44.2%)",
+      abT2Kicker: "Warmup (108 Reqs / 36 Rotas)",
+      abT2Val: "19.36s → 16.52s",
+      abT2Note: "-14.7% mais rápido no aquecimento a frio",
+      abT3Kicker: "Boot Cluster (3w×3t +YJIT)",
+      abT3Val: "5.86s → 6.36s",
+      abT3Note: "+0.50s carregando o .so AOT de 34 MB no preload",
+      abT4Kicker: "RSS Cluster (q_prod c=6, 3w)",
+      abT4Val: "2,107 → 2,289 MiB",
+      abT4Note: "+182 MiB (+8.6%) somando os 3 Puma workers",
       aboardFootnote:
-        "Nota do conjunto: aboard é uma aplicação Rails 8.1 interna (~950 arquivos Ruby, ~570 views ERB, ~5 GB de banco SQLite) medida em RAILS_ENV=production comparando CRuby 4.0.10 +YJIT vs rubun +YJIT nas 36 rotas (paridade 36/36 OK, 0 diffs).",
+        "Conjunto oficial isolado em GCP: aboard é uma aplicação Rails 8.1 interna (1.330 arquivos Ruby, 577 views ERB, banco SQLite de 6.6 GB) medida em n2-standard-8 (Linux x86_64, 3 Puma workers × 3 threads, RAILS_ENV=production) comparando CRuby 4.0.10 +YJIT vs rubun v0.4.2 +YJIT em 3 ciclos quadrado latino + 2 ciclos de fila fixa determinística (0 erros, paridade HTTP 200 36/36). Healthcheck fica neutro em 1.5ms (+1.6%).",
       tabAll: "Todas as 9 Rotas",
       tabErb: "ERB Pesado (4)",
       tabApi: "API JSON & Sistema (5)",
@@ -769,7 +887,7 @@
         "Cada camada — o walker de AST <code>ruby-prism</code>, divisor de crates Rust, probe C de offsets de struct do <code>&lt;ruby.h&gt;</code>, kernels de escape em NEON/SSE2 e watchpoints CFUNC — foi construída guiando agentes de IA.",
       h3Title: "3. Testado Apenas em Laboratório",
       h3Body:
-        "Verificado no <code>aboard</code> (paridade 36/36), nas nossas suítes automatizadas e no app Rails 8.1 sintético <code>bench/ci_rails_app</code>. Nunca enfrentou tráfego caótico de produção real ou entradas hostis.",
+        "Verificado no <code>aboard</code> (GCP <code>n2-standard-8</code>, paridade HTTP 200 36/36, 0 erros), nas nossas suítes automatizadas e no app Rails 8.1 sintético <code>bench/ci_rails_app</code>. Nunca enfrentou tráfego caótico de produção real ou entradas hostis.",
       h4Title: "4. Sério: NÃO USE EM PRODUÇÃO",
       h4Body:
         "Clone o repositório, rode benchmarks, passe <code>--keep-rs</code> para estudar o Rust gerado, ria dos casos extremos e mande PRs malucos. Só não coloque seus usuários de produção nisso!",
@@ -832,8 +950,52 @@
 
     renderArchStatus();
     renderDatasetSwitcher();
+    renderAboardRps();
     renderAboardBenchmarks();
     renderBenchmarks();
+  }
+
+  function renderAboardRps() {
+    const grid = document.getElementById("aboard-rps-grid");
+    if (!grid) return;
+
+    grid.innerHTML = ABOARD_RPS_MIXES.map((mix) => {
+      const mixName = mix.name[currentLang] || mix.name.en;
+      const rubunWidth = 96;
+      const crubyWidth = Math.max(12, (mix.crubyRps / mix.rubunRps) * rubunWidth);
+      const p95Chip = mix.p95Line
+        ? `<span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Line}</strong></span>`
+        : "";
+
+      return `
+        <div class="rps-card">
+          <div class="rps-card-top">
+            <span class="rps-mix-name">${mixName}</span>
+            <span class="speedup-badge tabular">${mix.rpsGain} ${t("rpsUnit")}</span>
+          </div>
+          <div class="rps-bars">
+            <div class="rps-bar-row">
+              <span class="rps-bar-label">${t("rpsBaselineLbl")}</span>
+              <div class="bar-track">
+                <div class="bar-fill cruby" style="width: ${crubyWidth.toFixed(1)}%"></div>
+              </div>
+              <span class="rps-bar-val tabular">${mix.crubyRps.toFixed(2)} ${t("rpsUnit")}</span>
+            </div>
+            <div class="rps-bar-row">
+              <span class="rps-bar-label is-rubun">${t("rpsRubunLbl")}</span>
+              <div class="bar-track">
+                <div class="bar-fill rubun" style="width: ${rubunWidth}%"></div>
+              </div>
+              <span class="rps-bar-val is-rubun tabular">${mix.rubunRps.toFixed(2)} ${t("rpsUnit")}</span>
+            </div>
+          </div>
+          <div class="rps-sub-metrics tabular">
+            <span>${t("rpsCpuLabel")} <strong class="rps-sub-chip">${mix.cpuLine}</strong></span>
+            ${p95Chip}
+          </div>
+        </div>
+      `;
+    }).join("");
   }
 
   function renderDatasetSwitcher() {
@@ -856,17 +1018,22 @@
 
   function renderAboardBenchmarks() {
     const container = document.getElementById("aboard-rows");
+    const summaryEl = document.getElementById("aboard-summary");
     if (!container) return;
 
-    const maxScale = 50;
+    const maxScale = 42;
     const html = ABOARD_CATEGORIES.map((cat) => {
       const catName = cat.name[currentLang] || cat.name.en;
       const routeWord = cat.routes === 1 ? t("abRouteSingular") : t("abRoutePlural");
-      const cpuWidth = Math.min(98, (cat.cpuPct / maxScale) * 96);
-      const instrWidth = Math.min(98, (cat.instrPct / maxScale) * 96);
-      const peakBadge = cat.peakCpuPct !== null
-        ? `<span class="peak-badge tabular">${t("abUpTo")} -${cat.peakCpuPct.toFixed(1)}% ${t("abCpuSuffix")}</span>`
+      const nonDbWidth = cat.nonDbMag > 0 ? Math.min(98, (cat.nonDbMag / maxScale) * 96) : 3;
+      const p50Width = cat.p50Mag > 0 ? Math.min(98, (cat.p50Mag / maxScale) * 96) : 3;
+
+      const viewsChip = cat.viewsStr
+        ? `<span class="views-pill tabular">${t("abViewsLbl")} ${cat.viewsStr}</span>`
         : "";
+      const bestText = cat.bestCpuStr
+        ? `${t("abBestP50Lbl")} ${cat.bestStr} (CPU ${cat.bestCpuStr})`
+        : `${t("abBestP50Lbl")} ${cat.bestStr}`;
 
       return `
         <div class="bench-row">
@@ -875,25 +1042,27 @@
               <span class="bench-route">${catName}</span>
               <span class="bench-route-desc tabular">(${cat.routes} ${routeWord})</span>
             </div>
-            <div class="bench-badges">
-              ${peakBadge}
-              <span class="speedup-badge tabular">-${cat.cpuPct.toFixed(1)}% ${t("abCpuSuffix")}</span>
+            <div class="bench-badges" style="flex-wrap:wrap;">
+              <span class="sqlite-pill tabular">${t("abSqliteLbl")} ${cat.sqliteStr}</span>
+              ${viewsChip}
+              <span class="peak-badge tabular">${bestText}</span>
+              <span class="speedup-badge tabular">${cat.nonDbStr} ${t("abBarNonDb")}</span>
             </div>
           </div>
           <div class="bench-bars">
             <div class="bar-track-row">
-              <span class="bar-label is-cpu">${t("abBarCpu")}</span>
+              <span class="bar-label is-cpu">${t("abBarNonDb")}</span>
               <div class="bar-track">
-                <div class="bar-fill cpu-saved" style="width: ${cpuWidth.toFixed(1)}%"></div>
+                <div class="bar-fill cpu-saved" style="width: ${nonDbWidth.toFixed(1)}%"></div>
               </div>
-              <span class="bar-val is-rubun tabular">-${cat.cpuPct.toFixed(1)}%</span>
+              <span class="bar-val is-rubun tabular">${cat.nonDbStr}</span>
             </div>
             <div class="bar-track-row">
-              <span class="bar-label">${t("abBarInstr")}</span>
+              <span class="bar-label">${t("abBarP50")}</span>
               <div class="bar-track">
-                <div class="bar-fill instr-saved" style="width: ${instrWidth.toFixed(1)}%"></div>
+                <div class="bar-fill instr-saved" style="width: ${p50Width.toFixed(1)}%"></div>
               </div>
-              <span class="bar-val tabular">-${cat.instrPct.toFixed(1)}%</span>
+              <span class="bar-val tabular">${cat.p50Str}</span>
             </div>
           </div>
         </div>
@@ -901,6 +1070,17 @@
     }).join("");
 
     container.innerHTML = html;
+
+    if (summaryEl) {
+      summaryEl.innerHTML = `
+        <span class="bench-route">${t("abSummaryTitle")}</span>
+        <div class="aboard-summary-metrics tabular">
+          <span>${t("abSummaryP50")}</span>
+          <span class="speedup-badge">${t("abSummaryNonDb")}</span>
+          <span class="peak-badge">${t("abSummaryBest")}</span>
+        </div>
+      `;
+    }
   }
 
   function renderArchStatus() {
