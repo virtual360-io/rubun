@@ -71,6 +71,9 @@ pub struct MethodInfo<'a> {
     pub memo_ivar_name: Option<String>,
     pub hoist_guard_count: usize,
     pub may_clobber_backref: bool,
+    pub reads_backref: bool,
+    pub has_native_kernel: bool,
+    pub needs_cfunc_frame: bool,
 }
 
 pub struct AttrInfo {
@@ -290,7 +293,7 @@ impl<'a> Sema<'a> {
             ) {
                 continue;
             }
-            if self.methods[idx].hoist_guard_count > 0 {
+            if self.methods[idx].hoist_guard_count > 0 || self.methods[idx].has_native_kernel {
                 continue;
             }
             let (native_ops, ext_calls, has_loop) = self.score_aot_roi(&self.methods[idx]);
@@ -352,6 +355,7 @@ impl<'a> Sema<'a> {
                 || self.methods[idx].uses_keywords
                 || self.methods[idx].has_block_param
                 || self.methods[idx].hoist_guard_count > 0
+                || self.methods[idx].has_native_kernel
             {
                 continue;
             }
@@ -521,6 +525,7 @@ impl<'a> Sema<'a> {
         let m = &self.methods[idx];
         if m.ambiguous
             || m.conditional
+            || m.needs_cfunc_frame
             || matches!(m.arity_kind, ArityKind::YarvFallback | ArityKind::CrubyFrame)
             || matches!(m.dual_entry, DualEntry::IvarReader | DualEntry::IvarWriter)
         {
@@ -553,6 +558,7 @@ impl<'a> Sema<'a> {
                 let m = &self.methods[idx];
                 if m.ambiguous
                     || m.conditional
+                    || m.needs_cfunc_frame
                     || matches!(m.arity_kind, ArityKind::YarvFallback | ArityKind::CrubyFrame)
                     || matches!(m.dual_entry, DualEntry::IvarReader | DualEntry::IvarWriter)
                 {
@@ -871,6 +877,9 @@ impl<'a> Sema<'a> {
             memo_ivar_name: None,
             hoist_guard_count: 0,
             may_clobber_backref: false,
+            reads_backref: false,
+            has_native_kernel: false,
+            needs_cfunc_frame: false,
         };
 
         analyze_method_body(&mut info, exotic_receiver, self.abi_cost_model);
@@ -1384,15 +1393,48 @@ fn scan_body<'a>(
             self.info.may_clobber_backref = true;
             ruby_prism::visit_match_write_node(self, n);
         }
+        fn visit_back_reference_read_node(&mut self, _n: &ruby_prism::BackReferenceReadNode<'pr>) {
+            self.info.reads_backref = true;
+        }
+        fn visit_numbered_reference_read_node(&mut self, _n: &ruby_prism::NumberedReferenceReadNode<'pr>) {
+            self.info.reads_backref = true;
+        }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             if self.fallback.is_some() {
                 return;
+            }
+            if let Some((cl_call, blk)) = match_chunked_caller_locations_find(n) {
+                self.info.has_native_kernel = true;
+                self.info.needs_cfunc_frame = true;
+                if let Some(a) = cl_call.arguments() {
+                    self.visit(&a.as_node());
+                    if self.fallback.is_some() {
+                        return;
+                    }
+                }
+                self.fallback = scan_block(
+                    self.info,
+                    &blk,
+                    self.block_depth + 1,
+                    self.in_non_inlined_block,
+                    false,
+                    self.outer_block_locals,
+                );
+                return;
+            }
+            if let Some(fk) = match_fused_string_kernel(n) {
+                if fk.promotes_native_kernel() {
+                    self.info.has_native_kernel = true;
+                }
             }
             if needs_ruby_call_frame(self.info, n) {
                 self.fallback = Some("ruby_caller_frame".to_owned());
                 return;
             }
             let cname = cid_str(&n.name());
+            if cname == "last_match" {
+                self.info.reads_backref = true;
+            }
             if matches!(
                 cname,
                 "=~" | "!~"
@@ -1818,15 +1860,50 @@ fn scan_block_body<'a>(
             self.info.may_clobber_backref = true;
             ruby_prism::visit_match_write_node(self, n);
         }
+        fn visit_back_reference_read_node(&mut self, _n: &ruby_prism::BackReferenceReadNode<'pr>) {
+            self.info.reads_backref = true;
+        }
+        fn visit_numbered_reference_read_node(&mut self, _n: &ruby_prism::NumberedReferenceReadNode<'pr>) {
+            self.info.reads_backref = true;
+        }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             if self.fallback.is_some() {
                 return;
+            }
+            if let Some((cl_call, blk)) = match_chunked_caller_locations_find(n) {
+                self.info.has_native_kernel = true;
+                self.info.needs_cfunc_frame = true;
+                if let Some(a) = cl_call.arguments() {
+                    self.visit(&a.as_node());
+                    if self.fallback.is_some() {
+                        return;
+                    }
+                }
+                let mut combined = self.outer_block_locals.clone();
+                combined.extend(self.cur_block_locals.iter().cloned());
+                self.fallback = scan_block(
+                    self.info,
+                    &blk,
+                    self.block_depth + 1,
+                    self.non_inlined,
+                    false,
+                    &combined,
+                );
+                return;
+            }
+            if let Some(fk) = match_fused_string_kernel(n) {
+                if fk.promotes_native_kernel() {
+                    self.info.has_native_kernel = true;
+                }
             }
             if needs_ruby_call_frame(self.info, n) {
                 self.fallback = Some("ruby_caller_frame".to_owned());
                 return;
             }
             let cname = cid_str(&n.name());
+            if cname == "last_match" {
+                self.info.reads_backref = true;
+            }
             if matches!(
                 cname,
                 "=~" | "!~"
@@ -2283,6 +2360,303 @@ fn hoistable_guard_int(node: &Node<'_>, param_names: &HashSet<String>) -> bool {
         }
     }
     false
+}
+
+pub fn match_chunked_caller_locations_find<'a>(
+    call: &CallNode<'a>,
+) -> Option<(CallNode<'a>, BlockNode<'a>)> {
+    if call.is_safe_navigation() || call.arguments().is_some() {
+        return None;
+    }
+    if !matches!(cid_str(&call.name()), "find" | "detect") {
+        return None;
+    }
+    let blk = call.block()?.as_block_node()?;
+    if let Some(bp) = blk.parameters() {
+        if bp.as_it_parameters_node().is_some() {
+            // ok
+        } else if let Some(np) = bp.as_numbered_parameters_node() {
+            if np.maximum() > 1 {
+                return None;
+            }
+        } else if let Some(bparams) = bp.as_block_parameters_node() {
+            if let Some(p) = bparams.parameters() {
+                if !p.optionals().is_empty()
+                    || p.rest().is_some()
+                    || !p.posts().is_empty()
+                    || !p.keywords().is_empty()
+                    || p.keyword_rest().is_some()
+                    || p.block().is_some()
+                    || p.requireds().len() > 1
+                    || p.requireds()
+                        .iter()
+                        .any(|r| r.as_required_parameter_node().is_none())
+                {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    let recv_call = call.receiver()?.as_call_node()?;
+    if recv_call.receiver().is_some()
+        || recv_call.is_safe_navigation()
+        || recv_call.block().is_some()
+        || cid_str(&recv_call.name()) != "caller_locations"
+    {
+        return None;
+    }
+    if let Some(args) = recv_call.arguments() {
+        let list = args.arguments();
+        if list.len() > 1
+            || list
+                .iter()
+                .any(|a| a.as_splat_node().is_some() || a.as_keyword_hash_node().is_some())
+        {
+            return None;
+        }
+    }
+    Some((recv_call, blk))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AryBlockPassKind {
+    RejectBlank,
+    SelectPresent,
+    MapStrip,
+    MapToS,
+}
+
+pub enum FusedStringKernel<'a> {
+    FirstPresentLine { recv: Node<'a>, strip_out: bool },
+    StripDowncase(Node<'a>),
+    StripUpcase(Node<'a>),
+    SubPrefixCharWs { recv: Node<'a>, ch: u8 },
+    SplitSingleByte { recv: Node<'a>, sep: u8 },
+    AryBlockPass { recv: Node<'a>, kind: AryBlockPassKind, chained_pipeline: bool },
+}
+
+impl<'a> FusedStringKernel<'a> {
+    pub fn promotes_native_kernel(&self) -> bool {
+        match self {
+            FusedStringKernel::FirstPresentLine { .. }
+            | FusedStringKernel::StripDowncase(_)
+            | FusedStringKernel::StripUpcase(_) => true,
+            FusedStringKernel::AryBlockPass {
+                kind: AryBlockPassKind::RejectBlank | AryBlockPassKind::SelectPresent,
+                chained_pipeline: true,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+}
+
+fn block_arg_sym_name(call: &CallNode<'_>) -> Option<String> {
+    let ba = call.block()?.as_block_argument_node()?;
+    let sym = ba.expression()?.as_symbol_node()?;
+    std::str::from_utf8(sym.unescaped()).ok().map(str::to_owned)
+}
+
+pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'a>> {
+    if call.is_safe_navigation() {
+        return None;
+    }
+    let name = cid_str(&call.name());
+    let recv = call.receiver()?;
+
+    // 1a. <expr>.each_line.map(&:strip).find(&:present?)
+    if matches!(name, "find" | "detect")
+        && call.arguments().is_none()
+        && block_arg_sym_name(call).as_deref() == Some("present?")
+    {
+        if let Some(map_call) = recv.as_call_node() {
+            if !map_call.is_safe_navigation()
+                && matches!(cid_str(&map_call.name()), "map" | "collect")
+                && map_call.arguments().is_none()
+                && block_arg_sym_name(&map_call).as_deref() == Some("strip")
+            {
+                if let Some(el_call) = map_call.receiver().and_then(|r| r.as_call_node()) {
+                    if !el_call.is_safe_navigation()
+                        && cid_str(&el_call.name()) == "each_line"
+                        && el_call.arguments().is_none()
+                        && el_call.block().is_none()
+                    {
+                        if let Some(base_recv) = el_call.receiver() {
+                            return Some(FusedStringKernel::FirstPresentLine {
+                                recv: base_recv,
+                                strip_out: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b. <expr>.each_line.find { |l| l.strip.present? } (also `it.strip.present?`, `_1.strip.present?`)
+    if matches!(name, "find" | "detect") && call.arguments().is_none() {
+        if let Some(blk) = call.block().and_then(|b| b.as_block_node()) {
+            if let Some(el_call) = recv.as_call_node() {
+                if !el_call.is_safe_navigation()
+                    && cid_str(&el_call.name()) == "each_line"
+                    && el_call.arguments().is_none()
+                    && el_call.block().is_none()
+                {
+                    if let Some(base_recv) = el_call.receiver() {
+                        let expected_param: Option<Option<String>> = match blk.parameters() {
+                            Some(bp) if bp.as_it_parameters_node().is_some() => Some(None),
+                            Some(bp) if bp.as_numbered_parameters_node().map_or(false, |np| np.maximum() == 1) => {
+                                Some(Some("_1".to_string()))
+                            }
+                            Some(bp) if bp.as_block_parameters_node().is_some() => {
+                                let bparams = bp.as_block_parameters_node().unwrap();
+                                bparams.parameters().and_then(|p| {
+                                    if p.optionals().is_empty()
+                                        && p.rest().is_none()
+                                        && p.posts().is_empty()
+                                        && p.keywords().is_empty()
+                                        && p.keyword_rest().is_none()
+                                        && p.block().is_none()
+                                        && p.requireds().len() == 1
+                                    {
+                                        p.requireds()
+                                            .first()
+                                            .and_then(|r| r.as_required_parameter_node())
+                                            .map(|rp| Some(cid_string(rp.name())))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(param_match) = expected_param {
+                            if let Some(pres) = single_body_stmt(blk.body()).and_then(|s| s.as_call_node()) {
+                                if !pres.is_safe_navigation()
+                                    && cid_str(&pres.name()) == "present?"
+                                    && pres.arguments().is_none()
+                                    && pres.block().is_none()
+                                {
+                                    if let Some(st) = pres.receiver().and_then(|r| r.as_call_node()) {
+                                        if !st.is_safe_navigation()
+                                            && cid_str(&st.name()) == "strip"
+                                            && st.arguments().is_none()
+                                            && st.block().is_none()
+                                        {
+                                            if let Some(st_r) = st.receiver() {
+                                                let matches_p = match &param_match {
+                                                    None => st_r.as_it_local_variable_read_node().is_some(),
+                                                    Some(pname) => st_r
+                                                        .as_local_variable_read_node()
+                                                        .map_or(false, |lv| cid_str(&lv.name()) == pname.as_str()),
+                                                };
+                                                if matches_p {
+                                                    return Some(FusedStringKernel::FirstPresentLine {
+                                                        recv: base_recv,
+                                                        strip_out: false,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. <expr>.strip.downcase / <expr>.strip.upcase
+    if matches!(name, "downcase" | "upcase") && call.arguments().is_none() && call.block().is_none() {
+        if let Some(st_call) = recv.as_call_node() {
+            if !st_call.is_safe_navigation()
+                && cid_str(&st_call.name()) == "strip"
+                && st_call.arguments().is_none()
+                && st_call.block().is_none()
+            {
+                if let Some(base_recv) = st_call.receiver() {
+                    return Some(if name == "downcase" {
+                        FusedStringKernel::StripDowncase(base_recv)
+                    } else {
+                        FusedStringKernel::StripUpcase(base_recv)
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. <expr>.sub(/\A<ch>+\s*/, "")
+    if name == "sub" && call.block().is_none() {
+        if let Some(args) = call.arguments() {
+            let list: Vec<Node<'a>> = args.arguments().iter().collect();
+            if list.len() == 2 {
+                if let (Some(re), Some(rep)) = (list[0].as_regular_expression_node(), list[1].as_string_node()) {
+                    if rep.unescaped().is_empty()
+                        && !re.is_ignore_case()
+                        && !re.is_multi_line()
+                        && !re.is_extended()
+                    {
+                        let pat = re.unescaped();
+                        if pat.len() == 7
+                            && &pat[0..2] == b"\\A"
+                            && &pat[3..7] == b"+\\s*"
+                        {
+                            let ch = pat[2];
+                            if (0x21..=0x7E).contains(&ch)
+                                && !matches!(ch, b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|')
+                            {
+                                return Some(FusedStringKernel::SubPrefixCharWs { recv, ch });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. <expr>.split("<1-byte-non-space-ascii>")
+    if name == "split" && call.block().is_none() {
+        if let Some(args) = call.arguments() {
+            let list: Vec<Node<'a>> = args.arguments().iter().collect();
+            if list.len() == 1 {
+                if let Some(sn) = list[0].as_string_node() {
+                    let b = sn.unescaped();
+                    if b.len() == 1 && b[0] < 0x80 && b[0] != b' ' {
+                        return Some(FusedStringKernel::SplitSingleByte { recv, sep: b[0] });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Array Symbol#to_proc fastpaths: reject(&:blank?), select/filter(&:present?), map/collect(&:strip|&:to_s)
+    if call.arguments().is_none() {
+        if let Some(sym) = block_arg_sym_name(call) {
+            let kind = match (name, sym.as_str()) {
+                ("reject", "blank?") => Some(AryBlockPassKind::RejectBlank),
+                ("select" | "filter", "present?") => Some(AryBlockPassKind::SelectPresent),
+                ("map" | "collect", "strip") => Some(AryBlockPassKind::MapStrip),
+                ("map" | "collect", "to_s") => Some(AryBlockPassKind::MapToS),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let chained_pipeline = recv.as_call_node().map_or(false, |rc| {
+                    matches!(cid_str(&rc.name()), "map" | "collect" | "split" | "compact" | "flatten")
+                });
+                return Some(FusedStringKernel::AryBlockPass {
+                    recv,
+                    kind,
+                    chained_pipeline,
+                });
+            }
+        }
+    }
+
+    None
 }
 
 pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {

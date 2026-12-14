@@ -492,6 +492,27 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                 pe.is_singleton as c_int,
                 vis,
             ),
+            6 => {
+                // NativeKernelMethod: contains a super-linear / allocation-eliminating native Rust
+                // kernel (e.g. chunked caller_locations.find, fused each_line/strip/split pipelines)
+                // that beats YJIT decisively; install as CFUNC even under rubun_yjit_dual.
+                let original = if pe.cruby_arity == -1 && pe.fast_arity == -4 {
+                    rb_funcallv(target, pid_imeth, 1, &id2sym(mid))
+                } else { QNIL };
+                rubun_install_method_by_id(
+                    mod_val,
+                    mid,
+                    pe.wrapper,
+                    pe.cruby_arity as c_int,
+                    pe.fast_fn,
+                    pe.fast_arity as c_int,
+                    pe.ov_ptr,
+                    pe.is_singleton as c_int,
+                    vis,
+                );
+                if !nil_p(original) { remember_keyword_signature(target, mid, original); }
+                rubun_srcloc_record(target, mid, matched_file, pe.line);
+            }
             _ => {}
         }
         patched += 1;

@@ -50,6 +50,7 @@ pub enum PatchKind {
     DualIvarWriter = 3,
     AttrReader = 4,
     AttrWriter = 5,
+    NativeKernelMethod = 6,
 }
 
 pub struct PatchEntry {
@@ -1380,6 +1381,8 @@ impl<'a> Codegen<'a> {
             let arity_kind = info.arity_kind;
             let dual_entry = info.dual_entry;
             let dual_ivar = info.dual_ivar_name.clone();
+            let has_native_kernel = info.has_native_kernel;
+            let needs_cfunc_frame = info.needs_cfunc_frame;
 
             if arity_kind == ArityKind::MemoIvarReader {
                 let fast_fn = self.emit_memo_ivar_function(midx, ctx.part);
@@ -1440,8 +1443,17 @@ impl<'a> Codegen<'a> {
             } else {
                 let (wrapper_name, cruby_arity, fast_fn, fast_arity) =
                     self.emit_method_function(midx, ctx.part);
+                let (eff_fast_fn, eff_fast_arity) = if needs_cfunc_frame {
+                    (None, -4)
+                } else {
+                    (Some(fast_fn), fast_arity)
+                };
                 self.patch_entries.push(PatchEntry {
-                    kind: PatchKind::Method,
+                    kind: if has_native_kernel {
+                        PatchKind::NativeKernelMethod
+                    } else {
+                        PatchKind::Method
+                    },
                     owner_path,
                     name,
                     ivar_name: None,
@@ -1449,8 +1461,8 @@ impl<'a> Codegen<'a> {
                     visibility,
                     wrapper: Some(wrapper_name),
                     cruby_arity,
-                    fast_fn: Some(fast_fn),
-                    fast_arity,
+                    fast_fn: eff_fast_fn,
+                    fast_arity: eff_fast_arity,
                     ov_sym: Some(ov_sym),
                     file_path,
                     line,

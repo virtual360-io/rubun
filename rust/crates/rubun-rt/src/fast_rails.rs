@@ -1789,13 +1789,25 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
                 return;
             }
             static mut ivc_twz_period: RubunIvarCache = RubunIvarCache::new();
+            static mut ivc_twz_tz: RubunIvarCache = RubunIvarCache::new();
             static mut id_twz_period_iv: ID = 0;
+            static mut id_twz_tz_iv: ID = 0;
+            static mut id_twz_period_for_utc: ID = 0;
             static mut id_utc_total_offset: ID = 0;
             if id_twz_period_iv == 0 {
                 id_twz_period_iv = rb_intern(c"@period".as_ptr());
+                id_twz_tz_iv = rb_intern(c"@time_zone".as_ptr());
+                id_twz_period_for_utc = rb_intern(c"period_for_utc".as_ptr());
                 id_utc_total_offset = rb_intern(c"utc_total_offset".as_ptr());
             }
-            let period = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_period), v, id_twz_period_iv);
+            let mut period = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_period), v, id_twz_period_iv);
+            if nil_p(period) {
+                let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_tz), v, id_twz_tz_iv);
+                if !special_const_p(tz) {
+                    period = rb_funcallv(tz, id_twz_period_for_utc, 1, &utc_t);
+                    rb_ivar_set(v, id_twz_period_iv, period);
+                }
+            }
             if !nil_p(period) {
                 let off_v = jbuf_call0_protected(b, period, id_utc_total_offset);
                 if b.failed {
@@ -3181,6 +3193,10 @@ unsafe extern "C" fn rubun_remote_ip_calc(self_val: VALUE) -> VALUE {
             }
         }
     }
+    let v = crate::fast_wave15::gip_calculate_ip_fast(self_val);
+    if v != QUNDEF {
+        return v;
+    }
     rb_funcallv(self_val, id_rip_orig_calc, 0, ptr::null())
 }
 
@@ -3266,23 +3282,23 @@ unsafe fn rlog_logger_flush_is_tags_only(lg: VALUE) -> bool {
     ok
 }
 
-unsafe fn rlog_single_is_silent(lg: VALUE) -> bool {
+unsafe fn rlog_single_level(lg: VALUE) -> Option<c_long> {
     if !rlog_logger_flush_is_tags_only(lg) {
-        return false;
+        return None;
     }
     // Live check local_level override in IsolatedExecutionState
     let llk = rb_attr_get(lg, id_rlog_llk);
     if !nil_p(llk) {
         let loc = crate::rails_rt::rubun_ies_lookup_key(llk);
         if loc == QUNDEF {
-            return false;
+            return None;
         }
         if !nil_p(loc) {
-            return fixnum_p(loc) && fix2long(loc) > 1;
+            return if fixnum_p(loc) { Some(fix2long(loc)) } else { None };
         }
     }
     let lvl = rb_attr_get(lg, id_rlog_level);
-    fixnum_p(lvl) && fix2long(lvl) > 1
+    if fixnum_p(lvl) { Some(fix2long(lvl)) } else { None }
 }
 
 unsafe fn rlog_single_has_dangling_tags(lg: VALUE) -> bool {
@@ -3305,35 +3321,165 @@ unsafe fn rlog_single_has_dangling_tags(lg: VALUE) -> bool {
     !exact_ary_p(tags) || rarray_len(tags) != 0
 }
 
-unsafe fn rlog_check_all_silent_and_collect(logger: VALUE, out: &mut [VALUE; 4]) -> usize {
+/// Collects verified loggers. Returns `(count, any_info_or_debug)`.
+/// Returns `(0, false)` if any logger is unverified or invalid.
+unsafe fn rlog_collect_loggers(logger: VALUE, out: &mut [VALUE; 4]) -> (usize, bool) {
     if special_const_p(logger) {
-        return 0;
+        return (0, false);
     }
     let kl = rbasic_class(logger);
     if !nil_p(rubun_cBroadcastLogger) && kl == rubun_cBroadcastLogger {
         let bcast = rb_attr_get(logger, id_rlog_broadcasts);
         if !exact_ary_p(bcast) {
-            return 0;
+            return (0, false);
         }
         let n = rarray_len(bcast) as usize;
         if n == 0 || n > 4 {
-            return 0;
+            return (0, false);
         }
         let bp = rarray_const_ptr(bcast);
+        let mut any_info = false;
         for i in 0..n {
             let b = *bp.add(i);
-            if !rlog_single_is_silent(b) {
-                return 0;
+            match rlog_single_level(b) {
+                Some(lvl) => {
+                    if lvl <= 1 {
+                        any_info = true;
+                    }
+                    out[i] = b;
+                }
+                None => return (0, false),
             }
-            out[i] = b;
         }
-        return n;
+        return (n, any_info);
     }
-    if rlog_single_is_silent(logger) {
+    if let Some(lvl) = rlog_single_level(logger) {
         out[0] = logger;
-        return 1;
+        return (1, lvl <= 1);
     }
-    0
+    (0, false)
+}
+
+unsafe fn rlog_build_started_msg(env: VALUE) -> VALUE {
+    static mut fstr_rm: VALUE = QNIL;
+    static mut fstr_pi: VALUE = QNIL;
+    static mut fstr_sn: VALUE = QNIL;
+    static mut fstr_qs: VALUE = QNIL;
+    static mut fstr_rip: VALUE = QNIL;
+    static mut id_to_s: ID = 0;
+    if nil_p(fstr_rm) {
+        fstr_rm = rb_str_new_frozen(rb_utf8_str_new_cstr(c"REQUEST_METHOD".as_ptr()));
+        fstr_pi = rb_str_new_frozen(rb_utf8_str_new_cstr(c"PATH_INFO".as_ptr()));
+        fstr_sn = rb_str_new_frozen(rb_utf8_str_new_cstr(c"SCRIPT_NAME".as_ptr()));
+        fstr_qs = rb_str_new_frozen(rb_utf8_str_new_cstr(c"QUERY_STRING".as_ptr()));
+        fstr_rip = rb_str_new_frozen(rb_utf8_str_new_cstr(c"action_dispatch.remote_ip".as_ptr()));
+        id_to_s = rb_intern(c"to_s".as_ptr());
+        for &v in &[fstr_rm, fstr_pi, fstr_sn, fstr_qs, fstr_rip] {
+            rubun_gc_pin(v);
+        }
+    }
+    // Bail to Ruby when QUERY_STRING is non-empty so parameter_filter scrubs sensitive params
+    let qs = rb_hash_lookup2(env, fstr_qs, QNIL);
+    if !nil_p(qs) && (!exact_str_p(qs) || rstring_len(qs) != 0) {
+        return QUNDEF;
+    }
+    let meth = rb_hash_lookup2(env, fstr_rm, QNIL);
+    let pi = rb_hash_lookup2(env, fstr_pi, QNIL);
+    if !exact_str_p(meth) || !exact_str_p(pi) {
+        return QUNDEF;
+    }
+    let sn = rb_hash_lookup2(env, fstr_sn, QNIL);
+    let sn_len = if exact_str_p(sn) {
+        rstring_len(sn) as usize
+    } else if nil_p(sn) {
+        0
+    } else {
+        return QUNDEF;
+    };
+    let rip_obj = rb_hash_lookup2(env, fstr_rip, QNIL);
+    if nil_p(rip_obj) {
+        return QUNDEF;
+    }
+    let rip_s = if exact_str_p(rip_obj) {
+        rip_obj
+    } else {
+        rb_funcallv(rip_obj, id_to_s, 0, ptr::null())
+    };
+    if !exact_str_p(rip_s) {
+        return QUNDEF;
+    }
+
+    let mlen = rstring_len(meth) as usize;
+    let plen = rstring_len(pi) as usize;
+    let rlen = rstring_len(rip_s) as usize;
+    if mlen + sn_len + plen + rlen + 64 > 512 {
+        return QUNDEF;
+    }
+
+    let mut tv: libc::timeval = std::mem::zeroed();
+    libc::gettimeofday(&mut tv, ptr::null_mut());
+    let mut tm: libc::tm = std::mem::zeroed();
+    if libc::localtime_r(&tv.tv_sec, &mut tm).is_null() {
+        return QUNDEF;
+    }
+    let year = (tm.tm_year + 1900) as u32;
+    let mon = (tm.tm_mon + 1) as u32;
+    let mday = tm.tm_mday as u32;
+    let hour = tm.tm_hour as u32;
+    let min = tm.tm_min as u32;
+    let sec = tm.tm_sec as u32;
+    let gmtoff = tm.tm_gmtoff as i64;
+    let off_sign = if gmtoff < 0 { b'-' } else { b'+' };
+    let off_abs = (gmtoff.unsigned_abs() / 60) as u32;
+    let off_h = off_abs / 60;
+    let off_m = off_abs % 60;
+
+    let mut buf = [0u8; 512];
+    let mut o = 0usize;
+    macro_rules! push_bytes {
+        ($s:expr) => {{
+            let sl: &[u8] = $s;
+            buf[o..o + sl.len()].copy_from_slice(sl);
+            o += sl.len();
+        }};
+    }
+    push_bytes!(b"Started ");
+    push_bytes!(std::slice::from_raw_parts(rstring_ptr(meth), mlen));
+    push_bytes!(b" \"");
+    if sn_len > 0 {
+        push_bytes!(std::slice::from_raw_parts(rstring_ptr(sn), sn_len));
+    }
+    push_bytes!(std::slice::from_raw_parts(rstring_ptr(pi), plen));
+    push_bytes!(b"\" for ");
+    push_bytes!(std::slice::from_raw_parts(rstring_ptr(rip_s), rlen));
+    push_bytes!(b" at ");
+    buf[o] = b'0' + ((year / 1000) % 10) as u8;
+    buf[o + 1] = b'0' + ((year / 100) % 10) as u8;
+    buf[o + 2] = b'0' + ((year / 10) % 10) as u8;
+    buf[o + 3] = b'0' + (year % 10) as u8;
+    buf[o + 4] = b'-';
+    buf[o + 5] = b'0' + (mon / 10) as u8;
+    buf[o + 6] = b'0' + (mon % 10) as u8;
+    buf[o + 7] = b'-';
+    buf[o + 8] = b'0' + (mday / 10) as u8;
+    buf[o + 9] = b'0' + (mday % 10) as u8;
+    buf[o + 10] = b' ';
+    buf[o + 11] = b'0' + (hour / 10) as u8;
+    buf[o + 12] = b'0' + (hour % 10) as u8;
+    buf[o + 13] = b':';
+    buf[o + 14] = b'0' + (min / 10) as u8;
+    buf[o + 15] = b'0' + (min % 10) as u8;
+    buf[o + 16] = b':';
+    buf[o + 17] = b'0' + (sec / 10) as u8;
+    buf[o + 18] = b'0' + (sec % 10) as u8;
+    buf[o + 19] = b' ';
+    buf[o + 20] = off_sign;
+    buf[o + 21] = b'0' + (off_h / 10) as u8;
+    buf[o + 22] = b'0' + (off_h % 10) as u8;
+    buf[o + 23] = b'0' + (off_m / 10) as u8;
+    buf[o + 24] = b'0' + (off_m % 10) as u8;
+    o += 25;
+    rb_utf8_str_new(buf.as_ptr() as *const c_char, o as c_long)
 }
 
 unsafe fn rlog_no_request_listeners() -> bool {
@@ -3398,69 +3544,83 @@ unsafe extern "C" fn rubun_rack_logger_call(self_val: VALUE, env: VALUE) -> VALU
             if taggers_ok {
                 let logger = rb_attr_get(rubun_mRails, id_rlog_logger);
                 let mut loggers = [QNIL; 4];
-                let nlog = rlog_check_all_silent_and_collect(logger, &mut loggers);
+                let (nlog, any_info) = rlog_collect_loggers(logger, &mut loggers);
                 if nlog > 0 && rlog_no_request_listeners() {
-                    // For `:request_id` taggers, push directly onto existing tag stacks (zero Request.new!)
-                    let mut pushed_tags = [QNIL; 4];
-                    let mut pushed_stacks = [QNIL; 4];
-                    let mut n_pushed = 0usize;
-                    let mut push_ok = true;
-                    if req_id_tag != QUNDEF {
-                        for i in 0..nlog {
-                            let fmt = rb_attr_get(loggers[i], id_rlog_formatter);
-                            if special_const_p(fmt) {
-                                push_ok = false;
-                                break;
-                            }
-                            let tk = rb_attr_get(fmt, id_rlog_thread_key);
-                            if nil_p(tk) {
-                                push_ok = false;
-                                break;
-                            }
-                            let ts = crate::rails_rt::rubun_ies_lookup_key(tk);
-                            if ts == QUNDEF || nil_p(ts) {
-                                push_ok = false;
-                                break;
-                            }
-                            let tags_ary = rb_attr_get(ts, id_rlog_tags);
-                            if !exact_ary_p(tags_ary) {
-                                push_ok = false;
-                                break;
-                            }
-                            pushed_tags[n_pushed] = tags_ary;
-                            pushed_stacks[n_pushed] = ts;
-                            n_pushed += 1;
-                        }
-                    }
-                    if push_ok {
-                        for i in 0..n_pushed {
-                            rb_ivar_set(pushed_stacks[i], id_rlog_tags_string, QNIL);
-                            rb_ary_push(pushed_tags[i], req_id_tag);
-                        }
-                        let tag_count = if n_pushed > 0 { 1 } else { 0 };
-                        rb_hash_aset(env, fstr_rack_logger_tag_count, int2fix(tag_count));
-                        let app = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_app), self_val, id_rlog_app);
-                        let ca = WcCallArg { app, env };
-                        let mut state: c_int = 0;
-                        let resp = rb_protect(wc_call_app_cb, &ca as *const WcCallArg as VALUE, &mut state);
-                        for i in 0..n_pushed {
-                            rb_ivar_set(pushed_stacks[i], id_rlog_tags_string, QNIL);
-                            rb_ary_pop(pushed_tags[i]);
-                        }
-                        let mut need_flush = false;
-                        for i in 0..nlog {
-                            if rlog_single_has_dangling_tags(loggers[i]) {
-                                need_flush = true;
-                                break;
+                    let started_msg = if any_info {
+                        rlog_build_started_msg(env)
+                    } else {
+                        QNIL
+                    };
+                    if !any_info || started_msg != QUNDEF {
+                        // For `:request_id` taggers, push directly onto existing tag stacks (zero Request.new!)
+                        let mut pushed_tags = [QNIL; 4];
+                        let mut pushed_stacks = [QNIL; 4];
+                        let mut n_pushed = 0usize;
+                        let mut push_ok = true;
+                        if req_id_tag != QUNDEF {
+                            for i in 0..nlog {
+                                let fmt = rb_attr_get(loggers[i], id_rlog_formatter);
+                                if special_const_p(fmt) {
+                                    push_ok = false;
+                                    break;
+                                }
+                                let tk = rb_attr_get(fmt, id_rlog_thread_key);
+                                if nil_p(tk) {
+                                    push_ok = false;
+                                    break;
+                                }
+                                let ts = crate::rails_rt::rubun_ies_lookup_key(tk);
+                                if ts == QUNDEF || nil_p(ts) {
+                                    push_ok = false;
+                                    break;
+                                }
+                                let tags_ary = rb_attr_get(ts, id_rlog_tags);
+                                if !exact_ary_p(tags_ary) {
+                                    push_ok = false;
+                                    break;
+                                }
+                                pushed_tags[n_pushed] = tags_ary;
+                                pushed_stacks[n_pushed] = ts;
+                                n_pushed += 1;
                             }
                         }
-                        if need_flush && !nil_p(rubun_cLogSubscriber) {
-                            rb_funcallv(rubun_cLogSubscriber, id_rlog_flush_all, 0, ptr::null());
+                        if push_ok {
+                            static mut id_rlog_info_m: ID = 0;
+                            if id_rlog_info_m == 0 {
+                                id_rlog_info_m = rb_intern(c"info".as_ptr());
+                            }
+                            for i in 0..n_pushed {
+                                rb_ivar_set(pushed_stacks[i], id_rlog_tags_string, QNIL);
+                                rb_ary_push(pushed_tags[i], req_id_tag);
+                            }
+                            let tag_count = if n_pushed > 0 { 1 } else { 0 };
+                            rb_hash_aset(env, fstr_rack_logger_tag_count, int2fix(tag_count));
+                            if any_info {
+                                rb_funcallv(logger, id_rlog_info_m, 1, &started_msg);
+                            }
+                            let app = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_app), self_val, id_rlog_app);
+                            let ca = WcCallArg { app, env };
+                            let mut state: c_int = 0;
+                            let resp = rb_protect(wc_call_app_cb, &ca as *const WcCallArg as VALUE, &mut state);
+                            for i in 0..n_pushed {
+                                rb_ivar_set(pushed_stacks[i], id_rlog_tags_string, QNIL);
+                                rb_ary_pop(pushed_tags[i]);
+                            }
+                            let mut need_flush = false;
+                            for i in 0..nlog {
+                                if rlog_single_has_dangling_tags(loggers[i]) {
+                                    need_flush = true;
+                                    break;
+                                }
+                            }
+                            if need_flush && !nil_p(rubun_cLogSubscriber) {
+                                rb_funcallv(rubun_cLogSubscriber, id_rlog_flush_all, 0, ptr::null());
+                            }
+                            if state != 0 {
+                                rb_jump_tag(state);
+                            }
+                            return resp;
                         }
-                        if state != 0 {
-                            rb_jump_tag(state);
-                        }
-                        return resp;
                     }
                 }
             }
@@ -4655,6 +4815,7 @@ end
     crate::fast_wave12::install();
     crate::fast_wave13::install();
     crate::fast_wave14::install();
+    crate::fast_wave15::install();
     install_prefork_warmup();
 }
 
@@ -4676,6 +4837,7 @@ pub unsafe fn rubun_install_late_fast_rails() {
     crate::fast_wave12::install();
     crate::fast_wave13::install();
     crate::fast_wave14::install();
+    crate::fast_wave15::install();
     install_prefork_warmup();
 }
 

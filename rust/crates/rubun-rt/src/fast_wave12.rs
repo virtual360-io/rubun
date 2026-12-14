@@ -1210,7 +1210,7 @@ static mut sym_nh_raise: VALUE = QNIL;
 static mut sym_nh_delim_pat: VALUE = QNIL;
 
 unsafe fn copy_small_str(v: VALUE, dst: &mut [u8; 8]) -> Option<u8> {
-    if !exact_str_p(v) {
+    if !rb_type_p(v, RUBY_T_STRING) {
         return None;
     }
     let len = rstring_len(v) as usize;
@@ -1225,7 +1225,12 @@ unsafe fn get_num_locale_defaults(locale: VALUE) -> Option<NumLocaleDefaults> {
     if nil_p(m_I18n_nh) || !symbol_p(locale) {
         return None;
     }
-    let backend = rb_funcallv(m_I18n_nh, id_nh_backend, 0, ptr::null());
+    let backend = crate::fast_wave15::i18n_backend_fast();
+    let backend = if !nil_p(backend) {
+        backend
+    } else {
+        rb_funcallv(m_I18n_nh, id_nh_backend, 0, ptr::null())
+    };
     if special_const_p(backend) {
         return None;
     }
@@ -1374,7 +1379,8 @@ unsafe extern "C" fn rubun_num_rounded_convert(argc: c_int, argv: *mut VALUE, se
                 let locale = if !nil_p(custom_locale) {
                     custom_locale
                 } else {
-                    rb_funcallv(m_I18n_nh, id_nh_locale, 0, ptr::null())
+                    let l = crate::fast_wave15::i18n_locale_fast();
+                    if !nil_p(l) { l } else { rb_funcallv(m_I18n_nh, id_nh_locale, 0, ptr::null()) }
                 };
                 if let Some(def) = get_num_locale_defaults(locale) {
                     let mut prec = def.rnd_prec;
@@ -1480,7 +1486,9 @@ unsafe extern "C" fn rubun_num_delim_convert(argc: c_int, argv: *mut VALUE, self
     if self_val == c_NumDelimConv && (argc == 1 || argc == 2) {
         let num = *argv;
         let opts = if argc == 2 { *argv.add(1) } else { QNIL };
-        if (nil_p(opts) || exact_hash_p(opts)) && fixnum_p(num) {
+        let is_fix = fixnum_p(num);
+        let is_str = !is_fix && rb_type_p(num, RUBY_T_STRING);
+        if (nil_p(opts) || exact_hash_p(opts)) && (is_fix || is_str) {
             let mut custom_locale = QNIL;
             let mut has_unsupported = false;
             if exact_hash_p(opts) && !rhash_empty_p(opts) {
@@ -1496,11 +1504,14 @@ unsafe extern "C" fn rubun_num_delim_convert(argc: c_int, argv: *mut VALUE, self
                 let locale = if !nil_p(custom_locale) {
                     custom_locale
                 } else {
-                    rb_funcallv(m_I18n_nh, id_nh_locale, 0, ptr::null())
+                    let l = crate::fast_wave15::i18n_locale_fast();
+                    if !nil_p(l) { l } else { rb_funcallv(m_I18n_nh, id_nh_locale, 0, ptr::null()) }
                 };
                 if let Some(def) = get_num_locale_defaults(locale) {
                     let mut del_buf = def.del_delim;
                     let mut del_len = def.del_delim_len as usize;
+                    let mut sep_buf = def.del_sep;
+                    let mut sep_len = def.del_sep_len as usize;
                     let mut ok = true;
                     if exact_hash_p(opts) && !rhash_empty_p(opts) {
                         let delv = rb_hash_lookup2(opts, sym_nh_delimiter, QUNDEF);
@@ -1511,12 +1522,91 @@ unsafe extern "C" fn rubun_num_delim_convert(argc: c_int, argv: *mut VALUE, self
                                 ok = false;
                             }
                         }
+                        if is_str {
+                            let sepv = rb_hash_lookup2(opts, sym_nh_separator, QUNDEF);
+                            if sepv != QUNDEF {
+                                if let Some(l) = copy_small_str(sepv, &mut sep_buf) {
+                                    sep_len = l as usize;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
                     }
                     if ok {
-                        let n = fix2long(num);
-                        let neg = n < 0;
-                        let abs_u = if neg { (n.wrapping_neg()) as u64 } else { n as u64 };
-                        return format_digits_delimited(neg, abs_u, &[], &del_buf[..del_len], b".", false);
+                        if is_fix {
+                            let n = fix2long(num);
+                            let neg = n < 0;
+                            let abs_u = if neg { (n.wrapping_neg()) as u64 } else { n as u64 };
+                            return format_digits_delimited(neg, abs_u, &[], &del_buf[..del_len], b".", false);
+                        } else {
+                            // Numeric ASCII String (e.g. "70.14", "-12345.67")
+                            let slen = rstring_len(num) as usize;
+                            if slen > 0 && slen <= 64 {
+                                let sb = std::slice::from_raw_parts(rstring_ptr(num), slen);
+                                let mut pos = 0usize;
+                                let neg = if sb[0] == b'-' { pos = 1; true } else { false };
+                                let int_start = pos;
+                                while pos < slen && sb[pos].is_ascii_digit() {
+                                    pos += 1;
+                                }
+                                let int_slice = &sb[int_start..pos];
+                                let mut frac_slice: &[u8] = &[];
+                                let mut valid_num = !int_slice.is_empty();
+                                if valid_num && pos < slen {
+                                    if sb[pos] == b'.' {
+                                        pos += 1;
+                                        let fstart = pos;
+                                        while pos < slen && sb[pos].is_ascii_digit() {
+                                            pos += 1;
+                                        }
+                                        frac_slice = &sb[fstart..pos];
+                                        if pos != slen || frac_slice.is_empty() {
+                                            valid_num = false;
+                                        }
+                                    } else {
+                                        valid_num = false;
+                                    }
+                                }
+                                if valid_num {
+                                    let mut out = [0u8; 160];
+                                    let mut oi = 0usize;
+                                    if neg {
+                                        out[oi] = b'-';
+                                        oi += 1;
+                                    }
+                                    let n_int = int_slice.len();
+                                    if del_len == 0 || n_int <= 3 {
+                                        out[oi..oi + n_int].copy_from_slice(int_slice);
+                                        oi += n_int;
+                                    } else {
+                                        let rem = n_int % 3;
+                                        let mut idx = 0usize;
+                                        if rem > 0 {
+                                            out[oi..oi + rem].copy_from_slice(&int_slice[..rem]);
+                                            oi += rem;
+                                            idx = rem;
+                                        }
+                                        while idx < n_int {
+                                            if idx > 0 {
+                                                out[oi..oi + del_len].copy_from_slice(&del_buf[..del_len]);
+                                                oi += del_len;
+                                            }
+                                            out[oi..oi + 3].copy_from_slice(&int_slice[idx..idx + 3]);
+                                            oi += 3;
+                                            idx += 3;
+                                        }
+                                    }
+                                    if !frac_slice.is_empty() {
+                                        out[oi..oi + sep_len].copy_from_slice(&sep_buf[..sep_len]);
+                                        oi += sep_len;
+                                        out[oi..oi + frac_slice.len()].copy_from_slice(frac_slice);
+                                        oi += frac_slice.len();
+                                    }
+                                    return rb_utf8_str_new(out.as_ptr() as *const c_char, oi as c_long);
+                                }
+                            }
+                        }
                     }
                 }
             }

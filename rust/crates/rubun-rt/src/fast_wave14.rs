@@ -110,13 +110,25 @@ static mut id_m_type: ID = 0;
 static mut id_m_instance_method: ID = 0;
 static mut id_m_owner: ID = 0;
 
-const CLS_CACHE_CAP: usize = 64;
+const CLS_CACHE_CAP: usize = 128;
 
-static mut TV_CLS_CACHE: [(VALUE, u64, bool); CLS_CACHE_CAP] = [(QNIL, u64::MAX, false); CLS_CACHE_CAP];
-static mut TV_CLS_LEN: usize = 0;
+static mut TV_CLS_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
+static mut TV_CLS_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
+static mut TV_CLS_ROOTS: VALUE = QNIL;
 
-static mut ATTR_CLS_CACHE: [(VALUE, u64, bool); CLS_CACHE_CAP] = [(QNIL, u64::MAX, false); CLS_CACHE_CAP];
-static mut ATTR_CLS_LEN: usize = 0;
+static mut ATTR_CLS_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
+static mut ATTR_CLS_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
+static mut ATTR_CLS_ROOTS: VALUE = QNIL;
+
+#[inline(always)]
+unsafe fn new_pinned_nil_ary(cap: usize) -> VALUE {
+    let a = rb_ary_new_capa(cap as c_long);
+    for _ in 0..cap {
+        rb_ary_push(a, QNIL);
+    }
+    rubun_gc_pin(a);
+    a
+}
 
 #[inline(always)]
 unsafe fn rb_val_hash_u64(v: VALUE) -> u64 {
@@ -154,11 +166,9 @@ unsafe fn type_val_cls_ok(cls: VALUE) -> bool {
         .wrapping_add(rubun_epoch_for_id(id_m_precision))
         .wrapping_add(rubun_epoch_for_id(id_m_scale))
         .wrapping_add(rubun_epoch_for_id(id_m_limit));
-    let n = TV_CLS_LEN;
-    for i in 0..n {
-        if TV_CLS_CACHE[i].0 == cls && TV_CLS_CACHE[i].1 == ep {
-            return TV_CLS_CACHE[i].2;
-        }
+    let slot = ((cls as usize) >> 4) & (CLS_CACHE_CAP - 1);
+    if TV_CLS_EPOCHS[slot] == ep && rarray_aref(TV_CLS_ROOTS, slot as isize) == cls {
+        return TV_CLS_OK[slot];
     }
     let sym_p = id2sym(id_m_precision);
     let sym_s = id2sym(id_m_scale);
@@ -166,18 +176,9 @@ unsafe fn type_val_cls_ok(cls: VALUE) -> bool {
     let ok = rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_p), id_m_owner, 0, ptr::null()) == c_AMTypeValue
         && rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_s), id_m_owner, 0, ptr::null()) == c_AMTypeValue
         && rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_l), id_m_owner, 0, ptr::null()) == c_AMTypeValue;
-    for i in 0..n {
-        if TV_CLS_CACHE[i].0 == cls {
-            TV_CLS_CACHE[i] = (cls, ep, ok);
-            return ok;
-        }
-    }
-    if n < CLS_CACHE_CAP {
-        TV_CLS_CACHE[n] = (cls, ep, ok);
-        TV_CLS_LEN = n + 1;
-    } else {
-        TV_CLS_CACHE[((cls as usize) >> 4) & (CLS_CACHE_CAP - 1)] = (cls, ep, ok);
-    }
+    rb_ary_store(TV_CLS_ROOTS, slot as c_long, cls);
+    TV_CLS_EPOCHS[slot] = ep;
+    TV_CLS_OK[slot] = ok;
     ok
 }
 
@@ -186,11 +187,9 @@ unsafe fn attr_cls_ok(cls: VALUE) -> bool {
         .wrapping_add(rubun_epoch_for_id(id_m_name))
         .wrapping_add(rubun_epoch_for_id(id_m_vbtc))
         .wrapping_add(rubun_epoch_for_id(id_m_type));
-    let n = ATTR_CLS_LEN;
-    for i in 0..n {
-        if ATTR_CLS_CACHE[i].0 == cls && ATTR_CLS_CACHE[i].1 == ep {
-            return ATTR_CLS_CACHE[i].2;
-        }
+    let slot = ((cls as usize) >> 4) & (CLS_CACHE_CAP - 1);
+    if ATTR_CLS_EPOCHS[slot] == ep && rarray_aref(ATTR_CLS_ROOTS, slot as isize) == cls {
+        return ATTR_CLS_OK[slot];
     }
     let sym_n = id2sym(id_m_name);
     let sym_v = id2sym(id_m_vbtc);
@@ -198,18 +197,9 @@ unsafe fn attr_cls_ok(cls: VALUE) -> bool {
     let ok = rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_n), id_m_owner, 0, ptr::null()) == c_AMAttribute
         && rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_v), id_m_owner, 0, ptr::null()) == c_AMAttribute
         && rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_t), id_m_owner, 0, ptr::null()) == c_AMAttribute;
-    for i in 0..n {
-        if ATTR_CLS_CACHE[i].0 == cls {
-            ATTR_CLS_CACHE[i] = (cls, ep, ok);
-            return ok;
-        }
-    }
-    if n < CLS_CACHE_CAP {
-        ATTR_CLS_CACHE[n] = (cls, ep, ok);
-        ATTR_CLS_LEN = n + 1;
-    } else {
-        ATTR_CLS_CACHE[((cls as usize) >> 4) & (CLS_CACHE_CAP - 1)] = (cls, ep, ok);
-    }
+    rb_ary_store(ATTR_CLS_ROOTS, slot as c_long, cls);
+    ATTR_CLS_EPOCHS[slot] = ep;
+    ATTR_CLS_OK[slot] = ok;
     ok
 }
 
@@ -325,6 +315,17 @@ static mut c_ArelCte: VALUE = QNIL;
 static mut c_ArelFragments: VALUE = QNIL;
 static mut c_ArelComment: VALUE = QNIL;
 static mut c_ArelInfixOp: VALUE = QNIL;
+static mut c_ArelIn: VALUE = QNIL;
+static mut c_ArelNotIn: VALUE = QNIL;
+static mut c_ArelBoundSqlLit: VALUE = QNIL;
+static mut c_ArelNode: VALUE = QNIL;
+static mut c_ARQueryAttr14: VALUE = QNIL;
+static mut c_ARStmtSubstitute14: VALUE = QNIL;
+static mut c_TypeBool14: VALUE = QNIL;
+static mut c_TypeFloat14: VALUE = QNIL;
+static mut c_TypeDate14: VALUE = QNIL;
+static mut c_TypeDateTime14: VALUE = QNIL;
+static mut arel_bound_sql_ok: bool = false;
 
 // Arel / Collector ivars & IDs
 static mut id_orig_arel_accept: ID = 0;
@@ -373,11 +374,17 @@ static mut id_m_quote: ID = 0;
 static mut id_m_val_for_db: ID = 0;
 static mut id_m_to_cte: ID = 0;
 static mut id_m_sanitize_comment: ID = 0;
+static mut id_m_unboundable_p: ID = 0;
+static mut id_m_nil_p14: ID = 0;
+static mut id_ivar_sql_placeholders: ID = 0;
+static mut id_ivar_positional_binds: ID = 0;
+static mut id_ivar_named_binds: ID = 0;
 static mut sym_in: VALUE = QNIL;
 
 struct ArelCtx {
     sql: Vec<u8>,
-    binds: Vec<VALUE>,
+    /// Ruby Array (GC-marked & GC.compact-updated) holding newly pushed binds atomically
+    binds_ary: VALUE,
     has_binds: bool,
     bind_index: i64,
     preparable: VALUE,
@@ -470,46 +477,117 @@ unsafe fn quote_table_into(out: &mut Vec<u8>, name: VALUE) -> bool {
 }
 
 #[inline(always)]
+unsafe fn is_std_ar_simple_type(tcls: VALUE) -> bool {
+    tcls == c_TypeSQLite3Int14
+        || tcls == c_TypeInt14
+        || tcls == c_TypeString14
+        || tcls == c_TypeText14
+        || tcls == c_TypeBool14
+        || tcls == c_TypeFloat14
+        || tcls == c_TypeDate14
+        || tcls == c_TypeDateTime14
+}
+
+#[inline(always)]
+unsafe fn arel_right_is_nil(right: VALUE) -> Option<bool> {
+    if nil_p(right) {
+        return Some(true);
+    }
+    if special_const_p(right) {
+        return Some(false);
+    }
+    let cls = rbasic_class(right);
+    if cls == c_ArelQuoted {
+        return Some(nil_p(rb_attr_get(right, id_ivar_expr)));
+    }
+    if cls == c_ArelCasted {
+        return Some(nil_p(rb_attr_get(right, id_ivar_value)));
+    }
+    let val = if cls == c_ArelBindParam {
+        rb_attr_get(right, id_ivar_value)
+    } else {
+        right
+    };
+    if nil_p(val) {
+        return Some(true);
+    }
+    if special_const_p(val) {
+        return Some(false);
+    }
+    let vcls = rbasic_class(val);
+    if vcls == c_ARQueryAttr14 {
+        let vbtc = rb_attr_get(val, id_ivar_vbtc);
+        if !special_const_p(vbtc) && rbasic_class(vbtc) == c_ARStmtSubstitute14 {
+            return Some(false);
+        }
+        if nil_p(vbtc) {
+            return Some(true);
+        }
+        let ty = rb_attr_get(val, id_ivar_type);
+        if !special_const_p(ty) && is_std_ar_simple_type(rbasic_class(ty)) {
+            return Some(false);
+        }
+        return Some(rtest(rb_funcallv(val, id_m_nil_p14, 0, ptr::null())));
+    }
+    if vcls == c_AMAttrWithCast || vcls == c_AMAttrFromUser || vcls == c_AMAttrFromDb {
+        return Some(false);
+    }
+    if cls == c_ArelBindParam {
+        return None;
+    }
+    Some(false)
+}
+
+#[inline(always)]
 unsafe fn arel_right_definitely_boundable(right: VALUE) -> bool {
     if special_const_p(right) {
         return true;
     }
     let cls = rbasic_class(right);
-    if cls == c_ArelBindParam {
-        let val = rb_attr_get(right, id_ivar_value);
-        if special_const_p(val) {
-            return true;
-        }
-        let vcls = rbasic_class(val);
-        if vcls == c_AMAttrWithCast {
-            return true;
-        }
-        if vcls == c_AMAttrFromUser || vcls == c_AMAttrFromDb {
-            let vbtc = rb_attr_get(val, id_ivar_vbtc);
-            if nil_p(vbtc) || vbtc == QTRUE || vbtc == QFALSE || exact_str_p(vbtc) {
-                return true;
-            }
-            if fixnum_p(vbtc) {
-                let ty = rb_attr_get(val, id_ivar_type);
-                if !special_const_p(ty) {
-                    let tcls = rbasic_class(ty);
-                    if tcls == c_TypeSQLite3Int14 || tcls == c_TypeInt14 {
-                        let lim = rb_attr_get(ty, id_ivar_limit);
-                        if nil_p(lim) || (fixnum_p(lim) && fix2long(lim) >= 8) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        return false;
-    }
     if cls == c_ArelAttr || cls == c_ArelSqlLiteral || cls == c_ArelTrue || cls == c_ArelFalse || cls == c_ArelCasted {
         return true;
     }
     if cls == c_ArelQuoted {
         let v = rb_attr_get(right, id_ivar_expr);
         return nil_p(v) || v == QTRUE || v == QFALSE || fixnum_p(v) || exact_str_p(v);
+    }
+    let val = if cls == c_ArelBindParam {
+        rb_attr_get(right, id_ivar_value)
+    } else {
+        right
+    };
+    if special_const_p(val) {
+        return true;
+    }
+    let vcls = rbasic_class(val);
+    if vcls == c_AMAttrWithCast {
+        return true;
+    }
+    if vcls == c_ARQueryAttr14 || vcls == c_AMAttrFromUser || vcls == c_AMAttrFromDb {
+        let vbtc = rb_attr_get(val, id_ivar_vbtc);
+        if nil_p(vbtc) || vbtc == QTRUE || vbtc == QFALSE || exact_str_p(vbtc) {
+            return true;
+        }
+        if !special_const_p(vbtc) && rbasic_class(vbtc) == c_ARStmtSubstitute14 {
+            return true;
+        }
+        if fixnum_p(vbtc) {
+            let ty = rb_attr_get(val, id_ivar_type);
+            if !special_const_p(ty) {
+                let tcls = rbasic_class(ty);
+                if tcls == c_TypeSQLite3Int14 || tcls == c_TypeInt14 {
+                    let lim = rb_attr_get(ty, id_ivar_limit);
+                    if nil_p(lim) || (fixnum_p(lim) && fix2long(lim) >= 8) {
+                        return true;
+                    }
+                } else if tcls == c_TypeString14 || tcls == c_TypeText14 {
+                    return true;
+                }
+            }
+        }
+        if vcls == c_ARQueryAttr14 {
+            return !rtest(rb_funcallv(val, id_m_unboundable_p, 0, ptr::null()));
+        }
     }
     false
 }
@@ -519,7 +597,7 @@ unsafe fn arel_push_bind(ctx: &mut ArelCtx, bind_val: VALUE) {
     ctx.sql.push(b'?');
     ctx.bind_index += 1;
     if ctx.has_binds {
-        ctx.binds.push(bind_val);
+        rb_ary_push(ctx.binds_ary, bind_val);
     }
 }
 
@@ -757,44 +835,241 @@ unsafe fn arel_visit(ctx: &mut ArelCtx, o: VALUE) -> bool {
         let right = rb_attr_get(o, id_ivar_right);
         if !arel_right_definitely_boundable(right) {
             false
-        } else if !arel_visit(ctx, rb_attr_get(o, id_ivar_left)) {
-            false
-        } else if nil_p(right)
-            || (!special_const_p(right)
-                && ((rbasic_class(right) == c_ArelQuoted && nil_p(rb_attr_get(right, id_ivar_expr)))
-                    || (rbasic_class(right) == c_ArelCasted && nil_p(rb_attr_get(right, id_ivar_value)))
-                    || (rbasic_class(right) == c_ArelBindParam && nil_p(rb_attr_get(right, id_ivar_value)))))
-        {
-            ctx.sql.extend_from_slice(b" IS NULL");
-            true
         } else {
-            ctx.sql.extend_from_slice(b" = ");
-            arel_visit(ctx, right)
+            match arel_right_is_nil(right) {
+                None => false,
+                Some(is_nil) => {
+                    if !arel_visit(ctx, rb_attr_get(o, id_ivar_left)) {
+                        false
+                    } else if is_nil {
+                        ctx.sql.extend_from_slice(b" IS NULL");
+                        true
+                    } else {
+                        ctx.sql.extend_from_slice(b" = ");
+                        arel_visit(ctx, right)
+                    }
+                }
+            }
         }
     } else if cls == c_ArelNotEqual {
         let right = rb_attr_get(o, id_ivar_right);
         if !arel_right_definitely_boundable(right) {
             false
-        } else if !arel_visit(ctx, rb_attr_get(o, id_ivar_left)) {
-            false
-        } else if nil_p(right)
-            || (!special_const_p(right)
-                && ((rbasic_class(right) == c_ArelQuoted && nil_p(rb_attr_get(right, id_ivar_expr)))
-                    || (rbasic_class(right) == c_ArelCasted && nil_p(rb_attr_get(right, id_ivar_value)))
-                    || (rbasic_class(right) == c_ArelBindParam && nil_p(rb_attr_get(right, id_ivar_value)))))
-        {
-            ctx.sql.extend_from_slice(b" IS NOT NULL");
-            true
         } else {
-            ctx.sql.extend_from_slice(b" != ");
-            arel_visit(ctx, right)
+            match arel_right_is_nil(right) {
+                None => false,
+                Some(is_nil) => {
+                    if !arel_visit(ctx, rb_attr_get(o, id_ivar_left)) {
+                        false
+                    } else if is_nil {
+                        ctx.sql.extend_from_slice(b" IS NOT NULL");
+                        true
+                    } else {
+                        ctx.sql.extend_from_slice(b" != ");
+                        arel_visit(ctx, right)
+                    }
+                }
+            }
         }
     } else if cls == c_ArelBindParam {
         arel_push_bind(ctx, rb_attr_get(o, id_ivar_value));
         true
-    } else if cls == c_AMAttrWithCast || cls == c_AMAttrFromUser || cls == c_AMAttrFromDb {
+    } else if cls == c_AMAttrWithCast || cls == c_AMAttrFromUser || cls == c_AMAttrFromDb || cls == c_ARQueryAttr14 {
         arel_push_bind(ctx, o);
         true
+    } else if cls == c_ArelIn || cls == c_ArelNotIn {
+        let left = rb_attr_get(o, id_ivar_left);
+        let right = rb_attr_get(o, id_ivar_right);
+        let is_in = cls == c_ArelIn;
+        if exact_ary_p(right) {
+            ctx.preparable = QFALSE;
+            let n = rarray_len(right);
+            if n == 0 {
+                ctx.sql.extend_from_slice(if is_in { b"1=0" } else { b"1=1" });
+                true
+            } else {
+                let mut all_ok = true;
+                for i in 0..n {
+                    if !arel_right_definitely_boundable(rarray_aref(right, i)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if !all_ok {
+                    false
+                } else if !arel_visit(ctx, left) {
+                    false
+                } else {
+                    ctx.sql.extend_from_slice(if is_in { b" IN (" } else { b" NOT IN (" });
+                    let ok_r = arel_join_list(ctx, right, b", ");
+                    ctx.sql.push(b')');
+                    ok_r
+                }
+            }
+        } else if !arel_visit(ctx, left) {
+            false
+        } else {
+            ctx.sql.extend_from_slice(if is_in { b" IN (" } else { b" NOT IN (" });
+            let ok_r = arel_visit(ctx, right);
+            ctx.sql.push(b')');
+            ok_r
+        }
+    } else if cls == c_ArelBoundSqlLit && arel_bound_sql_ok {
+        let sql_s = rb_attr_get(o, id_ivar_sql_placeholders);
+        let pos_binds = rb_attr_get(o, id_ivar_positional_binds);
+        let named_binds = rb_attr_get(o, id_ivar_named_binds);
+        if !exact_str_p(sql_s) {
+            false
+        } else {
+            ctx.retryable = QFALSE;
+            let bytes = std::slice::from_raw_parts(rstring_ptr(sql_s), rstring_len(sql_s) as usize);
+            #[inline]
+            unsafe fn emit_bound_val(ctx: &mut ArelCtx, bv: VALUE) -> bool {
+                if nil_p(bv)
+                    || bv == QTRUE
+                    || bv == QFALSE
+                    || fixnum_p(bv)
+                    || flonum_p(bv)
+                    || exact_str_p(bv)
+                    || rbasic_class(bv) == rb_cTime
+                {
+                    arel_push_bind(ctx, bv);
+                    return true;
+                }
+                let bcls = rbasic_class(bv);
+                if bcls == c_ArelSqlLiteral
+                    || bcls == c_ArelAttr
+                    || bcls == c_ArelSelectStmt
+                    || bcls == c_ArelSelectMgr
+                    || (!nil_p(c_ArelNode) && rb_obj_is_kind_of(bv, c_ArelNode) == QTRUE)
+                {
+                    return arel_visit(ctx, bv);
+                }
+                if bcls == rb_cArray {
+                    let alen = rarray_len(bv);
+                    if alen == 0 {
+                        ctx.sql.extend_from_slice(b"NULL");
+                        return true;
+                    }
+                    for j in 0..alen {
+                        if j > 0 {
+                            ctx.sql.extend_from_slice(b", ");
+                        }
+                        let el = rarray_aref(bv, j);
+                        if nil_p(el)
+                            || el == QTRUE
+                            || el == QFALSE
+                            || fixnum_p(el)
+                            || flonum_p(el)
+                            || exact_str_p(el)
+                            || rbasic_class(el) == rb_cTime
+                        {
+                            arel_push_bind(ctx, el);
+                        } else {
+                            let ecls = rbasic_class(el);
+                            if ecls == c_ArelSqlLiteral
+                                || ecls == c_ArelAttr
+                                || ecls == c_ArelSelectStmt
+                                || ecls == c_ArelSelectMgr
+                                || (!nil_p(c_ArelNode) && rb_obj_is_kind_of(el, c_ArelNode) == QTRUE)
+                            {
+                                if !arel_visit(ctx, el) {
+                                    return false;
+                                }
+                            } else {
+                                arel_push_bind(ctx, el);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                // SQLite3Adapter#cast_bound_value is identity (verified by arel_bound_sql_ok)
+                arel_push_bind(ctx, bv);
+                true
+            }
+
+            if exact_ary_p(pos_binds) {
+                let nb = rarray_len(pos_binds);
+                let mut bi: isize = 0;
+                let mut seg_start = 0usize;
+                let mut ok_b = true;
+                for i in 0..bytes.len() {
+                    if bytes[i] == b'?' {
+                        if i > seg_start {
+                            ctx.sql.extend_from_slice(&bytes[seg_start..i]);
+                        }
+                        if bi >= nb {
+                            ok_b = false;
+                            break;
+                        }
+                        let bv = rarray_aref(pos_binds, bi);
+                        bi += 1;
+                        if !emit_bound_val(ctx, bv) {
+                            ok_b = false;
+                            break;
+                        }
+                        seg_start = i + 1;
+                    }
+                }
+                if ok_b && seg_start < bytes.len() {
+                    ctx.sql.extend_from_slice(&bytes[seg_start..]);
+                }
+                ok_b
+            } else if nil_p(pos_binds) && exact_hash_p(named_binds) {
+                // Exact scanner for Ruby regex: /:(?<!::)([a-zA-Z]\w*)|([^:]+|.)/
+                let len = bytes.len();
+                let mut i = 0usize;
+                let mut seg_start = 0usize;
+                let mut ok_b = true;
+                while i < len {
+                    if bytes[i] == b':'
+                        && (i == 0 || bytes[i - 1] != b':')
+                        && i + 1 < len
+                        && bytes[i + 1].is_ascii_alphabetic()
+                    {
+                        let mut end = i + 2;
+                        while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                            end += 1;
+                        }
+                        if end < len && bytes[end] >= 0x80 {
+                            ok_b = false;
+                            break;
+                        }
+                        if i > seg_start {
+                            ctx.sql.extend_from_slice(&bytes[seg_start..i]);
+                        }
+                        let sym = id2sym(rubun_intern_bytes(&bytes[i + 1..end]));
+                        let bv = rb_hash_lookup2(named_binds, sym, QUNDEF);
+                        if bv == QUNDEF {
+                            ok_b = false;
+                            break;
+                        }
+                        if !emit_bound_val(ctx, bv) {
+                            ok_b = false;
+                            break;
+                        }
+                        seg_start = end;
+                        i = end;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if ok_b && seg_start < len {
+                    ctx.sql.extend_from_slice(&bytes[seg_start..]);
+                }
+                ok_b
+            } else if nil_p(pos_binds) && nil_p(named_binds) {
+                // No binds at all: only safe if no :ident placeholder exists
+                if bytes.contains(&b':') {
+                    false
+                } else {
+                    ctx.sql.extend_from_slice(bytes);
+                    true
+                }
+            } else {
+                false
+            }
+        }
     } else if cls == c_ArelHomogeneousIn {
         ctx.preparable = QFALSE;
         let attr = rb_attr_get(o, id_ivar_attribute);
@@ -816,15 +1091,13 @@ unsafe fn arel_visit(ctx: &mut ArelCtx, o: VALUE) -> bool {
                 true
             } else {
                 // Try zero-Ruby-call casting for Fixnum/String arrays, else fall back to o.casted_values once!
+                // Never hold Ruby VALUEs inside a Rust Vec across rb_obj_alloc (GC.compact safety!).
                 let attr_name = rstruct_get(attr, 1);
                 let rel = rstruct_get(attr, 0);
-                let mut fast_casted: Option<Vec<VALUE>> = None;
+                let mut use_fast_vals = false;
                 if !special_const_p(rel) && rbasic_class(rel) == c_ArelTable {
                     let tc = rb_attr_get(rel, id_ivar_type_caster);
                     if !special_const_p(tc) {
-                        // Read attr type via table.type_for_attribute(attr_name) only if needed?
-                        // Even faster: check if all values are Fixnum or all String via fast scan,
-                        // then verify type_caster matches!
                         let mut all_fix = true;
                         let mut all_str = true;
                         for i in 0..nvals {
@@ -846,62 +1119,52 @@ unsafe fn arel_visit(ctx: &mut ArelCtx, o: VALUE) -> bool {
                                     };
                                 let ok_str = all_str && (tcls == c_TypeString14 || tcls == c_TypeText14);
                                 if ok_int || ok_str {
-                                    let mut cv = Vec::with_capacity(nvals as usize);
-                                    for i in 0..nvals {
-                                        let v = rarray_aref(vals, i);
-                                        if !nil_p(v) {
-                                            cv.push(v);
-                                        }
-                                    }
-                                    fast_casted = Some(cv);
+                                    use_fast_vals = true;
                                 }
                             }
                         }
                     }
                 }
-                let mut casted_ary: VALUE = QNIL;
-                let mut casted_ok = true;
-                let casted_len: usize = if let Some(ref cv) = fast_casted {
-                    cv.len()
+                let src_ary: VALUE;
+                let skip_nils: bool;
+                if use_fast_vals {
+                    src_ary = vals;
+                    skip_nils = true;
                 } else {
-                    casted_ary = rb_funcallv(o, id_m_casted_values, 0, ptr::null());
-                    if !exact_ary_p(casted_ary) {
-                        casted_ok = false;
-                        0
-                    } else {
-                        rarray_len(casted_ary) as usize
-                    }
-                };
-                if !casted_ok {
+                    src_ary = rb_funcallv(o, id_m_casted_values, 0, ptr::null());
+                    skip_nils = false;
+                }
+                if !exact_ary_p(src_ary) {
                     false
-                } else if casted_len == 0 {
-                    ctx.sql.extend_from_slice(b"NULL)");
-                    true
                 } else {
-                    if ctx.has_binds {
-                        ctx.binds.reserve(casted_len);
-                    }
-                    for i in 0..casted_len {
-                        if i > 0 {
+                    let slen = rarray_len(src_ary);
+                    let mut emitted = 0usize;
+                    for i in 0..slen {
+                        let v = rarray_aref(src_ary, i);
+                        if skip_nils && nil_p(v) {
+                            continue;
+                        }
+                        if emitted > 0 {
                             ctx.sql.extend_from_slice(b", ");
                         }
                         ctx.sql.push(b'?');
                         ctx.bind_index += 1;
                         if ctx.has_binds {
-                            let v = if let Some(ref cv) = fast_casted {
-                                cv[i]
-                            } else {
-                                rarray_aref(casted_ary, i as isize)
-                            };
                             let wcv = rb_obj_alloc(c_AMAttrWithCast);
                             rb_ivar_set(wcv, id_ivar_name, attr_name);
                             rb_ivar_set(wcv, id_ivar_vbtc, v);
                             rb_ivar_set(wcv, id_ivar_type, v_AMTypeDefaultVal);
                             rb_ivar_set(wcv, id_ivar_orig_attr, QNIL);
-                            ctx.binds.push(wcv);
+                            rb_ary_push(ctx.binds_ary, wcv);
                         }
+                        emitted += 1;
                     }
-                    ctx.sql.push(b')');
+                    if emitted == 0 {
+                        ctx.sql.extend_from_slice(b"NULL)");
+                    } else {
+                        ctx.sql.push(b')');
+                    }
+                    std::hint::black_box(src_ary);
                     true
                 }
             }
@@ -1277,7 +1540,10 @@ unsafe extern "C" fn rubun_arel_sqlite_accept(
     if argc == 2 && rbasic_class(self_val) == c_ArelSQLite {
         let node = *argv;
         let collector = *argv.add(1);
-        if !special_const_p(node) && rbasic_class(node) == c_ArelSelectStmt && !special_const_p(collector) {
+        if !special_const_p(node)
+            && (rbasic_class(node) == c_ArelSelectStmt || rbasic_class(node) == c_ArelAttr)
+            && !special_const_p(collector)
+        {
             let conn = rb_attr_get(self_val, id_ivar_conn);
             if !special_const_p(conn) && rbasic_class(conn) == c_SQLite3Adapter14 {
                 let ccls = rbasic_class(collector);
@@ -1304,9 +1570,10 @@ unsafe extern "C" fn rubun_arel_sqlite_accept(
                     if exact_str_p(sql_str) && fixnum_p(bi) && (!is_comp || exact_ary_p(bind_ary)) {
                         let init_prep = rb_attr_get(collector, id_ivar_preparable);
                         let init_retry = rb_attr_get(collector, id_ivar_retryable);
+                        let tmp_binds = if is_comp { rb_ary_new_capa(8) } else { QNIL };
                         let mut ctx = ArelCtx {
                             sql: Vec::with_capacity(256),
-                            binds: if is_comp { Vec::with_capacity(8) } else { Vec::new() },
+                            binds_ary: tmp_binds,
                             has_binds: is_comp,
                             bind_index: fix2long(bi) as i64,
                             preparable: init_prep,
@@ -1314,7 +1581,9 @@ unsafe extern "C" fn rubun_arel_sqlite_accept(
                             conn,
                             depth: 0,
                         };
-                        if arel_visit(&mut ctx, node) {
+                        let ok = arel_visit(&mut ctx, node);
+                        std::hint::black_box(tmp_binds);
+                        if ok {
                             // Commit atomically (only reached when entire AST succeeded!)
                             if !ctx.sql.is_empty() {
                                 rb_str_cat(sql_str, ctx.sql.as_ptr() as *const c_char, ctx.sql.len() as c_long);
@@ -1331,10 +1600,12 @@ unsafe extern "C" fn rubun_arel_sqlite_accept(
                                 }
                             }
                             if is_comp {
-                                for &b in &ctx.binds {
-                                    rb_ary_push(bind_ary, b);
+                                let nb = rarray_len(tmp_binds);
+                                for i in 0..nb {
+                                    rb_ary_push(bind_ary, rarray_aref(tmp_binds, i));
                                 }
                             }
+                            std::hint::black_box(tmp_binds);
                             return collector;
                         }
                     }
@@ -1360,6 +1631,7 @@ static mut id_orig_coll_assoc_reader: ID = 0;
 
 static mut id_ivar_ar_attributes: ID = 0;
 static mut id_m_attribute_aliases: ID = 0;
+static mut id_m_class_attr_aliases14: ID = 0;
 
 static mut c_ARBelongsToAssoc: VALUE = QNIL;
 static mut c_ARHasOneAssoc: VALUE = QNIL;
@@ -1381,13 +1653,14 @@ static mut id_m_reset_scope: ID = 0;
 static mut id_m_read_attr_internal: ID = 0;
 static mut m_ARRead: VALUE = QNIL;
 
-// 64-slot cache for models whose attribute_aliases is empty {} and _read_attribute is stock
-static mut AA_EMPTY_CACHE: [(VALUE, u64, bool); CLS_CACHE_CAP] = [(QNIL, u64::MAX, false); CLS_CACHE_CAP];
-static mut AA_EMPTY_LEN: usize = 0;
+// 128-slot direct-mapped GC-pinned cache for model attribute_aliases Hashes: 2 VALUEs per slot [cls, aa_hash]
+static mut AA_HASH_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
+static mut AA_HASH_ROOTS: VALUE = QNIL;
 
-// 64-slot cache for CollectionProxy subclasses whose reset_scope is stock
-static mut CP_STOCK_CACHE: [(VALUE, u64, bool); CLS_CACHE_CAP] = [(QNIL, u64::MAX, false); CLS_CACHE_CAP];
-static mut CP_STOCK_LEN: usize = 0;
+// 128-slot direct-mapped GC-pinned cache for CollectionProxy subclasses whose reset_scope is stock
+static mut CP_STOCK_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
+static mut CP_STOCK_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
+static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
 #[inline(always)]
 unsafe fn ar_read_attr_direct(record: VALUE, attr_name: VALUE) -> VALUE {
@@ -1406,31 +1679,24 @@ unsafe extern "C" fn rubun_ar_read_attribute_priv(self_val: VALUE, attr_name: VA
     rb_funcall_passing_block(self_val, id_orig_ar_read_attr_priv, 1, &attr_name)
 }
 
-unsafe fn ar_aliases_empty(cls: VALUE) -> bool {
+unsafe fn ar_aliases_hash(cls: VALUE) -> VALUE {
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
-        .wrapping_add(rubun_epoch_for_id(id_m_attribute_aliases));
-    let n = AA_EMPTY_LEN;
-    for i in 0..n {
-        if AA_EMPTY_CACHE[i].0 == cls && AA_EMPTY_CACHE[i].1 == ep {
-            return AA_EMPTY_CACHE[i].2;
-        }
+        .wrapping_add(rubun_epoch_for_id(id_m_attribute_aliases))
+        .wrapping_add(rubun_epoch_for_id(id_m_class_attr_aliases14))
+        .wrapping_add(crate::fast_wave15::RUBUN_AA_GEN.wrapping_mul(0x9e3779b97f4a7c15));
+    let slot = ((cls as usize) >> 4) & (CLS_CACHE_CAP - 1);
+    if AA_HASH_EPOCHS[slot] == ep && rarray_aref(AA_HASH_ROOTS, (slot * 2) as isize) == cls {
+        return rarray_aref(AA_HASH_ROOTS, (slot * 2 + 1) as isize);
     }
     let aa = rb_funcallv(cls, id_m_attribute_aliases, 0, ptr::null());
-    let ok = exact_hash_p(aa) && rhash_size(aa) == 0;
-    for i in 0..n {
-        if AA_EMPTY_CACHE[i].0 == cls {
-            AA_EMPTY_CACHE[i] = (cls, ep, ok);
-            return ok;
-        }
+    if exact_hash_p(aa) {
+        rb_ary_store(AA_HASH_ROOTS, (slot * 2) as c_long, cls);
+        rb_ary_store(AA_HASH_ROOTS, (slot * 2 + 1) as c_long, aa);
+        AA_HASH_EPOCHS[slot] = ep;
+        return aa;
     }
-    if n < CLS_CACHE_CAP {
-        AA_EMPTY_CACHE[n] = (cls, ep, ok);
-        AA_EMPTY_LEN = n + 1;
-    } else {
-        AA_EMPTY_CACHE[((cls as usize) >> 4) & (CLS_CACHE_CAP - 1)] = (cls, ep, ok);
-    }
-    ok
+    QNIL
 }
 
 unsafe extern "C" fn rubun_ar_read_attribute_pub(self_val: VALUE, attr_name: VALUE) -> VALUE {
@@ -1441,10 +1707,19 @@ unsafe extern "C" fn rubun_ar_read_attribute_pub(self_val: VALUE, attr_name: VAL
     } else {
         QUNDEF
     };
-    if name != QUNDEF && ar_aliases_empty(rb_obj_class(self_val)) {
-        let v = ar_read_attr_direct(self_val, name);
-        if v != QUNDEF {
-            return v;
+    if name != QUNDEF {
+        let aa = ar_aliases_hash(rb_obj_class(self_val));
+        if exact_hash_p(aa) {
+            let resolved = if rhash_size(aa) > 0 {
+                let a = rb_hash_lookup2(aa, name, QUNDEF);
+                if a != QUNDEF && exact_str_p(a) { a } else { name }
+            } else {
+                name
+            };
+            let v = ar_read_attr_direct(self_val, resolved);
+            if v != QUNDEF {
+                return v;
+            }
         }
     }
     rb_funcall_passing_block(self_val, id_orig_ar_read_attr_pub, 1, &attr_name)
@@ -1493,27 +1768,16 @@ unsafe extern "C" fn rubun_singular_assoc_reader(self_val: VALUE) -> VALUE {
 
 unsafe fn cp_reset_scope_stock(cls: VALUE) -> bool {
     let ep = rubun_mixin_epoch.wrapping_add(rubun_epoch_for_id(id_m_reset_scope));
-    let n = CP_STOCK_LEN;
-    for i in 0..n {
-        if CP_STOCK_CACHE[i].0 == cls && CP_STOCK_CACHE[i].1 == ep {
-            return CP_STOCK_CACHE[i].2;
-        }
+    let slot = ((cls as usize) >> 4) & (CLS_CACHE_CAP - 1);
+    if CP_STOCK_EPOCHS[slot] == ep && rarray_aref(CP_STOCK_ROOTS, slot as isize) == cls {
+        return CP_STOCK_OK[slot];
     }
     let sym_rs = id2sym(id_m_reset_scope);
     let ok = rb_funcallv(rb_funcallv(cls, id_m_instance_method, 1, &sym_rs), id_m_owner, 0, ptr::null())
         == c_ARCollectionProxy;
-    for i in 0..n {
-        if CP_STOCK_CACHE[i].0 == cls {
-            CP_STOCK_CACHE[i] = (cls, ep, ok);
-            return ok;
-        }
-    }
-    if n < CLS_CACHE_CAP {
-        CP_STOCK_CACHE[n] = (cls, ep, ok);
-        CP_STOCK_LEN = n + 1;
-    } else {
-        CP_STOCK_CACHE[((cls as usize) >> 4) & (CLS_CACHE_CAP - 1)] = (cls, ep, ok);
-    }
+    rb_ary_store(CP_STOCK_ROOTS, slot as c_long, cls);
+    CP_STOCK_EPOCHS[slot] = ep;
+    CP_STOCK_OK[slot] = ok;
     ok
 }
 
@@ -2453,7 +2717,8 @@ pub unsafe fn install() {
     static mut INIT_IDS: bool = false;
     static mut DONE_AM_HASH: bool = false;
     static mut DONE_AREL_SQLITE: bool = false;
-    static mut DONE_AR_READ: bool = false;
+    static mut DONE_AR_READ_PRIV: bool = false;
+    static mut DONE_AR_READ_PUB: bool = false;
     static mut DONE_AR_ASSOC: bool = false;
     static mut DONE_FS_READ: bool = false;
     static mut DONE_NOKO_CSS: bool = false;
@@ -2526,10 +2791,16 @@ pub unsafe fn install() {
         id_m_val_for_db = rb_intern(c"value_for_database".as_ptr());
         id_m_to_cte = rb_intern(c"to_cte".as_ptr());
         id_m_sanitize_comment = rb_intern(c"sanitize_as_sql_comment".as_ptr());
+        id_m_unboundable_p = rb_intern(c"unboundable?".as_ptr());
+        id_m_nil_p14 = rb_intern(c"nil?".as_ptr());
+        id_ivar_sql_placeholders = rb_intern(c"@sql_with_placeholders".as_ptr());
+        id_ivar_positional_binds = rb_intern(c"@positional_binds".as_ptr());
+        id_ivar_named_binds = rb_intern(c"@named_binds".as_ptr());
         sym_in = id2sym(rb_intern(c"in".as_ptr()));
 
         id_ivar_ar_attributes = rb_intern(c"@attributes".as_ptr());
         id_m_attribute_aliases = rb_intern(c"attribute_aliases".as_ptr());
+        id_m_class_attr_aliases14 = rb_intern(c"__class_attr_attribute_aliases".as_ptr());
         id_ivar_assoc_loaded = rb_intern(c"@loaded".as_ptr());
         id_ivar_assoc_target = rb_intern(c"@target".as_ptr());
         id_ivar_assoc_owner = rb_intern(c"@owner".as_ptr());
@@ -2601,13 +2872,29 @@ pub unsafe fn install() {
         let v = rubun_lookup_const_path(c"ActiveRecord::Type::Text".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) { c_TypeText14 = v; rubun_gc_pin(v); }
     }
+    if nil_p(c_TypeBool14) {
+        let v = rubun_lookup_const_path(c"ActiveModel::Type::Boolean".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_TypeBool14 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_TypeFloat14) {
+        let v = rubun_lookup_const_path(c"ActiveModel::Type::Float".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_TypeFloat14 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_TypeDate14) {
+        let v = rubun_lookup_const_path(c"ActiveModel::Type::Date".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_TypeDate14 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_TypeDateTime14) {
+        let v = rubun_lookup_const_path(c"ActiveModel::Type::DateTime".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_TypeDateTime14 = v; rubun_gc_pin(v); }
+    }
 
     let prev = rubun_installing;
     rubun_installing = 1;
     let yjit = crate::rails_rt::rubun_is_yjit_enabled();
 
-    // 1. ActiveModel::Type::Value#hash & ActiveModel::Attribute#hash (non-YJIT only: YJIT inlines small Ruby hashes)
-    if !yjit && !DONE_AM_HASH && !fast_skipped("am_hash") {
+    // 1. ActiveModel::Type::Value#hash & ActiveModel::Attribute#hash (O(1) 128-slot direct-mapped, wins under both +YJIT and non-YJIT by avoiding Array#hash allocs)
+    if !DONE_AM_HASH && !fast_skipped("am_hash") {
         let c_tv = rubun_lookup_const_path(c"ActiveModel::Type::Value".as_ptr());
         let c_at = rubun_lookup_const_path(c"ActiveModel::Attribute".as_ptr());
         let mid = rb_intern(c"hash".as_ptr());
@@ -2621,6 +2908,8 @@ pub unsafe fn install() {
             c_AMAttribute = c_at;
             rubun_gc_pin(c_tv);
             rubun_gc_pin(c_at);
+            TV_CLS_ROOTS = new_pinned_nil_ary(CLS_CACHE_CAP);
+            ATTR_CLS_ROOTS = new_pinned_nil_ary(CLS_CACHE_CAP);
             for &id in &[id_m_precision, id_m_scale, id_m_limit, id_m_name, id_m_vbtc, id_m_type] {
                 rubun_aot_id_add(id);
             }
@@ -2634,8 +2923,8 @@ pub unsafe fn install() {
         }
     }
 
-    // 2. Whole-Tree Rust Arel::Visitors::SQLite#accept (non-YJIT only: YJIT inlines Ruby visitor calls)
-    if !yjit && !DONE_AREL_SQLITE && !fast_skipped("arel_sqlite") {
+    // 2. Whole-Tree Rust Arel::Visitors::SQLite#accept (wins under both +YJIT and non-YJIT)
+    if !DONE_AREL_SQLITE && !fast_skipped("arel_sqlite") {
         let m_ar = rubun_lookup_const_path(c"ActiveRecord".as_ptr());
         let c_sq = rubun_lookup_const_path(c"Arel::Visitors::SQLite".as_ptr());
         let c_vis = rubun_lookup_const_path(c"Arel::Visitors::Visitor".as_ptr());
@@ -2726,6 +3015,10 @@ pub unsafe fn install() {
                 (c"Arel::Nodes::Fragments", ptr::addr_of_mut!(c_ArelFragments)),
                 (c"Arel::Nodes::Comment", ptr::addr_of_mut!(c_ArelComment)),
                 (c"Arel::Nodes::InfixOperation", ptr::addr_of_mut!(c_ArelInfixOp)),
+                (c"Arel::Nodes::In", ptr::addr_of_mut!(c_ArelIn)),
+                (c"Arel::Nodes::NotIn", ptr::addr_of_mut!(c_ArelNotIn)),
+                (c"Arel::Nodes::BoundSqlLiteral", ptr::addr_of_mut!(c_ArelBoundSqlLit)),
+                (c"Arel::Nodes::Node", ptr::addr_of_mut!(c_ArelNode)),
             ];
             let mut all_ok = true;
             for &(path, slot) in pairs {
@@ -2748,6 +3041,45 @@ pub unsafe fn install() {
                 c_AMAttrWithCast = c_wcv;
                 c_AMAttrFromUser = c_fu;
                 c_AMAttrFromDb = c_fd;
+                // Resolve QueryAttribute & StatementCache::Substitute (triggering autoload once ActiveRecord::Base is live)
+                let id_c_rel = rb_intern(c"Relation".as_ptr());
+                if rb_const_defined_at(m_ar, id_c_rel) != 0 {
+                    let c_rel = rb_const_get_at(m_ar, id_c_rel);
+                    if rb_type_p(c_rel, RUBY_T_CLASS) {
+                        let id_qa = rb_intern(c"QueryAttribute".as_ptr());
+                        if rb_const_defined_at(c_rel, id_qa) != 0 {
+                            let qa = rb_const_get_at(c_rel, id_qa);
+                            if rb_type_p(qa, RUBY_T_CLASS) {
+                                c_ARQueryAttr14 = qa;
+                                rubun_gc_pin(qa);
+                            }
+                        }
+                    }
+                }
+                let id_c_sc = rb_intern(c"StatementCache".as_ptr());
+                if rb_const_defined_at(m_ar, id_c_sc) != 0 {
+                    let c_sc = rb_const_get_at(m_ar, id_c_sc);
+                    if rb_type_p(c_sc, RUBY_T_CLASS) {
+                        let id_sub = rb_intern(c"Substitute".as_ptr());
+                        if rb_const_defined_at(c_sc, id_sub) != 0 {
+                            let sub = rb_const_get_at(c_sc, id_sub);
+                            if rb_type_p(sub, RUBY_T_CLASS) {
+                                c_ARStmtSubstitute14 = sub;
+                                rubun_gc_pin(sub);
+                            }
+                        }
+                    }
+                }
+                let id_cbv = rb_intern(c"cast_bound_value".as_ptr());
+                let m_quoting = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::Quoting".as_ptr());
+                arel_bound_sql_ok = rb_type_p(m_quoting, RUBY_T_MODULE)
+                    && rb_method_boundp(c_adp, id_cbv, 0) != 0
+                    && {
+                        let sym_cbv = id2sym(id_cbv);
+                        let um = rb_funcallv(c_adp, id_m_instance_method, 1, &sym_cbv);
+                        rb_funcallv(um, id_m_owner, 0, ptr::null()) == m_quoting
+                            && stock_method(m_quoting, id_cbv, b"/connection_adapters/abstract/quoting.rb")
+                    };
                 v_AMTypeDefaultVal = rb_funcallv(m_amt, rb_intern(c"default_value".as_ptr()), 0, ptr::null());
                 for &v in &[c_sq, c_adp, c_comp, c_sstr, c_bind, c_wcv, c_fu, c_fd, v_AMTypeDefaultVal] {
                     rubun_gc_pin(v);
@@ -2759,31 +3091,43 @@ pub unsafe fn install() {
         }
     }
 
-    // 3a. ActiveRecord::AttributeMethods::Read#_read_attribute & #read_attribute (non-YJIT only: YJIT inlines _read_attribute)
-    if !yjit && !DONE_AR_READ && !fast_skipped("ar_read_attr") {
+    // 3a-priv. ActiveRecord::AttributeMethods::Read#_read_attribute (non-YJIT only: YJIT inlines generated readers into _read_attribute)
+    if !yjit && !DONE_AR_READ_PRIV && !fast_skipped("ar_read_attr") {
         let m_read = rubun_lookup_const_path(c"ActiveRecord::AttributeMethods::Read".as_ptr());
         let id_priv = rb_intern(c"_read_attribute".as_ptr());
-        let id_pub = rb_intern(c"read_attribute".as_ptr());
         if rb_type_p(m_read, RUBY_T_MODULE)
             && stock_method(m_read, id_priv, b"/active_record/attribute_methods/read.rb")
-            && stock_method(m_read, id_pub, b"/active_record/attribute_methods/read.rb")
         {
-            DONE_AR_READ = true;
+            DONE_AR_READ_PRIV = true;
             m_ARRead = m_read;
             rubun_gc_pin(m_read);
-            rubun_aot_id_add(id_m_attribute_aliases);
             id_orig_ar_read_attr_priv = rb_intern(c"__rubun_orig_ar_read_attr_priv".as_ptr());
             rubun_alias_once(m_read, id_orig_ar_read_attr_priv, id_priv);
             rb_define_method(m_read, c"_read_attribute".as_ptr(), rubun_ar_read_attribute_priv as *const c_void, 1);
+        }
+    }
 
+    // 3a-pub. ActiveRecord::AttributeMethods::Read#read_attribute (wins under BOTH +YJIT and non-YJIT without interfering with _read_attribute YJIT inlining!)
+    if !DONE_AR_READ_PUB && !fast_skipped("ar_read_attr") {
+        let m_read = rubun_lookup_const_path(c"ActiveRecord::AttributeMethods::Read".as_ptr());
+        let id_pub = rb_intern(c"read_attribute".as_ptr());
+        if rb_type_p(m_read, RUBY_T_MODULE)
+            && stock_method(m_read, id_pub, b"/active_record/attribute_methods/read.rb")
+        {
+            DONE_AR_READ_PUB = true;
+            m_ARRead = m_read;
+            rubun_gc_pin(m_read);
+            AA_HASH_ROOTS = new_pinned_nil_ary(CLS_CACHE_CAP * 2);
+            rubun_aot_id_add(id_m_attribute_aliases);
+            rubun_aot_id_add(id_m_class_attr_aliases14);
             id_orig_ar_read_attr_pub = rb_intern(c"__rubun_orig_ar_read_attr_pub".as_ptr());
             rubun_alias_once(m_read, id_orig_ar_read_attr_pub, id_pub);
             rb_define_method(m_read, c"read_attribute".as_ptr(), rubun_ar_read_attribute_pub as *const c_void, 1);
         }
     }
 
-    // 3b. ActiveRecord::Associations::SingularAssociation#reader & CollectionAssociation#reader (non-YJIT only)
-    if !yjit && !DONE_AR_ASSOC && !fast_skipped("ar_assoc_reader") {
+    // 3b. ActiveRecord::Associations::SingularAssociation#reader & CollectionAssociation#reader (wins under +YJIT & non-YJIT)
+    if !DONE_AR_ASSOC && !fast_skipped("ar_assoc_reader") {
         let m_ar = rubun_lookup_const_path(c"ActiveRecord".as_ptr());
         let c_sa = rubun_lookup_const_path(c"ActiveRecord::Associations::SingularAssociation".as_ptr());
         let c_ca = rubun_lookup_const_path(c"ActiveRecord::Associations::CollectionAssociation".as_ptr());
@@ -2814,6 +3158,7 @@ pub unsafe fn install() {
                 rubun_gc_pin(v);
             }
             if !nil_p(c_ARHabtmAssoc) { rubun_gc_pin(c_ARHabtmAssoc); }
+            CP_STOCK_ROOTS = new_pinned_nil_ary(CLS_CACHE_CAP);
             rubun_aot_id_add(id_m_reset_scope);
 
             id_orig_sing_assoc_reader = rb_intern(c"__rubun_orig_sing_assoc_reader".as_ptr());
@@ -2855,8 +3200,7 @@ pub unsafe fn install() {
                 });
             }
             FS_READ_CACHE = Some(v);
-            FS_READ_ROOTS = rb_ary_new_capa(FS_READ_CACHE_SIZE as c_long);
-            rubun_gc_pin(FS_READ_ROOTS);
+            FS_READ_ROOTS = new_pinned_nil_ary(FS_READ_CACHE_SIZE);
 
             id_orig_fs_read_entry = rb_intern(c"__rubun_orig_fs_read_entry".as_ptr());
             rubun_alias_once(c_fs, id_orig_fs_read_entry, mid);
