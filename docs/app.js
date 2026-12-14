@@ -200,7 +200,7 @@
       navGitHub: "GitHub",
 
       // Hero
-      heroEyebrow: "CRuby 4.0 + YJIT · Rust + C ABI Shim · MIT Experiment",
+      heroEyebrow: "“We Can Fix Anything” · CRuby 4.0 + YJIT · Rust AOT Experiment",
       heroTitle:
         'Compile Ruby &amp; Rails ERB to <span class="gradient-text">native Rust</span>. Keep the VM.',
       heroSubtitle:
@@ -240,6 +240,14 @@
       kpi4Val: "0%",
       kpi4Label: "Production readiness",
       kpi4Sub: "100% vibecoded · Do not use in prod",
+
+      // We Can Fix Anything Manifesto
+      manifestoKicker: "DHH's Thesis · Taken Literally",
+      manifestoPill: "Inspired by DHH · Ruby on Rails",
+      manifestoQuote:
+        '“We Can Fix Anything.” <span class="gradient-text">So we can fix Rails performance too.</span>',
+      manifestoBody:
+        "DHH keeps reminding us that <strong>“We Can Fix Anything”</strong> — we don't have to give up Ruby's joy or rewrite our Rails apps in another language just to get native speed. <code>rubun</code> takes that literally: keep Rails, keep CRuby + YJIT, and fix the performance bottlenecks by compiling hot Ruby methods and whole ERB views straight to native Rust machine code.",
 
       // Architecture
       archKicker: "Why Not Drop the VM?",
@@ -503,7 +511,7 @@
       navGitHub: "GitHub",
 
       // Hero
-      heroEyebrow: "CRuby 4.0 + YJIT · Rust + Shim C ABI · Experimento MIT",
+      heroEyebrow: "“We Can Fix Anything” · CRuby 4.0 + YJIT · Experimento AOT em Rust",
       heroTitle:
         'Compile Ruby e Rails ERB para <span class="gradient-text">Rust nativo</span>. Mantenha a VM.',
       heroSubtitle:
@@ -543,6 +551,14 @@
       kpi4Val: "0%",
       kpi4Label: "Prontidão para produção",
       kpi4Sub: "100% vibecodado · Não use em prod",
+
+      // We Can Fix Anything Manifesto
+      manifestoKicker: "A Tese do DHH · Levada ao Pé da Letra",
+      manifestoPill: "Inspirado no DHH · Ruby on Rails",
+      manifestoQuote:
+        '“We Can Fix Anything.” <span class="gradient-text">Então podemos corrigir a performance do Rails também.</span>',
+      manifestoBody:
+        "O DHH vive dizendo que <strong>“We Can Fix Anything”</strong> — não precisamos abrir mão da produtividade do Ruby nem reescrever nossas apps Rails em outra linguagem só para ter velocidade nativa. O <code>rubun</code> leva isso ao pé da letra: mantenha o Rails, mantenha o CRuby + YJIT e corrija os gargalos de performance compilando métodos Ruby quentes e views ERB inteiras direto para código de máquina nativo em Rust.",
 
       // Architecture
       archKicker: "Por Que Não Remover a VM?",
