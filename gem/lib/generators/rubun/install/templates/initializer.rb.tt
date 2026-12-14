@@ -1,0 +1,19 @@
+# frozen_string_literal: true
+
+Rubun.configure do |config|
+  # Activate rubun AOT in tests (Rails.env.test?). Default: true.
+  config.tests = true
+
+  # Activate rubun AOT in server processes (development/production/Puma). Default: false.
+  config.server = <%= options[:server] ? "true" : "false" %>
+
+  # Enable or disable YJIT during tests. Default: false.
+  config.yjit_in_tests = <%= options[:yjit_in_tests] ? "true" : "false" %>
+
+  # Advanced options (uncomment to customize):
+  # config.required = ENV["CI"].present?      # fail boot if compiled .so/.bundle is missing
+  # config.opt_level = 3                      # full optimization parity (-O 3)
+  # config.split_parts = :auto                # :auto (4 / 32 / 128 based on app size)
+  # config.exclude_paths = ["vendor/my_engine"] # directories to exclude from AOT compilation
+  # config.verbose = ENV["RUBUN_VERBOSE"] == "1"
+end

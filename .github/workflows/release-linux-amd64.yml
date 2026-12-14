@@ -22,22 +22,47 @@ permissions:
 jobs:
   build-release:
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     env:
       TAG: ${{ inputs.tag }}
       RUBY_VERSION: ${{ inputs.ruby_version }}
       RUST_VERSION: ${{ inputs.rust_version }}
+      GITHUB_REF: ${{ github.ref }}
+      DEFAULT_RUST_BOOKWORM_IMAGE: "docker.io/library/rust:1.93.1-slim-bookworm@sha256:5b9332190bb3b9ece73b810cd1f1e9f06343b294ce184bcb067f0747d7d333ea"
+      DEFAULT_RUBY_BOOKWORM_IMAGE: "docker.io/library/ruby:4.0.10-slim-bookworm@sha256:5ac6b9f959a3356af5fc4f6a80a30106d99fd51785633f8a365be73cbe84e199"
+      DEFAULT_RUST_SLIM_IMAGE: "docker.io/library/rust:1.93.1-slim@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956"
+      DEFAULT_RUBY_SLIM_IMAGE: "docker.io/library/ruby:4.0.10-slim@sha256:ccc3afdcf3fdf474e7faea6b82ee071e5744c1c045bbf126cc9ecd407f8ce0df"
     steps:
-      - name: Validate workflow inputs
+      - name: Validate workflow inputs and branch
+        id: images
         run: |
           set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases may only be dispatched from refs/heads/main (got: $GITHUB_REF)"
+            exit 1
+          fi
           for val in "$TAG" "$RUBY_VERSION" "$RUST_VERSION"; do
             if [[ ! "$val" =~ ^[A-Za-z0-9._-]+$ ]]; then
               echo "::error::Invalid workflow input: $val"
               exit 1
             fi
           done
+          if [ "$RUST_VERSION" = "1.93.1" ]; then
+            echo "rust_bookworm=$DEFAULT_RUST_BOOKWORM_IMAGE" >> "$GITHUB_OUTPUT"
+            echo "rust_slim=$DEFAULT_RUST_SLIM_IMAGE" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust_bookworm=docker.io/library/rust:${RUST_VERSION}-slim-bookworm" >> "$GITHUB_OUTPUT"
+            echo "rust_slim=docker.io/library/rust:${RUST_VERSION}-slim" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$RUBY_VERSION" = "4.0.10" ]; then
+            echo "ruby_bookworm=$DEFAULT_RUBY_BOOKWORM_IMAGE" >> "$GITHUB_OUTPUT"
+            echo "ruby_slim=$DEFAULT_RUBY_SLIM_IMAGE" >> "$GITHUB_OUTPUT"
+          else
+            echo "ruby_bookworm=docker.io/library/ruby:${RUBY_VERSION}-slim-bookworm" >> "$GITHUB_OUTPUT"
+            echo "ruby_slim=docker.io/library/ruby:${RUBY_VERSION}-slim" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Checkout rubun
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -45,14 +70,17 @@ jobs:
           persist-credentials: false
 
       - name: Build rubun-rs + librubun_rt.rlib on Debian bookworm (GLIBC 2.36)
+        env:
+          RUST_BOOKWORM_IMAGE: ${{ steps.images.outputs.rust_bookworm }}
+          RUBY_BOOKWORM_IMAGE: ${{ steps.images.outputs.ruby_bookworm }}
         run: |
           set -euo pipefail
           mkdir -p dist
           cat > /tmp/Dockerfile.rubun-build <<'EOF'
-          ARG RUBY_VERSION=4.0.10
-          ARG RUST_VERSION=1.93.1
-          FROM docker.io/library/rust:${RUST_VERSION}-slim-bookworm AS rust-src
-          FROM docker.io/library/ruby:${RUBY_VERSION}-slim-bookworm
+          ARG RUST_BOOKWORM_IMAGE
+          ARG RUBY_BOOKWORM_IMAGE
+          FROM ${RUST_BOOKWORM_IMAGE} AS rust-src
+          FROM ${RUBY_BOOKWORM_IMAGE}
 
           COPY --from=rust-src /usr/local/rustup /usr/local/rustup
           COPY --from=rust-src /usr/local/cargo /usr/local/cargo
@@ -85,8 +113,8 @@ jobs:
           EOF
 
           docker build --platform linux/amd64 \
-            --build-arg "RUBY_VERSION=${RUBY_VERSION}" \
-            --build-arg "RUST_VERSION=${RUST_VERSION}" \
+            --build-arg "RUBY_BOOKWORM_IMAGE=${RUBY_BOOKWORM_IMAGE}" \
+            --build-arg "RUST_BOOKWORM_IMAGE=${RUST_BOOKWORM_IMAGE}" \
             -f /tmp/Dockerfile.rubun-build \
             -t rubun-build:local .
 
@@ -99,14 +127,17 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Smoke-test tarball inside Debian trixie Docker target
+        env:
+          RUST_SLIM_IMAGE: ${{ steps.images.outputs.rust_slim }}
+          RUBY_SLIM_IMAGE: ${{ steps.images.outputs.ruby_slim }}
         run: |
           set -euo pipefail
           ASSET="rubun-linux-amd64-ruby${RUBY_VERSION}.tar.gz"
           cat > /tmp/Dockerfile.rubun-smoke <<'EOF'
-          ARG RUBY_VERSION=4.0.10
-          ARG RUST_VERSION=1.93.1
-          FROM docker.io/library/rust:${RUST_VERSION}-slim AS rust-src
-          FROM docker.io/library/ruby:${RUBY_VERSION}-slim
+          ARG RUST_SLIM_IMAGE
+          ARG RUBY_SLIM_IMAGE
+          FROM ${RUST_SLIM_IMAGE} AS rust-src
+          FROM ${RUBY_SLIM_IMAGE}
           COPY --from=rust-src /usr/local/rustup /usr/local/rustup
           COPY --from=rust-src /usr/local/cargo /usr/local/cargo
           ENV RUSTUP_HOME=/usr/local/rustup \
@@ -115,8 +146,8 @@ jobs:
           RUN apt-get update -qq && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
           EOF
           docker build --platform linux/amd64 \
-            --build-arg "RUBY_VERSION=${RUBY_VERSION}" \
-            --build-arg "RUST_VERSION=${RUST_VERSION}" \
+            --build-arg "RUBY_SLIM_IMAGE=${RUBY_SLIM_IMAGE}" \
+            --build-arg "RUST_SLIM_IMAGE=${RUST_SLIM_IMAGE}" \
             -f /tmp/Dockerfile.rubun-smoke \
             -t rubun-smoke-trixie:local .
           cat > /tmp/smoke_trixie.sh <<'SH'
@@ -190,10 +221,9 @@ jobs:
 
           SHA-256 (\`${ASSET}\`): \`${SHA}\`"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "dist/${ASSET}" dist/SHA256SUMS --clobber
-            gh release edit "${TAG}" --notes "${NOTES}"
-          else
-            gh release create "${TAG}" "dist/${ASSET}" dist/SHA256SUMS \
-              --title "rubun ${TAG} (linux/amd64, Ruby ${RUBY_VERSION}, Rust ${RUST_VERSION})" \
-              --notes "${NOTES}"
+            echo "::error::Release ${TAG} already exists; refusing to overwrite published release assets."
+            exit 1
           fi
+          gh release create "${TAG}" "dist/${ASSET}" dist/SHA256SUMS \
+            --title "rubun ${TAG} (linux/amd64, Ruby ${RUBY_VERSION}, Rust ${RUST_VERSION})" \
+            --notes "${NOTES}"
