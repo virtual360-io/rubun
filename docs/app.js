@@ -179,141 +179,113 @@
 
   const I18N = {
     en: {
-      pageTitle: "rubun — Experimental AOT Ruby & Rails ERB Compiler in Rust",
+      pageTitle: "rubun — “We can fix everything.” Including Rails performance.",
       metaDesc:
-        "A Bun-inspired Ahead-of-Time Ruby & Rails ERB compiler built in Rust + C ABI shim on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production.",
+        "DHH keeps saying “We can fix everything.” rubun takes that literally on Rails performance: compiling Ruby methods, gems, and whole ERB views to native Rust (-O 3) on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production.",
 
       // Top Warning Strip
-      warnBadge: "Experiment Only · Do Not Use in Production",
+      warnBadge: "Experiment Only · Not for Prod",
       warnText:
-        "I know <strong>NOTHING</strong> about compilers. <code>rubun</code> is <strong>100% vibecoded</strong> and tested only in internal/experimental environments.",
-      warnLink: "Read the honest truth →",
+        "<strong>ZERO</strong> compiler background — <strong>100% vibecoded</strong>, taking DHH’s <em>“We can fix everything.”</em> literally.",
+      warnLink: "Read the confession →",
 
       // Navbar
       brandBadge: "experimental",
-      navArch: "Architecture",
-      navFeatures: "Features",
+      navThesis: "The Thesis",
+      navFixes: "What We Fixed",
       navBench: "Benchmarks",
-      navCompare: "Compare",
-      navStart: "Quickstart",
-      navHonest: "Don't Use in Prod",
+      navArch: "How It Works",
+      navStart: "Try It",
+      navHonest: "Not for Prod",
       navGitHub: "GitHub",
 
       // Hero
-      heroEyebrow: "“We Can Fix Anything” · CRuby 4.0 + YJIT · Rust AOT Experiment",
+      heroEyebrow: "Rails Performance Manifesto · CRuby 4.0 + YJIT + Rust",
       heroTitle:
-        'Compile Ruby &amp; Rails ERB to <span class="gradient-text">native Rust</span>. Keep the VM.',
+        '<span class="hero-quote-line">“We can fix everything.”</span><span class="hero-punch-line gradient-text">Including Rails performance.</span>',
       heroSubtitle:
-        "A Bun-inspired Ahead-of-Time (AOT) Ruby and Rails 8.1 compiler. Compiles eligible methods, bundled gems, and whole ERB templates to <code>-O 3</code> native machine code via <code>ruby-prism</code> — while CRuby + YJIT and native watchpoints handle <code>eval</code>, monkey-patching, and dynamic Ruby.",
-      ctaQuickstart: "Quickstart &amp; CLI",
+        "DHH’s mantra for Ruby &amp; Rails isn’t a slogan — it’s a dare. You don’t have to ditch Ruby, give up ERB, or rewrite your monolith in Go or Rust just to run fast. <code>rubun</code> is a Bun-inspired AOT compiler that patches <code>-O 3</code> native Rust &amp; SIMD straight onto <strong>CRuby 4.0 + YJIT</strong> — keeping 100% of dynamic Ruby alive.",
+      ctaBench: "See the Proof ↓",
       ctaGitHub: "View on GitHub →",
-      ctaHonest: "Read Why Not Prod",
+      ctaQuickstart: "Try Locally",
       heroCallout:
-        "<strong>Warning:</strong> Built by someone who knows <strong>NOTHING about compilers</strong>, 100% vibecoded with AI coding agents, and tested only in experimental labs. Clone, benchmark, read the generated Rust — <strong>never put production traffic on it.</strong>",
+        "<strong>Full honesty:</strong> I know <strong>NOTHING about compilers</strong>. This is 100% vibecoded and tested only in labs. Clone it, inspect <code>--keep-rs</code>, run the benchmarks — <strong>never put production traffic on it.</strong>",
 
-      // Hero Terminal
-      termTitle: "rubun — incremental Rails AOT build",
+      // Hero Receipt Card (pure aboard metrics + clearly labeled ci_rails_app CLI workflow)
+      receiptTitle: "rubun // rails 8.1 receipt",
+      receiptDataset: "aboard · 36 routes · +YJIT A/B",
+      receiptParity: "36/36 parity OK",
+      rStat1Label: "Median CPU time",
+      rStat1Sub: "-33.2% retired instructions",
+      rStat2Label: "ERB views CPU",
+      rStat2Sub: "Up to -55.2% best route",
+      rStat3Label: "Cold boot time",
+      rStat3Sub: "5.25s → 3.73s (+YJIT)",
+      rStat4Label: "Peak RSS memory",
+      rStat4Sub: "439.7 → 397.5 MB (-42.2 MB)",
+      termHeader: "# bench/ci_rails_app (reproducible local workflow)",
       termCmd1: "bundle exec rubun build",
-      termOut1:
-        "▸ prism scan: 142 .rb + 38 .html.erb + 29 gems",
-      termOut2:
-        "✓ cold -O 3 build ready in 0.68s (rubun/app_aot.so)",
-      termCmd2: "touch app/views/boards/show.html.erb && rubun build",
-      termOut3:
-        "▸ --cache-dir hit: 31/32 .rlib parts reused",
-      termOut4:
-        "✓ 1-file incremental rebuild finished in 0.03s",
+      termOut2: "✓ cold -O 3 build in 0.68s → rubun/app_aot.so",
+      termCmd2: "touch app/models/column.rb && bundle exec rubun build",
+      termOut3: "▸ cache hit (--cache-dir): 1-file incremental rebuild in 0.03s",
       termCmd3: "RUBUN_DISABLE=1 bin/rails server",
-      termOut5:
-        "▸ instant kill switch active — running pure CRuby + YJIT",
+      termOut5: "▸ instant kill switch — back to pure CRuby + YJIT",
 
-      // Hero KPIs
-      kpi1Val: "+48.9%",
-      kpi1Label: "Dashboard ERB throughput",
-      kpi1Sub: "601.2 vs 403.8 req/s (1.49× vs YJIT)",
-      kpi2Val: "0.03s",
-      kpi2Label: "1-file incremental rebuild",
-      kpi2Sub: "Content-addressed .rlib --cache-dir",
-      kpi3Val: "-14.3%",
-      kpi3Label: "Minitest suite runtime",
-      kpi3Sub: "0.91s → 0.78s (YJIT=off)",
-      kpi4Val: "0%",
-      kpi4Label: "Production readiness",
-      kpi4Sub: "100% vibecoded · Do not use in prod",
+      // Thesis
+      thesisKicker: "The Manifesto",
+      thesisTitle:
+        'Don’t leave Rails for speed. <span class="gradient-text">Fix Rails.</span>',
+      thesisLead:
+        "When DHH says <em>“We can fix everything”</em>, it’s a refusal to accept bad tradeoffs as laws of physics. Rails doesn’t need a rewrite in another language — it needs its hottest paths compiled to native metal without breaking Ruby.",
+      th1Tag: "The Old Excuse",
+      th1Title: "“Rails is great until it gets slow — then rewrite it.”",
+      th1Desc:
+        "For twenty years, teams were told slow ERB rendering, object churn, and middleware overhead were the permanent tax you paid for Ruby’s developer happiness.",
+      th2Tag: "DHH’s Conviction",
+      th2Title: "“We can fix everything.”",
+      th2Desc:
+        "Whenever the ecosystem hits a wall, Rails doesn’t surrender — it fixes the wall. Solid Queue, Kamal, Thruster, and YJIT proved we don’t have to give up simplicity to compete on performance.",
+      th3Tag: "The rubun Dare",
+      th3Title: "Compile the hot paths to Rust. Keep CRuby alive.",
+      th3Desc:
+        "Instead of throwing away the VM like closed-world compilers, <code>rubun</code> compiles Ruby methods, gems, and whole ERB templates to <code>-O 3</code> Rust + SIMD right over CRuby 4.0 + YJIT — and deoptimizes instantly if Ruby gets dynamic.",
 
-      // We Can Fix Anything Manifesto
-      manifestoKicker: "DHH's Thesis · Taken Literally",
-      manifestoPill: "Inspired by DHH · Ruby on Rails",
-      manifestoQuote:
-        '“We Can Fix Anything.” <span class="gradient-text">So we can fix Rails performance too.</span>',
-      manifestoBody:
-        "DHH keeps reminding us that <strong>“We Can Fix Anything”</strong> — we don't have to give up Ruby's joy or rewrite our Rails apps in another language just to get native speed. <code>rubun</code> takes that literally: keep Rails, keep CRuby + YJIT, and fix the performance bottlenecks by compiling hot Ruby methods and whole ERB views straight to native Rust machine code.",
-
-      // Architecture
-      archKicker: "Why Not Drop the VM?",
-      archTitle: "Hybrid AOT + CRuby + YJIT. Zero closed-world compromises.",
-      archLead:
-        "Closed-world Ruby AOT compilers (like Spinel) strip the VM and reject <code>eval</code>, dynamic <code>define_method</code>, and C-extension gems. <code>rubun</code> takes the opposite bet: patch native Rust machine code straight onto CRuby 4.0 + YJIT, and deoptimize instantly whenever Ruby gets dynamic.",
-      archModeLabel: "Interactive execution path:",
-      archBtnNormal: "Normal AOT Path (Native)",
-      archBtnDeopt: "Monkey-Patch Detected (Deopt!)",
-
-      pipe1Step: "01 · Source",
-      pipe1Title: "Ruby, ERB & Gems",
-      pipe1Desc:
-        "Reads app <code>.rb</code> files, <code>.html.erb</code> / <code>.turbo_stream.erb</code> views, and Bundler gems (or skips unsupported/unprofitable ones automatically).",
-      pipe2Step: "02 · Front-End",
-      pipe2Title: "ruby-prism AST + Sema",
-      pipe2Desc:
-        "Parses via <code>ruby-prism</code>, fuses static HTML tags across whole ERB files, and tags dynamic frames or <code>eval</code> sites for transparent CRuby fallback.",
-      pipe3Step: "03 · Native Codegen",
-      pipe3Title: "Split Rust + SIMD (-O 3)",
-      pipe3Desc:
-        "Emits content-hashed <code>.rlib</code> crates with NEON/SSE2 HTML &amp; JSON kernels plus a build-time C <code>&lt;ruby.h&gt;</code> ABI struct-offset probe.",
-      pipe4Step: "04 · Runtime",
-      pipe4Title: "CRuby 4.0 + YJIT + Watchpoints",
-      pipe4Desc:
-        "Runs dual-mode patched methods alongside YJIT, guarded by <code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, and <code>RequireWatchpoint</code>.",
-
-      archStatusNormalBadge: "NATIVE FAST PATH",
-      archStatusNormalText:
-        "Eligible methods &amp; whole ERB templates run in <code>-O 3</code> Rust machine code with SIMD NEON/SSE2 buffers while YJIT continues inlining hot YARV callers.",
-      archStatusDeoptBadge: "WATCHPOINT TRIGGERED → YARV",
-      archStatusDeoptText:
-        "A gem or test reopened a class or called <code>define_method</code>. Native CFUNC watchpoints immediately invalidate affected inline caches and hand execution back to CRuby/YJIT.",
-
-      // Features Bento
-      featKicker: "Core Capabilities",
-      featTitle: "Built like Bun. Wired directly into CRuby 4.0.",
-      featLead:
-        "Six focused native pieces engineered in Rust and a tiny portable C ABI shim — aimed straight at real Rails bottlenecks.",
-
+      // What We Fixed
+      fixesKicker: "What We Fixed",
+      fixesTitle: "Six Rails bottlenecks we refused to call “just how Ruby works.”",
+      fixesLead:
+        "Every layer of rubun attacks a concrete, profiled Rails CPU or allocation tax — in portable Rust, a tiny C ABI shim, and NEON/SSE2 SIMD.",
+      f1FixPill: "Fixed: ERB String & Escape Churn",
       f1Title: "Whole-File AOT ERB Compiler",
       f1Desc:
-        "Parses <code>.html.erb</code> and <code>.turbo_stream.erb</code> via <code>ruby-prism</code>, fusing static HTML chunks and ARM64 NEON / x86_64 SSE2 HTML escaping directly into native Rust output buffers.",
+        "Parses <code>.html.erb</code> and <code>.turbo_stream.erb</code> via <code>ruby-prism</code>, fusing static HTML chunks and ARM64 NEON / x86_64 SSE2 HTML escaping straight into native Rust output buffers.",
+      f2FixPill: "Fixed: AOT Fighting YJIT",
       f2Title: "YJIT-Aware Dual-Mode Patching",
       f2Desc:
-        "Via <code>rubun_yjit_dual</code>, YJIT keeps compiling and inlining hot YARV loops while AOT ERB views, native kernels, and SIMD accelerators run at compiled machine-code speed.",
+        "Via <code>rubun_yjit_dual</code>, YJIT keeps compiling and inlining hot YARV callers while AOT ERB views, native kernels, and SIMD accelerators run at compiled machine-code speed.",
+      f3FixPill: "Fixed: “AOT Breaks Dynamic Ruby”",
       f3Title: "Instant Monkey-Patch Watchpoints",
       f3Desc:
-        "Native CFUNC watchpoints (<code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, <code>RequireWatchpoint</code>) automatically deoptimize affected caches if code reopens classes or patches methods at runtime.",
+        "Native CFUNC watchpoints (<code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, <code>RequireWatchpoint</code>) automatically deoptimize affected caches the moment any gem reopens a class or calls <code>define_method</code>.",
+      f4FixPill: "Fixed: Middleware, JSON & DB Tax",
       f4Title: "SIMD & OS-Native Rails Accelerators",
       f4Desc:
         "Single-pass NEON/SSE2 <code>ActiveSupport::JSON</code> encoder, <code>kqueue</code>/<code>inotify</code> <code>FileUpdateChecker</code>, compiled <code>Journey</code> router trie, <code>ActiveRecord</code> / <code>SQLite3</code> / <code>PostgreSQL</code> fast paths, <code>SafeBuffer</code>, <code>Rack::ETag</code>, and <code>CookieStore</code>.",
-      f5Title: "Content-Addressed .rlib Incremental Cache",
+      f5FixPill: "Fixed: Slow Rust Rebuild Loops",
+      f5Title: "Content-Addressed .rlib Cache",
       f5Desc:
-        "<code>--cache-dir</code> splits your application and bundled gems into content-hashed <code>.rlib</code> parts so changing 1 file rebuilds in <code>0.03s</code> with exact <code>-O 3</code> parity.",
-      f6Title: "Drop-In Rails Gem & Inspector",
+        "<code>--cache-dir</code> splits your application and bundled gems into content-hashed <code>.rlib</code> parts so editing 1 file rebuilds in <code>0.03s</code> with full <code>-O 3</code> optimization parity.",
+      f6FixPill: "Fixed: All-or-Nothing Adoption Risk",
+      f6Title: "Drop-In Rails Gem & Instant Kill Switch",
       f6Desc:
-        "One <code>Gemfile</code> entry, safe defaults (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>), <code>rubun analyze</code> gem eligibility JSON reports, and the instant <code>RUBUN_DISABLE=1</code> kill switch.",
+        "One <code>Gemfile</code> entry, safe defaults (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>), <code>rubun analyze</code> JSON reports, and <code>RUBUN_DISABLE=1</code> to bail out instantly.",
 
       // Benchmarks
-      benchKicker: "Verified Benchmarks",
-      benchTitle: "Two benchmark datasets: real-world scale & reproducible CI.",
+      benchKicker: "Proof, Not Vibes",
+      benchTitle: "Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> against baseline <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (the repo's reproducible synthetic Rails 8.1 + SQLite app).",
-      dsAboardPill: "Internal App · 36 Routes",
-      dsAboardState: "● Viewing",
+        "Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (this repo’s reproducible synthetic Rails 8.1 + SQLite app).",
+      dsAboardPill: "Internal App · 36 Routes · 36/36 Parity",
       dsViewing: "● Viewing",
       dsInspect: "Click to inspect →",
       dsAboardSub: "An internal Rails 8.1 application",
@@ -322,9 +294,7 @@
       dsAboardC2: "-35.4% ERB CPU",
       dsAboardC3: "-28.8% boot",
       dsAboardC4: "-42.2 MB RSS",
-      dsAboardC5: "36/36 parity OK",
       dsCiPill: "Reproducible CI App · 9 Routes",
-      dsCiState: "Click to inspect →",
       dsCiSub: "Isolated synthetic Rails 8.1 + SQLite app",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Median of 3 A/B rounds",
       dsCiC1: "+48.9% ERB req/s",
@@ -336,7 +306,7 @@
       aboardLegendInstr: "Median retired instructions reduction",
       abK1Kicker: "Median CPU (36 Routes)",
       abK1Val: "-29.9%",
-      abK1Note: "-33.2% instructions · -29.1% CPU cycles",
+      abK1Note: "-33.2% instructions · up to -55.2% best route",
       abK2Kicker: "Boot Time (+YJIT)",
       abK2Val: "5.25s → 3.73s",
       abK2Note: "-28.8% faster cold app boot",
@@ -363,7 +333,6 @@
       barLabelRubun: "rubun+YJIT",
       reqUnit: "req/s",
       deltaPrefix: "Gain:",
-
       t1Kicker: "Cold -O 3 Build",
       t1Val: "0.68s",
       t1Note: "Full synthetic app + gem crates",
@@ -376,46 +345,67 @@
       t4Kicker: "Peak RSS (+YJIT Tradeoff)",
       t4Val: "187.1 → 214.8 MB",
       t4Note: "+27.7 MB native runtime & AOT code overhead",
-
       benchFootnote:
         "Synthetic benchmark caveat: isolated Rails 8.1 + SQLite workload (bench/ci_rails_app) is not representative of complex multi-service production traffic. Peak RSS increases by +27.7 MB due to embedded native Rust runtime & compiled AOT sections.",
 
-      // Comparison Table
-      compKicker: "Architectural Tradeoffs",
-      compTitle: "How rubun compares to pure CRuby + YJIT and Closed-World AOT.",
-      compLead:
-        "Instead of throwing away CRuby's ecosystem to gain native compilation, rubun treats CRuby 4.0 + YJIT as the dynamic safety net.",
+      // Architecture & Comparison
+      archKicker: "How It Fixes It Without Breaking Ruby",
+      archTitle: "Hybrid AOT + CRuby + YJIT. Zero closed-world compromises.",
+      archLead:
+        "Closed-world Ruby AOT compilers (like Spinel) delete the VM and reject <code>eval</code>, dynamic <code>define_method</code>, and C-extension gems. <code>rubun</code> keeps CRuby 4.0 + YJIT as the dynamic safety net and deoptimizes in microseconds whenever Ruby gets weird.",
+      archModeLabel: "Interactive execution path:",
+      archBtnNormal: "Normal AOT Path (Native)",
+      archBtnDeopt: "Monkey-Patch Detected (Deopt!)",
+      pipe1Step: "01 · Source",
+      pipe1Title: "Ruby, ERB & Gems",
+      pipe1Desc:
+        "Reads app <code>.rb</code> files, <code>.html.erb</code> / <code>.turbo_stream.erb</code> views, and Bundler gems (skipping unsupported or unprofitable ones automatically).",
+      pipe2Step: "02 · Front-End",
+      pipe2Title: "ruby-prism AST + Sema",
+      pipe2Desc:
+        "Parses via <code>ruby-prism</code>, fuses static HTML tags across whole ERB files, and tags dynamic frames or <code>eval</code> sites for transparent CRuby fallback.",
+      pipe3Step: "03 · Native Codegen",
+      pipe3Title: "Split Rust + SIMD (-O 3)",
+      pipe3Desc:
+        "Emits content-hashed <code>.rlib</code> crates with NEON/SSE2 HTML &amp; JSON kernels plus a build-time C <code>&lt;ruby.h&gt;</code> ABI struct-offset probe.",
+      pipe4Step: "04 · Runtime",
+      pipe4Title: "CRuby 4.0 + YJIT + Watchpoints",
+      pipe4Desc:
+        "Runs dual-mode patched methods alongside YJIT, guarded by <code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, and <code>RequireWatchpoint</code>.",
+      archStatusNormalBadge: "NATIVE FAST PATH",
+      archStatusNormalText:
+        "Eligible methods &amp; whole ERB templates run in <code>-O 3</code> Rust machine code with SIMD NEON/SSE2 buffers while YJIT continues inlining hot YARV callers.",
+      archStatusDeoptBadge: "WATCHPOINT TRIGGERED → YARV",
+      archStatusDeoptText:
+        "A gem or test reopened a class or called <code>define_method</code>. Native CFUNC watchpoints immediately invalidate affected inline caches and hand execution back to CRuby/YJIT.",
 
+      compTitle: "Pure CRuby + YJIT vs. Closed-World AOT vs. rubun",
+      compLead:
+        "We don’t throw away CRuby’s ecosystem to get native compilation — we treat CRuby 4.0 + YJIT as the dynamic safety net.",
       thMetric: "Dimension",
       thCruby: "CRuby 4.0 + YJIT",
       thSpinel: "Closed-World AOT (Spinel)",
       thRubun: "rubun (Hybrid AOT + YJIT)",
-
       cRow1Label: "Execution Engine",
       cRow1Cruby: '<span class="cell-pill pill-muted">VM + JIT</span><br>YARV bytecode + YJIT lazy basic-block versioning',
       cRow1Spinel: '<span class="cell-pill pill-muted">Standalone</span><br>VM stripped; pure AOT binary',
       cRow1Rubun: '<span class="cell-pill pill-green">Hybrid Native + VM</span><br>Rust <code>-O 3</code> AOT + embedded CRuby 4.0 + YJIT',
-
       cRow2Label: "Dynamic Ruby (eval, define_method)",
       cRow2Cruby: '<span class="cell-pill pill-green">100% Supported</span><br>Native language semantics',
       cRow2Spinel: '<span class="cell-pill pill-red">Rejected</span><br>Disallowed by closed-world model',
       cRow2Rubun: '<span class="cell-pill pill-green">100% Supported</span><br>Transparent CRuby/YJIT fallback (optional Bun-style opt-out flag)',
-
       cRow3Label: "C-Extension Gems",
       cRow3Cruby: '<span class="cell-pill pill-green">Full Compatibility</span><br>Works out of the box',
       cRow3Spinel: '<span class="cell-pill pill-red">Limited / Broken</span><br>Requires custom shims or rewrites',
       cRow3Rubun: '<span class="cell-pill pill-green">Full Compatibility</span><br>Standard RubyGems + Bundler ABI',
-
       cRow4Label: "Whole-File ERB & SIMD",
       cRow4Cruby: '<span class="cell-pill pill-muted">Ruby / String Buffers</span><br>Dynamic template dispatch',
       cRow4Spinel: '<span class="cell-pill pill-muted">Limited</span><br>No Rails ERB runtime integration',
       cRow4Rubun: '<span class="cell-pill pill-green">Fused AOT + NEON/SSE2</span><br>Whole ERB buffers + single-pass JSON/HTML SIMD',
-
       cRow5Label: "Monkey-Patch Safety",
       cRow5Cruby: '<span class="cell-pill pill-green">Native</span><br>Method invalidation in YJIT',
       cRow5Spinel: '<span class="cell-pill pill-red">Unsupported</span><br>Closed class hierarchy at compile time',
       cRow5Rubun: '<span class="cell-pill pill-green">Watchpoint Deopt</span><br>Instant fallback via CFUNC watchpoints',
-
       cRow6Label: "Production Readiness",
       cRow6Cruby: '<span class="cell-pill pill-green">Battle-Tested</span><br>Powers production Rails worldwide',
       cRow6Spinel: '<span class="cell-pill pill-amber">Experimental</span><br>Research / constrained targets',
@@ -425,20 +415,18 @@
       qsKicker: "Try It Locally (Lab / Test Only)",
       qsTitle: "One Gemfile line or a standalone CLI.",
       qsLead:
-        "Inspect your gem eligibility, test an incremental build, or compile a standalone Ruby script to native Rust machine code.",
+        "Inspect gem eligibility, benchmark an incremental build, or pass <code>--keep-rs ./out_rs</code> to read the generated Rust on your own machine.",
       qsTabGem: "Rails Gem",
       qsTabCli: "Standalone CLI",
       qsTabTest: "Run Tests",
       copyBtn: "Copy",
       copiedBtn: "Copied!",
-
       qsGemCaption:
         "Safe by default: active only in tests (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>). Set <code>RUBUN_DISABLE=1</code> anytime as an instant kill switch.",
       qsCliCaption:
-        "Build <code>rubun-rs</code> with Cargo, compile standalone Ruby scripts, or emit a cached Rails server binary. Use <code>--keep-rs</code> to inspect every line of generated Rust.",
+        "Build <code>rubun-rs</code> with Cargo, compile standalone Ruby scripts, or emit a cached Rails server binary. Pass <code>--keep-rs ./out_rs</code> to inspect every line of generated Rust.",
       qsTestCaption:
         "<code>bundle exec rubun test</code> boots <code>bin/rails test</code> with deterministic YJIT control and compiled AOT paths — or bypass everything instantly with <code>RUBUN_DISABLE=1</code>.",
-
       qsGemC1: "# Gemfile",
       qsGemC2: "# 1. Inspect gem eligibility & fallback reasons as JSON",
       qsGemC3: "# 2. Compile app + eligible gems + ERB views (-O 3 + .rubun/cache)",
@@ -446,12 +434,10 @@
       qsGemC5: "# active in Rails.env.test?",
       qsGemC6: "# opt-in only for Puma/server",
       qsGemC7: "# skip JIT warmup during test runs",
-
       qsCliC1: "# Build rubun-rs against CRuby 4.0 on your PATH",
       qsCliC2: "# Compile a standalone native Ruby executable",
       qsCliC3: "# Disallow runtime string eval (Bun-style) + portable Docker target",
       qsCliC4: "# Compile a Rails app + ERB views with incremental .rlib cache",
-
       qsTestC1: "# Run Minitest suite via rubun (respects config.yjit_in_tests)",
       qsTestC2: "# Override YJIT explicitly for an A/B run",
       qsTestC3: "# Check current toolchain, configuration, and compiled library",
@@ -464,167 +450,140 @@
       tagRlibParts: ".rlib parts",
 
       // Honest Truth
-      honestBadge: "⚠ Brutally Honest Disclaimer",
-      honestTitle: "Why This Exists — And Why You Should NOT Use It in Production",
+      honestBadge: "⚠ Brutally Honest Confession",
+      honestTitle:
+        '“We can fix everything.” — <span class="honest-accent">just don’t run this experiment in prod.</span>',
       honestIntro:
-        "Let's skip the hype and be 100% transparent before you even run <code>git clone</code>:",
+        "Full transparency before you run <code>git clone</code>: this is a proof-of-possibility built out of stubborn Rails love, not a production runtime:",
       h1Title: "1. “I know NOTHING about compilers.”",
       h1Body:
-        "Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. This started purely from curiosity: <em>what happens if you bring Bun-style native ergonomics to Ruby and Rails without deleting CRuby?</em>",
+        "Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. Just one question: <em>if DHH says we can fix everything, how far can we push Rails performance without deleting CRuby?</em>",
       h2Title: "2. 100% Vibecoded End-to-End",
       h2Body:
         "Every layer — the <code>ruby-prism</code> AST walker, Rust crate splitter, C <code>&lt;ruby.h&gt;</code> struct-offset probe, NEON/SSE2 escaping kernels, and CFUNC watchpoints — was built by steering AI coding agents.",
-      h3Title: "3. Tested Only in Experimental Environments",
+      h3Title: "3. Tested Only in Experimental Labs",
       h3Body:
-        "Verified against an automated test suite and our isolated synthetic Rails 8.1 benchmark app (<code>bench/ci_rails_app</code>). It has never been battle-hardened under chaotic real-world production traffic, memory pressure, or adversarial inputs.",
+        "Verified on <code>aboard</code> (36/36 payload parity), our automated regression suites, and the synthetic Rails 8.1 benchmark app <code>bench/ci_rails_app</code>. Never battle-hardened under chaotic real-world production traffic or adversarial inputs.",
       h4Title: "4. Seriously: DO NOT USE IN PRODUCTION",
       h4Body:
-        "Clone it, benchmark it, pass <code>--keep-rs</code> to read the generated Rust, inspect the ABI shim, laugh at edge cases, and open weird PRs. Just please don't put your production users on it!",
+        "Clone it, benchmark it, pass <code>--keep-rs</code> to inspect the generated Rust, laugh at edge cases, and open wild PRs. Just please don’t bet your production users on it!",
       honestCta: "Clone &amp; Explore on GitHub →",
-      honestMit: "MIT Licensed · Built for curiosity &amp; learning",
+      honestMit: "MIT Licensed · Built for curiosity &amp; the love of Rails",
 
       // Footer
-      footerTagline: "100% vibecoded · Experimental Ruby &amp; Rails AOT compiler · Not for production.",
+      footerTagline: "“We can fix everything.” · 100% vibecoded experimental Rails AOT compiler · Not for production.",
       footerLicense: "MIT License",
       footerBackTop: "Back to top ↑"
     },
 
     "pt-BR": {
-      pageTitle: "rubun — Compilador AOT Experimental de Ruby & Rails ERB em Rust",
+      pageTitle: "rubun — “We can fix everything.” Inclusive a performance do Rails.",
       metaDesc:
-        "Um compilador Ahead-of-Time inspirado no Bun para Ruby e Rails ERB em Rust + shim C sobre CRuby 4.0 + YJIT. Experimento 100% vibecodado — não use em produção.",
+        "O DHH vive dizendo “We can fix everything.” O rubun leva isso ao pé da letra na performance do Rails: compila métodos Ruby, gems e views ERB inteiras para Rust nativo (-O 3) sobre CRuby 4.0 + YJIT. Experimento 100% vibecodado — não use em produção.",
 
       // Top Warning Strip
-      warnBadge: "Apenas Experimento · Não Use em Produção",
+      warnBadge: "Experimento · Não Use em Prod",
       warnText:
-        "Eu não entendo <strong>NADA</strong> de compiladores. O <code>rubun</code> foi <strong>100% vibecodado</strong> e testado apenas em ambientes internos/experimentais.",
-      warnLink: "Leia a verdade →",
+        "<strong>ZERO</strong> base em compiladores — <strong>100% vibecodado</strong>, levando o <em>“We can fix everything.”</em> do DHH ao pé da letra.",
+      warnLink: "Leia a confissão →",
 
       // Navbar
       brandBadge: "experimental",
-      navArch: "Arquitetura",
-      navFeatures: "Recursos",
+      navThesis: "A Tese",
+      navFixes: "O Que Corrigimos",
       navBench: "Benchmarks",
-      navCompare: "Comparação",
-      navStart: "Início Rápido",
+      navArch: "Como Funciona",
+      navStart: "Testar",
       navHonest: "Não Use em Prod",
       navGitHub: "GitHub",
 
       // Hero
-      heroEyebrow: "“We Can Fix Anything” · CRuby 4.0 + YJIT · Experimento AOT em Rust",
+      heroEyebrow: "Manifesto de Performance Rails · CRuby 4.0 + YJIT + Rust",
       heroTitle:
-        'Compile Ruby e Rails ERB para <span class="gradient-text">Rust nativo</span>. Mantenha a VM.',
+        '<span class="hero-quote-line">“We can fix everything.”</span><span class="hero-punch-line gradient-text">Inclusive a performance do Rails.</span>',
       heroSubtitle:
-        "Um compilador Ahead-of-Time (AOT) inspirado no Bun para Ruby e Rails 8.1. Compila métodos elegíveis, gems do Bundler e templates ERB inteiros para código de máquina <code>-O 3</code> via <code>ruby-prism</code> — enquanto CRuby + YJIT e watchpoints nativos cuidam de <code>eval</code>, monkey-patching e Ruby dinâmico.",
-      ctaQuickstart: "Início Rápido &amp; CLI",
+        "O mantra do DHH para Ruby &amp; Rails não é um slogan — é um desafio. Você não precisa abandonar o Ruby, largar o ERB nem reescrever seu monólito em Go ou Rust só para rodar rápido. O <code>rubun</code> é um compilador AOT inspirado no Bun que aplica Rust nativo <code>-O 3</code> e SIMD direto sobre o <strong>CRuby 4.0 + YJIT</strong> — mantendo 100% do Ruby dinâmico vivo.",
+      ctaBench: "Ver os Números ↓",
       ctaGitHub: "Ver no GitHub →",
-      ctaHonest: "Por Que Não Usar em Prod",
+      ctaQuickstart: "Testar Localmente",
       heroCallout:
-        "<strong>Aviso:</strong> Feito por alguém que <strong>NÃO entende NADA de compiladores</strong>, 100% vibecodado com agentes de IA e testado apenas em laboratórios experimentais. Clone, rode benchmarks, leia o Rust gerado — <strong>jamais coloque tráfego de produção nisso.</strong>",
+        "<strong>Transparência total:</strong> eu <strong>NÃO entendo NADA de compiladores</strong>. Isso é 100% vibecodado e testado apenas em laboratório. Clone, inspecione o <code>--keep-rs</code>, rode benchmarks — <strong>jamais coloque tráfego de produção nisso.</strong>",
 
-      // Hero Terminal
-      termTitle: "rubun — build incremental AOT para Rails",
+      // Hero Receipt Card
+      receiptTitle: "rubun // recibo rails 8.1",
+      receiptDataset: "aboard · 36 rotas · A/B +YJIT",
+      receiptParity: "Paridade 36/36 OK",
+      rStat1Label: "Tempo mediano de CPU",
+      rStat1Sub: "-33.2% instruções executadas",
+      rStat2Label: "CPU em views ERB",
+      rStat2Sub: "Até -55.2% na melhor rota",
+      rStat3Label: "Tempo de boot a frio",
+      rStat3Sub: "5.25s → 3.73s (+YJIT)",
+      rStat4Label: "Pico de memória RSS",
+      rStat4Sub: "439.7 → 397.5 MB (-42.2 MB)",
+      termHeader: "# bench/ci_rails_app (fluxo local reproduzível)",
       termCmd1: "bundle exec rubun build",
-      termOut1:
-        "▸ prism scan: 142 .rb + 38 .html.erb + 29 gems",
-      termOut2:
-        "✓ build frio -O 3 pronto em 0.68s (rubun/app_aot.so)",
-      termCmd2: "touch app/views/boards/show.html.erb && rubun build",
-      termOut3:
-        "▸ acerto em --cache-dir: 31/32 partes .rlib reaproveitadas",
-      termOut4:
-        "✓ rebuild incremental de 1 arquivo concluído em 0.03s",
+      termOut2: "✓ build frio -O 3 em 0.68s → rubun/app_aot.so",
+      termCmd2: "touch app/models/column.rb && bundle exec rubun build",
+      termOut3: "▸ cache hit (--cache-dir): rebuild de 1 arquivo em 0.03s",
       termCmd3: "RUBUN_DISABLE=1 bin/rails server",
-      termOut5:
-        "▸ kill switch instantâneo ativo — rodando CRuby + YJIT puro",
+      termOut5: "▸ kill switch instantâneo — volta ao CRuby + YJIT puro",
 
-      // Hero KPIs
-      kpi1Val: "+48.9%",
-      kpi1Label: "Throughput em ERB (Dashboard)",
-      kpi1Sub: "601.2 vs 403.8 req/s (1.49× vs YJIT)",
-      kpi2Val: "0.03s",
-      kpi2Label: "Rebuild incremental (1 arquivo)",
-      kpi2Sub: "Cache por conteúdo em .rlib (--cache-dir)",
-      kpi3Val: "-14.3%",
-      kpi3Label: "Tempo da suíte Minitest",
-      kpi3Sub: "0.91s → 0.78s (YJIT=off)",
-      kpi4Val: "0%",
-      kpi4Label: "Prontidão para produção",
-      kpi4Sub: "100% vibecodado · Não use em prod",
+      // Thesis
+      thesisKicker: "O Manifesto",
+      thesisTitle:
+        'Não abandone o Rails por velocidade. <span class="gradient-text">Corrija o Rails.</span>',
+      thesisLead:
+        "Quando o DHH diz <em>“We can fix everything”</em>, é uma recusa em aceitar limitações como leis da física. O Rails não precisa ser reescrito em outra linguagem — só precisa compilar seus caminhos quentes para código nativo sem quebrar o Ruby.",
+      th1Tag: "A Desculpa Antiga",
+      th1Title: "“Rails é ótimo até ficar lento — aí você reescreve.”",
+      th1Desc:
+        "Por vinte anos, disseram que ERB lento, excesso de alocações e peso de middlewares eram o imposto permanente pela produtividade e alegria de programar em Ruby.",
+      th2Tag: "A Convicção do DHH",
+      th2Title: "“We can fix everything.”",
+      th2Desc:
+        "Sempre que o ecossistema bate numa parede, o Rails não desiste — ele derruba a parede. Solid Queue, Kamal, Thruster e YJIT provaram que dá para manter simplicidade e competir em performance.",
+      th3Tag: "A Aposta do rubun",
+      th3Title: "Compile os caminhos quentes para Rust. Mantenha o CRuby vivo.",
+      th3Desc:
+        "Em vez de descartar a VM como compiladores de mundo fechado, o <code>rubun</code> compila métodos Ruby, gems e templates ERB inteiros para Rust <code>-O 3</code> + SIMD sobre o CRuby 4.0 + YJIT — e faz deopt instantâneo se o Ruby ficar dinâmico.",
 
-      // We Can Fix Anything Manifesto
-      manifestoKicker: "A Tese do DHH · Levada ao Pé da Letra",
-      manifestoPill: "Inspirado no DHH · Ruby on Rails",
-      manifestoQuote:
-        '“We Can Fix Anything.” <span class="gradient-text">Então podemos corrigir a performance do Rails também.</span>',
-      manifestoBody:
-        "O DHH vive dizendo que <strong>“We Can Fix Anything”</strong> — não precisamos abrir mão da produtividade do Ruby nem reescrever nossas apps Rails em outra linguagem só para ter velocidade nativa. O <code>rubun</code> leva isso ao pé da letra: mantenha o Rails, mantenha o CRuby + YJIT e corrija os gargalos de performance compilando métodos Ruby quentes e views ERB inteiras direto para código de máquina nativo em Rust.",
-
-      // Architecture
-      archKicker: "Por Que Não Remover a VM?",
-      archTitle: "AOT Híbrido + CRuby + YJIT. Sem abrir mão do Ruby dinâmico.",
-      archLead:
-        "Compiladores AOT de mundo fechado (como o Spinel) removem a VM e rejeitam <code>eval</code>, <code>define_method</code> dinâmico e gems com extensão em C. O <code>rubun</code> faz a aposta oposta: aplica patches de Rust nativo direto sobre o CRuby 4.0 + YJIT e faz deotimização instantânea sempre que o Ruby fica dinâmico.",
-      archModeLabel: "Fluxo interativo de execução:",
-      archBtnNormal: "Caminho AOT Normal (Nativo)",
-      archBtnDeopt: "Monkey-Patch Detectado (Deopt!)",
-
-      pipe1Step: "01 · Origem",
-      pipe1Title: "Ruby, ERB & Gems",
-      pipe1Desc:
-        "Lê arquivos <code>.rb</code> da aplicação, views <code>.html.erb</code> / <code>.turbo_stream.erb</code> e gems do Bundler (pulando arquivos incompatíveis ou sem ganho).",
-      pipe2Step: "02 · Front-End",
-      pipe2Title: "AST ruby-prism + Sema",
-      pipe2Desc:
-        "Analisa via <code>ruby-prism</code>, funde tags HTML estáticas em arquivos ERB inteiros e marca frames dinâmicos ou <code>eval</code> para fallback transparente no CRuby.",
-      pipe3Step: "03 · Codegen Nativo",
-      pipe3Title: "Rust Dividido + SIMD (-O 3)",
-      pipe3Desc:
-        "Gera crates <code>.rlib</code> com hash de conteúdo, kernels HTML/JSON em NEON/SSE2 e probe C em tempo de build para offsets da ABI <code>&lt;ruby.h&gt;</code>.",
-      pipe4Step: "04 · Runtime",
-      pipe4Title: "CRuby 4.0 + YJIT + Watchpoints",
-      pipe4Desc:
-        "Executa métodos patcheados em modo duplo junto ao YJIT, protegidos por <code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code> e <code>RequireWatchpoint</code>.",
-
-      archStatusNormalBadge: "CAMINHO RÁPIDO NATIVO",
-      archStatusNormalText:
-        "Métodos elegíveis e templates ERB inteiros rodam em código de máquina Rust <code>-O 3</code> com buffers SIMD NEON/SSE2 enquanto o YJIT continua fazendo inline nos callers YARV.",
-      archStatusDeoptBadge: "WATCHPOINT DISPARADO → YARV",
-      archStatusDeoptText:
-        "Uma gem ou teste reabriu uma classe ou chamou <code>define_method</code>. Watchpoints CFUNC nativos invalidam na hora os caches afetados e devolvem a execução ao CRuby/YJIT.",
-
-      // Features Bento
-      featKicker: "Capacidades Principais",
-      featTitle: "Ergonomia estilo Bun. Conectado direto no CRuby 4.0.",
-      featLead:
-        "Seis peças nativas em Rust e um pequeno shim C portátil — mirando direto nos gargalos reais de aplicações Rails.",
-
+      // What We Fixed
+      fixesKicker: "O Que Corrigimos",
+      fixesTitle: "Seis gargalos do Rails que nos recusamos a aceitar como “coisa do Ruby”.",
+      fixesLead:
+        "Cada camada do rubun ataca um custo real e perfilado de CPU ou alocação em Rails — com Rust portátil, um pequeno shim C ABI e SIMD NEON/SSE2.",
+      f1FixPill: "Corrigido: Alocação de Strings e Escape no ERB",
       f1Title: "Compilador ERB AOT de Arquivo Inteiro",
       f1Desc:
-        "Analisa <code>.html.erb</code> e <code>.turbo_stream.erb</code> via <code>ruby-prism</code>, fundindo tags HTML estáticas e escaping HTML em ARM64 NEON / x86_64 SSE2 direto em buffers Rust nativos.",
+        "Analisa <code>.html.erb</code> e <code>.turbo_stream.erb</code> via <code>ruby-prism</code>, fundindo blocos HTML estáticos e escaping HTML em ARM64 NEON / x86_64 SSE2 direto em buffers nativos em Rust.",
+      f2FixPill: "Corrigido: AOT Brigando com o YJIT",
       f2Title: "Patching Dual-Mode Ciente do YJIT",
       f2Desc:
-        "Com <code>rubun_yjit_dual</code>, o YJIT continua compilando e inlining loops YARV quentes enquanto views ERB AOT, kernels nativos e aceleradores SIMD rodam em velocidade de máquina.",
+        "Com <code>rubun_yjit_dual</code>, o YJIT continua compilando e fazendo inline de callers YARV quentes enquanto views ERB AOT, kernels nativos e aceleradores SIMD rodam em velocidade de máquina.",
+      f3FixPill: "Corrigido: “AOT Quebra Ruby Dinâmico”",
       f3Title: "Watchpoints Instantâneos de Monkey-Patch",
       f3Desc:
-        "Watchpoints CFUNC nativos (<code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, <code>RequireWatchpoint</code>) desotimizam automaticamente os caches afetados se alguma gem reabrir classes em runtime.",
+        "Watchpoints CFUNC nativos (<code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, <code>RequireWatchpoint</code>) desotimizam automaticamente os caches no instante em que alguma gem reabre uma classe ou chama <code>define_method</code>.",
+      f4FixPill: "Corrigido: Imposto de Middleware, JSON e DB",
       f4Title: "Aceleradores Rails em SIMD e Nativos do SO",
       f4Desc:
-        "Encoder <code>ActiveSupport::JSON</code> single-pass em NEON/SSE2, <code>FileUpdateChecker</code> via <code>kqueue</code>/<code>inotify</code>, trie compilada do roteador <code>Journey</code>, fast paths para <code>ActiveRecord</code> / <code>SQLite3</code> / <code>PostgreSQL</code>, <code>SafeBuffer</code>, <code>Rack::ETag</code> e <code>CookieStore</code>.",
+        "Encoder <code>ActiveSupport::JSON</code> single-pass em NEON/SSE2, <code>FileUpdateChecker</code> via <code>kqueue</code>/<code>inotify</code>, trie compilada do roteador <code>Journey</code>, fast paths de <code>ActiveRecord</code> / <code>SQLite3</code> / <code>PostgreSQL</code>, <code>SafeBuffer</code>, <code>Rack::ETag</code> e <code>CookieStore</code>.",
+      f5FixPill: "Corrigido: Rebuilds Lentos em Rust",
       f5Title: "Cache Incremental em .rlib por Conteúdo",
       f5Desc:
-        "<code>--cache-dir</code> divide sua aplicação e gems em partes <code>.rlib</code> com hash de conteúdo para que editar 1 arquivo recompile em <code>0.03s</code> com paridade exata de <code>-O 3</code>.",
-      f6Title: "Gem Plug-and-Play & Inspetor",
+        "<code>--cache-dir</code> divide sua aplicação e gems em partes <code>.rlib</code> com hash de conteúdo para que editar 1 arquivo recompile em <code>0.03s</code> com paridade total de <code>-O 3</code>.",
+      f6FixPill: "Corrigido: Risco de Adoção Tudo-ou-Nada",
+      f6Title: "Gem Plug-and-Play & Kill Switch Instantâneo",
       f6Desc:
-        "Uma linha no <code>Gemfile</code>, padrões seguros (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>), relatório JSON com <code>rubun analyze</code> e kill switch instantâneo <code>RUBUN_DISABLE=1</code>.",
+        "Uma linha no <code>Gemfile</code>, padrões seguros (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>), relatórios JSON com <code>rubun analyze</code> e <code>RUBUN_DISABLE=1</code> para desligar na hora.",
 
       // Benchmarks
-      benchKicker: "Benchmarks Verificados",
-      benchTitle: "Dois benchmarks: escala interna real e suíte de CI reproduzível.",
+      benchKicker: "Provas, Não Achismo",
+      benchTitle: "Medido contra CRuby 4.0.10 + YJIT — em escala real e CI reproduzível.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> em dois conjuntos: <strong><code>aboard</code></strong> (uma aplicação Rails 8.1 interna em 36 rotas) e <strong><code>bench/ci_rails_app</code></strong> (o app Rails 8.1 + SQLite sintético reproduzível do repositório).",
-      dsAboardPill: "App Interno · 36 Rotas",
-      dsAboardState: "● Visualizando",
+        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> puro em dois conjuntos: <strong><code>aboard</code></strong> (uma aplicação Rails 8.1 interna em 36 rotas) e <strong><code>bench/ci_rails_app</code></strong> (o app Rails 8.1 + SQLite sintético reproduzível deste repositório).",
+      dsAboardPill: "App Interno · 36 Rotas · Paridade 36/36",
       dsViewing: "● Visualizando",
       dsInspect: "Clique para ver →",
       dsAboardSub: "Uma aplicação Rails 8.1 interna",
@@ -633,9 +592,7 @@
       dsAboardC2: "-35.4% CPU em ERB",
       dsAboardC3: "-28.8% boot",
       dsAboardC4: "-42.2 MB RSS",
-      dsAboardC5: "Paridade 36/36 OK",
       dsCiPill: "App CI Reproduzível · 9 Rotas",
-      dsCiState: "Clique para ver →",
       dsCiSub: "App Rails 8.1 + SQLite sintético isolado",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Mediana de 3 rodadas A/B",
       dsCiC1: "+48.9% req/s ERB",
@@ -647,7 +604,7 @@
       aboardLegendInstr: "Redução mediana de instruções executadas",
       abK1Kicker: "CPU Mediano (36 Rotas)",
       abK1Val: "-29.9%",
-      abK1Note: "-33.2% instruções · -29.1% ciclos de CPU",
+      abK1Note: "-33.2% instruções · até -55.2% na melhor rota",
       abK2Kicker: "Tempo de Boot (+YJIT)",
       abK2Val: "5.25s → 3.73s",
       abK2Note: "-28.8% mais rápido no boot a frio",
@@ -674,7 +631,6 @@
       barLabelRubun: "rubun+YJIT",
       reqUnit: "req/s",
       deltaPrefix: "Ganho:",
-
       t1Kicker: "Build Frio -O 3",
       t1Val: "0.68s",
       t1Note: "App sintético completo + crates de gems",
@@ -687,48 +643,69 @@
       t4Kicker: "Pico de RSS (Tradeoff +YJIT)",
       t4Val: "187.1 → 214.8 MB",
       t4Note: "+27.7 MB de overhead do runtime nativo e código AOT",
-
       benchFootnote:
         "Ressalva do benchmark sintético: a carga isolada de Rails 8.1 + SQLite (bench/ci_rails_app) não representa tráfego complexo de produção. O pico de RSS sobe +27.7 MB por causa do runtime Rust embutido e seções AOT compiladas.",
 
-      // Comparison Table
-      compKicker: "Tradeoffs de Arquitetura",
-      compTitle: "Como o rubun se compara ao CRuby + YJIT puro e ao AOT fechado.",
-      compLead:
-        "Em vez de descartar o ecossistema do CRuby para ter compilação nativa, o rubun trata o CRuby 4.0 + YJIT como rede de segurança dinâmica.",
+      // Architecture & Comparison
+      archKicker: "Como Corrige Sem Quebrar o Ruby",
+      archTitle: "AOT Híbrido + CRuby + YJIT. Sem abrir mão do Ruby dinâmico.",
+      archLead:
+        "Compiladores AOT de mundo fechado (como o Spinel) removem a VM e rejeitam <code>eval</code>, <code>define_method</code> dinâmico e gems com extensão em C. O <code>rubun</code> mantém o CRuby 4.0 + YJIT como rede de segurança dinâmica e faz deopt em microssegundos sempre que o Ruby sai do roteiro.",
+      archModeLabel: "Fluxo interativo de execução:",
+      archBtnNormal: "Caminho AOT Normal (Nativo)",
+      archBtnDeopt: "Monkey-Patch Detectado (Deopt!)",
+      pipe1Step: "01 · Origem",
+      pipe1Title: "Ruby, ERB & Gems",
+      pipe1Desc:
+        "Lê arquivos <code>.rb</code> da aplicação, views <code>.html.erb</code> / <code>.turbo_stream.erb</code> e gems do Bundler (pulando arquivos incompatíveis ou sem ganho automaticamente).",
+      pipe2Step: "02 · Front-End",
+      pipe2Title: "AST ruby-prism + Sema",
+      pipe2Desc:
+        "Analisa via <code>ruby-prism</code>, funde tags HTML estáticas em arquivos ERB inteiros e marca frames dinâmicos ou <code>eval</code> para fallback transparente no CRuby.",
+      pipe3Step: "03 · Codegen Nativo",
+      pipe3Title: "Rust Dividido + SIMD (-O 3)",
+      pipe3Desc:
+        "Gera crates <code>.rlib</code> com hash de conteúdo, kernels HTML/JSON em NEON/SSE2 e probe C em tempo de build para offsets da ABI <code>&lt;ruby.h&gt;</code>.",
+      pipe4Step: "04 · Runtime",
+      pipe4Title: "CRuby 4.0 + YJIT + Watchpoints",
+      pipe4Desc:
+        "Executa métodos patcheados em modo duplo junto ao YJIT, protegidos por <code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code> e <code>RequireWatchpoint</code>.",
+      archStatusNormalBadge: "CAMINHO RÁPIDO NATIVO",
+      archStatusNormalText:
+        "Métodos elegíveis e templates ERB inteiros rodam em código de máquina Rust <code>-O 3</code> com buffers SIMD NEON/SSE2 enquanto o YJIT continua fazendo inline nos callers YARV.",
+      archStatusDeoptBadge: "WATCHPOINT DISPARADO → YARV",
+      archStatusDeoptText:
+        "Uma gem ou teste reabriu uma classe ou chamou <code>define_method</code>. Watchpoints CFUNC nativos invalidam na hora os caches afetados e devolvem a execução ao CRuby/YJIT.",
 
+      compTitle: "CRuby + YJIT Puro vs. AOT Mundo Fechado vs. rubun",
+      compLead:
+        "Em vez de descartar o ecossistema do CRuby para ter compilação nativa, tratamos o CRuby 4.0 + YJIT como a rede de segurança dinâmica.",
       thMetric: "Dimensão",
       thCruby: "CRuby 4.0 + YJIT",
       thSpinel: "AOT Mundo Fechado (Spinel)",
       thRubun: "rubun (AOT Híbrido + YJIT)",
-
       cRow1Label: "Motor de Execução",
       cRow1Cruby: '<span class="cell-pill pill-muted">VM + JIT</span><br>Bytecode YARV + YJIT com versionamento de blocos básicos',
       cRow1Spinel: '<span class="cell-pill pill-muted">Standalone</span><br>VM removida; binário AOT puro',
       cRow1Rubun: '<span class="cell-pill pill-green">Nativo Híbrido + VM</span><br>AOT Rust <code>-O 3</code> + CRuby 4.0 + YJIT embutidos',
-
       cRow2Label: "Ruby Dinâmico (eval, define_method)",
       cRow2Cruby: '<span class="cell-pill pill-green">100% Suportado</span><br>Semântica nativa da linguagem',
       cRow2Spinel: '<span class="cell-pill pill-red">Rejeitado</span><br>Proibido pelo modelo de mundo fechado',
       cRow2Rubun: '<span class="cell-pill pill-green">100% Suportado</span><br>Fallback transparente para CRuby/YJIT (com flag opcional estilo Bun)',
-
       cRow3Label: "Gems com Extensão C",
-      cRow3Cruby: '<span class="cell-pill pill-green">Compatibilidade Total</span><br>Funciona direto da caixa',
+      cRow3Cruby: '<span class="cell-pill pill-green">Compatibilidade Total</span><br>Funciona de imediato, sem ajustes',
       cRow3Spinel: '<span class="cell-pill pill-red">Limitado / Quebrado</span><br>Exige shims customizados ou reescrita',
       cRow3Rubun: '<span class="cell-pill pill-green">Compatibilidade Total</span><br>ABI padrão de RubyGems e Bundler',
-
       cRow4Label: "ERB Inteiro & SIMD",
       cRow4Cruby: '<span class="cell-pill pill-muted">Buffers Ruby / String</span><br>Dispatch dinâmico de templates',
       cRow4Spinel: '<span class="cell-pill pill-muted">Limitado</span><br>Sem integração nativa de runtime Rails ERB',
       cRow4Rubun: '<span class="cell-pill pill-green">AOT Fundido + NEON/SSE2</span><br>Buffers ERB inteiros + JSON/HTML SIMD em single-pass',
-
       cRow5Label: "Segurança de Monkey-Patch",
       cRow5Cruby: '<span class="cell-pill pill-green">Nativa</span><br>Invalidação de métodos no YJIT',
       cRow5Spinel: '<span class="cell-pill pill-red">Não Suportado</span><br>Hierarquia fechada em tempo de compilação',
       cRow5Rubun: '<span class="cell-pill pill-green">Deopt por Watchpoint</span><br>Fallback instantâneo via watchpoints CFUNC',
-
       cRow6Label: "Prontidão para Produção",
-      cRow6Cruby: '<span class="cell-pill pill-green">Validado em Batalha</span><br>Roda Rails em produção no mundo todo',
+      cRow6Cruby: '<span class="cell-pill pill-green">Provado em Produção</span><br>Roda Rails em produção no mundo todo',
       cRow6Spinel: '<span class="cell-pill pill-amber">Experimental</span><br>Pesquisa / alvos restritos',
       cRow6Rubun: '<span class="cell-pill pill-red">NÃO USE EM PRODUÇÃO</span><br>Apenas experimento de laboratório 100% vibecodado',
 
@@ -736,20 +713,18 @@
       qsKicker: "Teste Localmente (Apenas Lab / Testes)",
       qsTitle: "Uma linha no Gemfile ou CLI standalone.",
       qsLead:
-        "Inspecione a elegibilidade das suas gems, teste um build incremental ou compile um script Ruby direto para código de máquina Rust.",
+        "Inspecione a elegibilidade das suas gems, teste um build incremental ou passe <code>--keep-rs ./out_rs</code> para ler o Rust gerado na sua máquina.",
       qsTabGem: "Gem Rails",
       qsTabCli: "CLI Standalone",
       qsTabTest: "Rodar Testes",
       copyBtn: "Copiar",
       copiedBtn: "Copiado!",
-
       qsGemCaption:
         "Seguro por padrão: ativo apenas nos testes (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>). Use <code>RUBUN_DISABLE=1</code> a qualquer hora como kill switch instantâneo.",
       qsCliCaption:
-        "Compile o <code>rubun-rs</code> com Cargo, compile scripts Ruby isolados ou gere um binário Rails com cache incremental. Passe <code>--keep-rs</code> para ler cada linha do Rust gerado.",
+        "Compile o <code>rubun-rs</code> com Cargo, compile scripts Ruby isolados ou gere um binário Rails com cache incremental. Passe <code>--keep-rs ./out_rs</code> para ler cada linha do Rust gerado.",
       qsTestCaption:
         "<code>bundle exec rubun test</code> executa <code>bin/rails test</code> com controle determinístico do YJIT e caminhos AOT compilados — ou desligue tudo na hora com <code>RUBUN_DISABLE=1</code>.",
-
       qsGemC1: "# Gemfile",
       qsGemC2: "# 1. Inspecione a elegibilidade das gems e fallbacks em JSON",
       qsGemC3: "# 2. Compile o app + gems elegíveis + views ERB (-O 3 + .rubun/cache)",
@@ -757,12 +732,10 @@
       qsGemC5: "# ativo em Rails.env.test?",
       qsGemC6: "# opt-in para Puma/servidor",
       qsGemC7: "# pula warmup de JIT nos testes",
-
       qsCliC1: "# Compile o rubun-rs contra o CRuby 4.0 no seu PATH",
       qsCliC2: "# Compile um executável Ruby nativo standalone",
       qsCliC3: "# Proíba eval em runtime (estilo Bun) + alvo portável p/ Docker",
       qsCliC4: "# Compile um app Rails + views ERB com cache incremental .rlib",
-
       qsTestC1: "# Rode a suíte Minitest via rubun (respeita config.yjit_in_tests)",
       qsTestC2: "# Sobrescreva o YJIT explicitamente para um teste A/B",
       qsTestC3: "# Veja toolchain atual, configuração e status da lib compilada",
@@ -775,27 +748,28 @@
       tagRlibParts: "partes .rlib",
 
       // Honest Truth
-      honestBadge: "⚠ Aviso Brutalmente Honesto",
-      honestTitle: "Por Que Isso Existe — E Por Que Você NÃO Deve Usar em Produção",
+      honestBadge: "⚠ Confissão Brutalmente Honesta",
+      honestTitle:
+        '“We can fix everything.” — <span class="honest-accent">só não coloque este experimento em produção.</span>',
       honestIntro:
-        "Vamos pular o marketing exagerado e ser 100% transparentes antes mesmo de você rodar <code>git clone</code>:",
+        "Transparência total antes mesmo de rodar <code>git clone</code>: isto é uma prova de possibilidade movida a teimosia e amor pelo Rails, não um runtime de produção:",
       h1Title: "1. “Eu não entendo NADA de compiladores.”",
       h1Body:
-        "Zero formação formal em compiladores. Nenhuma magia de alocação de registradores, zero curso de LLVM IR, zero rigor acadêmico. Tudo começou por pura curiosidade: <em>o que acontece se trouxermos ergonomia nativa estilo Bun para Ruby e Rails sem jogar o CRuby fora?</em>",
+        "Zero formação formal em compiladores. Nenhuma magia de alocação de registradores, zero curso de LLVM IR, zero rigor acadêmico. Só uma pergunta: <em>se o DHH diz que podemos corrigir tudo, quão longe dá para levar a performance do Rails sem jogar o CRuby fora?</em>",
       h2Title: "2. 100% Vibecodado de Ponta a Ponta",
       h2Body:
         "Cada camada — o walker de AST <code>ruby-prism</code>, divisor de crates Rust, probe C de offsets de struct do <code>&lt;ruby.h&gt;</code>, kernels de escape em NEON/SSE2 e watchpoints CFUNC — foi construída guiando agentes de IA.",
-      h3Title: "3. Testado Apenas em Ambientes Experimentais",
+      h3Title: "3. Testado Apenas em Laboratório",
       h3Body:
-        "Verificado com uma suíte automatizada de regressão e nosso app sintético isolado de benchmark Rails 8.1 (<code>bench/ci_rails_app</code>). Nunca foi endurecido sob tráfego caótico de produção real, pressão de memória extrema ou entradas hostis.",
+        "Verificado no <code>aboard</code> (paridade 36/36), nas nossas suítes automatizadas e no app Rails 8.1 sintético <code>bench/ci_rails_app</code>. Nunca enfrentou tráfego caótico de produção real ou entradas hostis.",
       h4Title: "4. Sério: NÃO USE EM PRODUÇÃO",
       h4Body:
-        "Clone o repositório, rode benchmarks, passe <code>--keep-rs</code> para estudar o Rust gerado, inspecione o shim C ABI, ria dos casos extremos e mande PRs malucos. Só não coloque seus usuários de produção nisso!",
+        "Clone o repositório, rode benchmarks, passe <code>--keep-rs</code> para estudar o Rust gerado, ria dos casos extremos e mande PRs malucos. Só não coloque seus usuários de produção nisso!",
       honestCta: "Clonar e Explorar no GitHub →",
-      honestMit: "Licença MIT · Feito por curiosidade e aprendizado",
+      honestMit: "Licença MIT · Feito por curiosidade e amor ao Rails",
 
       // Footer
-      footerTagline: "100% vibecodado · Compilador AOT experimental para Ruby &amp; Rails · Não use em produção.",
+      footerTagline: "“We can fix everything.” · Compilador AOT experimental 100% vibecodado para Rails · Não use em produção.",
       footerLicense: "Licença MIT",
       footerBackTop: "Voltar ao topo ↑"
     }
@@ -806,6 +780,7 @@
   let currentBenchFilter = "all";
   let currentArchMode = "normal";
   let currentTab = "gem";
+  let copyTimer = null;
 
   function t(key) {
     return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || "";
@@ -834,18 +809,16 @@
       }
     });
 
-    // Update language pill state
     document.querySelectorAll(".lang-btn").forEach((btn) => {
       const active = btn.getAttribute("data-lang") === currentLang;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
 
-    // Update copy buttons if not in copied state
     document.querySelectorAll(".copy-btn").forEach((btn) => {
-      if (!btn.classList.contains("is-copied")) {
-        const label = btn.querySelector(".copy-label");
-        if (label) label.textContent = t("copyBtn");
+      const label = btn.querySelector(".copy-label");
+      if (label) {
+        label.textContent = btn.classList.contains("is-copied") ? t("copiedBtn") : t("copyBtn");
       }
     });
 
@@ -877,7 +850,7 @@
     const container = document.getElementById("aboard-rows");
     if (!container) return;
 
-    const maxScale = 50; // scales 20%..42% cleanly across bar width
+    const maxScale = 50;
     const html = ABOARD_CATEGORIES.map((cat) => {
       const catName = cat.name[currentLang] || cat.name.en;
       const routeWord = cat.routes === 1 ? t("abRouteSingular") : t("abRoutePlural");
@@ -901,7 +874,7 @@
           </div>
           <div class="bench-bars">
             <div class="bar-track-row">
-              <span class="bar-label is-rubun" style="color:#6ee7b7;">${t("abBarCpu")}</span>
+              <span class="bar-label is-cpu">${t("abBarCpu")}</span>
               <div class="bar-track">
                 <div class="bar-fill cpu-saved" style="width: ${cpuWidth.toFixed(1)}%"></div>
               </div>
@@ -942,7 +915,9 @@
     }
     if (btnNormal && btnDeopt) {
       btnNormal.classList.toggle("is-active", !isDeopt);
+      btnNormal.setAttribute("aria-pressed", !isDeopt ? "true" : "false");
       btnDeopt.classList.toggle("is-active", isDeopt);
+      btnDeopt.setAttribute("aria-pressed", isDeopt ? "true" : "false");
     }
   }
 
@@ -997,8 +972,19 @@
     container.innerHTML = html;
   }
 
+  function resetCopyButtonState() {
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.classList.remove("is-copied");
+      const label = btn.querySelector(".copy-label");
+      if (label) label.textContent = t("copyBtn");
+    });
+  }
+
   function setupInteractions() {
-    // Language switcher
     document.querySelectorAll(".lang-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextLang = btn.getAttribute("data-lang") === "pt-BR" ? "pt-BR" : "en";
@@ -1012,7 +998,6 @@
       });
     });
 
-    // Architecture mode toggle
     const btnNormal = document.getElementById("arch-btn-normal");
     const btnDeopt = document.getElementById("arch-btn-deopt");
     if (btnNormal && btnDeopt) {
@@ -1026,7 +1011,6 @@
       });
     }
 
-    // Benchmark dataset cards
     document.querySelectorAll("[data-bench-dataset]").forEach((card) => {
       card.addEventListener("click", () => {
         const nextDataset = card.getAttribute("data-bench-dataset");
@@ -1037,31 +1021,33 @@
       });
     });
 
-    // Benchmark filter tabs
     document.querySelectorAll("[data-bench-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         currentBenchFilter = btn.getAttribute("data-bench-filter") || "all";
         document.querySelectorAll("[data-bench-filter]").forEach((other) => {
-          other.classList.toggle("is-active", other === btn);
+          const active = other === btn;
+          other.classList.toggle("is-active", active);
+          other.setAttribute("aria-pressed", active ? "true" : "false");
         });
         renderBenchmarks();
       });
     });
 
-    // Quickstart code tabs
     document.querySelectorAll("[data-code-tab]").forEach((tab) => {
       tab.addEventListener("click", () => {
         currentTab = tab.getAttribute("data-code-tab") || "gem";
         document.querySelectorAll("[data-code-tab]").forEach((other) => {
-          other.classList.toggle("is-active", other === tab);
+          const active = other === tab;
+          other.classList.toggle("is-active", active);
+          other.setAttribute("aria-selected", active ? "true" : "false");
         });
         document.querySelectorAll(".code-pane").forEach((pane) => {
           pane.classList.toggle("is-active", pane.getAttribute("data-code-pane") === currentTab);
         });
+        resetCopyButtonState();
       });
     });
 
-    // Copy buttons
     document.querySelectorAll(".copy-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pane = document.querySelector(`.code-pane[data-code-pane="${currentTab}"] pre`);
@@ -1080,12 +1066,14 @@
             document.execCommand("copy");
             document.body.removeChild(ta);
           }
+          if (copyTimer) clearTimeout(copyTimer);
           btn.classList.add("is-copied");
           const label = btn.querySelector(".copy-label");
           if (label) label.textContent = t("copiedBtn");
-          setTimeout(() => {
+          copyTimer = setTimeout(() => {
             btn.classList.remove("is-copied");
             if (label) label.textContent = t("copyBtn");
+            copyTimer = null;
           }, 1800);
         } catch (_) {}
       });
@@ -1093,7 +1081,6 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    // ALWAYS default to English on first visit; honor explicit saved pt-BR choice
     try {
       const saved = localStorage.getItem("rubun_lang");
       currentLang = saved === "pt-BR" ? "pt-BR" : "en";
