@@ -1,0 +1,29 @@
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+
+# Rust build artifacts
+rust/target/
+
+# Compiled binaries, shared libs, C objects & caches
+*.o
+*.so
+*.bundle
+*.dylib
+tmp_proto/
+
+# Local test & benchmark artifacts
+bench/*_aot.*
+bench/*-server*
+bench/*-test*
+bench/ci_rails_app/tmp/local_secret.txt
+bench/ci_rails_app/tmp/cache/
+bench/ci_rails_app/storage/*.sqlite3*
+bench/ci_rails_app/log/*.log
+bench/ci_rails_app/rubun/
+bench/ci_rails_app/vendor/bundle/
+bench/ci_rails_app/.bundle/
+
+# Local rubun build output
+rubun/

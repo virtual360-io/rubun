@@ -1,0 +1,17 @@
+<% content_for :title, "#{@board.name} — TaskPulse" %>
+<section class="board-header">
+  <h1><%= @board.name %></h1>
+  <p class="subtitle"><%= @board.description %> (<%= @board.workspace.name %>)</p>
+  <div class="tag-summary">
+    <% @tag_counts.sort_by { |k, v| [-v, k] }.each do |tag_name, count| %>
+      <%= render "boards/tag_badge", tag_name: tag_name, count: count %>
+    <% end %>
+  </div>
+</section>
+
+<section class="kanban-columns">
+  <% @columns.each do |column| %>
+    <% col_items = @items_by_column[column.id] || [] %>
+    <%= render "boards/column", board: @board, column: column, items: col_items %>
+  <% end %>
+</section>

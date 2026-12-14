@@ -1,0 +1,199 @@
+name: Release Linux/amd64 toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.4.1-ruby4.0.10)
+        required: true
+        default: v0.4.1-ruby4.0.10
+      ruby_version:
+        description: Target CRuby version
+        required: true
+        default: "4.0.10"
+      rust_version:
+        description: Pinned Rust compiler version (must match downstream rustc)
+        required: true
+        default: "1.93.1"
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      RUBY_VERSION: ${{ inputs.ruby_version }}
+      RUST_VERSION: ${{ inputs.rust_version }}
+    steps:
+      - name: Validate workflow inputs
+        run: |
+          set -euo pipefail
+          for val in "$TAG" "$RUBY_VERSION" "$RUST_VERSION"; do
+            if [[ ! "$val" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid workflow input: $val"
+              exit 1
+            fi
+          done
+
+      - name: Checkout rubun
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build rubun-rs + librubun_rt.rlib on Debian bookworm (GLIBC 2.36)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cat > /tmp/Dockerfile.rubun-build <<'EOF'
+          ARG RUBY_VERSION=4.0.10
+          ARG RUST_VERSION=1.93.1
+          FROM docker.io/library/rust:${RUST_VERSION}-slim-bookworm AS rust-src
+          FROM docker.io/library/ruby:${RUBY_VERSION}-slim-bookworm
+
+          COPY --from=rust-src /usr/local/rustup /usr/local/rustup
+          COPY --from=rust-src /usr/local/cargo /usr/local/cargo
+          ENV RUSTUP_HOME=/usr/local/rustup \
+              CARGO_HOME=/usr/local/cargo \
+              PATH="/usr/local/cargo/bin:${PATH}"
+
+          RUN apt-get update -qq && \
+              apt-get install --no-install-recommends -y build-essential pkg-config && \
+              rm -rf /var/lib/apt/lists/*
+
+          WORKDIR /src
+          COPY rust ./rust
+          RUN cd /src/rust && \
+              rustc --version && \
+              ruby --version && \
+              cargo build --release -p rubun-rt -p rubun-compiler
+
+          RUN mkdir -p /pkg/bin /pkg/lib/deps && \
+              cp /src/rust/target/release/rubun-rs /pkg/bin/rubun-rs && \
+              cp /src/rust/target/release/librubun_rt.rlib /pkg/lib/librubun_rt.rlib && \
+              cp /src/rust/target/release/deps/liblibc-*.rlib /pkg/lib/deps/ && \
+              chmod 0755 /pkg/bin/rubun-rs && \
+              { \
+                echo "ruby=$(ruby -e 'print RUBY_VERSION')"; \
+                echo "rustc=$(rustc --version)"; \
+                echo "glibc=$(ldd --version | head -n1)"; \
+              } > /pkg/VERSION && \
+              tar -C /pkg -czf /rubun-linux-amd64.tar.gz bin lib VERSION
+          EOF
+
+          docker build --platform linux/amd64 \
+            --build-arg "RUBY_VERSION=${RUBY_VERSION}" \
+            --build-arg "RUST_VERSION=${RUST_VERSION}" \
+            -f /tmp/Dockerfile.rubun-build \
+            -t rubun-build:local .
+
+          CID=$(docker create rubun-build:local)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          ASSET="rubun-linux-amd64-ruby${RUBY_VERSION}.tar.gz"
+          docker cp "${CID}:/rubun-linux-amd64.tar.gz" "dist/${ASSET}"
+          (cd dist && sha256sum "${ASSET}" > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Smoke-test tarball inside Debian trixie Docker target
+        run: |
+          set -euo pipefail
+          ASSET="rubun-linux-amd64-ruby${RUBY_VERSION}.tar.gz"
+          cat > /tmp/Dockerfile.rubun-smoke <<'EOF'
+          ARG RUBY_VERSION=4.0.10
+          ARG RUST_VERSION=1.93.1
+          FROM docker.io/library/rust:${RUST_VERSION}-slim AS rust-src
+          FROM docker.io/library/ruby:${RUBY_VERSION}-slim
+          COPY --from=rust-src /usr/local/rustup /usr/local/rustup
+          COPY --from=rust-src /usr/local/cargo /usr/local/cargo
+          ENV RUSTUP_HOME=/usr/local/rustup \
+              CARGO_HOME=/usr/local/cargo \
+              PATH="/usr/local/cargo/bin:${PATH}"
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build --platform linux/amd64 \
+            --build-arg "RUBY_VERSION=${RUBY_VERSION}" \
+            --build-arg "RUST_VERSION=${RUST_VERSION}" \
+            -f /tmp/Dockerfile.rubun-smoke \
+            -t rubun-smoke-trixie:local .
+          cat > /tmp/smoke_trixie.sh <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /opt/rubun /tmp/smoke/app/views/greeter
+          tar -xzf "/dist/${ASSET}" -C /opt/rubun
+          cat /opt/rubun/VERSION
+          cat > /tmp/smoke/greeter.rb <<'RB'
+          class Greeter
+            def self.hello(name)
+              "hello #{name}"
+            end
+          end
+          RB
+          echo '<p><%= @name %></p>' > /tmp/smoke/app/views/greeter/show.html.erb
+          /opt/rubun/bin/rubun-rs compile --patch-bundle --rails-app /tmp/smoke --target-cpu generic --split-parts 1 --bundle-name smoke_aot /tmp/smoke/greeter.rb -o /tmp/smoke/smoke_aot.so
+          ruby --yjit -r /tmp/smoke/greeter.rb -r /tmp/smoke/smoke_aot.so -e '
+            n = Rubun.activate_aot!
+            raise "expected patched > 0 (got #{n})" unless n > 0
+            raise "bad result: #{Greeter.hello("world").inspect}" unless Greeter.hello("world") == "hello world"
+            raise "missing APP_DIR" unless Rubun::APP_DIR == "/tmp/smoke"
+            puts "Docker trixie smoke OK (patched=#{n}, APP_DIR=#{Rubun::APP_DIR})"
+          '
+          SH
+          chmod +x /tmp/smoke_trixie.sh
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD/dist:/dist:ro" \
+            -v "/tmp/smoke_trixie.sh:/smoke_trixie.sh:ro" \
+            -e "ASSET=${ASSET}" \
+            rubun-smoke-trixie:local \
+            /smoke_trixie.sh
+
+      - name: Set up Ruby on Ubuntu CI runner
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: ${{ env.RUBY_VERSION }}
+
+      - name: Set up Rust on Ubuntu CI runner
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96 # 1.93.1
+
+      - name: Smoke-test same tarball directly on Ubuntu CI runner
+        run: |
+          set -euo pipefail
+          ASSET="rubun-linux-amd64-ruby${RUBY_VERSION}.tar.gz"
+          mkdir -p /tmp/rubun-ci /tmp/smoke-ci
+          tar -xzf "dist/${ASSET}" -C /tmp/rubun-ci
+          cat > /tmp/smoke-ci/greeter.rb <<'RB'
+          class Greeter
+            def self.hello(name)
+              "hello #{name}"
+            end
+          end
+          RB
+          /tmp/rubun-ci/bin/rubun-rs compile --patch-bundle --target-cpu generic --split-parts 1 --bundle-name smoke_aot /tmp/smoke-ci/greeter.rb -o /tmp/smoke-ci/smoke_aot.so
+          ruby --yjit -r /tmp/smoke-ci/greeter.rb -r /tmp/smoke-ci/smoke_aot.so -e '
+            n = Rubun.activate_aot!
+            raise "expected patched > 0" unless n > 0
+            raise "bad result" unless Greeter.hello("ci") == "hello ci"
+            puts "Ubuntu CI smoke OK (patched=#{n})"
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSET="rubun-linux-amd64-ruby${RUBY_VERSION}.tar.gz"
+          SHA=$(awk '{print $1}' dist/SHA256SUMS)
+          NOTES="Prebuilt Linux/amd64 rubun toolchain for CRuby ${RUBY_VERSION} + Rust ${RUST_VERSION} (built on Debian bookworm / GLIBC 2.36 for compatibility with both Ubuntu 24.04 CI runners and Debian trixie ruby:${RUBY_VERSION}-slim Docker images).
+
+          SHA-256 (\`${ASSET}\`): \`${SHA}\`"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${ASSET}" dist/SHA256SUMS --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" "dist/${ASSET}" dist/SHA256SUMS \
+              --title "rubun ${TAG} (linux/amd64, Ruby ${RUBY_VERSION}, Rust ${RUST_VERSION})" \
+              --notes "${NOTES}"
+          fi

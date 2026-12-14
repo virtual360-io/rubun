@@ -1,0 +1,19 @@
+<%= tag.article(class: "item-tile priority-#{item.priority}", data: item_tile_data(item)) do %>
+  <div class="tile-top">
+    <span class="<%= priority_badge_class(item.priority) %>"><%= item.priority %></span>
+    <span class="tile-id">#<%= item.id %></span>
+  </div>
+  <h3 class="tile-title">
+    <%= link_to item.title, board_item_path(slug: board.slug, id: item.id) %>
+  </h3>
+  <p class="tile-excerpt"><%= item.excerpt %></p>
+  <div class="tile-tags">
+    <% item.tag_list.each do |t| %>
+      <%= render "boards/tag_badge", tag_name: t, count: nil %>
+    <% end %>
+  </div>
+  <footer class="tile-footer">
+    <span class="author"><%= item.author_email %></span>
+    <span class="comments"><%= item.comments_count %> comments</span>
+  </footer>
+<% end %>

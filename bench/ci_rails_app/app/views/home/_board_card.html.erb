@@ -1,0 +1,8 @@
+<article class="board-card" data-board-slug="<%= board.slug %>">
+  <h3><%= link_to board.name, board_path(board) %></h3>
+  <p><%= board.description %></p>
+  <div class="board-meta">
+    <span><%= board.columns.size %> columns</span>
+    <span><%= number_with_delimiter(board.items_count) %> items</span>
+  </div>
+</article>

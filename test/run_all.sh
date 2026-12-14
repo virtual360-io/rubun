@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export RBENV_VERSION="${RBENV_VERSION:-4.0.10}"
+
+echo "=== [1/5] Rust compiler & runtime unit tests (cargo test) ==="
+(cd "$ROOT/rust" && cargo test)
+
+echo ""
+echo "=== [2/5] Core AOT compiler & runtime regression suite (test/run_tests.rb) ==="
+ruby "$ROOT/test/run_tests.rb" --rs
+
+echo ""
+echo "=== [3/5] Rails runtime & SIMD accelerators regression suite (test/run_rails_rt_tests.rb) ==="
+ruby "$ROOT/test/run_rails_rt_tests.rb"
+
+echo ""
+echo "=== [4/6] Rails HTTP/Middleware/ActiveRecord accelerators suite (test/run_rails_accel_tests.rb) ==="
+ruby "$ROOT/test/run_rails_accel_tests.rb"
+
+echo ""
+echo "=== [5/6] Wave 3+ Rails & multi-DB accelerators suite (test/run_wave3_accel_tests.rb) ==="
+ruby "$ROOT/test/run_wave3_accel_tests.rb"
+
+echo ""
+echo "=== [6/6] Rubun Rails gem & Railtie integration suite (test/run_gem_tests.rb) ==="
+ruby "$ROOT/test/run_gem_tests.rb"
+
+echo ""
+echo "ALL RUBUN REGRESSION SUITES PASSED!"

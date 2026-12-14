@@ -1,0 +1,4875 @@
+#![allow(
+    non_camel_case_types,
+    non_upper_case_globals,
+    non_snake_case,
+    dead_code,
+    unused_variables,
+    static_mut_refs
+)]
+
+/*
+ * erb_rt.rs — High-Performance Pure Rust ERB, ActionView & Routing Runtime
+ *
+ * Ported 1:1 from runtime/rubun_erb.c with full CRuby longjmp safety (zero Drop
+ * values live across any rb_* call).
+ *
+ * Implements:
+ *   1. ARM64 NEON SIMD HTML Escaper + ENC_CODERANGE-preserving direct buffer ops
+ *      (eliminates repeated coderange_scan() & per-char rb_str_buf_cat()!)
+ *   2. Native ActionView::OutputBuffer, ActiveSupport::SafeBuffer & ERB::Util
+ *   3. Native ActionView::Helpers::TagHelper::TagBuilder (tag_options,
+ *      content_tag_string, self_closing_tag_string), RecordIdentifier#dom_id,
+ *      and AOT Direct-Stream Tag Fusion helpers
+ *   4. Native ActionDispatch OptimizedUrlHelper#call (pre-flattened route plan)
+ *      & Journey::Router::Utils.escape_segment / escape_path / escape_fragment (256-byte LUT)
+ *   5. AOT ERB Template Registry & Direct Partial / Collection Streaming engine
+ */
+
+use crate::core_rt::*;
+use crate::ruby_ffi::*;
+use libc::{c_char, c_int, c_long, c_void};
+use std::ptr;
+
+// A view helper may capture, store, or rebind its block. Give it a Ruby Proc
+// with the source arity and a managed lexical frame, including when one helper
+// invokes another from its block.
+pub unsafe fn rubun_erb_helper_proc(view: VALUE, callback: RbBlockCallFunc, data: VALUE, single_arg: bool) -> VALUE {
+    static mut FACTORIES: [VALUE; 2] = [QNIL; 2];
+    let factory = ptr::addr_of_mut!(FACTORIES[single_arg as usize]);
+    if nil_p(*factory) {
+        rubun_pin_static(factory);
+        let wrapper = if single_arg {
+            c"Module.new { def wrap(cb); proc { |value| instance_exec(value, &cb) }; end }.instance_method(:wrap)"
+        } else {
+            c"Module.new { def wrap(cb); proc { instance_exec(&cb) }; end }.instance_method(:wrap)"
+        };
+        *factory = rb_eval_string(wrapper.as_ptr());
+    }
+    let arguments = [view, rb_proc_new(callback, data)];
+    rb_funcallv(*factory, rb_intern(c"bind_call".as_ptr()), 2, arguments.as_ptr())
+}
+
+/* ── Cached classes, modules & IDs ──────────────────────────────────────── */
+static mut rubun_cOutputBuffer: VALUE = QNIL;
+static mut rubun_cTagBuilder: VALUE = QNIL;
+static mut rubun_mTagHelper: VALUE = QNIL;
+static mut rubun_cBigDecimal: VALUE = QNIL;
+static mut rubun_cJourneyFmt: VALUE = QNIL;
+static mut rubun_cJourneyParam: VALUE = QNIL;
+static mut rubun_cRouteSet: VALUE = QNIL;
+static mut rubun_cLazyRouteSet: VALUE = QNIL;
+static mut rubun_rs_PATH: VALUE = QNIL;
+static mut rubun_cFanout: VALUE = QNIL;
+static mut rubun_mNotif: VALUE = QNIL;
+
+static mut rubun_utf8_idx: c_int = -1;
+static mut rubun_usascii_idx: c_int = -1;
+
+static mut id_ivar_html_unsafe: ID = 0;
+static mut id_ivar_raw_buffer: ID = 0;
+static mut id_ivar_route: ID = 0;
+static mut id_ivar_options: ID = 0;
+static mut id_ivar_required_parts: ID = 0;
+static mut id_ivar_arg_size: ID = 0;
+static mut id_ivar_path_formatter: ID = 0;
+static mut id_ivar_parts: ID = 0;
+static mut id_ivar_relative_url_root: ID = 0;
+static mut id_ivar_output_buffer: ID = 0;
+static mut id_ivar_virtual_path: ID = 0;
+static mut id_ivar_current_template: ID = 0;
+
+static mut id_html_safe_p: ID = 0;
+static mut id_html_safe: ID = 0;
+static mut id_to_json: ID = 0;
+static mut id_to_param: ID = 0;
+static mut id_to_key: ID = 0;
+static mut id_to_model: ID = 0;
+static mut id_model_name: ID = 0;
+static mut id_param_key: ID = 0;
+static mut id_url_options: ID = 0;
+static mut id_optimize_routes_p: ID = 0;
+static mut id__routes: ID = 0;
+static mut id_listening: ID = 0;
+static mut id_notifier_ivar: ID = 0;
+static mut id_orig_ob_safe_concat: ID = 0;
+static mut id_orig_ob_lshift: ID = 0;
+static mut id_orig_ob_safe_expr: ID = 0;
+static mut id_orig_erb_unwrapped: ID = 0;
+static mut id_orig_xml_name_esc: ID = 0;
+static mut id_orig_tag_options: ID = 0;
+static mut id_orig_content_tag_string: ID = 0;
+static mut id_orig_self_closing_tag_string: ID = 0;
+static mut id_orig_dom_id: ID = 0;
+static mut id_orig_opt_url_call: ID = 0;
+static mut id_orig_escape_segment: ID = 0;
+
+static mut sym_trailing_slash: VALUE = QNIL;
+static mut sym_original_script_name: VALUE = QNIL;
+static mut sym_script_name: VALUE = QNIL;
+static mut sym_params: VALUE = QNIL;
+static mut sym_anchor: VALUE = QNIL;
+static mut sym_format: VALUE = QNIL;
+
+#[inline(always)]
+unsafe fn rubun_erb_init_enc_indices() {
+    if rubun_utf8_idx < 0 {
+        rubun_utf8_idx = rb_utf8_encindex();
+        rubun_usascii_idx = rb_usascii_encindex();
+    }
+}
+
+#[inline(always)]
+pub unsafe fn rubun_erb_utf8_buf_new(cap: c_long) -> VALUE {
+    rubun_erb_init_enc_indices();
+    let s = rb_str_buf_new(cap);
+    rb_enc_associate_index(s, rubun_utf8_idx);
+    rb_enc_coderange_set(s, RUBY_ENC_CODERANGE_7BIT);
+    s
+}
+
+#[inline(always)]
+pub unsafe fn rubun_erb_usascii_buf_new(cap: c_long) -> VALUE {
+    rubun_erb_init_enc_indices();
+    let s = rb_str_buf_new(cap);
+    rb_enc_associate_index(s, rubun_usascii_idx);
+    rb_enc_coderange_set(s, RUBY_ENC_CODERANGE_7BIT);
+    s
+}
+
+/* ── Fast HTML safety check ─────────────────────────────────────────────── */
+
+#[inline(always)]
+unsafe fn rubun_erb_is_html_safe(s: VALUE) -> bool {
+    static mut ivc_sb_unsafe: RubunIvarCache = RubunIvarCache::new();
+    if special_const_p(s) {
+        return false;
+    }
+    let cls = rbasic_class(s);
+    if cls == rb_cString {
+        return false;
+    }
+    if cls == rubun_cSafeBuffer {
+        return nil_p(rubun_ivar_get_ic(
+            ptr::addr_of_mut!(ivc_sb_unsafe),
+            s,
+            id_ivar_html_unsafe,
+        ));
+    }
+    if id_html_safe_p == 0 {
+        id_html_safe_p = rb_intern(c"html_safe?".as_ptr());
+    }
+    rtest(rb_funcallv(s, id_html_safe_p, 0, ptr::null()))
+}
+
+#[inline(always)]
+unsafe fn rubun_erb_enc_ok(enc: c_int) -> bool {
+    enc == rubun_utf8_idx || enc == rubun_usascii_idx
+}
+
+/* Geometric buffer growth avoiding O(N^2) reallocs on repeated appends */
+#[inline(always)]
+unsafe fn rubun_erb_ensure_cap(dst: VALUE, cur_len: isize, extra: isize) {
+    let capa = rb_str_capacity(dst);
+    let need = cur_len + extra;
+    if (need as usize) > capa {
+        let mut new_capa = (capa as isize) + ((capa as isize) >> 1);
+        if new_capa < need {
+            new_capa = need;
+        }
+        if new_capa < 128 {
+            new_capa = 128;
+        }
+        rb_str_modify_expand(dst, (new_capa - cur_len) as c_long);
+    } else {
+        rb_str_modify(dst);
+    }
+}
+
+/* Compute exact resulting coderange without triggering coderange_scan! */
+#[inline(always)]
+unsafe fn rubun_merge_coderange(
+    dst: VALUE,
+    dst_enc: c_int,
+    old_len: isize,
+    mut old_cr: usize,
+    src_is_7bit: bool,
+    src_cr: usize,
+    src_enc: c_int,
+) -> usize {
+    if old_len == 0 && old_cr == RUBY_ENC_CODERANGE_UNKNOWN {
+        old_cr = RUBY_ENC_CODERANGE_7BIT;
+    }
+    if src_is_7bit || src_cr == RUBY_ENC_CODERANGE_7BIT {
+        if old_cr == RUBY_ENC_CODERANGE_7BIT {
+            return RUBY_ENC_CODERANGE_7BIT;
+        }
+        if old_cr == RUBY_ENC_CODERANGE_VALID {
+            return RUBY_ENC_CODERANGE_VALID;
+        }
+        return RUBY_ENC_CODERANGE_UNKNOWN;
+    }
+    if src_cr == RUBY_ENC_CODERANGE_VALID && src_enc == rubun_utf8_idx {
+        if dst_enc == rubun_usascii_idx {
+            rb_enc_associate_index(dst, rubun_utf8_idx);
+        }
+        if old_cr == RUBY_ENC_CODERANGE_7BIT || old_cr == RUBY_ENC_CODERANGE_VALID {
+            return RUBY_ENC_CODERANGE_VALID;
+        }
+    } else if dst_enc == rubun_usascii_idx && src_enc == rubun_utf8_idx {
+        rb_enc_associate_index(dst, rubun_utf8_idx);
+    }
+    RUBY_ENC_CODERANGE_UNKNOWN
+}
+
+/* ── Section 1: Exported Direct Buffer & NEON SIMD HTML Escaper ─────────── */
+
+pub unsafe fn rubun_erb_cat_lit(dst: VALUE, lit: *const c_char, len: c_long, ascii_only: c_int) {
+    if len <= 0 {
+        return;
+    }
+    rubun_erb_init_enc_indices();
+    let dst_enc = string_encoding_index(dst);
+    if !rubun_erb_enc_ok(dst_enc) {
+        let s = rb_utf8_str_new(lit, len);
+        rb_str_concat(dst, s);
+        return;
+    }
+    let old_len = rstring_len(dst);
+    let old_cr = rb_enc_coderange(dst);
+    // CRuby checks mutability, grows the buffer, and publishes its length in one call.
+    rb_str_cat(dst, lit, len);
+    let is_ascii = ascii_only != 0;
+    let new_cr = rubun_merge_coderange(
+        dst,
+        dst_enc,
+        old_len,
+        old_cr,
+        is_ascii,
+        if is_ascii {
+            RUBY_ENC_CODERANGE_7BIT
+        } else {
+            RUBY_ENC_CODERANGE_VALID
+        },
+        if is_ascii {
+            rubun_usascii_idx
+        } else {
+            rubun_utf8_idx
+        },
+    );
+    rb_enc_coderange_set(dst, new_cr);
+}
+
+pub unsafe fn rubun_erb_cat_fixnum(dst: VALUE, n: c_long) {
+    let mut tmp = [0u8; 32];
+    let neg = n < 0;
+    let mut u: u64 = if neg {
+        (-(n + 1)) as u64 + 1
+    } else {
+        n as u64
+    };
+    let mut idx = tmp.len();
+    loop {
+        idx -= 1;
+        tmp[idx] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        idx -= 1;
+        tmp[idx] = b'-';
+    }
+    rubun_erb_cat_lit(
+        dst,
+        tmp.as_ptr().add(idx) as *const c_char,
+        (tmp.len() - idx) as c_long,
+        1,
+    );
+}
+
+pub unsafe fn rubun_erb_cat_str_raw(dst: VALUE, src: VALUE) -> c_int {
+    rubun_erb_init_enc_indices();
+    if dst == src {
+        rb_str_concat(dst, src);
+        return 1;
+    }
+    let slen = rstring_len(src);
+    if slen == 0 {
+        return 1;
+    }
+    let dst_enc = string_encoding_index(dst);
+    let src_enc = string_encoding_index(src);
+    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
+        return 0;
+    }
+    let old_len = rstring_len(dst);
+    let old_cr = rb_enc_coderange(dst);
+    let src_cr = rb_enc_coderange(src);
+    rubun_erb_ensure_cap(dst, old_len, slen);
+    /* Re-read src ptr AFTER modify_expand in case dst/src shared a COW buffer */
+    let sp = rstring_ptr(src);
+    ptr::copy_nonoverlapping(sp, rstring_ptr_mut(dst).offset(old_len), slen as usize);
+    rb_str_set_len(dst, (old_len + slen) as c_long);
+    let new_cr = rubun_merge_coderange(
+        dst,
+        dst_enc,
+        old_len,
+        old_cr,
+        src_cr == RUBY_ENC_CODERANGE_7BIT,
+        src_cr,
+        src_enc,
+    );
+    if new_cr != RUBY_ENC_CODERANGE_UNKNOWN {
+        rb_enc_coderange_set(dst, new_cr);
+    }
+    1
+}
+
+/* Inline helper to emit a single byte or HTML entity into out buffer */
+#[inline(always)]
+unsafe fn rubun_emit_html_byte(out: *mut u8, c: u8) -> *mut u8 {
+    match c {
+        b'&' => {
+            ptr::copy_nonoverlapping(b"&amp;".as_ptr(), out, 5);
+            out.add(5)
+        }
+        b'<' => {
+            ptr::copy_nonoverlapping(b"&lt;".as_ptr(), out, 4);
+            out.add(4)
+        }
+        b'>' => {
+            ptr::copy_nonoverlapping(b"&gt;".as_ptr(), out, 4);
+            out.add(4)
+        }
+        b'"' => {
+            ptr::copy_nonoverlapping(b"&quot;".as_ptr(), out, 6);
+            out.add(6)
+        }
+        b'\'' => {
+            ptr::copy_nonoverlapping(b"&#39;".as_ptr(), out, 5);
+            out.add(5)
+        }
+        _ => {
+            *out = c;
+            out.add(1)
+        }
+    }
+}
+
+/*
+ * ARM64 NEON SIMD HTML Escaper with single-pass direct write & exact
+ * ENC_CODERANGE propagation!
+ *
+ * Scans 16 bytes/iter via NEON (or scalar fallback on non-ARM64):
+ *   - Clean strings (no & < > " '): 1 single memcpy, 0 allocs, exact coderange!
+ *   - Dirty strings (e.g. 1.12MB docs/api.md): pre-reserves once, NEON-copies
+ *     clean 16-byte blocks with vst1q_u8, writes entities inline, sets len
+ *     ONCE, and preserves exact ENC_CODERANGE so CRuby NEVER runs coderange_scan!
+ */
+pub unsafe fn rubun_erb_html_escape_into(dst: VALUE, src: VALUE) -> c_int {
+    rubun_erb_init_enc_indices();
+    if dst == src || !rb_type_p(src, RUBY_T_STRING) {
+        return 0;
+    }
+    let dst_enc = string_encoding_index(dst);
+    let src_enc = string_encoding_index(src);
+    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
+        return 0;
+    }
+
+    let len = rstring_len(src);
+    if len == 0 {
+        return 1;
+    }
+
+    let mut p = rstring_ptr(src);
+    let mut i: isize = 0;
+    let mut hi_bits: u8 = 0;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let v_amp = vdupq_n_u8(b'&');
+        let v_lt = vdupq_n_u8(b'<');
+        let v_gt = vdupq_n_u8(b'>');
+        let v_dq = vdupq_n_u8(b'"');
+        let v_sq = vdupq_n_u8(b'\'');
+        let mut v_hi = vdupq_n_u8(0);
+        while i + 16 <= len {
+            let v = vld1q_u8(p.offset(i));
+            v_hi = vorrq_u8(v_hi, v);
+            let m = vorrq_u8(
+                vorrq_u8(vceqq_u8(v, v_amp), vceqq_u8(v, v_lt)),
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(v, v_gt), vceqq_u8(v, v_dq)),
+                    vceqq_u8(v, v_sq),
+                ),
+            );
+            if vmaxvq_u8(m) != 0 {
+                break;
+            }
+            i += 16;
+        }
+        hi_bits |= vmaxvq_u8(v_hi);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let v_amp = _mm_set1_epi8(b'&' as i8);
+        let v_lt = _mm_set1_epi8(b'<' as i8);
+        let v_gt = _mm_set1_epi8(b'>' as i8);
+        let v_dq = _mm_set1_epi8(b'"' as i8);
+        let v_sq = _mm_set1_epi8(b'\'' as i8);
+        let mut v_hi = _mm_setzero_si128();
+        while i + 16 <= len {
+            let v = _mm_loadu_si128(p.offset(i) as *const __m128i);
+            v_hi = _mm_or_si128(v_hi, v);
+            let m = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_amp), _mm_cmpeq_epi8(v, v_lt)),
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(v, v_gt), _mm_cmpeq_epi8(v, v_dq)),
+                    _mm_cmpeq_epi8(v, v_sq),
+                ),
+            );
+            if _mm_movemask_epi8(m) != 0 {
+                break;
+            }
+            i += 16;
+        }
+        if _mm_movemask_epi8(v_hi) != 0 {
+            hi_bits |= 0x80;
+        }
+    }
+
+    while i < len {
+        let c = *p.offset(i);
+        if c == b'&' || c == b'<' || c == b'>' || c == b'"' || c == b'\'' {
+            break;
+        }
+        hi_bits |= c;
+        i += 1;
+    }
+
+    let old_cr = rb_enc_coderange(dst);
+    let src_cr = rb_enc_coderange(src);
+    let old_len = rstring_len(dst);
+
+    /* Fast path: ZERO special characters in src! */
+    if i == len {
+        let src_7bit = (hi_bits < 0x80) || (src_cr == RUBY_ENC_CODERANGE_7BIT);
+        rubun_erb_ensure_cap(dst, old_len, len);
+        p = rstring_ptr(src);
+        ptr::copy_nonoverlapping(p, rstring_ptr_mut(dst).offset(old_len), len as usize);
+        rb_str_set_len(dst, (old_len + len) as c_long);
+        let new_cr =
+            rubun_merge_coderange(dst, dst_enc, old_len, old_cr, src_7bit, src_cr, src_enc);
+        if new_cr != RUBY_ENC_CODERANGE_UNKNOWN {
+            rb_enc_coderange_set(dst, new_cr);
+        }
+        return 1;
+    }
+
+    /* Dirty path: reserve upfront once (len + 12.5% + 96), grow only on extreme escaping */
+    let est_extra = len + (len >> 3) + 96;
+    rubun_erb_ensure_cap(dst, old_len, est_extra);
+    p = rstring_ptr(src); /* re-fetch after modify_expand */
+    let mut base = rstring_ptr_mut(dst);
+    let mut capa = rb_str_capacity(dst);
+    let mut out = base.offset(old_len);
+    if i > 0 {
+        ptr::copy_nonoverlapping(p, out, i as usize);
+        out = out.offset(i);
+    }
+
+    /* Emit the triggering special char at p[i] */
+    out = rubun_emit_html_byte(out, *p.offset(i));
+    i += 1;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let v_amp = vdupq_n_u8(b'&');
+        let v_lt = vdupq_n_u8(b'<');
+        let v_gt = vdupq_n_u8(b'>');
+        let v_dq = vdupq_n_u8(b'"');
+        let v_sq = vdupq_n_u8(b'\'');
+        let mut v_hi = vdupq_n_u8(0);
+        while i + 16 <= len {
+            let out_pos = out.offset_from(base);
+            if ((out_pos + 112) as usize) > capa {
+                rb_str_set_len(dst, out_pos as c_long);
+                let rem = len - i;
+                let grow = rem + (rem >> 1) + 256;
+                rb_str_modify_expand(dst, grow as c_long);
+                p = rstring_ptr(src);
+                base = rstring_ptr_mut(dst);
+                capa = rb_str_capacity(dst);
+                out = base.offset(out_pos);
+            }
+            let v = vld1q_u8(p.offset(i));
+            v_hi = vorrq_u8(v_hi, v);
+            let m = vorrq_u8(
+                vorrq_u8(vceqq_u8(v, v_amp), vceqq_u8(v, v_lt)),
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(v, v_gt), vceqq_u8(v, v_dq)),
+                    vceqq_u8(v, v_sq),
+                ),
+            );
+            if vmaxvq_u8(m) == 0 {
+                vst1q_u8(out, v);
+                out = out.add(16);
+                i += 16;
+            } else {
+                let q = p.offset(i);
+                for k in 0..16usize {
+                    out = rubun_emit_html_byte(out, *q.add(k));
+                }
+                i += 16;
+            }
+        }
+        hi_bits |= vmaxvq_u8(v_hi);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let v_amp = _mm_set1_epi8(b'&' as i8);
+        let v_lt = _mm_set1_epi8(b'<' as i8);
+        let v_gt = _mm_set1_epi8(b'>' as i8);
+        let v_dq = _mm_set1_epi8(b'"' as i8);
+        let v_sq = _mm_set1_epi8(b'\'' as i8);
+        let mut v_hi = _mm_setzero_si128();
+        while i + 16 <= len {
+            let out_pos = out.offset_from(base);
+            if ((out_pos + 112) as usize) > capa {
+                rb_str_set_len(dst, out_pos as c_long);
+                let rem = len - i;
+                let grow = rem + (rem >> 1) + 256;
+                rb_str_modify_expand(dst, grow as c_long);
+                p = rstring_ptr(src);
+                base = rstring_ptr_mut(dst);
+                capa = rb_str_capacity(dst);
+                out = base.offset(out_pos);
+            }
+            let v = _mm_loadu_si128(p.offset(i) as *const __m128i);
+            v_hi = _mm_or_si128(v_hi, v);
+            let m = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_amp), _mm_cmpeq_epi8(v, v_lt)),
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(v, v_gt), _mm_cmpeq_epi8(v, v_dq)),
+                    _mm_cmpeq_epi8(v, v_sq),
+                ),
+            );
+            if _mm_movemask_epi8(m) == 0 {
+                _mm_storeu_si128(out as *mut __m128i, v);
+                out = out.add(16);
+                i += 16;
+            } else {
+                let q = p.offset(i);
+                for k in 0..16usize {
+                    out = rubun_emit_html_byte(out, *q.add(k));
+                }
+                i += 16;
+            }
+        }
+        if _mm_movemask_epi8(v_hi) != 0 {
+            hi_bits |= 0x80;
+        }
+    }
+
+    /* Scalar tail (< 16 bytes on NEON, or full remainder on non-NEON) */
+    while i < len {
+        let out_pos = out.offset_from(base);
+        if ((out_pos + 16) as usize) > capa {
+            rb_str_set_len(dst, out_pos as c_long);
+            let rem = len - i;
+            rb_str_modify_expand(dst, (rem * 6 + 64) as c_long);
+            p = rstring_ptr(src);
+            base = rstring_ptr_mut(dst);
+            capa = rb_str_capacity(dst);
+            out = base.offset(out_pos);
+        }
+        let c = *p.offset(i);
+        i += 1;
+        hi_bits |= c;
+        out = rubun_emit_html_byte(out, c);
+    }
+
+    let final_len = out.offset_from(base);
+    rb_str_set_len(dst, final_len as c_long);
+
+    let src_7bit = (hi_bits < 0x80) || (src_cr == RUBY_ENC_CODERANGE_7BIT);
+    let new_cr = rubun_merge_coderange(dst, dst_enc, old_len, old_cr, src_7bit, src_cr, src_enc);
+    if new_cr != RUBY_ENC_CODERANGE_UNKNOWN {
+        rb_enc_coderange_set(dst, new_cr);
+    }
+    1
+}
+
+/* Escape ONLY double quotes (") -> &quot; into dst (for html_safe? or escape:false attr values!) */
+unsafe fn rubun_erb_quote_escape_into(dst: VALUE, src: VALUE) -> c_int {
+    rubun_erb_init_enc_indices();
+    if dst == src || !rb_type_p(src, RUBY_T_STRING) {
+        return 0;
+    }
+    let dst_enc = string_encoding_index(dst);
+    let src_enc = string_encoding_index(src);
+    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
+        return 0;
+    }
+
+    let len = rstring_len(src);
+    if len == 0 {
+        return 1;
+    }
+
+    let mut p = rstring_ptr(src);
+    let q = libc::memchr(p as *const c_void, b'"' as c_int, len as usize);
+    if q.is_null() {
+        return rubun_erb_cat_str_raw(dst, src);
+    }
+
+    let old_cr = rb_enc_coderange(dst);
+    let src_cr = rb_enc_coderange(src);
+    let old_len = rstring_len(dst);
+    rubun_erb_ensure_cap(dst, old_len, len + 32);
+    p = rstring_ptr(src);
+    let mut base = rstring_ptr_mut(dst);
+    let mut capa = rb_str_capacity(dst);
+    let mut out = base.offset(old_len);
+    let mut seg: isize = 0;
+    for i in 0..len {
+        if *p.offset(i) == b'"' {
+            let span = i - seg;
+            let out_pos = out.offset_from(base);
+            if ((out_pos + span + 16) as usize) > capa {
+                rb_str_set_len(dst, out_pos as c_long);
+                rb_str_modify_expand(dst, ((len - i) * 6 + span + 64) as c_long);
+                p = rstring_ptr(src);
+                base = rstring_ptr_mut(dst);
+                capa = rb_str_capacity(dst);
+                out = base.offset(out_pos);
+            }
+            if span > 0 {
+                ptr::copy_nonoverlapping(p.offset(seg), out, span as usize);
+                out = out.offset(span);
+            }
+            ptr::copy_nonoverlapping(b"&quot;".as_ptr(), out, 6);
+            out = out.add(6);
+            seg = i + 1;
+        }
+    }
+    if seg < len {
+        let span = len - seg;
+        let out_pos = out.offset_from(base);
+        if ((out_pos + span) as usize) > capa {
+            rb_str_set_len(dst, out_pos as c_long);
+            rb_str_modify_expand(dst, (span + 32) as c_long);
+            p = rstring_ptr(src);
+            base = rstring_ptr_mut(dst);
+            out = base.offset(out_pos);
+        }
+        ptr::copy_nonoverlapping(p.offset(seg), out, span as usize);
+        out = out.offset(span);
+    }
+    rb_str_set_len(dst, out.offset_from(base) as c_long);
+    let new_cr = rubun_merge_coderange(
+        dst,
+        dst_enc,
+        old_len,
+        old_cr,
+        src_cr == RUBY_ENC_CODERANGE_7BIT,
+        src_cr,
+        src_enc,
+    );
+    if new_cr != RUBY_ENC_CODERANGE_UNKNOWN {
+        rb_enc_coderange_set(dst, new_cr);
+    }
+    1
+}
+
+/* Core `<%= expr %>` fast append directly into @raw_buffer */
+pub unsafe fn rubun_erb_append_expr(ob: VALUE, raw_buf: VALUE, val: VALUE) {
+    if nil_p(val) {
+        return;
+    }
+    if !nil_p(raw_buf) {
+        if fixnum_p(val) {
+            rubun_erb_cat_fixnum(raw_buf, fix2long(val) as c_long);
+            return;
+        }
+        if exact_str_p(val) {
+            if rubun_erb_html_escape_into(raw_buf, val) != 0 {
+                return;
+            }
+            rb_funcallv(ob, id_orig_ob_lshift, 1, &val);
+            return;
+        }
+        if !special_const_p(val) && rbasic_class(val) == rubun_cSafeBuffer {
+            if rubun_erb_is_html_safe(val) {
+                if rubun_erb_cat_str_raw(raw_buf, val) != 0 {
+                    return;
+                }
+            } else if rubun_erb_html_escape_into(raw_buf, val) != 0 {
+                return;
+            }
+            rb_funcallv(ob, id_orig_ob_lshift, 1, &val);
+            return;
+        }
+        if symbol_p(val) {
+            let s = rb_sym2str(val);
+            if rubun_erb_html_escape_into(raw_buf, s) != 0 {
+                return;
+            }
+        } else if val == QTRUE {
+            rubun_erb_cat_lit(raw_buf, c"true".as_ptr(), 4, 1);
+            return;
+        } else if val == QFALSE {
+            rubun_erb_cat_lit(raw_buf, c"false".as_ptr(), 5, 1);
+            return;
+        }
+        let s = rb_obj_as_string(val);
+        if rb_type_p(s, RUBY_T_STRING) {
+            if rubun_erb_is_html_safe(s) {
+                if rubun_erb_cat_str_raw(raw_buf, s) != 0 {
+                    return;
+                }
+            } else if rubun_erb_html_escape_into(raw_buf, s) != 0 {
+                return;
+            }
+        }
+    }
+    static mut ic_append: RubunIC = RubunIC::new();
+    static mut id_append_eq: ID = 0;
+    if id_append_eq == 0 {
+        id_append_eq = rb_intern(c"append=".as_ptr());
+    }
+    rubun_ic_call1(ptr::addr_of_mut!(ic_append), ob, id_append_eq, val);
+}
+
+/* Core `<%== expr %>` fast append directly into @raw_buffer */
+pub unsafe fn rubun_erb_append_safe_expr(ob: VALUE, raw_buf: VALUE, val: VALUE) {
+    if nil_p(val) {
+        return;
+    }
+    if !nil_p(raw_buf) {
+        if fixnum_p(val) {
+            rubun_erb_cat_fixnum(raw_buf, fix2long(val) as c_long);
+            return;
+        }
+        if rb_type_p(val, RUBY_T_STRING) {
+            if rubun_erb_cat_str_raw(raw_buf, val) != 0 {
+                return;
+            }
+        } else {
+            let s = rb_obj_as_string(val);
+            if rb_type_p(s, RUBY_T_STRING) && rubun_erb_cat_str_raw(raw_buf, s) != 0 {
+                return;
+            }
+        }
+    }
+    static mut ic_safe_expr: RubunIC = RubunIC::new();
+    static mut id_safe_expr_eq: ID = 0;
+    if id_safe_expr_eq == 0 {
+        id_safe_expr_eq = rb_intern(c"safe_expr_append=".as_ptr());
+    }
+    rubun_ic_call1(ptr::addr_of_mut!(ic_safe_expr), ob, id_safe_expr_eq, val);
+}
+
+/* Extract @raw_buffer if ob is an exact ActionView::OutputBuffer with T_STRING @raw_buffer */
+#[inline]
+pub unsafe fn rubun_erb_output_buffer_raw(ob: VALUE) -> VALUE {
+    static mut ivc_raw: RubunIvarCache = RubunIvarCache::new();
+    if !special_const_p(ob) && rbasic_class(ob) == rubun_cOutputBuffer {
+        let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw), ob, id_ivar_raw_buffer);
+        if rb_type_p(raw, RUBY_T_STRING) {
+            return raw;
+        }
+    }
+    QNIL
+}
+
+/* Create a pre-sized ActionView::OutputBuffer directly in Rust! */
+pub unsafe fn rubun_erb_new_output_buffer(mut cap_hint: c_long) -> VALUE {
+    static mut ivc_raw: RubunIvarCache = RubunIvarCache::new();
+    if nil_p(rubun_cOutputBuffer) {
+        return QNIL;
+    }
+    if cap_hint < 64 {
+        cap_hint = 64;
+    }
+    let ob = rb_obj_alloc(rubun_cOutputBuffer);
+    let raw = rubun_erb_utf8_buf_new(cap_hint);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_raw), ob, id_ivar_raw_buffer, raw);
+    ob
+}
+
+/* ── Section 2: ActionView::OutputBuffer, SafeBuffer & ERB::Util Methods ── */
+
+unsafe extern "C" fn rubun_obj_html_safe_p(_self: VALUE) -> VALUE {
+    QFALSE
+}
+
+unsafe extern "C" fn rubun_sb_html_safe_p(self_val: VALUE) -> VALUE {
+    static mut ivc_sb_unsafe: RubunIvarCache = RubunIvarCache::new();
+    if nil_p(rubun_ivar_get_ic(
+        ptr::addr_of_mut!(ivc_sb_unsafe),
+        self_val,
+        id_ivar_html_unsafe,
+    )) {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
+
+unsafe extern "C" fn rubun_sb_to_s(self_val: VALUE) -> VALUE {
+    self_val
+}
+
+unsafe extern "C" fn rubun_ob_safe_concat(self_val: VALUE, val: VALUE) -> VALUE {
+    static mut ivc_raw: RubunIvarCache = RubunIvarCache::new();
+    let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw), self_val, id_ivar_raw_buffer);
+    if !nil_p(val) && rb_type_p(raw, RUBY_T_STRING) && rb_type_p(val, RUBY_T_STRING) {
+        if rubun_erb_cat_str_raw(raw, val) != 0 {
+            return self_val;
+        }
+    }
+    rb_funcallv(self_val, id_orig_ob_safe_concat, 1, &val)
+}
+
+unsafe extern "C" fn rubun_ob_lshift(self_val: VALUE, val: VALUE) -> VALUE {
+    static mut ivc_raw: RubunIvarCache = RubunIvarCache::new();
+    if nil_p(val) {
+        return self_val;
+    }
+    let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw), self_val, id_ivar_raw_buffer);
+    if rb_type_p(raw, RUBY_T_STRING) {
+        if fixnum_p(val) {
+            rubun_erb_cat_fixnum(raw, fix2long(val) as c_long);
+            return self_val;
+        }
+        if exact_str_p(val) {
+            if rubun_erb_html_escape_into(raw, val) != 0 {
+                return self_val;
+            }
+        } else if !special_const_p(val) && rbasic_class(val) == rubun_cSafeBuffer {
+            if rubun_erb_is_html_safe(val) {
+                if rubun_erb_cat_str_raw(raw, val) != 0 {
+                    return self_val;
+                }
+            } else if rubun_erb_html_escape_into(raw, val) != 0 {
+                return self_val;
+            }
+        } else {
+            let s = if rb_type_p(val, RUBY_T_STRING) {
+                val
+            } else {
+                rb_obj_as_string(val)
+            };
+            if rb_type_p(s, RUBY_T_STRING) {
+                if rubun_erb_is_html_safe(s) {
+                    if rubun_erb_cat_str_raw(raw, s) != 0 {
+                        return self_val;
+                    }
+                } else if rubun_erb_html_escape_into(raw, s) != 0 {
+                    return self_val;
+                }
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_ob_lshift, 1, &val)
+}
+
+unsafe extern "C" fn rubun_ob_safe_expr_append(self_val: VALUE, val: VALUE) -> VALUE {
+    static mut ivc_raw: RubunIvarCache = RubunIvarCache::new();
+    if nil_p(val) {
+        return self_val;
+    }
+    let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw), self_val, id_ivar_raw_buffer);
+    if rb_type_p(raw, RUBY_T_STRING) {
+        if fixnum_p(val) {
+            rubun_erb_cat_fixnum(raw, fix2long(val) as c_long);
+            return self_val;
+        }
+        let s = if rb_type_p(val, RUBY_T_STRING) {
+            val
+        } else {
+            rb_obj_as_string(val)
+        };
+        if rb_type_p(s, RUBY_T_STRING) && rubun_erb_cat_str_raw(raw, s) != 0 {
+            return self_val;
+        }
+    }
+    rb_funcallv(self_val, id_orig_ob_safe_expr, 1, &val)
+}
+
+unsafe extern "C" fn rubun_erb_unwrapped_html_escape(self_val: VALUE, mut s: VALUE) -> VALUE {
+    rubun_erb_init_enc_indices();
+    if !rb_type_p(s, RUBY_T_STRING) {
+        s = rb_obj_as_string(s);
+    }
+    if rubun_erb_is_html_safe(s) {
+        return s;
+    }
+    let enc = string_encoding_index(s);
+    if rubun_erb_enc_ok(enc) {
+        let p = rstring_ptr(s);
+        let len = rstring_len(s);
+        let mut i: isize = 0;
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let v_amp = vdupq_n_u8(b'&');
+            let v_lt = vdupq_n_u8(b'<');
+            let v_gt = vdupq_n_u8(b'>');
+            let v_dq = vdupq_n_u8(b'"');
+            let v_sq = vdupq_n_u8(b'\'');
+            while i + 16 <= len {
+                let v = vld1q_u8(p.offset(i));
+                let m = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v, v_amp), vceqq_u8(v, v_lt)),
+                    vorrq_u8(
+                        vorrq_u8(vceqq_u8(v, v_gt), vceqq_u8(v, v_dq)),
+                        vceqq_u8(v, v_sq),
+                    ),
+                );
+                if vmaxvq_u8(m) != 0 {
+                    break;
+                }
+                i += 16;
+            }
+        }
+
+        while i < len {
+            let c = *p.offset(i);
+            if c == b'&' || c == b'<' || c == b'>' || c == b'"' || c == b'\'' {
+                break;
+            }
+            i += 1;
+        }
+        if i == len {
+            return s; /* zero allocation when already clean! */
+        }
+        let out = rb_str_buf_new((len + (len >> 3) + 32) as c_long);
+        rb_enc_associate_index(out, enc);
+        rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+        if rubun_erb_html_escape_into(out, s) != 0 {
+            return out;
+        }
+    }
+    rb_funcallv(self_val, id_orig_erb_unwrapped, 1, &s)
+}
+
+unsafe extern "C" fn rubun_erb_html_escape(self_val: VALUE, s: VALUE) -> VALUE {
+    let u = rubun_erb_unwrapped_html_escape(self_val, s);
+    if !special_const_p(u) && rbasic_class(u) == rubun_cSafeBuffer {
+        if rubun_erb_is_html_safe(u) {
+            return u;
+        }
+    }
+    if rb_type_p(u, RUBY_T_STRING) && !nil_p(rubun_cSafeBuffer) {
+        let sb = rb_obj_alloc(rubun_cSafeBuffer);
+        rb_str_replace(sb, u);
+        return sb;
+    }
+    rb_funcallv(u, id_html_safe, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_xml_name_escape(self_val: VALUE, name: VALUE) -> VALUE {
+    rubun_erb_init_enc_indices();
+    let s = if rb_type_p(name, RUBY_T_STRING) {
+        name
+    } else if symbol_p(name) {
+        rb_sym2str(name)
+    } else {
+        rb_obj_as_string(name)
+    };
+    if rb_type_p(s, RUBY_T_STRING) && rubun_erb_enc_ok(string_encoding_index(s)) {
+        let p = rstring_ptr(s);
+        let len = rstring_len(s);
+        if len == 0 {
+            return rb_utf8_str_new(c"".as_ptr(), 0);
+        }
+        let c0 = *p;
+        if (c0 >= b'A' && c0 <= b'Z')
+            || (c0 >= b'a' && c0 <= b'z')
+            || c0 == b'_'
+            || c0 == b':'
+            || c0 == b'@'
+        {
+            let mut i: isize = 1;
+            while i < len {
+                let c = *p.offset(i);
+                if !((c >= b'A' && c <= b'Z')
+                    || (c >= b'a' && c <= b'z')
+                    || (c >= b'0' && c <= b'9')
+                    || c == b'_'
+                    || c == b'-'
+                    || c == b'.'
+                    || c == b':'
+                    || c == b'@')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i == len {
+                return s; /* valid ASCII XML name in 3ns, zero regex! */
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_xml_name_esc, 1, &name)
+}
+
+/* ── Section 3: Native Rust TagBuilder, dom_id & Direct-Stream Fusion ───── */
+
+#[inline(always)]
+unsafe fn rubun_bytes_blank_p(p: *const u8, len: isize) -> c_int {
+    for i in 0..len {
+        let c = *p.offset(i);
+        if c > 0x20 && c < 0x80 {
+            return 0;
+        }
+        if c >= 0x80 {
+            return -1; /* non-ASCII: defer to Ruby blank? */
+        }
+        if c != b' ' && c != b'\t' && c != b'\n' && c != b'\r' && c != 0x0c && c != 0x0b {
+            return 0;
+        }
+    }
+    1
+}
+
+#[inline(always)]
+unsafe fn rubun_is_valid_ascii_xml_name(p: *const u8, len: isize) -> bool {
+    if len <= 0 {
+        return false;
+    }
+    let c0 = *p;
+    if !((c0 >= b'A' && c0 <= b'Z')
+        || (c0 >= b'a' && c0 <= b'z')
+        || c0 == b'_'
+        || c0 == b':'
+        || c0 == b'@')
+    {
+        return false;
+    }
+    for i in 1..len {
+        let c = *p.offset(i);
+        if !((c >= b'A' && c <= b'Z')
+            || (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_'
+            || c == b'-'
+            || c == b'.'
+            || c == b':'
+            || c == b'@')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/* Exact 44 HTML boolean attributes from ActionView::Helpers::TagHelper::BOOLEAN_ATTRIBUTES */
+#[inline]
+unsafe fn rubun_is_boolean_attr(s: *const u8, len: isize) -> bool {
+    if len < 4 || len > 19 {
+        return false;
+    }
+    let bytes = std::slice::from_raw_parts(s, len as usize);
+    matches!(
+        bytes,
+        b"async"
+            | b"autoplay"
+            | b"autofocus"
+            | b"allowfullscreen"
+            | b"allowpaymentrequest"
+            | b"checked"
+            | b"compact"
+            | b"controls"
+            | b"defer"
+            | b"declare"
+            | b"default"
+            | b"disabled"
+            | b"defaultmuted"
+            | b"defaultchecked"
+            | b"defaultselected"
+            | b"enabled"
+            | b"formnovalidate"
+            | b"hidden"
+            | b"inert"
+            | b"ismap"
+            | b"itemscope"
+            | b"indeterminate"
+            | b"loop"
+            | b"muted"
+            | b"multiple"
+            | b"nohref"
+            | b"nowrap"
+            | b"noshade"
+            | b"nomodule"
+            | b"noresize"
+            | b"novalidate"
+            | b"open"
+            | b"pauseonexit"
+            | b"playsinline"
+            | b"readonly"
+            | b"required"
+            | b"reversed"
+            | b"scoped"
+            | b"seamless"
+            | b"selected"
+            | b"sortable"
+            | b"truespeed"
+            | b"typemustmatch"
+            | b"visible"
+    )
+}
+
+/* Append attribute value into dst with exact TagBuilder#tag_option escaping rules:
+ * - if escape && !html_safe?: full HTML escape (& < > " ')
+ * - if !escape || html_safe?: quote-only escape (" -> &quot;)
+ */
+unsafe fn rubun_append_attr_val_scalar(dst: VALUE, val: VALUE, escape: c_int) -> c_int {
+    if nil_p(val) {
+        return 1;
+    }
+    if fixnum_p(val) {
+        rubun_erb_cat_fixnum(dst, fix2long(val) as c_long);
+        return 1;
+    }
+    if val == QTRUE {
+        rubun_erb_cat_lit(dst, c"true".as_ptr(), 4, 1);
+        return 1;
+    }
+    if val == QFALSE {
+        rubun_erb_cat_lit(dst, c"false".as_ptr(), 5, 1);
+        return 1;
+    }
+    if symbol_p(val) {
+        let s = rb_sym2str(val);
+        return if escape != 0 {
+            rubun_erb_html_escape_into(dst, s)
+        } else {
+            rubun_erb_quote_escape_into(dst, s)
+        };
+    }
+    if exact_str_p(val) {
+        return if escape != 0 {
+            rubun_erb_html_escape_into(dst, val)
+        } else {
+            rubun_erb_quote_escape_into(dst, val)
+        };
+    }
+    if !special_const_p(val) && rbasic_class(val) == rubun_cSafeBuffer {
+        if escape != 0 && !rubun_erb_is_html_safe(val) {
+            return rubun_erb_html_escape_into(dst, val);
+        }
+        return rubun_erb_quote_escape_into(dst, val);
+    }
+    if rb_type_p(val, RUBY_T_REGEXP) {
+        static mut id_source: ID = 0;
+        if id_source == 0 {
+            id_source = rb_intern(c"source".as_ptr());
+        }
+        let src = rb_funcallv(val, id_source, 0, ptr::null());
+        return if escape != 0 {
+            rubun_erb_html_escape_into(dst, src)
+        } else {
+            rubun_erb_quote_escape_into(dst, src)
+        };
+    }
+    let s = if rb_type_p(val, RUBY_T_STRING) {
+        val
+    } else {
+        rb_obj_as_string(val)
+    };
+    if !rb_type_p(s, RUBY_T_STRING) {
+        return 0;
+    }
+    if escape != 0 && !rubun_erb_is_html_safe(s) {
+        return rubun_erb_html_escape_into(dst, s);
+    }
+    rubun_erb_quote_escape_into(dst, s)
+}
+
+#[repr(C)]
+struct RubunTagValCtx {
+    dst: VALUE,
+    escape: c_int,
+    count: c_int,
+    failed: c_int,
+}
+
+unsafe extern "C" fn rubun_btv_hash_i(key: VALUE, val: VALUE, arg: VALUE) -> c_int {
+    let ctx = arg as *mut RubunTagValCtx;
+    if !rtest(val) {
+        return ST_CONTINUE;
+    }
+    if nil_p(key) || key == QFALSE {
+        return ST_CONTINUE;
+    }
+    let ks = if symbol_p(key) {
+        rb_sym2str(key)
+    } else if exact_str_p(key) {
+        key
+    } else {
+        if !rtest(rubun_present_p(key)) {
+            return ST_CONTINUE;
+        }
+        rb_obj_as_string(key)
+    };
+    let bp = rubun_bytes_blank_p(rstring_ptr(ks), rstring_len(ks));
+    if bp == 1 {
+        return ST_CONTINUE;
+    }
+    if bp < 0 && !rtest(rubun_present_p(ks)) {
+        return ST_CONTINUE;
+    }
+
+    if (*ctx).count > 0 {
+        rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+    }
+    if rubun_append_attr_val_scalar((*ctx).dst, ks, (*ctx).escape) == 0 {
+        (*ctx).failed = 1;
+        return ST_STOP;
+    }
+    (*ctx).count += 1;
+    ST_CONTINUE
+}
+
+/* Streams ActionView::Helpers::TagHelper.build_tag_values(val) directly into ctx->dst! */
+unsafe fn rubun_stream_build_tag_values(ctx: *mut RubunTagValCtx, val: VALUE) -> c_int {
+    if nil_p(val) || val == QFALSE {
+        return 1;
+    }
+    if rb_type_p(val, RUBY_T_HASH) {
+        rb_hash_foreach(val, rubun_btv_hash_i, ctx as VALUE);
+        return if (*ctx).failed == 0 { 1 } else { 0 };
+    }
+    if rb_type_p(val, RUBY_T_ARRAY) {
+        let n = rarray_len(val);
+        for i in 0..n {
+            let elem = *rarray_const_ptr(val).offset(i);
+            if rubun_stream_build_tag_values(ctx, elem) == 0 {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if exact_str_p(val) || (!special_const_p(val) && rbasic_class(val) == rubun_cSafeBuffer) {
+        let bp = rubun_bytes_blank_p(rstring_ptr(val), rstring_len(val));
+        if bp == 1 {
+            return 1;
+        }
+        if bp < 0 && !rtest(rubun_present_p(val)) {
+            return 1;
+        }
+        if (*ctx).count > 0 {
+            rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+        }
+        if rubun_append_attr_val_scalar((*ctx).dst, val, (*ctx).escape) == 0 {
+            (*ctx).failed = 1;
+            return 0;
+        }
+        (*ctx).count += 1;
+        return 1;
+    }
+    if symbol_p(val) {
+        let s = rb_sym2str(val);
+        let bp = rubun_bytes_blank_p(rstring_ptr(s), rstring_len(s));
+        if bp == 1 {
+            return 1;
+        }
+        if (*ctx).count > 0 {
+            rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+        }
+        if rubun_append_attr_val_scalar((*ctx).dst, s, (*ctx).escape) == 0 {
+            (*ctx).failed = 1;
+            return 0;
+        }
+        (*ctx).count += 1;
+        return 1;
+    }
+    if fixnum_p(val) || val == QTRUE {
+        if (*ctx).count > 0 {
+            rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+        }
+        rubun_append_attr_val_scalar((*ctx).dst, val, (*ctx).escape);
+        (*ctx).count += 1;
+        return 1;
+    }
+    if !rtest(rubun_present_p(val)) {
+        return 1;
+    }
+    if (*ctx).count > 0 {
+        rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+    }
+    if rubun_append_attr_val_scalar((*ctx).dst, val, (*ctx).escape) == 0 {
+        (*ctx).failed = 1;
+        return 0;
+    }
+    (*ctx).count += 1;
+    1
+}
+
+/* Append " prefix-dasherized_key=\"" directly into dst; returns 0 if key needs fallback, -1 if blank */
+unsafe fn rubun_append_prefixed_attr_name(
+    dst: VALUE,
+    prefix: *const c_char,
+    plen: isize,
+    k: VALUE,
+    escape: c_int,
+) -> c_int {
+    if nil_p(k) || k == QFALSE {
+        return -1; /* skip blank */
+    }
+    let ks = if symbol_p(k) {
+        rb_sym2str(k)
+    } else if exact_str_p(k) {
+        k
+    } else {
+        if rtest(rubun_blank_p(k)) {
+            return -1;
+        }
+        let s = rb_obj_as_string(k);
+        if !rb_type_p(s, RUBY_T_STRING) {
+            return 0;
+        }
+        s
+    };
+    let kp = rstring_ptr(ks);
+    let klen = rstring_len(ks);
+    let bp = rubun_bytes_blank_p(kp, klen);
+    if bp == 1 {
+        return -1;
+    }
+    if bp < 0 {
+        return 0;
+    }
+
+    /* Dasherize + validate ASCII XML name in a stack buffer (99.9% <= 128 bytes) */
+    if plen + 1 + klen + 4 > 256 {
+        return 0;
+    }
+    let mut tmp = [0u8; 256];
+    let mut pos: usize = 0;
+    tmp[pos] = b' ';
+    pos += 1;
+    ptr::copy_nonoverlapping(prefix as *const u8, tmp.as_mut_ptr().add(pos), plen as usize);
+    pos += plen as usize;
+    tmp[pos] = b'-';
+    pos += 1;
+    for i in 0..klen {
+        let mut c = *kp.offset(i);
+        if c == b'_' {
+            c = b'-';
+        }
+        if escape != 0 {
+            if !((c >= b'A' && c <= b'Z')
+                || (c >= b'a' && c <= b'z')
+                || (c >= b'0' && c <= b'9')
+                || c == b'-'
+                || c == b'.'
+                || c == b':'
+                || c == b'@')
+            {
+                return 0; /* non-trivial XML escape: fallback */
+            }
+        } else if c >= 0x80 {
+            return 0;
+        }
+        tmp[pos] = c;
+        pos += 1;
+    }
+    tmp[pos] = b'=';
+    pos += 1;
+    tmp[pos] = b'"';
+    pos += 1;
+    rubun_erb_cat_lit(dst, tmp.as_ptr() as *const c_char, pos as c_long, 1);
+    1
+}
+
+#[repr(C)]
+struct RubunPrefixCtx {
+    dst: VALUE,
+    escape: c_int,
+    failed: c_int,
+    prefix: *const c_char,
+    prefix_len: isize,
+}
+
+unsafe extern "C" fn rubun_data_hash_i(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let pctx = arg as *mut RubunPrefixCtx;
+    if nil_p(v) {
+        return ST_CONTINUE;
+    }
+    let rc = rubun_append_prefixed_attr_name(
+        (*pctx).dst,
+        (*pctx).prefix,
+        (*pctx).prefix_len,
+        k,
+        (*pctx).escape,
+    );
+    if rc < 0 {
+        return ST_CONTINUE;
+    }
+    if rc == 0 {
+        (*pctx).failed = 1;
+        return ST_STOP;
+    }
+
+    /* prefix_tag_option: String, Symbol, BigDecimal skip to_json; Fixnum/true/false JSON == to_s! */
+    if exact_str_p(v)
+        || symbol_p(v)
+        || fixnum_p(v)
+        || v == QTRUE
+        || v == QFALSE
+        || (!special_const_p(v) && rbasic_class(v) == rubun_cSafeBuffer)
+    {
+        if rubun_append_attr_val_scalar((*pctx).dst, v, (*pctx).escape) == 0 {
+            (*pctx).failed = 1;
+            return ST_STOP;
+        }
+    } else if !nil_p(rubun_cBigDecimal) && rtest(rb_obj_is_kind_of(v, rubun_cBigDecimal)) {
+        if rubun_append_attr_val_scalar((*pctx).dst, v, (*pctx).escape) == 0 {
+            (*pctx).failed = 1;
+            return ST_STOP;
+        }
+    } else {
+        let jv = rb_funcallv(v, id_to_json, 0, ptr::null());
+        if rubun_append_attr_val_scalar((*pctx).dst, jv, (*pctx).escape) == 0 {
+            (*pctx).failed = 1;
+            return ST_STOP;
+        }
+    }
+    rubun_erb_cat_lit((*pctx).dst, c"\"".as_ptr(), 1, 1);
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn rubun_aria_hash_i(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let pctx = arg as *mut RubunPrefixCtx;
+    if nil_p(v) {
+        return ST_CONTINUE;
+    }
+    if rb_type_p(v, RUBY_T_ARRAY) || rb_type_p(v, RUBY_T_HASH) {
+        /* Must omit entire aria-* attr if tokens.none?! Save len and rollback if count == 0! */
+        let saved_len = rstring_len((*pctx).dst);
+        let saved_cr = rb_enc_coderange((*pctx).dst);
+        let rc = rubun_append_prefixed_attr_name(
+            (*pctx).dst,
+            (*pctx).prefix,
+            (*pctx).prefix_len,
+            k,
+            (*pctx).escape,
+        );
+        if rc < 0 {
+            return ST_CONTINUE;
+        }
+        if rc == 0 {
+            (*pctx).failed = 1;
+            return ST_STOP;
+        }
+        let mut vctx = RubunTagValCtx {
+            dst: (*pctx).dst,
+            escape: (*pctx).escape,
+            count: 0,
+            failed: 0,
+        };
+        if rubun_stream_build_tag_values(&mut vctx, v) == 0 {
+            (*pctx).failed = 1;
+            return ST_STOP;
+        }
+        if vctx.count == 0 {
+            rb_str_set_len((*pctx).dst, saved_len as c_long);
+            if saved_cr != RUBY_ENC_CODERANGE_UNKNOWN {
+                rb_enc_coderange_set((*pctx).dst, saved_cr);
+            }
+            return ST_CONTINUE;
+        }
+        rubun_erb_cat_lit((*pctx).dst, c"\"".as_ptr(), 1, 1);
+        return ST_CONTINUE;
+    }
+    let rc = rubun_append_prefixed_attr_name(
+        (*pctx).dst,
+        (*pctx).prefix,
+        (*pctx).prefix_len,
+        k,
+        (*pctx).escape,
+    );
+    if rc < 0 {
+        return ST_CONTINUE;
+    }
+    if rc == 0 {
+        (*pctx).failed = 1;
+        return ST_STOP;
+    }
+    if rubun_append_attr_val_scalar((*pctx).dst, v, (*pctx).escape) == 0 {
+        (*pctx).failed = 1;
+        return ST_STOP;
+    }
+    rubun_erb_cat_lit((*pctx).dst, c"\"".as_ptr(), 1, 1);
+    ST_CONTINUE
+}
+
+#[repr(C)]
+struct RubunTagOptsCtx {
+    dst: VALUE,
+    escape: c_int,
+    failed: c_int,
+}
+
+unsafe extern "C" fn rubun_tag_opts_hash_i(key: VALUE, value: VALUE, arg: VALUE) -> c_int {
+    let ctx = arg as *mut RubunTagOptsCtx;
+    if nil_p(key) || key == QFALSE {
+        return ST_CONTINUE;
+    }
+
+    let name_str = if symbol_p(key) {
+        rb_sym2str(key)
+    } else if exact_str_p(key) {
+        key
+    } else {
+        if rtest(rubun_blank_p(key)) {
+            return ST_CONTINUE;
+        }
+        let s = rb_obj_as_string(key);
+        if !rb_type_p(s, RUBY_T_STRING) {
+            (*ctx).failed = 1;
+            return ST_STOP;
+        }
+        s
+    };
+    let np = rstring_ptr(name_str);
+    let nlen = rstring_len(name_str);
+    let bp = rubun_bytes_blank_p(np, nlen);
+    if bp == 1 {
+        return ST_CONTINUE;
+    }
+    if bp < 0 {
+        (*ctx).failed = 1;
+        return ST_STOP;
+    }
+
+    /* :data / "data" + Hash */
+    if nlen == 4
+        && libc::memcmp(np as *const c_void, b"data".as_ptr() as *const c_void, 4) == 0
+        && rb_type_p(value, RUBY_T_HASH)
+    {
+        let mut pctx = RubunPrefixCtx {
+            dst: (*ctx).dst,
+            escape: (*ctx).escape,
+            failed: 0,
+            prefix: c"data".as_ptr(),
+            prefix_len: 4,
+        };
+        rb_hash_foreach(value, rubun_data_hash_i, &mut pctx as *mut RubunPrefixCtx as VALUE);
+        if pctx.failed != 0 {
+            (*ctx).failed = 1;
+            return ST_STOP;
+        }
+        return ST_CONTINUE;
+    }
+    /* :aria / "aria" + Hash */
+    if nlen == 4
+        && libc::memcmp(np as *const c_void, b"aria".as_ptr() as *const c_void, 4) == 0
+        && rb_type_p(value, RUBY_T_HASH)
+    {
+        let mut pctx = RubunPrefixCtx {
+            dst: (*ctx).dst,
+            escape: (*ctx).escape,
+            failed: 0,
+            prefix: c"aria".as_ptr(),
+            prefix_len: 4,
+        };
+        rb_hash_foreach(value, rubun_aria_hash_i, &mut pctx as *mut RubunPrefixCtx as VALUE);
+        if pctx.failed != 0 {
+            (*ctx).failed = 1;
+            return ST_STOP;
+        }
+        return ST_CONTINUE;
+    }
+    /* Boolean attributes */
+    if rubun_is_boolean_attr(np, nlen) {
+        if rtest(value) {
+            let mut bbuf = [0u8; 64];
+            let nu = nlen as usize;
+            bbuf[0] = b' ';
+            ptr::copy_nonoverlapping(np, bbuf.as_mut_ptr().add(1), nu);
+            bbuf[1 + nu] = b'=';
+            bbuf[2 + nu] = b'"';
+            ptr::copy_nonoverlapping(np, bbuf.as_mut_ptr().add(3 + nu), nu);
+            bbuf[3 + nu + nu] = b'"';
+            rubun_erb_cat_lit((*ctx).dst, bbuf.as_ptr() as *const c_char, (4 + nlen + nlen) as c_long, 1);
+        }
+        return ST_CONTINUE;
+    }
+
+    if nil_p(value) {
+        return ST_CONTINUE;
+    }
+
+    /* Validate XML name when escape == true */
+    if (*ctx).escape != 0 && !rubun_is_valid_ascii_xml_name(np, nlen) {
+        (*ctx).failed = 1;
+        return ST_STOP;
+    }
+
+    let is_class =
+        nlen == 5 && libc::memcmp(np as *const c_void, b"class".as_ptr() as *const c_void, 5) == 0;
+
+    rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+    rubun_erb_cat_lit((*ctx).dst, rstring_ptr(name_str) as *const c_char, nlen as c_long, 1);
+    rubun_erb_cat_lit((*ctx).dst, c"=\"".as_ptr(), 2, 1);
+
+    if rb_type_p(value, RUBY_T_ARRAY) || rb_type_p(value, RUBY_T_HASH) {
+        if is_class {
+            let mut vctx = RubunTagValCtx {
+                dst: (*ctx).dst,
+                escape: (*ctx).escape,
+                count: 0,
+                failed: 0,
+            };
+            if rubun_stream_build_tag_values(&mut vctx, value) == 0 {
+                (*ctx).failed = 1;
+                return ST_STOP;
+            }
+        } else if rb_type_p(value, RUBY_T_ARRAY) {
+            let alen = rarray_len(value);
+            for i in 0..alen {
+                if i > 0 {
+                    rubun_erb_cat_lit((*ctx).dst, c" ".as_ptr(), 1, 1);
+                }
+                let el = *rarray_const_ptr(value).offset(i);
+                if rb_type_p(el, RUBY_T_ARRAY) || rb_type_p(el, RUBY_T_HASH) {
+                    (*ctx).failed = 1;
+                    return ST_STOP;
+                }
+                if rubun_append_attr_val_scalar((*ctx).dst, el, (*ctx).escape) == 0 {
+                    (*ctx).failed = 1;
+                    return ST_STOP;
+                }
+            }
+        } else {
+            (*ctx).failed = 1;
+            return ST_STOP;
+        }
+    } else if rubun_append_attr_val_scalar((*ctx).dst, value, (*ctx).escape) == 0 {
+        (*ctx).failed = 1;
+        return ST_STOP;
+    }
+
+    rubun_erb_cat_lit((*ctx).dst, c"\"".as_ptr(), 1, 1);
+    ST_CONTINUE
+}
+
+/* Stream TagBuilder#tag_options directly into dst; returns 1 on success, 0 on fallback */
+unsafe fn rubun_stream_tag_options(dst: VALUE, options: VALUE, escape: c_int) -> c_int {
+    if nil_p(options) {
+        return 1;
+    }
+    if !rb_type_p(options, RUBY_T_HASH) {
+        return 0;
+    }
+    if rhash_empty_p(options) {
+        return 1;
+    }
+    let mut ctx = RubunTagOptsCtx {
+        dst,
+        escape,
+        failed: 0,
+    };
+    rb_hash_foreach(options, rubun_tag_opts_hash_i, &mut ctx as *mut RubunTagOptsCtx as VALUE);
+    if ctx.failed == 0 { 1 } else { 0 }
+}
+
+unsafe extern "C" fn rubun_tb_tag_options(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if argc < 1 || argc > 2 {
+        return rb_funcallv(self_val, id_orig_tag_options, argc, argv as *const VALUE);
+    }
+    let options = *argv.offset(0);
+    let escape: c_int = if argc == 2 {
+        if rtest(*argv.offset(1)) { 1 } else { 0 }
+    } else {
+        1
+    };
+    if nil_p(options) {
+        return QNIL;
+    }
+    if rb_type_p(options, RUBY_T_HASH) {
+        if rhash_empty_p(options) {
+            return QNIL;
+        }
+        let out = rubun_erb_utf8_buf_new(128);
+        if rubun_stream_tag_options(out, options, escape) != 0 {
+            return if rstring_len(out) == 0 { QNIL } else { out };
+        }
+    }
+    rb_funcallv(self_val, id_orig_tag_options, argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_tb_content_tag_string(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if argc < 3 || argc > 4 || nil_p(rubun_cSafeBuffer) {
+        return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+    }
+    let name = *argv.offset(0);
+    let content = *argv.offset(1);
+    let options = *argv.offset(2);
+    let escape: c_int = if argc == 4 {
+        if rtest(*argv.offset(3)) { 1 } else { 0 }
+    } else {
+        1
+    };
+
+    let name_s = if symbol_p(name) {
+        rb_sym2str(name)
+    } else if exact_str_p(name) {
+        name
+    } else {
+        QNIL
+    };
+    if nil_p(name_s) {
+        return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+    }
+    /* Only fast-path simple content types so custom #present? overrides stay exact */
+    let content_simple = nil_p(content)
+        || fixnum_p(content)
+        || symbol_p(content)
+        || content == QTRUE
+        || content == QFALSE
+        || exact_str_p(content)
+        || (!special_const_p(content) && rbasic_class(content) == rubun_cSafeBuffer);
+    if !content_simple {
+        return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+    }
+
+    rubun_erb_init_enc_indices();
+    let nlen = rstring_len(name_s);
+    let is_textarea = nlen == 8
+        && libc::memcmp(
+            rstring_ptr(name_s) as *const c_void,
+            b"textarea".as_ptr() as *const c_void,
+            8,
+        ) == 0;
+    let clen = if rb_type_p(content, RUBY_T_STRING) {
+        rstring_len(content)
+    } else {
+        16
+    };
+    let cap = (nlen * 2) + clen + if nil_p(options) { 8 } else { 128 };
+
+    let sb = rb_obj_alloc(rubun_cSafeBuffer);
+    rb_str_modify_expand(sb, cap as c_long);
+    rb_enc_associate_index(sb, rubun_utf8_idx);
+    rb_enc_coderange_set(sb, RUBY_ENC_CODERANGE_7BIT);
+
+    rubun_erb_cat_lit(sb, c"<".as_ptr(), 1, 1);
+    if rubun_erb_cat_str_raw(sb, name_s) == 0 {
+        return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+    }
+    if !nil_p(options) && rubun_stream_tag_options(sb, options, escape) == 0 {
+        return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+    }
+    rubun_erb_cat_lit(sb, c">".as_ptr(), 1, 1);
+
+    /* PRE_CONTENT_STRINGS[:textarea] == "\n" */
+    if is_textarea {
+        rubun_erb_cat_lit(sb, c"\n".as_ptr(), 1, 1);
+    }
+
+    if !nil_p(content) {
+        if fixnum_p(content) {
+            rubun_erb_cat_fixnum(sb, fix2long(content) as c_long);
+        } else if content == QTRUE {
+            rubun_erb_cat_lit(sb, c"true".as_ptr(), 4, 1);
+        } else if content == QFALSE {
+            rubun_erb_cat_lit(sb, c"false".as_ptr(), 5, 1);
+        } else if symbol_p(content) {
+            let cs = rb_sym2str(content);
+            let ok = if escape != 0 {
+                rubun_erb_html_escape_into(sb, cs)
+            } else {
+                rubun_erb_cat_str_raw(sb, cs)
+            };
+            if ok == 0 {
+                return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+            }
+        } else if rb_type_p(content, RUBY_T_STRING) {
+            let ok = if escape != 0 && !rubun_erb_is_html_safe(content) {
+                rubun_erb_html_escape_into(sb, content)
+            } else {
+                rubun_erb_cat_str_raw(sb, content)
+            };
+            if ok == 0 {
+                return rb_funcallv(self_val, id_orig_content_tag_string, argc, argv as *const VALUE);
+            }
+        }
+    }
+
+    rubun_erb_cat_lit(sb, c"</".as_ptr(), 2, 1);
+    rubun_erb_cat_str_raw(sb, name_s);
+    rubun_erb_cat_lit(sb, c">".as_ptr(), 1, 1);
+    sb
+}
+
+unsafe extern "C" fn rubun_tb_self_closing_tag_string(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if argc < 2 || argc > 4 || nil_p(rubun_cSafeBuffer) {
+        return rb_funcallv(
+            self_val,
+            id_orig_self_closing_tag_string,
+            argc,
+            argv as *const VALUE,
+        );
+    }
+    let name = *argv.offset(0);
+    let options = *argv.offset(1);
+    let escape: c_int = if argc >= 3 {
+        if rtest(*argv.offset(2)) { 1 } else { 0 }
+    } else {
+        1
+    };
+    let suffix = if argc == 4 { *argv.offset(3) } else { QNIL };
+
+    let name_s = if symbol_p(name) {
+        rb_sym2str(name)
+    } else if exact_str_p(name) {
+        name
+    } else {
+        QNIL
+    };
+    if nil_p(name_s) || (!nil_p(suffix) && !rb_type_p(suffix, RUBY_T_STRING)) {
+        return rb_funcallv(
+            self_val,
+            id_orig_self_closing_tag_string,
+            argc,
+            argv as *const VALUE,
+        );
+    }
+
+    rubun_erb_init_enc_indices();
+    let sb = rb_obj_alloc(rubun_cSafeBuffer);
+    rb_str_modify_expand(sb, (rstring_len(name_s) + 96) as c_long);
+    rb_enc_associate_index(sb, rubun_utf8_idx);
+    rb_enc_coderange_set(sb, RUBY_ENC_CODERANGE_7BIT);
+
+    rubun_erb_cat_lit(sb, c"<".as_ptr(), 1, 1);
+    if rubun_erb_cat_str_raw(sb, name_s) == 0 {
+        return rb_funcallv(
+            self_val,
+            id_orig_self_closing_tag_string,
+            argc,
+            argv as *const VALUE,
+        );
+    }
+    if !nil_p(options) && rubun_stream_tag_options(sb, options, escape) == 0 {
+        return rb_funcallv(
+            self_val,
+            id_orig_self_closing_tag_string,
+            argc,
+            argv as *const VALUE,
+        );
+    }
+    if nil_p(suffix) {
+        rubun_erb_cat_lit(sb, c" />".as_ptr(), 3, 1);
+    } else if rubun_erb_cat_str_raw(sb, suffix) == 0 {
+        return rb_funcallv(
+            self_val,
+            id_orig_self_closing_tag_string,
+            argc,
+            argv as *const VALUE,
+        );
+    }
+    sb
+}
+
+/* ── Exported Direct-Stream Tag Fusion Helpers (called by AOT ERB codegen!) ── */
+
+/* Fast cached guard: verify view.method(:tag) is standard ActionView::Helpers::TagHelper#tag (~1ns!) */
+const TAG_OK_CACHE_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RubunTagOkEntry {
+    epoch: u64,
+    ok: u8,
+}
+
+static mut rubun_tag_ok_cache: [RubunTagOkEntry; TAG_OK_CACHE_CAP] = [RubunTagOkEntry {
+    epoch: 0,
+    ok: 0,
+}; TAG_OK_CACHE_CAP];
+static mut rubun_tag_ok_klasses: VALUE = QNIL;
+
+static mut id_tag_m: ID = 0;
+static mut id_imeth_tag: ID = 0;
+static mut id_owner_tag: ID = 0;
+
+#[repr(C)]
+struct TagLookupArg {
+    cls: VALUE,
+    mid: ID,
+}
+
+unsafe extern "C" fn tag_imeth_cb(arg: VALUE) -> VALUE {
+    let a = &*(arg as *const TagLookupArg);
+    let sym = id2sym(a.mid);
+    rb_funcallv(a.cls, id_imeth_tag, 1, &sym)
+}
+
+pub unsafe fn rubun_erb_tag_ok(view: VALUE) -> c_int {
+    if nil_p(rubun_mTagHelper) || special_const_p(view) {
+        return 0;
+    }
+    if id_tag_m == 0 {
+        id_tag_m = rb_intern(c"tag".as_ptr());
+        id_imeth_tag = rb_intern(c"instance_method".as_ptr());
+        id_owner_tag = rb_intern(c"owner".as_ptr());
+    }
+    let cls = rbasic_class(view);
+    let ep = rubun_epoch_for_id(id_tag_m);
+    let slot =
+        (((cls as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (TAG_OK_CACHE_CAP - 1);
+    let ce = ptr::addr_of_mut!(rubun_tag_ok_cache[slot]);
+    if !nil_p(rubun_tag_ok_klasses)
+        && (slot as isize) < rarray_len(rubun_tag_ok_klasses)
+        && *rarray_const_ptr(rubun_tag_ok_klasses).add(slot) == cls
+        && (*ce).epoch == ep
+    {
+        return (*ce).ok as c_int;
+    }
+    let mut state: c_int = 0;
+    let la = TagLookupArg { cls, mid: id_tag_m };
+    let um = rb_protect(tag_imeth_cb, &la as *const TagLookupArg as VALUE, &mut state);
+    let mut ok: u8 = 0;
+    if state != 0 || nil_p(um) {
+        rb_set_errinfo(QNIL);
+    } else {
+        let owner = rb_funcallv(um, id_owner_tag, 0, ptr::null());
+        if owner == rubun_mTagHelper {
+            ok = 1;
+        }
+    }
+    if nil_p(rubun_tag_ok_klasses) {
+        rubun_tag_ok_klasses = rb_ary_new_capa(TAG_OK_CACHE_CAP as c_long);
+        rubun_pin_static(ptr::addr_of_mut!(rubun_tag_ok_klasses));
+    }
+    rb_ary_store(rubun_tag_ok_klasses, slot as c_long, cls);
+    (*ce).epoch = ep;
+    (*ce).ok = ok;
+    ok as c_int
+}
+
+pub unsafe fn rubun_erb_cat_attr(
+    dst: VALUE,
+    prefix: *const c_char,
+    plen: c_long,
+    val: VALUE,
+    escape: c_int,
+) {
+    if nil_p(val) {
+        return;
+    }
+    rubun_erb_cat_lit(dst, prefix, plen, 1);
+    if rubun_append_attr_val_scalar(dst, val, escape) == 0 {
+        let s = rb_obj_as_string(val);
+        rb_str_concat(dst, s);
+    }
+    rubun_erb_cat_lit(dst, c"\"".as_ptr(), 1, 1);
+}
+
+pub unsafe fn rubun_erb_cat_data_attr(
+    dst: VALUE,
+    prefix: *const c_char,
+    plen: c_long,
+    val: VALUE,
+    escape: c_int,
+) {
+    if nil_p(val) {
+        return;
+    }
+    rubun_erb_cat_lit(dst, prefix, plen, 1);
+    if exact_str_p(val)
+        || symbol_p(val)
+        || fixnum_p(val)
+        || val == QTRUE
+        || val == QFALSE
+        || (!special_const_p(val) && rbasic_class(val) == rubun_cSafeBuffer)
+    {
+        rubun_append_attr_val_scalar(dst, val, escape);
+    } else if !nil_p(rubun_cBigDecimal) && rtest(rb_obj_is_kind_of(val, rubun_cBigDecimal)) {
+        rubun_append_attr_val_scalar(dst, val, escape);
+    } else {
+        let jv = rb_funcallv(val, id_to_json, 0, ptr::null());
+        rubun_append_attr_val_scalar(dst, jv, escape);
+    }
+    rubun_erb_cat_lit(dst, c"\"".as_ptr(), 1, 1);
+}
+
+pub unsafe fn rubun_erb_cat_aria_attr(
+    dst: VALUE,
+    prefix: *const c_char,
+    plen: c_long,
+    val: VALUE,
+    escape: c_int,
+) {
+    if nil_p(val) {
+        return;
+    }
+    if rb_type_p(val, RUBY_T_ARRAY) || rb_type_p(val, RUBY_T_HASH) {
+        let saved_len = rstring_len(dst);
+        let saved_cr = rb_enc_coderange(dst);
+        rubun_erb_cat_lit(dst, prefix, plen, 1);
+        let mut vctx = RubunTagValCtx {
+            dst,
+            escape,
+            count: 0,
+            failed: 0,
+        };
+        rubun_stream_build_tag_values(&mut vctx, val);
+        if vctx.count == 0 {
+            rb_str_set_len(dst, saved_len as c_long);
+            if saved_cr != RUBY_ENC_CODERANGE_UNKNOWN {
+                rb_enc_coderange_set(dst, saved_cr);
+            }
+            return;
+        }
+        rubun_erb_cat_lit(dst, c"\"".as_ptr(), 1, 1);
+        return;
+    }
+    rubun_erb_cat_lit(dst, prefix, plen, 1);
+    rubun_append_attr_val_scalar(dst, val, escape);
+    rubun_erb_cat_lit(dst, c"\"".as_ptr(), 1, 1);
+}
+
+pub unsafe fn rubun_erb_cat_class_attr(dst: VALUE, val: VALUE, escape: c_int) {
+    if nil_p(val) {
+        return;
+    }
+    rubun_erb_cat_lit(dst, c" class=\"".as_ptr(), 8, 1);
+    if rb_type_p(val, RUBY_T_ARRAY) || rb_type_p(val, RUBY_T_HASH) {
+        let mut vctx = RubunTagValCtx {
+            dst,
+            escape,
+            count: 0,
+            failed: 0,
+        };
+        rubun_stream_build_tag_values(&mut vctx, val);
+    } else {
+        rubun_append_attr_val_scalar(dst, val, escape);
+    }
+    rubun_erb_cat_lit(dst, c"\"".as_ptr(), 1, 1);
+}
+
+pub unsafe fn rubun_erb_cat_class_item(
+    dst: VALUE,
+    val: VALUE,
+    cnt_ptr: *mut c_int,
+    escape: c_int,
+) {
+    let mut vctx = RubunTagValCtx {
+        dst,
+        escape,
+        count: *cnt_ptr,
+        failed: 0,
+    };
+    rubun_stream_build_tag_values(&mut vctx, val);
+    *cnt_ptr = vctx.count;
+}
+
+pub unsafe fn rubun_erb_cat_bool_attr(
+    dst: VALUE,
+    lit: *const c_char,
+    llen: c_long,
+    val: VALUE,
+) {
+    if rtest(val) {
+        rubun_erb_cat_lit(dst, lit, llen, 1);
+    }
+}
+
+pub unsafe fn rubun_erb_cat_tag_options_hash(dst: VALUE, hash: VALUE, escape: c_int) {
+    if nil_p(hash) {
+        return;
+    }
+    let original_len = rstring_len(dst);
+    let original_coderange = rb_enc_coderange(dst);
+    let original_encoding = string_encoding_index(dst);
+    if rubun_stream_tag_options(dst, hash, escape) != 0 {
+        return;
+    }
+    // The native writer may decline an attribute after it appended earlier attributes.
+    rb_str_set_len(dst, original_len as c_long);
+    rb_enc_associate_index(dst, original_encoding);
+    rb_enc_coderange_set(dst, original_coderange);
+    let tb = rb_obj_alloc(rubun_cTagBuilder);
+    let args = [hash, if escape != 0 { QTRUE } else { QFALSE }];
+    let s = rb_funcallv(tb, id_orig_tag_options, 2, args.as_ptr());
+    if rb_type_p(s, RUBY_T_STRING) && rubun_erb_cat_str_raw(dst, s) == 0 {
+        rb_str_concat(dst, s);
+    }
+}
+
+/* ── Native Rust ActionView::RecordIdentifier#dom_id ────────────────────── */
+
+const DOM_ID_CACHE_CAP: usize = 256;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RubunDomIdCache {
+    klass: VALUE,
+    epoch: u64,
+    param_key: VALUE, /* frozen String e.g. "card" */
+    fast_ar: c_int,   /* 1 if standard ActiveRecord subclass without custom to_model/to_key */
+}
+
+static mut rubun_dom_id_cache: [RubunDomIdCache; DOM_ID_CACHE_CAP] = [RubunDomIdCache {
+    klass: 0,
+    epoch: 0,
+    param_key: QNIL,
+    fast_ar: 0,
+}; DOM_ID_CACHE_CAP];
+
+unsafe fn rubun_dom_id_lookup(cls: VALUE) -> *mut RubunDomIdCache {
+    let slot =
+        (((cls as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (DOM_ID_CACHE_CAP - 1);
+    let e = ptr::addr_of_mut!(rubun_dom_id_cache[slot]);
+    let ep = rubun_mixin_epoch
+        .wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id_to_model)] as u64)
+        .wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id_to_key)] as u64);
+    if (*e).klass == cls && (*e).epoch == ep {
+        return e;
+    }
+
+    /* Populate cache only for permanent ActiveRecord::Base subclasses */
+    if !nil_p(rubun_cARBase)
+        && rubun_is_permanent_class(cls)
+        && rb_class_inherited_p(cls, rubun_cARBase) == QTRUE
+    {
+        let mn = rb_funcallv(cls, id_model_name, 0, ptr::null());
+        let pk = rb_funcallv(mn, id_param_key, 0, ptr::null());
+        if rb_type_p(pk, RUBY_T_STRING) {
+            (*e).klass = cls;
+            (*e).epoch = ep;
+            (*e).param_key = pk;
+            (*e).fast_ar = 1;
+            rubun_gc_pin_class(cls);
+            rubun_gc_pin(pk);
+            return e;
+        }
+    }
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn rubun_av_dom_id(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if argc < 1 || argc > 2 {
+        return rb_funcallv(self_val, id_orig_dom_id, argc, argv as *const VALUE);
+    }
+    let rec = *argv.offset(0);
+    let prefix = if argc == 2 { *argv.offset(1) } else { QNIL };
+    if !rtest(rec) || special_const_p(rec) || rb_type_p(rec, RUBY_T_CLASS) {
+        return rb_funcallv(self_val, id_orig_dom_id, argc, argv as *const VALUE);
+    }
+
+    let cls = rbasic_class(rec);
+    let ce = rubun_dom_id_lookup(cls);
+    if !ce.is_null() && (*ce).fast_ar != 0 {
+        /* Call to_key via fast IC (usually [id]) */
+        static mut ic_to_key: RubunIC = RubunIC::new();
+        let pk = (*ce).param_key;
+        let key = rubun_ic_call0(ptr::addr_of_mut!(ic_to_key), rec, id_to_key);
+        let pklen = rstring_len(pk);
+
+        let ps = if rtest(prefix) {
+            if symbol_p(prefix) {
+                rb_sym2str(prefix)
+            } else if exact_str_p(prefix) {
+                prefix
+            } else {
+                rb_obj_as_string(prefix)
+            }
+        } else {
+            QNIL
+        };
+        let has_prefix = !nil_p(ps);
+        let pflen = if has_prefix { rstring_len(ps) } else { 0 };
+        let non_7bit = (rb_enc_coderange(pk) != RUBY_ENC_CODERANGE_7BIT)
+            || (has_prefix && rb_enc_coderange(ps) != RUBY_ENC_CODERANGE_7BIT);
+
+        if rb_type_p(key, RUBY_T_ARRAY) && rarray_len(key) == 1 {
+            let idv = *rarray_const_ptr(key).offset(0);
+            if fixnum_p(idv) {
+                let mut num = [0u8; 32];
+                let n = fix2long(idv);
+                let neg = n < 0;
+                let mut u: u64 = if neg {
+                    (-(n + 1)) as u64 + 1
+                } else {
+                    n as u64
+                };
+                let mut idx = num.len();
+                loop {
+                    idx -= 1;
+                    num[idx] = b'0' + (u % 10) as u8;
+                    u /= 10;
+                    if u == 0 {
+                        break;
+                    }
+                }
+                if neg {
+                    idx -= 1;
+                    num[idx] = b'-';
+                }
+                let nlen = (num.len() - idx) as isize;
+
+                let total = (if has_prefix { pflen + 1 } else { 0 }) + pklen + 1 + nlen;
+                let out = rubun_erb_utf8_buf_new(total as c_long);
+                let mut o = rstring_ptr_mut(out);
+                if has_prefix {
+                    ptr::copy_nonoverlapping(rstring_ptr(ps), o, pflen as usize);
+                    o = o.offset(pflen);
+                    *o = b'_';
+                    o = o.add(1);
+                }
+                ptr::copy_nonoverlapping(rstring_ptr(pk), o, pklen as usize);
+                o = o.offset(pklen);
+                *o = b'_';
+                o = o.add(1);
+                ptr::copy_nonoverlapping(num.as_ptr().add(idx), o, nlen as usize);
+                rb_str_set_len(out, total as c_long);
+                if non_7bit {
+                    rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_UNKNOWN);
+                }
+                return out;
+            }
+            if nil_p(idv) {
+                /* New record -> "#{prefix || 'new'}_#{param_key}" */
+                let eff_pflen = if has_prefix { pflen } else { 3 };
+                let total = eff_pflen + 1 + pklen;
+                let out = rubun_erb_utf8_buf_new(total as c_long);
+                let mut o = rstring_ptr_mut(out);
+                if has_prefix {
+                    ptr::copy_nonoverlapping(rstring_ptr(ps), o, pflen as usize);
+                } else {
+                    ptr::copy_nonoverlapping(b"new".as_ptr(), o, 3);
+                }
+                o = o.offset(eff_pflen);
+                *o = b'_';
+                o = o.add(1);
+                ptr::copy_nonoverlapping(rstring_ptr(pk), o, pklen as usize);
+                rb_str_set_len(out, total as c_long);
+                if non_7bit {
+                    rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_UNKNOWN);
+                }
+                return out;
+            }
+        } else if nil_p(key) {
+            let eff_pflen = if has_prefix { pflen } else { 3 };
+            let total = eff_pflen + 1 + pklen;
+            let out = rubun_erb_utf8_buf_new(total as c_long);
+            let mut o = rstring_ptr_mut(out);
+            if has_prefix {
+                ptr::copy_nonoverlapping(rstring_ptr(ps), o, pflen as usize);
+            } else {
+                ptr::copy_nonoverlapping(b"new".as_ptr(), o, 3);
+            }
+            o = o.offset(eff_pflen);
+            *o = b'_';
+            o = o.add(1);
+            ptr::copy_nonoverlapping(rstring_ptr(pk), o, pklen as usize);
+            rb_str_set_len(out, total as c_long);
+            if non_7bit {
+                rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_UNKNOWN);
+            }
+            return out;
+        }
+    }
+    rb_funcallv(self_val, id_orig_dom_id, argc, argv as *const VALUE)
+}
+
+/* ── Section 4: Native Rust Route URL Helpers & 256-Byte LUT URI Escaping ─ */
+
+/* RFC 3986 UNRESERVED + SUB_DELIMS + ":@" */
+static mut rubun_uri_seg_safe: [u8; 256] = [0; 256];
+static mut rubun_uri_path_safe: [u8; 256] = [0; 256];
+static mut rubun_uri_frag_safe: [u8; 256] = [0; 256];
+const RUBUN_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+unsafe fn rubun_init_uri_luts() {
+    rubun_uri_seg_safe = [0; 256];
+    rubun_uri_path_safe = [0; 256];
+    rubun_uri_frag_safe = [0; 256];
+    for c in b'a'..=b'z' {
+        rubun_uri_seg_safe[c as usize] = 1;
+    }
+    for c in b'A'..=b'Z' {
+        rubun_uri_seg_safe[c as usize] = 1;
+    }
+    for c in b'0'..=b'9' {
+        rubun_uri_seg_safe[c as usize] = 1;
+    }
+    for &c in b"-._~!$&'()*+,;=:@" {
+        rubun_uri_seg_safe[c as usize] = 1;
+    }
+    rubun_uri_path_safe = rubun_uri_seg_safe;
+    rubun_uri_path_safe[b'/' as usize] = 1;
+    rubun_uri_frag_safe = rubun_uri_path_safe;
+    rubun_uri_frag_safe[b'?' as usize] = 1;
+}
+
+unsafe fn rubun_cat_uri_escaped_str(dst: VALUE, src: VALUE, lut: *const u8) {
+    let mut p = rstring_ptr(src);
+    let len = rstring_len(src);
+    /* Fast scan: 99.9% of segments/slugs/IDs need ZERO percent-encoding! */
+    let mut i: isize = 0;
+    while i < len && *lut.add(*p.offset(i) as usize) != 0 {
+        i += 1;
+    }
+    if i == len {
+        rubun_erb_cat_lit(dst, p as *const c_char, len as c_long, 1);
+        return;
+    }
+    let old_len = rstring_len(dst);
+    let old_cr = rb_enc_coderange(dst);
+    rubun_erb_ensure_cap(dst, old_len, len * 3);
+    p = rstring_ptr(src); /* re-fetch after modify_expand */
+    let base = rstring_ptr_mut(dst);
+    let mut out = base.offset(old_len);
+    if i > 0 {
+        ptr::copy_nonoverlapping(p, out, i as usize);
+        out = out.offset(i);
+    }
+    while i < len {
+        let c = *p.offset(i);
+        if *lut.add(c as usize) != 0 {
+            *out = c;
+            out = out.add(1);
+        } else {
+            *out = b'%';
+            *out.add(1) = RUBUN_HEX_UPPER[(c >> 4) as usize];
+            *out.add(2) = RUBUN_HEX_UPPER[(c & 0x0f) as usize];
+            out = out.add(3);
+        }
+        i += 1;
+    }
+    rb_str_set_len(dst, out.offset_from(base) as c_long);
+    if old_cr == RUBY_ENC_CODERANGE_7BIT || old_cr == RUBY_ENC_CODERANGE_VALID {
+        rb_enc_coderange_set(dst, old_cr);
+    }
+}
+
+unsafe fn rubun_uri_escape_lut(str_val: VALUE, lut: *const u8) -> VALUE {
+    let s = if rb_type_p(str_val, RUBY_T_STRING) {
+        str_val
+    } else {
+        rb_obj_as_string(str_val)
+    };
+    let p = rstring_ptr(s);
+    let len = rstring_len(s);
+    let mut i: isize = 0;
+    while i < len && *lut.add(*p.offset(i) as usize) != 0 {
+        i += 1;
+    }
+    if i == len {
+        return rb_usascii_str_new(p as *const c_char, len as c_long);
+    }
+    let out = rubun_erb_usascii_buf_new((len + 16) as c_long);
+    rubun_cat_uri_escaped_str(out, s, lut);
+    out
+}
+
+unsafe extern "C" fn rubun_utils_escape_segment(_self: VALUE, seg: VALUE) -> VALUE {
+    rubun_uri_escape_lut(seg, ptr::addr_of!(rubun_uri_seg_safe) as *const u8)
+}
+
+unsafe extern "C" fn rubun_utils_escape_path(_self: VALUE, path: VALUE) -> VALUE {
+    rubun_uri_escape_lut(path, ptr::addr_of!(rubun_uri_path_safe) as *const u8)
+}
+
+unsafe extern "C" fn rubun_utils_escape_fragment(_self: VALUE, frag: VALUE) -> VALUE {
+    rubun_uri_escape_lut(frag, ptr::addr_of!(rubun_uri_frag_safe) as *const u8)
+}
+
+/* Pre-flattened Route Plan Cache for OptimizedUrlHelper#call */
+const ROUTE_PLAN_CAP: usize = 4096;
+const ROUTE_PLAN_MAX_SEGS: usize = 8;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RubunRoutePlan {
+    helper_obj: VALUE,
+    eligible: c_int, /* 1 = fast-path eligible, -1 = ineligible */
+    n_args: c_int,   /* @arg_size */
+    n_segs: c_int,   /* literal segments count (n_args + 1) */
+    segs: [*mut c_char; ROUTE_PLAN_MAX_SEGS],
+    seg_lens: [c_long; ROUTE_PLAN_MAX_SEGS],
+    arg_map: [c_int; ROUTE_PLAN_MAX_SEGS], /* maps positional parameter slot -> args[idx] */
+    static_len: c_long,
+}
+
+const EMPTY_ROUTE_PLAN: RubunRoutePlan = RubunRoutePlan {
+    helper_obj: 0,
+    eligible: 0,
+    n_args: 0,
+    n_segs: 0,
+    segs: [ptr::null_mut(); ROUTE_PLAN_MAX_SEGS],
+    seg_lens: [0; ROUTE_PLAN_MAX_SEGS],
+    arg_map: [0; ROUTE_PLAN_MAX_SEGS],
+    static_len: 0,
+};
+
+static mut rubun_route_plans: [RubunRoutePlan; ROUTE_PLAN_CAP] = [EMPTY_ROUTE_PLAN; ROUTE_PLAN_CAP];
+static mut rubun_route_plan_helpers: VALUE = QNIL;
+
+unsafe fn rubun_route_plan_fail(plan: *mut RubunRoutePlan) -> *mut RubunRoutePlan {
+    for i in 0..ROUTE_PLAN_MAX_SEGS {
+        if !(*plan).segs[i].is_null() {
+            libc::free((*plan).segs[i] as *mut c_void);
+            (*plan).segs[i] = ptr::null_mut();
+        }
+    }
+    (*plan).eligible = -1;
+    plan
+}
+
+unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
+    let slot = (((helper as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize
+        & (ROUTE_PLAN_CAP - 1);
+    let plan = ptr::addr_of_mut!(rubun_route_plans[slot]);
+    if !nil_p(rubun_route_plan_helpers)
+        && (slot as isize) < rarray_len(rubun_route_plan_helpers)
+        && *rarray_const_ptr(rubun_route_plan_helpers).add(slot) == helper
+        && (*plan).eligible != 0
+    {
+        return plan;
+    }
+    /* Free any evicted segments if slot collision */
+    if (*plan).eligible != 0 {
+        for i in 0..ROUTE_PLAN_MAX_SEGS {
+            if !(*plan).segs[i].is_null() {
+                libc::free((*plan).segs[i] as *mut c_void);
+                (*plan).segs[i] = ptr::null_mut();
+            }
+        }
+    }
+    if nil_p(rubun_route_plan_helpers) {
+        rubun_route_plan_helpers = rb_ary_new_capa(ROUTE_PLAN_CAP as c_long);
+        rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_helpers));
+    }
+    rb_ary_store(rubun_route_plan_helpers, slot as c_long, helper);
+    *plan = EMPTY_ROUTE_PLAN;
+    (*plan).helper_obj = helper;
+    (*plan).eligible = -1;
+
+    let route = rb_attr_get(helper, id_ivar_route);
+    let opts = rb_attr_get(helper, id_ivar_options);
+    let req_parts = rb_attr_get(helper, id_ivar_required_parts);
+    let arg_sz_v = rb_attr_get(helper, id_ivar_arg_size);
+
+    if !fixnum_p(arg_sz_v) || !rb_type_p(req_parts, RUBY_T_ARRAY) || nil_p(route) {
+        return plan;
+    }
+    let n_args = fix2long(arg_sz_v) as c_int;
+    if n_args < 0 || (n_args as usize) >= ROUTE_PLAN_MAX_SEGS {
+        return plan;
+    }
+
+    /* Ensure route defaults (@options) have none of the special URL keys */
+    if rb_type_p(opts, RUBY_T_HASH) {
+        if !nil_p(rb_hash_lookup2(opts, sym_trailing_slash, QNIL))
+            || !nil_p(rb_hash_lookup2(opts, sym_original_script_name, QNIL))
+            || !nil_p(rb_hash_lookup2(opts, sym_script_name, QNIL))
+            || !nil_p(rb_hash_lookup2(opts, sym_params, QNIL))
+            || !nil_p(rb_hash_lookup2(opts, sym_anchor, QNIL))
+            || !nil_p(rb_hash_lookup2(opts, sym_format, QNIL))
+        {
+            return plan;
+        }
+    }
+
+    let pf = rb_attr_get(route, id_ivar_path_formatter);
+    if nil_p(pf) {
+        return plan;
+    }
+    let parts = rb_attr_get(pf, id_ivar_parts);
+    if !rb_type_p(parts, RUBY_T_ARRAY) {
+        return plan;
+    }
+
+    /* Flatten static strings between Parameter slots; allow trailing optional (.:format) */
+    let mut cur_buf = [0u8; 512];
+    let mut cur_len: usize = 0;
+    let mut seg_i: usize = 0;
+    let nparts = rarray_len(parts);
+    for i in 0..nparts {
+        let item = *rarray_const_ptr(parts).offset(i);
+        if rb_type_p(item, RUBY_T_STRING) {
+            let ilen = rstring_len(item) as usize;
+            if cur_len + ilen >= cur_buf.len() {
+                return rubun_route_plan_fail(plan);
+            }
+            ptr::copy_nonoverlapping(rstring_ptr(item), cur_buf.as_mut_ptr().add(cur_len), ilen);
+            cur_len += ilen;
+        } else if !nil_p(rubun_cJourneyParam) && rtest(rb_obj_is_kind_of(item, rubun_cJourneyParam))
+        {
+            let pname = rstruct_get(item, 0); /* Parameter = Struct.new(:name, :escaper) */
+            let mut matched: c_int = -1;
+            let req_len = rarray_len(req_parts);
+            for k in 0..(n_args as isize) {
+                if k < req_len && *rarray_const_ptr(req_parts).offset(k) == pname {
+                    matched = k as c_int;
+                    break;
+                }
+            }
+            if matched < 0 || (seg_i as c_int) >= n_args {
+                return rubun_route_plan_fail(plan);
+            }
+            let seg_mem = libc::malloc(cur_len + 1) as *mut u8;
+            if seg_mem.is_null() {
+                return rubun_route_plan_fail(plan);
+            }
+            ptr::copy_nonoverlapping(cur_buf.as_ptr(), seg_mem, cur_len);
+            *seg_mem.add(cur_len) = 0;
+            (*plan).segs[seg_i] = seg_mem as *mut c_char;
+            (*plan).seg_lens[seg_i] = cur_len as c_long;
+            (*plan).static_len += cur_len as c_long;
+            (*plan).arg_map[seg_i] = matched;
+            seg_i += 1;
+            cur_len = 0;
+        } else if !nil_p(rubun_cJourneyFmt) && rtest(rb_obj_is_kind_of(item, rubun_cJourneyFmt)) {
+            /* Child Format: only allow if it's purely optional (.:format) which evaluates to "" */
+            let cparts = rb_attr_get(item, id_ivar_parts);
+            if !rb_type_p(cparts, RUBY_T_ARRAY) || rarray_len(cparts) != 2 {
+                return rubun_route_plan_fail(plan);
+            }
+            let cp1 = *rarray_const_ptr(cparts).offset(1);
+            if nil_p(rubun_cJourneyParam) || !rtest(rb_obj_is_kind_of(cp1, rubun_cJourneyParam)) {
+                return rubun_route_plan_fail(plan);
+            }
+            if rstruct_get(cp1, 0) != sym_format {
+                return rubun_route_plan_fail(plan);
+            }
+            /* Safe to skip optional (.:format) since :format is not in @options or args! */
+        } else {
+            return rubun_route_plan_fail(plan);
+        }
+    }
+    if (seg_i as c_int) != n_args {
+        return rubun_route_plan_fail(plan);
+    }
+    let seg_mem = libc::malloc(cur_len + 1) as *mut u8;
+    if seg_mem.is_null() {
+        return rubun_route_plan_fail(plan);
+    }
+    ptr::copy_nonoverlapping(cur_buf.as_ptr(), seg_mem, cur_len);
+    *seg_mem.add(cur_len) = 0;
+    (*plan).segs[seg_i] = seg_mem as *mut c_char;
+    (*plan).seg_lens[seg_i] = cur_len as c_long;
+    (*plan).static_len += cur_len as c_long;
+    (*plan).n_args = n_args;
+    (*plan).n_segs = (seg_i + 1) as c_int;
+    (*plan).eligible = 1;
+    plan
+}
+
+#[inline]
+fn is_reserved_url_opt_key(k: &[u8]) -> bool {
+    matches!(
+        k,
+        b"anchor"
+            | b"format"
+            | b"trailing_slash"
+            | b"script_name"
+            | b"original_script_name"
+            | b"only_path"
+            | b"host"
+            | b"port"
+            | b"protocol"
+            | b"subdomain"
+            | b"domain"
+            | b"tld_length"
+            | b"params"
+            | b"controller"
+            | b"action"
+            | b"use_route"
+            | b"path_params"
+    )
+}
+
+#[inline]
+unsafe fn rubun_cat_www_form_escaped(dst: VALUE, src: VALUE) {
+    let p = rstring_ptr(src);
+    let len = rstring_len(src) as usize;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+    while i < len {
+        let b = *p.add(i);
+        let safe = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.';
+        if !safe {
+            if i > run_start {
+                rubun_erb_cat_lit(dst, p.add(run_start) as *const c_char, (i - run_start) as c_long, 1);
+            }
+            if b == b' ' {
+                rubun_erb_cat_lit(dst, c"+".as_ptr(), 1, 1);
+            } else {
+                let esc = [b'%', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]];
+                rubun_erb_cat_lit(dst, esc.as_ptr() as *const c_char, 3, 1);
+            }
+            run_start = i + 1;
+        }
+        i += 1;
+    }
+    if len > run_start {
+        rubun_erb_cat_lit(dst, p.add(run_start) as *const c_char, (len - run_start) as c_long, 1);
+    }
+}
+
+struct SingleQueryKv {
+    key: VALUE,
+    val: VALUE,
+    count: usize,
+}
+
+unsafe extern "C" fn single_query_kv_cb(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut SingleQueryKv);
+    ctx.count += 1;
+    if ctx.count > 1 {
+        return ST_STOP;
+    }
+    ctx.key = k;
+    ctx.val = v;
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn rubun_opt_url_helper_call(
+    self_val: VALUE,
+    t: VALUE,
+    method_name: VALUE,
+    args: VALUE,
+    inner_options: VALUE,
+    url_strategy: VALUE,
+) -> VALUE {
+    let has_single_query = !nil_p(inner_options)
+        && exact_hash_p(inner_options)
+        && rhash_size(inner_options) == 1;
+    if (nil_p(inner_options) || has_single_query)
+        && url_strategy == rubun_rs_PATH
+        && rb_type_p(args, RUBY_T_ARRAY)
+    {
+        let plan = rubun_route_plan_for(self_val);
+        if (*plan).eligible == 1 && rarray_len(args) == ((*plan).n_args as isize) {
+            let mut q_key_str = QNIL;
+            let mut q_val = QNIL;
+            let mut query_ok = !has_single_query;
+            if has_single_query {
+                let mut kv = SingleQueryKv {
+                    key: QNIL,
+                    val: QNIL,
+                    count: 0,
+                };
+                rb_hash_foreach(inner_options, single_query_kv_cb, &mut kv as *mut SingleQueryKv as VALUE);
+                if kv.count == 1 && (symbol_p(kv.key) || exact_str_p(kv.key)) {
+                    let ks = if symbol_p(kv.key) { rb_sym2str(kv.key) } else { kv.key };
+                    let kbytes = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
+                    if !kbytes.is_empty()
+                        && !is_reserved_url_opt_key(kbytes)
+                        && (nil_p(kv.val) || exact_str_p(kv.val) || fixnum_p(kv.val) || symbol_p(kv.val))
+                    {
+                        // Verify key is not one of the route's own parts (e.g. :id, :slug, :format)
+                        let route = rb_attr_get(self_val, id_ivar_route);
+                        let rparts = if !nil_p(route) { rb_attr_get(route, id_ivar_parts) } else { QNIL };
+                        let mut collides = false;
+                        if exact_ary_p(rparts) {
+                            let ksym = if symbol_p(kv.key) {
+                                kv.key
+                            } else {
+                                id2sym(rb_intern2(rstring_ptr(ks) as *const c_char, rstring_len(ks) as c_long))
+                            };
+                            let plen = rarray_len(rparts);
+                            for pi in 0..plen {
+                                if rarray_aref(rparts, pi) == ksym {
+                                    collides = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            collides = true;
+                        }
+                        if !collides {
+                            q_key_str = ks;
+                            q_val = kv.val;
+                            query_ok = true;
+                        }
+                    }
+                }
+            }
+            if query_ok {
+                /* Verify optimize_routes_generation?(t) and no special url_options / script_name */
+                static mut ic_opt_gen: RubunIC = RubunIC::new();
+                static mut ic_url_opts: RubunIC = RubunIC::new();
+                static mut ic_routes: RubunIC = RubunIC::new();
+                if rtest(rubun_ic_call0(
+                    ptr::addr_of_mut!(ic_opt_gen),
+                    t,
+                    id_optimize_routes_p,
+                )) {
+                    let uopts = rubun_ic_call0(ptr::addr_of_mut!(ic_url_opts), t, id_url_options);
+                    if rb_type_p(uopts, RUBY_T_HASH) {
+                        let sn = rb_hash_lookup2(uopts, sym_script_name, QNIL);
+                        let sn_empty =
+                            nil_p(sn) || (rb_type_p(sn, RUBY_T_STRING) && rstring_len(sn) == 0);
+                        if sn_empty
+                            && !rtest(rb_hash_lookup2(uopts, sym_trailing_slash, QNIL))
+                            && nil_p(rb_hash_lookup2(uopts, sym_original_script_name, QNIL))
+                            && nil_p(rb_hash_lookup2(uopts, sym_params, QNIL))
+                            && nil_p(rb_hash_lookup2(uopts, sym_anchor, QNIL))
+                        {
+                            let rset = rubun_ic_call0(ptr::addr_of_mut!(ic_routes), t, id__routes);
+                            let rset_cls = if special_const_p(rset) { QNIL } else { rbasic_class(rset) };
+                            let rset_plain = (!nil_p(rubun_cRouteSet) && rset_cls == rubun_cRouteSet)
+                                || (!nil_p(rubun_cLazyRouteSet) && rset_cls == rubun_cLazyRouteSet);
+                            let rur = if !rset_plain {
+                                QUNDEF
+                            } else {
+                                rb_attr_get(rset, id_ivar_relative_url_root)
+                            };
+                            if rur != QUNDEF
+                                && (nil_p(rur)
+                                    || (rb_type_p(rur, RUBY_T_STRING) && rstring_len(rur) == 0))
+                            {
+                                /* Fast path: parameterize args & build path in ONE single String! */
+                                let mut pvals = [QNIL; ROUTE_PLAN_MAX_SEGS];
+                                let n_args = (*plan).n_args as usize;
+                                let mut est: c_long = (*plan).static_len + 32;
+                                static mut ic_to_param: RubunIC = RubunIC::new();
+                                let mut ok = true;
+                                for i in 0..n_args {
+                                    let a = *rarray_const_ptr(args).offset((*plan).arg_map[i] as isize);
+                                    if exact_str_p(a) {
+                                        let alen = rstring_len(a);
+                                        if alen == 0 {
+                                            ok = false;
+                                            break;
+                                        }
+                                        est += alen as c_long;
+                                        pvals[i] = a;
+                                    } else if fixnum_p(a) {
+                                        est += 12;
+                                        pvals[i] = a;
+                                    } else {
+                                        let pv = rubun_ic_call0(
+                                            ptr::addr_of_mut!(ic_to_param),
+                                            a,
+                                            id_to_param,
+                                        );
+                                        if nil_p(pv)
+                                            || !rb_type_p(pv, RUBY_T_STRING)
+                                            || rstring_len(pv) == 0
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                        est += rstring_len(pv) as c_long;
+                                        pvals[i] = pv;
+                                    }
+                                }
+                                if ok {
+                                    let out = rubun_erb_utf8_buf_new(est);
+                                    for i in 0..n_args {
+                                        if (*plan).seg_lens[i] > 0 {
+                                            rubun_erb_cat_lit(
+                                                out,
+                                                (*plan).segs[i] as *const c_char,
+                                                (*plan).seg_lens[i],
+                                                1,
+                                            );
+                                        }
+                                        let pv = pvals[i];
+                                        if fixnum_p(pv) {
+                                            rubun_erb_cat_fixnum(out, fix2long(pv) as c_long);
+                                        } else {
+                                            rubun_cat_uri_escaped_str(
+                                                out,
+                                                pv,
+                                                ptr::addr_of!(rubun_uri_seg_safe) as *const u8,
+                                            );
+                                        }
+                                    }
+                                    if (*plan).seg_lens[n_args] > 0 {
+                                        rubun_erb_cat_lit(
+                                            out,
+                                            (*plan).segs[n_args] as *const c_char,
+                                            (*plan).seg_lens[n_args],
+                                            1,
+                                        );
+                                    }
+                                    if has_single_query && !nil_p(q_val) {
+                                        rubun_erb_cat_lit(out, c"?".as_ptr(), 1, 1);
+                                        rubun_cat_www_form_escaped(out, q_key_str);
+                                        rubun_erb_cat_lit(out, c"=".as_ptr(), 1, 1);
+                                        if fixnum_p(q_val) {
+                                            rubun_erb_cat_fixnum(out, fix2long(q_val) as c_long);
+                                        } else if symbol_p(q_val) {
+                                            rubun_cat_www_form_escaped(out, rb_sym2str(q_val));
+                                        } else {
+                                            rubun_cat_www_form_escaped(out, q_val);
+                                        }
+                                    }
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let argv5 = [t, method_name, args, inner_options, url_strategy];
+    rb_funcallv(self_val, id_orig_opt_url_call, 5, argv5.as_ptr())
+}
+
+/* ── Section 5: AOT ERB Template Registry & Direct Partial/Collection Streaming ── */
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RubunErbEntry {
+    rel_path: *const c_char,       /* e.g. "app/views/boards/_card.html.erb" */
+    fn_ptr: Option<RubunErbFn>,    /* fn(self, local_assigns, output_buffer, raw_buf) */
+    has_strict_locals: c_int,
+    strict_keys_csv: *const c_char, /* sorted comma-separated strict local names or NULL */
+    static_bytes: c_long,           /* sum of literal HTML bytes for OutputBuffer pre-sizing! */
+    high_water: c_long,             /* adaptive high-water mark */
+    build_mtime: libc::time_t,      /* file mtime at compile time (for dev reload check) */
+    uses_yield: c_int,              /* 1 if template body contains `yield` (needs _layout_for block!) */
+}
+
+const EMPTY_ERB_ENTRY: RubunErbEntry = RubunErbEntry {
+    rel_path: ptr::null(),
+    fn_ptr: None,
+    has_strict_locals: 0,
+    strict_keys_csv: ptr::null(),
+    static_bytes: 0,
+    high_water: 256,
+    build_mtime: 0,
+    uses_yield: 0,
+};
+
+/* Dynamic growable ERB template registry (supports 5,000+ templates for large Rails monoliths!) */
+static mut rubun_erb_entries: *mut RubunErbEntry = ptr::null_mut();
+static mut rubun_erb_cap: usize = 0;
+static mut rubun_erb_count: c_int = 0;
+static mut rubun_erb_path_hash: VALUE = QNIL; /* Hash: rel_path String => INT2FIX(idx) */
+static mut rubun_erb_app_prefix: VALUE = QNIL; /* "#{Rails.root}/" */
+static mut rubun_sym_fallback: VALUE = QNIL;
+
+#[inline(always)]
+unsafe fn rubun_erb_entry_ptr(idx: c_int) -> *mut RubunErbEntry {
+    rubun_erb_entries.add(idx as usize)
+}
+
+pub unsafe fn rubun_erb_register_template(
+    rel_path: *const c_char,
+    fn_ptr: RubunErbFn,
+    has_strict_locals: c_int,
+    strict_keys_csv: *const c_char,
+    static_bytes: c_long,
+    build_mtime: c_long,
+    uses_yield: c_int,
+) {
+    let idx = rubun_erb_count as usize;
+    if idx >= rubun_erb_cap {
+        let new_cap = if rubun_erb_cap == 0 { 256 } else { rubun_erb_cap * 2 };
+        let new_bytes = new_cap * std::mem::size_of::<RubunErbEntry>();
+        let new_ptr = if rubun_erb_entries.is_null() {
+            libc::malloc(new_bytes)
+        } else {
+            libc::realloc(rubun_erb_entries as *mut c_void, new_bytes)
+        } as *mut RubunErbEntry;
+        if new_ptr.is_null() {
+            return;
+        }
+        rubun_erb_entries = new_ptr;
+        rubun_erb_cap = new_cap;
+    }
+    if nil_p(rubun_erb_path_hash) {
+        rubun_erb_path_hash = rb_hash_new();
+        rubun_gc_pin(rubun_erb_path_hash);
+    }
+    rubun_erb_count += 1;
+    let hw = if static_bytes > 128 {
+        static_bytes.saturating_mul(2)
+    } else {
+        256
+    };
+    *rubun_erb_entries.add(idx) = RubunErbEntry {
+        rel_path,
+        fn_ptr: Some(fn_ptr),
+        has_strict_locals,
+        strict_keys_csv,
+        static_bytes,
+        high_water: hw,
+        build_mtime: build_mtime as libc::time_t,
+        uses_yield,
+    };
+    let k = rb_utf8_str_new_cstr(rel_path);
+    rb_obj_freeze(k);
+    rb_hash_aset(rubun_erb_path_hash, k, int2fix(idx as i64));
+}
+
+#[inline]
+pub unsafe fn rubun_erb_registered_count() -> c_int {
+    rubun_erb_count
+}
+
+pub unsafe fn rubun_erb_lookup_index_by_identifier(identifier: VALUE) -> c_int {
+    if rubun_erb_count == 0
+        || nil_p(rubun_erb_path_hash)
+        || !rb_type_p(identifier, RUBY_T_STRING)
+    {
+        return -1;
+    }
+    let mut rel = identifier;
+    if !nil_p(rubun_erb_app_prefix) {
+        let plen = rstring_len(rubun_erb_app_prefix);
+        let ilen = rstring_len(identifier);
+        if ilen > plen
+            && libc::memcmp(
+                rstring_ptr(identifier) as *const c_void,
+                rstring_ptr(rubun_erb_app_prefix) as *const c_void,
+                plen as usize,
+            ) == 0
+        {
+            rel = rb_utf8_str_new(
+                rstring_ptr(identifier).offset(plen) as *const c_char,
+                (ilen - plen) as c_long,
+            );
+        }
+    }
+    let v = rb_hash_aref(rubun_erb_path_hash, rel);
+    if fixnum_p(v) {
+        let idx = fix2long(v) as c_int;
+        if idx >= 0 && idx < rubun_erb_count {
+            return idx;
+        }
+    }
+    -1
+}
+
+/* Use the same listener predicate as ActiveSupport::Notifications.instrument. */
+#[inline(always)]
+unsafe fn erb_logger_silent_above(logger: VALUE, min_level: c_long) -> bool {
+    if special_const_p(logger) {
+        return false;
+    }
+    static mut id_bcast: ID = 0;
+    static mut id_lvl: ID = 0;
+    static mut id_llk: ID = 0;
+    static mut c_bcast: VALUE = QNIL;
+    static mut c_asl: VALUE = QNIL;
+    if id_bcast == 0 {
+        id_bcast = rb_intern(c"@broadcasts".as_ptr());
+        id_lvl = rb_intern(c"@level".as_ptr());
+        id_llk = rb_intern(c"@local_level_key".as_ptr());
+    }
+    if nil_p(c_bcast) {
+        c_bcast = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::BroadcastLogger".as_ptr());
+        if !nil_p(c_bcast) { rubun_gc_pin(c_bcast); }
+    }
+    if nil_p(c_asl) {
+        c_asl = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Logger".as_ptr());
+        if !nil_p(c_asl) { rubun_gc_pin(c_asl); }
+    }
+    let check_one = |lg: VALUE| -> bool {
+        if special_const_p(lg) || nil_p(c_asl) {
+            return false;
+        }
+        let kl = rb_obj_class(lg);
+        if kl != c_asl && !rtest(rb_obj_is_kind_of(lg, c_asl)) {
+            return false;
+        }
+        let llk = rb_attr_get(lg, id_llk);
+        if !nil_p(llk) {
+            let loc = crate::rails_rt::rubun_ies_lookup_key(llk);
+            if loc == QUNDEF {
+                return false;
+            }
+            if !nil_p(loc) {
+                return fixnum_p(loc) && fix2long(loc) > min_level;
+            }
+        }
+        let lvl = rb_attr_get(lg, id_lvl);
+        fixnum_p(lvl) && fix2long(lvl) > min_level
+    };
+    let kl = rb_obj_class(logger);
+    if !nil_p(c_bcast) && kl == c_bcast {
+        let bcast = rb_attr_get(logger, id_bcast);
+        if !exact_ary_p(bcast) {
+            return false;
+        }
+        let n = rarray_len(bcast);
+        if n == 0 || n > 4 {
+            return false;
+        }
+        for i in 0..n {
+            if !check_one(rarray_aref(bcast, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    check_one(logger)
+}
+
+/// Checks if a single ActiveSupport::Notifications listener is a known production no-op
+/// for ActionView render events:
+///   1. ActionView::LogSubscriber when Rails.logger.level > min_log_level
+///      (DEBUG=0 for render_partial/render_collection; INFO=1 for render_template/render_layout)
+///   2. ActionView::StructuredEventSubscriber when ActiveSupport.event_reporter.subscribers is empty
+unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -> bool {
+    static mut INIT: bool = false;
+    static mut id_delegate: ID = 0;
+    static mut id_rails_logger: ID = 0;
+    static mut id_as_event_reporter: ID = 0;
+    static mut id_ev_subs: ID = 0;
+    static mut m_rails: VALUE = QNIL;
+    static mut m_as: VALUE = QNIL;
+    static mut c_av_ls: VALUE = QNIL;
+    static mut c_av_ses: VALUE = QNIL;
+
+    if !INIT {
+        INIT = true;
+        id_delegate = rb_intern(c"@delegate".as_ptr());
+        id_rails_logger = rb_intern(c"@logger".as_ptr());
+        id_as_event_reporter = rb_intern(c"@event_reporter".as_ptr());
+        id_ev_subs = rb_intern(c"@subscribers".as_ptr());
+    }
+    if nil_p(m_rails) {
+        m_rails = crate::patch_rt::rubun_lookup_const_path(c"Rails".as_ptr());
+        if !nil_p(m_rails) { rubun_gc_pin(m_rails); }
+    }
+    if nil_p(m_as) {
+        m_as = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport".as_ptr());
+        if !nil_p(m_as) { rubun_gc_pin(m_as); }
+    }
+    if nil_p(c_av_ls) {
+        c_av_ls = crate::patch_rt::rubun_lookup_const_path(c"ActionView::LogSubscriber".as_ptr());
+        if !nil_p(c_av_ls) { rubun_gc_pin(c_av_ls); }
+    }
+    if nil_p(c_av_ses) {
+        c_av_ses = crate::patch_rt::rubun_lookup_const_path(c"ActionView::StructuredEventSubscriber".as_ptr());
+        if !nil_p(c_av_ses) { rubun_gc_pin(c_av_ses); }
+    }
+    if special_const_p(listener) {
+        return false;
+    }
+    let del = rb_attr_get(listener, id_delegate);
+    if special_const_p(del) {
+        return false;
+    }
+    let dcls = rbasic_class(del);
+    if !nil_p(c_av_ls) && dcls == c_av_ls {
+        if !nil_p(m_rails) {
+            let lg = rb_attr_get(m_rails, id_rails_logger);
+            return erb_logger_silent_above(lg, min_log_level);
+        }
+        return false;
+    }
+    if !nil_p(c_av_ses) && dcls == c_av_ses {
+        if !nil_p(m_as) {
+            let ev = rb_attr_get(m_as, id_as_event_reporter);
+            if !special_const_p(ev) {
+                let subs = rb_attr_get(ev, id_ev_subs);
+                if exact_ary_p(subs) && rarray_len(subs) == 0 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    false
+}
+
+pub unsafe fn rubun_notif_has_no_subscribers(event_name: VALUE) -> c_int {
+    if nil_p(rubun_mNotif) {
+        return 0;
+    }
+    let notif = rb_attr_get(rubun_mNotif, id_notifier_ivar);
+    if nil_p(notif) || special_const_p(notif) || rbasic_class(notif) != rubun_cFanout {
+        return 0;
+    }
+    static mut id_ivar_alf: ID = 0;
+    static mut id_ivar_backend: ID = 0;
+    static mut id_all_listeners_for: ID = 0;
+    if id_ivar_alf == 0 {
+        id_ivar_alf = rb_intern(c"@all_listeners_for".as_ptr());
+        id_ivar_backend = rb_intern(c"@backend".as_ptr());
+        id_all_listeners_for = rb_intern(c"all_listeners_for".as_ptr());
+    }
+    // Zero-Ruby-call lookup into Fanout#@all_listeners_for.@backend[event_name]
+    let mut ls: VALUE = QUNDEF;
+    let alf = rb_attr_get(notif, id_ivar_alf);
+    if !special_const_p(alf) {
+        let mut backend = rb_attr_get(alf, id_ivar_backend);
+        if !exact_hash_p(backend) && !special_const_p(backend) {
+            backend = rb_attr_get(backend, id_ivar_backend);
+        }
+        if exact_hash_p(backend) {
+            ls = rb_hash_lookup2(backend, event_name, QUNDEF);
+        }
+    }
+    if ls == QUNDEF {
+        ls = rb_funcallv(notif, id_all_listeners_for, 1, &event_name);
+    }
+    if exact_ary_p(ls) {
+        let n = rarray_len(ls);
+        if n == 0 {
+            return 1;
+        }
+        if n <= 8 && exact_str_p(event_name) {
+            let bytes = std::slice::from_raw_parts(rstring_ptr(event_name), rstring_len(event_name) as usize);
+            let min_lvl: c_long = if bytes == b"render_partial.action_view" || bytes == b"render_collection.action_view" {
+                0 // LogSubscriber uses debug{} -> silent at INFO/WARN/ERROR
+            } else if bytes == b"render_template.action_view" || bytes == b"render_layout.action_view" {
+                1 // LogSubscriber uses info{} -> silent at WARN/ERROR
+            } else {
+                -1
+            };
+            if min_lvl >= 0 {
+                let mut all_quiet = true;
+                for i in 0..n {
+                    if !erb_render_listener_is_quiet(rarray_aref(ls, i), min_lvl) {
+                        all_quiet = false;
+                        break;
+                    }
+                }
+                if all_quiet {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[repr(C)]
+struct RubunErbCallCtx {
+    fn_ptr: RubunErbFn,
+    view: VALUE,
+    locals: VALUE,
+    buffer: VALUE,
+    raw_buf: VALUE,
+}
+
+unsafe extern "C" fn rubun_erb_call_body(data: VALUE) -> VALUE {
+    let c = &*(data as *const RubunErbCallCtx);
+    (c.fn_ptr)(c.view, c.locals, c.buffer, c.raw_buf)
+}
+
+/* Ruby-callable bridge: Rubun.__erb_mtime_ok?(idx, path) -> true/false */
+unsafe extern "C" fn rubun_rb_erb_mtime_ok_p(
+    _self: VALUE,
+    idx_v: VALUE,
+    path_v: VALUE,
+) -> VALUE {
+    if !fixnum_p(idx_v) || !rb_type_p(path_v, RUBY_T_STRING) {
+        return QFALSE;
+    }
+    let idx = fix2long(idx_v) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return QFALSE;
+    }
+    let mut st: libc::stat = std::mem::zeroed();
+    if libc::stat(rstring_ptr(path_v) as *const c_char, &mut st) != 0 {
+        return QFALSE;
+    }
+    if st.st_mtime == (*rubun_erb_entry_ptr(idx)).build_mtime {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
+
+unsafe fn rubun_erb_exec_protected(
+    entry: *mut RubunErbEntry,
+    view: VALUE,
+    tmpl: VALUE,
+    locals: VALUE,
+    buffer: VALUE,
+    add_to_stack: c_int,
+) -> VALUE {
+    static mut ivc_ob: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_vp: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_ct: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_tvp: RubunIvarCache = RubunIvarCache::new();
+
+    let fn_ptr = match (*entry).fn_ptr {
+        Some(f) => f,
+        None => return QUNDEF,
+    };
+
+    let old_ob = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer);
+    let old_vp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path);
+    let old_ct = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template);
+
+    if add_to_stack != 0 {
+        rubun_ivar_set_ic(
+            ptr::addr_of_mut!(ivc_ct),
+            view,
+            id_ivar_current_template,
+            tmpl,
+        );
+    }
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_ob),
+        view,
+        id_ivar_output_buffer,
+        buffer,
+    );
+    let tvp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tvp), tmpl, id_ivar_virtual_path);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, tvp);
+
+    let raw_buf = rubun_erb_output_buffer_raw(buffer);
+    let ctx = RubunErbCallCtx {
+        fn_ptr,
+        view,
+        locals,
+        buffer,
+        raw_buf,
+    };
+    let mut state: c_int = 0;
+    let res = rb_protect(
+        rubun_erb_call_body,
+        &ctx as *const RubunErbCallCtx as VALUE,
+        &mut state,
+    );
+
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_ob),
+        view,
+        id_ivar_output_buffer,
+        old_ob,
+    );
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_vp),
+        view,
+        id_ivar_virtual_path,
+        old_vp,
+    );
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_ct),
+        view,
+        id_ivar_current_template,
+        old_ct,
+    );
+
+    if state != 0 {
+        rb_jump_tag(state);
+    }
+    /* Update adaptive high-water mark for buffer pre-sizing (tight +64B slack, capped at 256KB,
+     * with gentle downward decay so one huge page doesn't permanently pin shared layouts!) */
+    if !nil_p(raw_buf) && rb_type_p(raw_buf, RUBY_T_STRING) {
+        let rlen = rstring_len(raw_buf) as c_long;
+        let mut next_hw = rlen + 64;
+        if next_hw > 262_144 {
+            next_hw = 262_144;
+        }
+        if next_hw > (*entry).high_water {
+            (*entry).high_water = next_hw;
+        } else if (*entry).high_water > 4096 && next_hw < ((*entry).high_water >> 1) {
+            (*entry).high_water = ((*entry).high_water + next_hw) >> 1;
+        }
+    }
+    res
+}
+
+thread_local! {
+    static TLS_LAYOUT_INNER_RAW: std::cell::Cell<VALUE> = const { std::cell::Cell::new(QUNDEF) };
+    static TLS_LAYOUT_ACTIVE_OB: std::cell::Cell<VALUE> = const { std::cell::Cell::new(QNIL) };
+}
+
+/// Fast direct `<%= yield %>` inside AOT layouts!
+/// When called inside Rubun's fused `render_with_layout` for this exact `erb_ob`,
+/// appends the thread-local inner template raw buffer directly into `erb_raw_buf`
+/// with ZERO intermediate SafeBuffer/OutputFlow/Proc/rb_yield overhead.
+/// Otherwise falls back identically to `rb_yield_values(0, NULL)` + `rubun_erb_append_expr`.
+pub unsafe fn rubun_erb_append_yield0(erb_ob: VALUE, erb_raw_buf: VALUE) {
+    let active_ob = TLS_LAYOUT_ACTIVE_OB.with(|c| c.get());
+    if active_ob == erb_ob && !nil_p(erb_raw_buf) && rb_type_p(erb_raw_buf, RUBY_T_STRING) {
+        let inner = TLS_LAYOUT_INNER_RAW.with(|c| c.get());
+        if inner != QUNDEF && rb_type_p(inner, RUBY_T_STRING) {
+            let len = rstring_len(inner);
+            if len > 0 {
+                rb_str_cat(erb_raw_buf, rstring_ptr(inner) as *const c_char, len as c_long);
+            }
+            return;
+        }
+    }
+    let v = rb_yield_values2(0, ptr::null());
+    rubun_erb_append_expr(erb_ob, erb_raw_buf, v);
+}
+
+static mut id_tl_layout_raw: ID = 0;
+static mut fstr_empty_layout: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_rb_erb_acquire_layout_buf(_self: VALUE, idx_v: VALUE) -> VALUE {
+    if id_tl_layout_raw == 0 {
+        id_tl_layout_raw = rb_intern(c"__rubun_layout_raw".as_ptr());
+        fstr_empty_layout = rb_str_new_frozen(rb_utf8_str_new(c"".as_ptr(), 0));
+        rubun_gc_pin(fstr_empty_layout);
+    }
+    let th = rb_thread_current();
+    let cur = rb_thread_local_aref(th, id_tl_layout_raw);
+    if !nil_p(cur) {
+        rb_thread_local_aset(th, id_tl_layout_raw, QNIL);
+        if exact_str_p(cur) && !obj_frozen(cur) {
+            rb_str_modify(cur);
+            rb_str_set_len(cur, 0);
+            return cur;
+        }
+    }
+    let mut cap_hint: c_long = 1024;
+    if fixnum_p(idx_v) {
+        let idx = fix2long(idx_v) as c_int;
+        if idx >= 0 && idx < rubun_erb_count {
+            cap_hint = (*rubun_erb_entry_ptr(idx)).high_water;
+            if cap_hint < 64 {
+                cap_hint = 64;
+            }
+        }
+    }
+    rubun_erb_utf8_buf_new(cap_hint)
+}
+
+unsafe extern "C" fn rubun_rb_erb_release_layout_buf(_self: VALUE, buf: VALUE) -> VALUE {
+    if exact_str_p(buf) && !obj_frozen(buf) {
+        let len = rstring_len(buf);
+        if len > 524_288 {
+            // Drop huge one-off buffers immediately so TLS never retains >512KB
+            rb_str_replace(buf, fstr_empty_layout);
+        } else {
+            rb_str_modify(buf);
+            rb_str_set_len(buf, 0);
+            let th = rb_thread_current();
+            if nil_p(rb_thread_local_aref(th, id_tl_layout_raw)) {
+                rb_thread_local_aset(th, id_tl_layout_raw, buf);
+            }
+        }
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_rb_erb_render_to_raw(
+    argc: c_int,
+    argv: *mut VALUE,
+    _self: VALUE,
+) -> VALUE {
+    if argc < 5 || nil_p(rubun_cOutputBuffer) {
+        return rubun_sym_fallback;
+    }
+    let idx = fix2long(*argv.offset(0)) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return rubun_sym_fallback;
+    }
+    let view = *argv.offset(1);
+    let tmpl = *argv.offset(2);
+    let locals = *argv.offset(3);
+    let raw_buf = *argv.offset(4);
+    if !exact_str_p(raw_buf) {
+        return rubun_sym_fallback;
+    }
+    static mut ivc_raw_wrap: RubunIvarCache = RubunIvarCache::new();
+    let ob = rb_obj_alloc(rubun_cOutputBuffer);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_raw_wrap), ob, id_ivar_raw_buffer, raw_buf);
+    let e = rubun_erb_entry_ptr(idx);
+    let res = rubun_erb_exec_protected(e, view, tmpl, locals, ob, 1);
+    if res == QUNDEF {
+        return rubun_sym_fallback;
+    }
+    QTRUE
+}
+
+unsafe extern "C" fn rubun_rb_erb_render_layout_from_raw(
+    argc: c_int,
+    argv: *mut VALUE,
+    _self: VALUE,
+) -> VALUE {
+    if argc < 5 || nil_p(rubun_cOutputBuffer) {
+        return rubun_sym_fallback;
+    }
+    let idx = fix2long(*argv.offset(0)) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return rubun_sym_fallback;
+    }
+    let view = *argv.offset(1);
+    let layout = *argv.offset(2);
+    let locals = *argv.offset(3);
+    let inner_raw = *argv.offset(4);
+    if !exact_str_p(inner_raw) {
+        return rubun_sym_fallback;
+    }
+    let e = rubun_erb_entry_ptr(idx);
+    let fn_ptr = match (*e).fn_ptr {
+        Some(f) => f,
+        None => return rubun_sym_fallback,
+    };
+
+    // Exact output pre-size: inner HTML + layout static bytes + 512B slack (zero over-alloc!)
+    let mut hint = (rstring_len(inner_raw) as c_long)
+        .saturating_add((*e).static_bytes)
+        .saturating_add(512);
+    if hint < 256 {
+        hint = 256;
+    }
+    let ob = rubun_erb_new_output_buffer(hint);
+    let raw_buf = rubun_erb_output_buffer_raw(ob);
+
+    static mut ivc_ob: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_vp: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_ct: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_tvp: RubunIvarCache = RubunIvarCache::new();
+
+    let old_ob = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer);
+    let old_vp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path);
+    let old_ct = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template);
+
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template, layout);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer, ob);
+    let tvp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tvp), layout, id_ivar_virtual_path);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, tvp);
+
+    let prev_inner = TLS_LAYOUT_INNER_RAW.with(|c| c.replace(inner_raw));
+    let prev_active = TLS_LAYOUT_ACTIVE_OB.with(|c| c.replace(ob));
+
+    let ctx = RubunErbCallCtx {
+        fn_ptr,
+        view,
+        locals,
+        buffer: ob,
+        raw_buf,
+    };
+    let mut state: c_int = 0;
+    let res = rb_protect(
+        rubun_erb_call_body,
+        &ctx as *const RubunErbCallCtx as VALUE,
+        &mut state,
+    );
+
+    TLS_LAYOUT_INNER_RAW.with(|c| c.set(prev_inner));
+    TLS_LAYOUT_ACTIVE_OB.with(|c| c.set(prev_active));
+    std::hint::black_box(inner_raw);
+
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer, old_ob);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, old_vp);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template, old_ct);
+
+    if state != 0 {
+        rb_jump_tag(state);
+    }
+    if res == QUNDEF {
+        return rubun_sym_fallback;
+    }
+    if !special_const_p(res) && rbasic_class(res) == rubun_cOutputBuffer {
+        static mut ivc_raw_l: RubunIvarCache = RubunIvarCache::new();
+        let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw_l), res, id_ivar_raw_buffer);
+        if rb_type_p(raw, RUBY_T_STRING) && !nil_p(rubun_cSafeBuffer) {
+            let sb = rb_obj_alloc(rubun_cSafeBuffer);
+            rb_str_replace(sb, raw);
+            return sb;
+        }
+        return rb_funcallv(res, rubun_id_to_s, 0, ptr::null());
+    }
+    res
+}
+
+/* Ruby-callable bridge: Rubun.__erb_lookup_index(identifier) -> Integer idx or nil */
+unsafe extern "C" fn rubun_rb_erb_lookup(_self: VALUE, identifier: VALUE) -> VALUE {
+    let idx = rubun_erb_lookup_index_by_identifier(identifier);
+    if idx < 0 {
+        return QNIL;
+    }
+    int2fix(idx as i64)
+}
+
+/* Ruby-callable bridge: Rubun.__erb_strict_keys(idx) -> Array of Symbols or nil */
+unsafe extern "C" fn rubun_rb_erb_strict_keys(_self: VALUE, idx_v: VALUE) -> VALUE {
+    if !fixnum_p(idx_v) {
+        return QNIL;
+    }
+    let idx = fix2long(idx_v) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return QNIL;
+    }
+    let has_strict = (*rubun_erb_entry_ptr(idx)).has_strict_locals;
+    let csv = (*rubun_erb_entry_ptr(idx)).strict_keys_csv;
+    if has_strict == 0 {
+        return QNIL;
+    }
+    let ary = rb_ary_new();
+    if !csv.is_null() && *csv != 0 {
+        let mut p = csv;
+        while *p != 0 {
+            let comma = libc::strchr(p, b',' as c_int) as *const c_char;
+            let len = if !comma.is_null() {
+                comma.offset_from(p) as c_long
+            } else {
+                libc::strlen(p) as c_long
+            };
+            if len > 0 {
+                rb_ary_push(ary, id2sym(rb_intern2(p, len)));
+            }
+            if comma.is_null() {
+                break;
+            }
+            p = comma.add(1);
+        }
+    }
+    rb_obj_freeze(ary);
+    ary
+}
+
+/// Zero-copy nested partial streaming directly into an existing parent AOT OutputBuffer + raw_buf!
+/// Returns QNIL on success (caller skips append), or QUNDEF on fallback (strict locals, capture swap, etc.).
+pub unsafe fn rubun_erb_render_partial_into(
+    idx: c_int,
+    view: VALUE,
+    tmpl: VALUE,
+    locals: VALUE,
+    dst_ob: VALUE,
+    dst_raw: VALUE,
+) -> VALUE {
+    if idx < 0 || idx >= rubun_erb_count || nil_p(dst_raw) {
+        return QUNDEF;
+    }
+    let e = rubun_erb_entry_ptr(idx);
+    let fn_ptr = match (*e).fn_ptr {
+        Some(f) if ((*e).uses_yield & 1) == 0 => f,
+        _ => return QUNDEF,
+    };
+
+    static mut ivc_ob: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_vp: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_ct: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_tvp: RubunIvarCache = RubunIvarCache::new();
+
+    // Guard against capture { ... } swapping @output_buffer away from dst_ob!
+    if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer) != dst_ob {
+        return QUNDEF;
+    }
+
+    let old_vp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path);
+    let old_ct = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template);
+
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template, tmpl);
+    let tvp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tvp), tmpl, id_ivar_virtual_path);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, tvp);
+
+    let ctx = RubunErbCallCtx {
+        fn_ptr,
+        view,
+        locals,
+        buffer: dst_ob,
+        raw_buf: dst_raw,
+    };
+    let mut state: c_int = 0;
+    let res = rb_protect(
+        rubun_erb_call_body,
+        &ctx as *const RubunErbCallCtx as VALUE,
+        &mut state,
+    );
+
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, old_vp);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template, old_ct);
+
+    if state != 0 {
+        rb_jump_tag(state);
+    }
+    if res == QUNDEF {
+        return QUNDEF;
+    }
+    QNIL
+}
+
+/// Direct Rust bridge for fast_wave13 RenderingHelper#render partial fastpath.
+/// Returns QUNDEF on strict-locals fallback or invalid idx; otherwise returns SafeBuffer.
+pub unsafe fn rubun_erb_render_partial_direct(
+    idx: c_int,
+    view: VALUE,
+    tmpl: VALUE,
+    locals: VALUE,
+) -> VALUE {
+    if idx < 0 || idx >= rubun_erb_count {
+        return QUNDEF;
+    }
+    let e = rubun_erb_entry_ptr(idx);
+    if ((*e).uses_yield & 1) != 0 || (*e).fn_ptr.is_none() {
+        return QUNDEF;
+    }
+    let ob = rubun_erb_new_output_buffer((*e).high_water);
+    let res = rubun_erb_exec_protected(e, view, tmpl, locals, ob, 1);
+    if res == QUNDEF {
+        return QUNDEF;
+    }
+    if !special_const_p(res) && rbasic_class(res) == rubun_cOutputBuffer {
+        static mut ivc_raw_d: RubunIvarCache = RubunIvarCache::new();
+        let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw_d), res, id_ivar_raw_buffer);
+        if rb_type_p(raw, RUBY_T_STRING) && !nil_p(rubun_cSafeBuffer) {
+            let sb = rb_obj_alloc(rubun_cSafeBuffer);
+            rb_str_replace(sb, raw);
+            return sb;
+        }
+        return rb_funcallv(res, rubun_id_to_s, 0, ptr::null());
+    }
+    res
+}
+
+pub unsafe fn rubun_erb_uses_yield_idx(idx: c_int) -> bool {
+    if idx < 0 || idx >= rubun_erb_count {
+        return true;
+    }
+    ((*rubun_erb_entry_ptr(idx)).uses_yield & 1) != 0
+}
+
+/* Ruby-callable bridge: Rubun.__erb_render_aot(idx, view, tmpl, locals, buffer, add_to_stack, &block)
+ * Executes an AOT-compiled ERB template directly in Rust!
+ * Returns :_rubun_fallback if strict_locals validation fails (caller falls back to Rails super!).
+ */
+unsafe extern "C" fn rubun_rb_erb_render_aot(
+    argc: c_int,
+    argv: *mut VALUE,
+    _self: VALUE,
+) -> VALUE {
+    if argc < 5 {
+        return rubun_sym_fallback;
+    }
+    let idx = fix2long(*argv.offset(0)) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return rubun_sym_fallback;
+    }
+    let view = *argv.offset(1);
+    let tmpl = *argv.offset(2);
+    let locals = *argv.offset(3);
+    let buffer = *argv.offset(4);
+    let add_to_stack: c_int = if argc >= 6 {
+        if rtest(*argv.offset(5)) { 1 } else { 0 }
+    } else {
+        1
+    };
+
+    let e = rubun_erb_entry_ptr(idx);
+    if !nil_p(buffer) {
+        let res = rubun_erb_exec_protected(e, view, tmpl, locals, buffer, add_to_stack);
+        if res == QUNDEF {
+            return rubun_sym_fallback;
+        }
+        return QNIL;
+    }
+    let ob = rubun_erb_new_output_buffer((*e).high_water);
+    let res = rubun_erb_exec_protected(e, view, tmpl, locals, ob, add_to_stack);
+    if res == QUNDEF {
+        return rubun_sym_fallback;
+    }
+    if !special_const_p(res) && rbasic_class(res) == rubun_cOutputBuffer {
+        static mut ivc_raw: RubunIvarCache = RubunIvarCache::new();
+        let raw = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_raw), res, id_ivar_raw_buffer);
+        if rb_type_p(raw, RUBY_T_STRING) && !nil_p(rubun_cSafeBuffer) {
+            let sb = rb_obj_alloc(rubun_cSafeBuffer);
+            rb_str_replace(sb, raw);
+            return sb;
+        }
+        return rb_funcallv(res, rubun_id_to_s, 0, ptr::null());
+    }
+    res
+}
+
+/* Ruby-callable bridge: Rubun.__erb_stream_collection(idx, view, tmpl, locals, items_ary, as_sym, counter_sym, iter_sym, partial_iter, pass_counter, pass_iter)
+ * Streams ALL items of a homogeneous collection directly into ONE single pre-sized OutputBuffer!
+ * Eliminates N-1 OutputBuffer allocs, N-1 SafeBuffer allocs, N-1 RenderedTemplate allocs,
+ * N-1 Notifications.instrument calls, and the final 150KB RenderedCollection#body join copy!
+ */
+unsafe extern "C" fn rubun_rb_erb_stream_collection(
+    argc: c_int,
+    argv: *mut VALUE,
+    _self: VALUE,
+) -> VALUE {
+    if argc < 11 {
+        return QNIL;
+    }
+    let idx = fix2long(*argv.offset(0)) as c_int;
+    let view = *argv.offset(1);
+    let tmpl = *argv.offset(2);
+    let locals = *argv.offset(3);
+    let items = *argv.offset(4);
+    let as_sym = *argv.offset(5);
+    let counter_sym = *argv.offset(6);
+    let iter_sym = *argv.offset(7);
+    let partial_iter = *argv.offset(8);
+    let pass_counter = rtest(*argv.offset(9));
+    let pass_iter = rtest(*argv.offset(10));
+
+    if idx < 0
+        || idx >= rubun_erb_count
+        || !rb_type_p(items, RUBY_T_ARRAY)
+        || !rb_type_p(locals, RUBY_T_HASH)
+    {
+        return QNIL;
+    }
+    let e = rubun_erb_entry_ptr(idx);
+    let fn_ptr = match (*e).fn_ptr {
+        Some(f) => f,
+        None => return QNIL,
+    };
+    let n = rarray_len(items);
+    if n == 0 {
+        return QNIL;
+    }
+
+    /* Pre-size ONE single OutputBuffer for the entire collection (capped at 256KB)! */
+    let mut total_hint = (*e).high_water.saturating_mul(n as c_long);
+    if total_hint > 262_144 {
+        total_hint = 262_144;
+    }
+    let ob = rubun_erb_new_output_buffer(total_hint);
+    let raw_buf = rubun_erb_output_buffer_raw(ob);
+
+    static mut ivc_ob: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_vp: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_ct: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_tvp: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_pi_idx: RubunIvarCache = RubunIvarCache::new();
+    static mut id_ivar_index: ID = 0;
+    if id_ivar_index == 0 {
+        id_ivar_index = rb_intern(c"@index".as_ptr());
+    }
+
+    let old_ob = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer);
+    let old_vp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path);
+    let old_ct = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template);
+
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_ct),
+        view,
+        id_ivar_current_template,
+        tmpl,
+    );
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ob), view, id_ivar_output_buffer, ob);
+    let tvp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tvp), tmpl, id_ivar_virtual_path);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, tvp);
+
+    if pass_iter {
+        rb_hash_aset(locals, iter_sym, partial_iter);
+    }
+
+    let mut state: c_int = 0;
+    let mut fell_back = false;
+    for i in 0..n {
+        let item = *rarray_const_ptr(items).offset(i);
+        rb_hash_aset(locals, as_sym, item);
+        if pass_counter {
+            rb_hash_aset(locals, counter_sym, long2fix(i as i64));
+        }
+        if pass_iter {
+            rubun_ivar_set_ic(
+                ptr::addr_of_mut!(ivc_pi_idx),
+                partial_iter,
+                id_ivar_index,
+                long2fix(i as i64),
+            );
+        }
+
+        let ctx = RubunErbCallCtx {
+            fn_ptr,
+            view,
+            locals,
+            buffer: ob,
+            raw_buf,
+        };
+        let r = rb_protect(
+            rubun_erb_call_body,
+            &ctx as *const RubunErbCallCtx as VALUE,
+            &mut state,
+        );
+        if state != 0 {
+            break;
+        }
+        if r == QUNDEF {
+            fell_back = true;
+            break;
+        }
+    }
+
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_ob),
+        view,
+        id_ivar_output_buffer,
+        old_ob,
+    );
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_vp),
+        view,
+        id_ivar_virtual_path,
+        old_vp,
+    );
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_ct),
+        view,
+        id_ivar_current_template,
+        old_ct,
+    );
+
+    if state != 0 {
+        rb_jump_tag(state);
+    }
+    if fell_back {
+        return QNIL;
+    }
+
+    if !nil_p(raw_buf) && rb_type_p(raw_buf, RUBY_T_STRING) && n > 0 {
+        let per_item = ((rstring_len(raw_buf) / n) + 64) as c_long;
+        if per_item > (*e).high_water && per_item < 256 * 1024 {
+            (*e).high_water = per_item;
+        }
+        if !nil_p(rubun_cSafeBuffer) {
+            let sb = rb_obj_alloc(rubun_cSafeBuffer);
+            rb_str_replace(sb, raw_buf);
+            return sb;
+        }
+    }
+    rb_funcallv(ob, rubun_id_to_s, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_rb_erb_uses_yield_p(_self: VALUE, idx_v: VALUE) -> VALUE {
+    if !fixnum_p(idx_v) {
+        return QTRUE;
+    }
+    let idx = fix2long(idx_v) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return QTRUE;
+    }
+    if ((*rubun_erb_entry_ptr(idx)).uses_yield & 1) != 0 {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
+
+unsafe extern "C" fn rubun_rb_erb_direct_layout_yield_p(_self: VALUE, idx_v: VALUE) -> VALUE {
+    if !fixnum_p(idx_v) {
+        return QFALSE;
+    }
+    let idx = fix2long(idx_v) as c_int;
+    if idx < 0 || idx >= rubun_erb_count {
+        return QFALSE;
+    }
+    if ((*rubun_erb_entry_ptr(idx)).uses_yield & 2) != 0 {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
+
+unsafe extern "C" fn rubun_rb_notif_quiet_p(_self: VALUE, event_name: VALUE) -> VALUE {
+    if rubun_notif_has_no_subscribers(event_name) != 0 {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
+
+/* ── Ruby hook installed on ActionView::Template, PartialRenderer & CollectionRenderer ── */
+const RUBUN_ERB_HOOK_RB: &std::ffi::CStr = cr#"# frozen_string_literal: true
+if defined?(::ActionView::Template) && ::Rubun.respond_to?(:__erb_lookup_index)
+  module ::RubunErbTemplatePatch
+    def _rubun_aot_index
+      if defined?(@_rubun_aot_idx)
+        return @_rubun_aot_idx unless @_rubun_reloading && @_rubun_aot_idx
+        return ::Rubun.__erb_mtime_ok?(@_rubun_aot_idx, @identifier) ? @_rubun_aot_idx : nil
+      end
+      if ActionView::Template.respond_to?(:frozen_string_literal) && ActionView::Template.frozen_string_literal
+        return @_rubun_aot_idx = nil
+      end
+      idx = ::Rubun.__erb_lookup_index(@identifier)
+      @_rubun_reloading = defined?(Rails) && Rails.respond_to?(:application) && !!Rails.application&.config&.enable_reloading
+      if idx && @_rubun_reloading && !::Rubun.__erb_mtime_ok?(idx, @identifier)
+        idx = nil
+      end
+      @_rubun_aot_idx = idx
+    end
+
+    def render(view, locals, buffer = nil, implicit_locals: [], add_to_stack: true, &block)
+      idx = _rubun_aot_index
+      if idx
+        if strict_locals?
+          @strict_local_keys ||= ::Rubun.__erb_strict_keys(idx)
+          if @strict_local_keys && !implicit_locals.empty?
+            locals_to_ignore = implicit_locals - @strict_local_keys
+            locals.except!(*locals_to_ignore) unless locals_to_ignore.empty?
+          end
+        end
+        if ::Rubun.__erb_notif_quiet?('!render_template.action_view')
+          begin
+            res = ::Rubun.__erb_render_aot(idx, view, self, locals, buffer, add_to_stack, &block)
+            return res unless res.equal?(:_rubun_fallback)
+          rescue => e
+            handle_render_error(view, e)
+          end
+        else
+          begin
+            res = instrument_render_template do
+              ::Rubun.__erb_render_aot(idx, view, self, locals, buffer, add_to_stack, &block)
+            end
+            return res unless res.equal?(:_rubun_fallback)
+          rescue => e
+            handle_render_error(view, e)
+          end
+        end
+      end
+      super
+    end
+  end
+  unless ::ActionView::Template.ancestors.include?(::RubunErbTemplatePatch)
+    ::ActionView::Template.prepend(::RubunErbTemplatePatch)
+  end
+
+  if defined?(::ActionView::PartialRenderer)
+    module ::RubunErbPartialPatch
+      def render_partial_template(view, locals, template, layout, block)
+        if !layout && !block && (idx = template._rubun_aot_index) &&
+           ::Rubun.__erb_notif_quiet?('!render_template.action_view')
+          if template.strict_locals?
+            sk = template.instance_variable_get(:@strict_local_keys) || ::Rubun.__erb_strict_keys(idx)
+            template.instance_variable_set(:@strict_local_keys, sk)
+          end
+          needs_yield = ::Rubun.__erb_uses_yield?(idx)
+          if ::Rubun.__erb_notif_quiet?('render_partial.action_view')
+            begin
+              content = if needs_yield
+                ::Rubun.__erb_render_aot(idx, view, template, locals, nil, true) { |*name| view._layout_for(*name) }
+              else
+                ::Rubun.__erb_render_aot(idx, view, template, locals, nil, true)
+              end
+              return build_rendered_template(content, template) unless content.equal?(:_rubun_fallback)
+            rescue => e
+              template.send(:handle_render_error, view, e)
+            end
+          else
+            res = ActiveSupport::Notifications.instrument('render_partial.action_view', identifier: template.identifier, layout: nil, locals: locals) do |payload|
+              begin
+                content = if needs_yield
+                  ::Rubun.__erb_render_aot(idx, view, template, locals, nil, true) { |*name| view._layout_for(*name) }
+                else
+                  ::Rubun.__erb_render_aot(idx, view, template, locals, nil, true)
+                end
+                if content.equal?(:_rubun_fallback)
+                  :_rubun_fallback
+                else
+                  payload[:cache_hit] = view.view_renderer.cache_hits[template.virtual_path]
+                  build_rendered_template(content, template)
+                end
+              rescue => e
+                template.send(:handle_render_error, view, e)
+              end
+            end
+            return res unless res.equal?(:_rubun_fallback)
+          end
+        end
+        super
+      end
+    end
+    unless ::ActionView::PartialRenderer.ancestors.include?(::RubunErbPartialPatch)
+      ::ActionView::PartialRenderer.prepend(::RubunErbPartialPatch)
+    end
+  end
+
+  if defined?(::ActionView::CollectionRenderer)
+    module ::RubunErbCollectionPatch
+      def render_collection(collection, view, path, template, layout, block)
+        if template && !layout && !block && !@options[:cached] && !@options.key?(:spacer_template) &&
+           (idx = template._rubun_aot_index) && !::Rubun.__erb_uses_yield?(idx) &&
+           ::Rubun.__erb_notif_quiet?('!render_template.action_view')
+          collection.preload! if collection.respond_to?(:preload!)
+          items = collection.instance_variable_get(:@collection)
+          items = items.to_a unless items.is_a?(Array)
+          return ::ActionView::AbstractRenderer::RenderedCollection.empty(@lookup_context.formats.first) if items.empty?
+          vars = collection.instance_variable_get(:@variables)
+          if vars.is_a?(Array) && vars.length == 3
+            as_sym, counter_sym, iter_sym = vars[0], vars[1], vars[2]
+            locals = @locals.dup
+            pass_counter = true
+            pass_iter = true
+            if template.strict_locals?
+              sk = template.instance_variable_get(:@strict_local_keys) || ::Rubun.__erb_strict_keys(idx)
+              template.instance_variable_set(:@strict_local_keys, sk)
+              if sk
+                pass_counter = sk.include?(counter_sym)
+                pass_iter    = sk.include?(iter_sym)
+              end
+            end
+            pi = ::ActionView::PartialIteration.new(items.length)
+            run_stream = lambda do
+              begin
+                body = ::Rubun.__erb_stream_collection(idx, view, template, locals, items, as_sym, counter_sym, iter_sym, pi, pass_counter, pass_iter)
+                body ? build_rendered_template(body, template) : :_rubun_fallback
+              rescue => e
+                template.send(:handle_render_error, view, e)
+              end
+            end
+            if ::Rubun.__erb_notif_quiet?('render_collection.action_view')
+              res = run_stream.call
+              return res unless res.equal?(:_rubun_fallback)
+            else
+              res = ActiveSupport::Notifications.instrument('render_collection.action_view', identifier: template.identifier, layout: nil, count: items.length) { run_stream.call }
+              return res unless res.equal?(:_rubun_fallback)
+            end
+          end
+        end
+        super
+      end
+    end
+    unless ::ActionView::CollectionRenderer.ancestors.include?(::RubunErbCollectionPatch)
+      ::ActionView::CollectionRenderer.prepend(::RubunErbCollectionPatch)
+    end
+  end
+
+  if defined?(::ActionView::TemplateRenderer) && defined?(::ActionView::OutputFlow)
+    module ::RubunErbTemplateRendererPatch
+      def render_template(view, template, layout_name, locals)
+        if layout_name &&
+           instance_of?(::ActionView::TemplateRenderer) &&
+           template.is_a?(::ActionView::Template) &&
+           (t_idx = template._rubun_aot_index) &&
+           !::Rubun.__erb_uses_yield?(t_idx) &&
+           !template.strict_locals? &&
+           view.view_flow.instance_of?(::ActionView::OutputFlow) &&
+           !view.view_flow.content.key?(:layout) &&
+           ::Rubun.__erb_notif_quiet?('!render_template.action_view')
+          layout = find_layout(layout_name, locals.keys, [formats.first])
+          if layout &&
+             layout.is_a?(::ActionView::Template) &&
+             (l_idx = layout._rubun_aot_index) &&
+             !layout.strict_locals? &&
+             ::Rubun.__erb_direct_layout_yield?(l_idx)
+            inner_buf = ::Rubun.__erb_acquire_layout_buf(t_idx)
+            begin
+              quiet_l = ::Rubun.__erb_notif_quiet?('render_layout.action_view')
+              quiet_t = ::Rubun.__erb_notif_quiet?('render_template.action_view')
+              if quiet_l && quiet_t
+                ok = begin
+                  ::Rubun.__erb_render_to_raw(t_idx, view, template, locals, inner_buf)
+                rescue => e
+                  template.send(:handle_render_error, view, e)
+                end
+                body = if ok.equal?(:_rubun_fallback)
+                  :_rubun_fallback
+                else
+                  begin
+                    ::Rubun.__erb_render_layout_from_raw(l_idx, view, layout, locals, inner_buf) { |*name| view._layout_for(*name) }
+                  rescue => e
+                    layout.send(:handle_render_error, view, e)
+                  end
+                end
+              else
+                run_inner = lambda do
+                  begin
+                    ::Rubun.__erb_render_to_raw(t_idx, view, template, locals, inner_buf)
+                  rescue => e
+                    template.send(:handle_render_error, view, e)
+                  end
+                end
+                run_both = lambda do
+                  ok = if quiet_t
+                    run_inner.call
+                  else
+                    ActiveSupport::Notifications.instrument(
+                      'render_template.action_view',
+                      identifier: template.identifier,
+                      layout: layout.virtual_path,
+                      locals: locals
+                    ) { run_inner.call }
+                  end
+                  return :_rubun_fallback if ok.equal?(:_rubun_fallback)
+                  begin
+                    ::Rubun.__erb_render_layout_from_raw(l_idx, view, layout, locals, inner_buf) { |*name| view._layout_for(*name) }
+                  rescue => e
+                    layout.send(:handle_render_error, view, e)
+                  end
+                end
+                body = if quiet_l
+                  run_both.call
+                else
+                  ActiveSupport::Notifications.instrument('render_layout.action_view', identifier: layout.identifier) { run_both.call }
+                end
+              end
+              return build_rendered_template(body, template) unless body.equal?(:_rubun_fallback)
+            ensure
+              ::Rubun.__erb_release_layout_buf(inner_buf)
+            end
+          end
+        end
+        super
+      end
+    end
+    unless ::ActionView::TemplateRenderer.ancestors.include?(::RubunErbTemplateRendererPatch)
+      ::ActionView::TemplateRenderer.prepend(::RubunErbTemplateRendererPatch)
+    end
+  end
+end
+"#;
+
+/* ── Section 6: Installer called from rubun_install_rails_fastpaths() ───── */
+
+pub unsafe fn rubun_erb_install_fastpaths() {
+    static mut ids_inited: bool = false;
+    if !ids_inited {
+        ids_inited = true;
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cOutputBuffer));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cTagBuilder));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_mTagHelper));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cBigDecimal));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cJourneyFmt));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cJourneyParam));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cRouteSet));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cLazyRouteSet));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_rs_PATH));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_cFanout));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_mNotif));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_erb_path_hash));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_erb_app_prefix));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_tag_ok_klasses));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_helpers));
+        rubun_erb_init_enc_indices();
+        rubun_init_uri_luts();
+
+        id_ivar_html_unsafe = rb_intern(c"@html_unsafe".as_ptr());
+        id_ivar_raw_buffer = rb_intern(c"@raw_buffer".as_ptr());
+        id_ivar_route = rb_intern(c"@route".as_ptr());
+        id_ivar_options = rb_intern(c"@options".as_ptr());
+        id_ivar_required_parts = rb_intern(c"@required_parts".as_ptr());
+        id_ivar_arg_size = rb_intern(c"@arg_size".as_ptr());
+        id_ivar_path_formatter = rb_intern(c"@path_formatter".as_ptr());
+        id_ivar_parts = rb_intern(c"@parts".as_ptr());
+        id_ivar_relative_url_root = rb_intern(c"@relative_url_root".as_ptr());
+        id_ivar_output_buffer = rb_intern(c"@output_buffer".as_ptr());
+        id_ivar_virtual_path = rb_intern(c"@virtual_path".as_ptr());
+        id_ivar_current_template = rb_intern(c"@current_template".as_ptr());
+
+        id_html_safe_p = rb_intern(c"html_safe?".as_ptr());
+        id_html_safe = rb_intern(c"html_safe".as_ptr());
+        id_to_json = rb_intern(c"to_json".as_ptr());
+        id_to_param = rb_intern(c"to_param".as_ptr());
+        id_to_key = rb_intern(c"to_key".as_ptr());
+        id_to_model = rb_intern(c"to_model".as_ptr());
+        id_model_name = rb_intern(c"model_name".as_ptr());
+        id_param_key = rb_intern(c"param_key".as_ptr());
+        id_url_options = rb_intern(c"url_options".as_ptr());
+        id_optimize_routes_p = rb_intern(c"optimize_routes_generation?".as_ptr());
+        id__routes = rb_intern(c"_routes".as_ptr());
+        id_notifier_ivar = rb_intern(c"@notifier".as_ptr());
+        id_listening = rb_intern(c"listening?".as_ptr());
+
+        sym_trailing_slash = id2sym(rb_intern(c"trailing_slash".as_ptr()));
+        sym_original_script_name = id2sym(rb_intern(c"original_script_name".as_ptr()));
+        sym_script_name = id2sym(rb_intern(c"script_name".as_ptr()));
+        sym_params = id2sym(rb_intern(c"params".as_ptr()));
+        sym_anchor = id2sym(rb_intern(c"anchor".as_ptr()));
+        sym_format = id2sym(rb_intern(c"format".as_ptr()));
+        rubun_sym_fallback = id2sym(rb_intern(c"_rubun_fallback".as_ptr()));
+    }
+
+    /* Cache BigDecimal if loaded */
+    let id_bd = rb_intern(c"BigDecimal".as_ptr());
+    if nil_p(rubun_cBigDecimal)
+        && rb_const_defined_at(rb_cObject, id_bd) != 0
+        && nil_p(rb_autoload_p(rb_cObject, id_bd))
+    {
+        rubun_cBigDecimal = rb_const_get_at(rb_cObject, id_bd);
+    }
+
+    /* ActiveSupport::SafeBuffer + ERB::Util + Notifications cache */
+    let id_as = rb_intern(c"ActiveSupport".as_ptr());
+    if rb_const_defined_at(rb_cObject, id_as) != 0 && nil_p(rb_autoload_p(rb_cObject, id_as)) {
+        let mAS = rb_const_get_at(rb_cObject, id_as);
+        if rb_type_p(mAS, RUBY_T_MODULE) {
+            let id_sb = rb_intern(c"SafeBuffer".as_ptr());
+            if rb_const_defined_at(mAS, id_sb) != 0 && nil_p(rb_autoload_p(mAS, id_sb)) {
+                rubun_cSafeBuffer = rb_const_get_at(mAS, id_sb);
+                if rb_type_p(rubun_cSafeBuffer, RUBY_T_CLASS) {
+                    rubun_define_rt_method(
+                        rb_cObject,
+                        c"html_safe?".as_ptr(),
+                        rubun_obj_html_safe_p as *const c_void,
+                        0,
+                        rubun_obj_html_safe_p as *const c_void as *mut c_void,
+                        0,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        rubun_cSafeBuffer,
+                        c"html_safe?".as_ptr(),
+                        rubun_sb_html_safe_p as *const c_void,
+                        0,
+                        rubun_sb_html_safe_p as *const c_void as *mut c_void,
+                        0,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        rubun_cSafeBuffer,
+                        c"to_s".as_ptr(),
+                        rubun_sb_to_s as *const c_void,
+                        0,
+                        rubun_sb_to_s as *const c_void as *mut c_void,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+            let id_ce = rb_intern(c"CoreExt".as_ptr());
+            if rb_const_defined_at(mAS, id_ce) != 0 && nil_p(rb_autoload_p(mAS, id_ce)) {
+                let mCE = rb_const_get_at(mAS, id_ce);
+                let id_eu = rb_intern(c"ERBUtil".as_ptr());
+                if rb_type_p(mCE, RUBY_T_MODULE)
+                    && rb_const_defined_at(mCE, id_eu) != 0
+                    && nil_p(rb_autoload_p(mCE, id_eu))
+                {
+                    let mEU = rb_const_get_at(mCE, id_eu);
+                    id_orig_erb_unwrapped = rb_intern(c"_rubun_orig_erb_unwrapped".as_ptr());
+                    let id_unwrapped = rb_intern(c"unwrapped_html_escape".as_ptr());
+                    if rb_type_p(mEU, RUBY_T_MODULE)
+                        && !rubun_orig_installed(mEU, id_orig_erb_unwrapped)
+                        && rb_method_boundp(mEU, id_unwrapped, 0) != 0
+                    {
+                        rubun_alias_once(mEU, id_orig_erb_unwrapped, id_unwrapped);
+                        rubun_define_rt_method(
+                            mEU,
+                            c"unwrapped_html_escape".as_ptr(),
+                            rubun_erb_unwrapped_html_escape as *const c_void,
+                            1,
+                            rubun_erb_unwrapped_html_escape as *const c_void as *mut c_void,
+                            1,
+                            0,
+                            0,
+                        );
+                        rubun_define_rt_method(
+                            mEU,
+                            c"html_escape".as_ptr(),
+                            rubun_erb_html_escape as *const c_void,
+                            1,
+                            rubun_erb_html_escape as *const c_void as *mut c_void,
+                            1,
+                            0,
+                            0,
+                        );
+                        rubun_define_rt_method(
+                            mEU,
+                            c"h".as_ptr(),
+                            rubun_erb_html_escape as *const c_void,
+                            1,
+                            rubun_erb_html_escape as *const c_void as *mut c_void,
+                            1,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+            let id_notif = rb_intern(c"Notifications".as_ptr());
+            if rb_const_defined_at(mAS, id_notif) != 0 && nil_p(rb_autoload_p(mAS, id_notif)) {
+                rubun_mNotif = rb_const_get_at(mAS, id_notif);
+                let id_fo = rb_intern(c"Fanout".as_ptr());
+                if rb_type_p(rubun_mNotif, RUBY_T_MODULE)
+                    && rb_const_defined_at(rubun_mNotif, id_fo) != 0
+                    && nil_p(rb_autoload_p(rubun_mNotif, id_fo))
+                {
+                    rubun_cFanout = rb_const_get_at(rubun_mNotif, id_fo);
+                }
+            }
+        }
+    }
+
+    /* ERB::Util.unwrapped_html_escape, html_escape, h, xml_name_escape */
+    let id_erb = rb_intern(c"ERB".as_ptr());
+    if rb_const_defined_at(rb_cObject, id_erb) != 0 && nil_p(rb_autoload_p(rb_cObject, id_erb)) {
+        let cERB = rb_const_get_at(rb_cObject, id_erb);
+        let id_util = rb_intern(c"Util".as_ptr());
+        if rb_type_p(cERB, RUBY_T_CLASS)
+            && rb_const_defined_at(cERB, id_util) != 0
+            && nil_p(rb_autoload_p(cERB, id_util))
+        {
+            let mUtil = rb_const_get_at(cERB, id_util);
+            id_orig_erb_unwrapped = rb_intern(c"_rubun_orig_erb_unwrapped".as_ptr());
+            let id_unwrapped = rb_intern(c"unwrapped_html_escape".as_ptr());
+            if rb_type_p(mUtil, RUBY_T_MODULE)
+                && !rubun_orig_installed(mUtil, id_orig_erb_unwrapped)
+                && rb_method_boundp(mUtil, id_unwrapped, 0) != 0
+            {
+                rubun_alias_once(mUtil, id_orig_erb_unwrapped, id_unwrapped);
+                rubun_define_rt_method(
+                    mUtil,
+                    c"unwrapped_html_escape".as_ptr(),
+                    rubun_erb_unwrapped_html_escape as *const c_void,
+                    1,
+                    rubun_erb_unwrapped_html_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                    0,
+                );
+                rubun_define_rt_method(
+                    mUtil,
+                    c"html_escape".as_ptr(),
+                    rubun_erb_html_escape as *const c_void,
+                    1,
+                    rubun_erb_html_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                    0,
+                );
+                rubun_define_rt_method(
+                    mUtil,
+                    c"h".as_ptr(),
+                    rubun_erb_html_escape as *const c_void,
+                    1,
+                    rubun_erb_html_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                    0,
+                );
+                rb_define_singleton_method(
+                    mUtil,
+                    c"unwrapped_html_escape".as_ptr(),
+                    rubun_erb_unwrapped_html_escape as *const c_void,
+                    1,
+                );
+                rb_define_singleton_method(
+                    mUtil,
+                    c"html_escape".as_ptr(),
+                    rubun_erb_html_escape as *const c_void,
+                    1,
+                );
+                rb_define_singleton_method(
+                    mUtil,
+                    c"h".as_ptr(),
+                    rubun_erb_html_escape as *const c_void,
+                    1,
+                );
+                let s_util = rb_singleton_class(mUtil);
+                rubun_register_rt_fast(
+                    s_util,
+                    id_unwrapped,
+                    rubun_erb_unwrapped_html_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                );
+                rubun_register_rt_fast(
+                    s_util,
+                    rb_intern(c"html_escape".as_ptr()),
+                    rubun_erb_html_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                );
+                rubun_register_rt_fast(
+                    s_util,
+                    rb_intern(c"h".as_ptr()),
+                    rubun_erb_html_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                );
+            }
+            id_orig_xml_name_esc = rb_intern(c"_rubun_orig_xml_name_esc".as_ptr());
+            let id_xne = rb_intern(c"xml_name_escape".as_ptr());
+            if rb_type_p(mUtil, RUBY_T_MODULE)
+                && !rubun_orig_installed(mUtil, id_orig_xml_name_esc)
+                && rb_method_boundp(mUtil, id_xne, 0) != 0
+            {
+                rubun_alias_once(mUtil, id_orig_xml_name_esc, id_xne);
+                rb_define_module_function(
+                    mUtil,
+                    c"xml_name_escape".as_ptr(),
+                    rubun_xml_name_escape as *const c_void,
+                    1,
+                );
+                rubun_register_rt_fast(
+                    rb_singleton_class(mUtil),
+                    id_xne,
+                    rubun_xml_name_escape as *const c_void as *mut c_void,
+                    1,
+                    0,
+                );
+            }
+        }
+    }
+
+    /* ActionView::OutputBuffer, TagBuilder, RecordIdentifier, Template */
+    let id_av = rb_intern(c"ActionView".as_ptr());
+    if rb_const_defined_at(rb_cObject, id_av) != 0 && nil_p(rb_autoload_p(rb_cObject, id_av)) {
+        let mAV = rb_const_get_at(rb_cObject, id_av);
+        if rb_type_p(mAV, RUBY_T_MODULE) {
+            let id_av_base = rb_intern(c"Base".as_ptr());
+            if nil_p(rubun_cActionViewBase)
+                && rb_const_defined_at(mAV, id_av_base) != 0
+                && nil_p(rb_autoload_p(mAV, id_av_base))
+            {
+                let c_avb = rb_const_get_at(mAV, id_av_base);
+                if rb_type_p(c_avb, RUBY_T_CLASS) {
+                    rubun_cActionViewBase = c_avb;
+                }
+            }
+            let id_ob = rb_intern(c"OutputBuffer".as_ptr());
+            if rb_const_defined_at(mAV, id_ob) != 0 && nil_p(rb_autoload_p(mAV, id_ob)) {
+                let cOB = rb_const_get_at(mAV, id_ob);
+                rubun_cOutputBuffer = cOB;
+                id_orig_ob_safe_concat = rb_intern(c"_rubun_orig_ob_safe_concat".as_ptr());
+                id_orig_ob_lshift = rb_intern(c"_rubun_orig_ob_lshift".as_ptr());
+                id_orig_ob_safe_expr = rb_intern(c"_rubun_orig_ob_safe_expr".as_ptr());
+                let id_safe_concat = rb_intern(c"safe_concat".as_ptr());
+                let id_safe_expr = rb_intern(c"safe_expr_append=".as_ptr());
+                if rb_type_p(cOB, RUBY_T_CLASS)
+                    && !nil_p(rubun_cSafeBuffer)
+                    && !rubun_orig_installed(cOB, id_orig_ob_safe_concat)
+                    && rb_method_boundp(cOB, id_safe_concat, 0) != 0
+                    && rb_method_boundp(cOB, rubun_id_lshift, 0) != 0
+                    && rb_method_boundp(cOB, id_safe_expr, 0) != 0
+                {
+                    rubun_alias_once(cOB, id_orig_ob_safe_concat, id_safe_concat);
+                    rubun_alias_once(cOB, id_orig_ob_lshift, rubun_id_lshift);
+                    rubun_alias_once(cOB, id_orig_ob_safe_expr, id_safe_expr);
+                    rubun_define_rt_method(
+                        cOB,
+                        c"safe_concat".as_ptr(),
+                        rubun_ob_safe_concat as *const c_void,
+                        1,
+                        rubun_ob_safe_concat as *const c_void as *mut c_void,
+                        1,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        cOB,
+                        c"safe_append=".as_ptr(),
+                        rubun_ob_safe_concat as *const c_void,
+                        1,
+                        rubun_ob_safe_concat as *const c_void as *mut c_void,
+                        1,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        cOB,
+                        c"<<".as_ptr(),
+                        rubun_ob_lshift as *const c_void,
+                        1,
+                        rubun_ob_lshift as *const c_void as *mut c_void,
+                        1,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        cOB,
+                        c"concat".as_ptr(),
+                        rubun_ob_lshift as *const c_void,
+                        1,
+                        rubun_ob_lshift as *const c_void as *mut c_void,
+                        1,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        cOB,
+                        c"append=".as_ptr(),
+                        rubun_ob_lshift as *const c_void,
+                        1,
+                        rubun_ob_lshift as *const c_void as *mut c_void,
+                        1,
+                        0,
+                        0,
+                    );
+                    rubun_define_rt_method(
+                        cOB,
+                        c"safe_expr_append=".as_ptr(),
+                        rubun_ob_safe_expr_append as *const c_void,
+                        1,
+                        rubun_ob_safe_expr_append as *const c_void as *mut c_void,
+                        1,
+                        0,
+                        0,
+                    );
+                }
+            }
+
+            /* ActionView::Helpers::TagHelper::TagBuilder */
+            let id_helpers = rb_intern(c"Helpers".as_ptr());
+            if rb_const_defined_at(mAV, id_helpers) != 0 && nil_p(rb_autoload_p(mAV, id_helpers)) {
+                let mHelpers = rb_const_get_at(mAV, id_helpers);
+                let id_th = rb_intern(c"TagHelper".as_ptr());
+                if rb_type_p(mHelpers, RUBY_T_MODULE)
+                    && rb_const_defined_at(mHelpers, id_th) != 0
+                    && nil_p(rb_autoload_p(mHelpers, id_th))
+                {
+                    let mTH = rb_const_get_at(mHelpers, id_th);
+                    rubun_mTagHelper = mTH;
+                    let id_tb = rb_intern(c"TagBuilder".as_ptr());
+                    if rb_type_p(mTH, RUBY_T_MODULE) && rb_const_defined_at(mTH, id_tb) != 0 {
+                        let cTB = rb_const_get_at(mTH, id_tb);
+                        rubun_cTagBuilder = cTB;
+                        id_orig_tag_options = rb_intern(c"_rubun_orig_tag_options".as_ptr());
+                        id_orig_content_tag_string =
+                            rb_intern(c"_rubun_orig_content_tag_string".as_ptr());
+                        id_orig_self_closing_tag_string =
+                            rb_intern(c"_rubun_orig_self_closing_tag_string".as_ptr());
+                        let id_to = rb_intern(c"tag_options".as_ptr());
+                        let id_cts = rb_intern(c"content_tag_string".as_ptr());
+                        let id_scts = rb_intern(c"self_closing_tag_string".as_ptr());
+                        if rb_type_p(cTB, RUBY_T_CLASS)
+                            && !rubun_orig_installed(cTB, id_orig_tag_options)
+                            && rb_method_boundp(cTB, id_to, 0) != 0
+                            && rb_method_boundp(cTB, id_cts, 0) != 0
+                            && rb_method_boundp(cTB, id_scts, 0) != 0
+                        {
+                            rubun_alias_once(cTB, id_orig_tag_options, id_to);
+                            rubun_alias_once(cTB, id_orig_content_tag_string, id_cts);
+                            rubun_alias_once(cTB, id_orig_self_closing_tag_string, id_scts);
+                            rubun_define_rt_method(
+                                cTB,
+                                c"tag_options".as_ptr(),
+                                rubun_tb_tag_options as *const c_void,
+                                -1,
+                                rubun_tb_tag_options as *const c_void as *mut c_void,
+                                -1,
+                                0,
+                                0,
+                            );
+                            rubun_define_rt_method(
+                                cTB,
+                                c"content_tag_string".as_ptr(),
+                                rubun_tb_content_tag_string as *const c_void,
+                                -1,
+                                rubun_tb_content_tag_string as *const c_void as *mut c_void,
+                                -1,
+                                0,
+                                0,
+                            );
+                            rubun_define_rt_method(
+                                cTB,
+                                c"self_closing_tag_string".as_ptr(),
+                                rubun_tb_self_closing_tag_string as *const c_void,
+                                -1,
+                                rubun_tb_self_closing_tag_string as *const c_void as *mut c_void,
+                                -1,
+                                0,
+                                1,
+                            );
+                        }
+                    }
+                }
+            }
+
+            /* ActionView::RecordIdentifier#dom_id */
+            let id_ri = rb_intern(c"RecordIdentifier".as_ptr());
+            if rb_const_defined_at(mAV, id_ri) != 0 && nil_p(rb_autoload_p(mAV, id_ri)) {
+                let mRI = rb_const_get_at(mAV, id_ri);
+                id_orig_dom_id = rb_intern(c"_rubun_orig_dom_id".as_ptr());
+                let id_dom = rb_intern(c"dom_id".as_ptr());
+                if rb_type_p(mRI, RUBY_T_MODULE)
+                    && !rubun_orig_installed(mRI, id_orig_dom_id)
+                    && rb_method_boundp(mRI, id_dom, 0) != 0
+                {
+                    rubun_alias_once(mRI, id_orig_dom_id, id_dom);
+                    rubun_define_rt_method(
+                        mRI,
+                        c"dom_id".as_ptr(),
+                        rubun_av_dom_id as *const c_void,
+                        -1,
+                        rubun_av_dom_id as *const c_void as *mut c_void,
+                        -1,
+                        0,
+                        0,
+                    );
+                    rb_define_singleton_method(
+                        mRI,
+                        c"dom_id".as_ptr(),
+                        rubun_av_dom_id as *const c_void,
+                        -1,
+                    );
+                }
+            }
+        }
+    }
+
+    /* ActionDispatch::Journey::Router::Utils + OptimizedUrlHelper */
+    let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+    if rb_const_defined_at(rb_cObject, id_ad) != 0 && nil_p(rb_autoload_p(rb_cObject, id_ad)) {
+        let mAD = rb_const_get_at(rb_cObject, id_ad);
+        if rb_type_p(mAD, RUBY_T_MODULE) {
+            let id_journey = rb_intern(c"Journey".as_ptr());
+            if rb_const_defined_at(mAD, id_journey) != 0 && nil_p(rb_autoload_p(mAD, id_journey)) {
+                let mJ = rb_const_get_at(mAD, id_journey);
+                if rb_type_p(mJ, RUBY_T_MODULE) {
+                    let id_fmt = rb_intern(c"Format".as_ptr());
+                    if rb_const_defined_at(mJ, id_fmt) != 0 && nil_p(rb_autoload_p(mJ, id_fmt)) {
+                        rubun_cJourneyFmt = rb_const_get_at(mJ, id_fmt);
+                        let id_param = rb_intern(c"Parameter".as_ptr());
+                        if rb_type_p(rubun_cJourneyFmt, RUBY_T_CLASS)
+                            && rb_const_defined_at(rubun_cJourneyFmt, id_param) != 0
+                        {
+                            rubun_cJourneyParam = rb_const_get_at(rubun_cJourneyFmt, id_param);
+                        }
+                    }
+                    let id_router = rb_intern(c"Router".as_ptr());
+                    if rb_const_defined_at(mJ, id_router) != 0
+                        && nil_p(rb_autoload_p(mJ, id_router))
+                    {
+                        let cRouter = rb_const_get_at(mJ, id_router);
+                        let id_utils = rb_intern(c"Utils".as_ptr());
+                        if rb_type_p(cRouter, RUBY_T_CLASS)
+                            && rb_const_defined_at(cRouter, id_utils) != 0
+                            && nil_p(rb_autoload_p(cRouter, id_utils))
+                        {
+                            let cUtils = rb_const_get_at(cRouter, id_utils);
+                            id_orig_escape_segment =
+                                rb_intern(c"_rubun_orig_escape_segment".as_ptr());
+                            let id_esc_seg = rb_intern(c"escape_segment".as_ptr());
+                            if rb_type_p(cUtils, RUBY_T_CLASS)
+                                && rb_method_boundp(
+                                    rb_singleton_class(cUtils),
+                                    id_orig_escape_segment,
+                                    0,
+                                ) == 0
+                                && rb_method_boundp(
+                                    rb_singleton_class(cUtils),
+                                    id_esc_seg,
+                                    0,
+                                ) != 0
+                            {
+                                rubun_alias_once(
+                                    rb_singleton_class(cUtils),
+                                    id_orig_escape_segment,
+                                    id_esc_seg,
+                                );
+                                rubun_define_rt_method(
+                                    cUtils,
+                                    c"escape_segment".as_ptr(),
+                                    rubun_utils_escape_segment as *const c_void,
+                                    1,
+                                    rubun_utils_escape_segment as *const c_void as *mut c_void,
+                                    1,
+                                    1,
+                                    0,
+                                );
+                                rubun_define_rt_method(
+                                    cUtils,
+                                    c"escape_path".as_ptr(),
+                                    rubun_utils_escape_path as *const c_void,
+                                    1,
+                                    rubun_utils_escape_path as *const c_void as *mut c_void,
+                                    1,
+                                    1,
+                                    0,
+                                );
+                                rubun_define_rt_method(
+                                    cUtils,
+                                    c"escape_fragment".as_ptr(),
+                                    rubun_utils_escape_fragment as *const c_void,
+                                    1,
+                                    rubun_utils_escape_fragment as *const c_void as *mut c_void,
+                                    1,
+                                    1,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let id_routing = rb_intern(c"Routing".as_ptr());
+            if rb_const_defined_at(mAD, id_routing) != 0 && nil_p(rb_autoload_p(mAD, id_routing)) {
+                let mRouting = rb_const_get_at(mAD, id_routing);
+                let id_rs = rb_intern(c"RouteSet".as_ptr());
+                if rb_type_p(mRouting, RUBY_T_MODULE)
+                    && rb_const_defined_at(mRouting, id_rs) != 0
+                    && nil_p(rb_autoload_p(mRouting, id_rs))
+                {
+                    let cRS = rb_const_get_at(mRouting, id_rs);
+                    if rb_type_p(cRS, RUBY_T_CLASS) {
+                        rubun_cRouteSet = cRS;
+                        let id_rails = rb_intern(c"Rails".as_ptr());
+                        if rb_const_defined_at(rb_cObject, id_rails) != 0 {
+                            let mRails = rb_const_get_at(rb_cObject, id_rails);
+                            let id_eng = rb_intern(c"Engine".as_ptr());
+                            if rb_type_p(mRails, RUBY_T_MODULE) && rb_const_defined_at(mRails, id_eng) != 0 {
+                                let cEng = rb_const_get_at(mRails, id_eng);
+                                let id_lrs = rb_intern(c"LazyRouteSet".as_ptr());
+                                if rb_type_p(cEng, RUBY_T_CLASS) && rb_const_defined_at(cEng, id_lrs) != 0 {
+                                    let cLRS = rb_const_get_at(cEng, id_lrs);
+                                    if rb_type_p(cLRS, RUBY_T_CLASS) {
+                                        rubun_cLazyRouteSet = cLRS;
+                                    }
+                                }
+                            }
+                        }
+                        let id_PATH = rb_intern(c"PATH".as_ptr());
+                        if rb_const_defined_at(cRS, id_PATH) != 0 {
+                            rubun_rs_PATH = rb_const_get_at(cRS, id_PATH);
+                        }
+                        let id_nrc = rb_intern(c"NamedRouteCollection".as_ptr());
+                        if rb_const_defined_at(cRS, id_nrc) != 0 {
+                            let cNRC = rb_const_get_at(cRS, id_nrc);
+                            let id_uh = rb_intern(c"UrlHelper".as_ptr());
+                            if rb_type_p(cNRC, RUBY_T_CLASS)
+                                && rb_const_defined_at(cNRC, id_uh) != 0
+                            {
+                                let cUH = rb_const_get_at(cNRC, id_uh);
+                                let id_ouh = rb_intern(c"OptimizedUrlHelper".as_ptr());
+                                if rb_type_p(cUH, RUBY_T_CLASS)
+                                    && rb_const_defined_at(cUH, id_ouh) != 0
+                                {
+                                    let cOUH = rb_const_get_at(cUH, id_ouh);
+                                    id_orig_opt_url_call =
+                                        rb_intern(c"_rubun_orig_opt_url_call".as_ptr());
+                                    if rb_type_p(cOUH, RUBY_T_CLASS)
+                                        && !rubun_orig_installed(cOUH, id_orig_opt_url_call)
+                                        && rb_method_boundp(cOUH, rubun_id_call, 0) != 0
+                                    {
+                                        rubun_alias_once(cOUH, id_orig_opt_url_call, rubun_id_call);
+                                        rubun_define_rt_method(
+                                            cOUH,
+                                            c"call".as_ptr(),
+                                            rubun_opt_url_helper_call as *const c_void,
+                                            5,
+                                            rubun_opt_url_helper_call as *const c_void
+                                                as *mut c_void,
+                                            5,
+                                            0,
+                                            0,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Install AOT ERB template hooks when any AOT ERB templates are registered! */
+    if rubun_erb_count > 0 {
+        let mRubun = rb_define_module(c"Rubun".as_ptr());
+        if nil_p(rubun_mRubun) {
+            rubun_mRubun = mRubun;
+            rubun_gc_pin(mRubun);
+        }
+        if rb_method_boundp(
+            rb_singleton_class(mRubun),
+            rb_intern(c"__erb_lookup_index".as_ptr()),
+            0,
+        ) == 0
+        {
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_lookup_index".as_ptr(),
+                rubun_rb_erb_lookup as *const c_void,
+                1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_mtime_ok?".as_ptr(),
+                rubun_rb_erb_mtime_ok_p as *const c_void,
+                2,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_strict_keys".as_ptr(),
+                rubun_rb_erb_strict_keys as *const c_void,
+                1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_render_aot".as_ptr(),
+                rubun_rb_erb_render_aot as *const c_void,
+                -1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_stream_collection".as_ptr(),
+                rubun_rb_erb_stream_collection as *const c_void,
+                -1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_uses_yield?".as_ptr(),
+                rubun_rb_erb_uses_yield_p as *const c_void,
+                1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_direct_layout_yield?".as_ptr(),
+                rubun_rb_erb_direct_layout_yield_p as *const c_void,
+                1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_acquire_layout_buf".as_ptr(),
+                rubun_rb_erb_acquire_layout_buf as *const c_void,
+                1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_release_layout_buf".as_ptr(),
+                rubun_rb_erb_release_layout_buf as *const c_void,
+                1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_render_to_raw".as_ptr(),
+                rubun_rb_erb_render_to_raw as *const c_void,
+                -1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_render_layout_from_raw".as_ptr(),
+                rubun_rb_erb_render_layout_from_raw as *const c_void,
+                -1,
+            );
+            rb_define_singleton_method(
+                mRubun,
+                c"__erb_notif_quiet?".as_ptr(),
+                rubun_rb_notif_quiet_p as *const c_void,
+                1,
+            );
+        }
+        if nil_p(rubun_erb_app_prefix) {
+            let id_app_dir = rb_intern(c"APP_DIR".as_ptr());
+            if rb_const_defined_at(mRubun, id_app_dir) != 0 {
+                let ad = rb_const_get_at(mRubun, id_app_dir);
+                if rb_type_p(ad, RUBY_T_STRING) {
+                    let pref = rb_str_dup(ad);
+                    rb_str_cat2(pref, c"/".as_ptr());
+                    rb_obj_freeze(pref);
+                    rubun_erb_app_prefix = pref;
+                    rubun_gc_pin(pref);
+                }
+            }
+        }
+        rb_eval_string(RUBUN_ERB_HOOK_RB.as_ptr());
+    }
+}

@@ -1,0 +1,52 @@
+<% content_for :title, "#{@item.title} — #{@board.name}" %>
+<nav class="breadcrumbs">
+  <%= link_to "Boards", root_path %> /
+  <%= link_to @board.name, board_path(@board) %> /
+  <span>#<%= @item.id %></span>
+</nav>
+
+<article class="item-detail">
+  <header>
+    <span class="<%= priority_badge_class(@item.priority) %>"><%= @item.priority %></span>
+    <h1><%= @item.title %></h1>
+    <p class="item-meta">
+      Column: <strong><%= @item.column.name %></strong> ·
+      Author: <%= @item.author_email %> ·
+      Updated <%= time_ago_in_words(@item.updated_at) %> ago
+    </p>
+    <div class="item-tags">
+      <% @item.tag_list.each do |t| %>
+        <%= render "boards/tag_badge", tag_name: t, count: nil %>
+      <% end %>
+    </div>
+  </header>
+
+  <div class="item-body">
+    <%= render_safe_markdown(@item.body_html) %>
+  </div>
+
+  <% if @item.metadata.present? %>
+    <dl class="item-metadata">
+      <% @item.metadata.each do |k, v| %>
+        <dt><%= k %></dt>
+        <dd><%= v %></dd>
+      <% end %>
+    </dl>
+  <% end %>
+</article>
+
+<section class="item-comments">
+  <h2>Comments (<%= @comments.size %>)</h2>
+  <% @comments.each do |comment| %>
+    <%= render "items/comment", comment: comment %>
+  <% end %>
+</section>
+
+<aside class="siblings">
+  <h3>Also in <%= @item.column.name %></h3>
+  <ul>
+    <% @sibling_items.each do |sib| %>
+      <li><%= link_to "##{sib.id} #{sib.title}", board_item_path(slug: @board.slug, id: sib.id) %></li>
+    <% end %>
+  </ul>
+</aside>

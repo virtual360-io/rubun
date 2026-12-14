@@ -1,0 +1,43 @@
+<% content_for :title, "TaskPulse — Dashboard" %>
+<section class="hero">
+  <h1>TaskPulse Benchmark App</h1>
+  <p>
+    <%= number_with_delimiter(@boards.size) %> boards ·
+    <%= number_with_delimiter(@total_items) %> items ·
+    <%= number_with_delimiter(@total_comments) %> comments
+  </p>
+</section>
+
+<section class="boards-grid">
+  <h2>Boards</h2>
+  <div class="grid">
+    <% @boards.each do |board| %>
+      <%= render "home/board_card", board: board %>
+    <% end %>
+  </div>
+</section>
+
+<section class="recent-activity">
+  <h2>Recent items</h2>
+  <ul class="activity-list">
+    <% @recent_items.each do |item| %>
+      <li class="activity-row">
+        <span class="<%= priority_badge_class(item.priority) %>"><%= item.priority %></span>
+        <%= link_to item.title, board_item_path(slug: item.board.slug, id: item.id) %>
+        <span class="meta"><%= item.board.name %> / <%= item.column.name %> · <%= item.comments_count %> comments</span>
+      </li>
+    <% end %>
+  </ul>
+</section>
+
+<section class="sites-list">
+  <h2>Hosted static sites</h2>
+  <ul>
+    <% @sites.each do |site| %>
+      <li>
+        <%= link_to site.title, static_site_path(slug: site.slug) %>
+        (<%= site.files_count %> files, <%= number_with_delimiter(site.total_bytes) %> bytes)
+      </li>
+    <% end %>
+  </ul>
+</section>

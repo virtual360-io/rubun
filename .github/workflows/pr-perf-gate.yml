@@ -1,0 +1,234 @@
+name: PR Performance Gate
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base git ref/SHA/tag to compare against (default: main)"
+        required: false
+        default: "main"
+        type: string
+      head_ref:
+        description: "Head git ref/SHA to evaluate (default: HEAD)"
+        required: false
+        default: "HEAD"
+        type: string
+      rounds:
+        description: "Interleaved paired HTTP rounds (default: 3)"
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-perf-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf-gate:
+    name: PR Performance Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      RUBY_VERSION: "4.0.10"
+      RUST_VERSION: "1.93.1"
+    steps:
+      - name: Checkout rubun (full history for base vs head A/B)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve base and head commits & detect perf-relevant changes
+        id: refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_BASE: ${{ inputs.base_ref }}
+          INPUT_HEAD: ${{ inputs.head_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+            HEAD_SHA="$PR_HEAD_SHA"
+            BASE_LABEL="main@${BASE_SHA:0:8}"
+            HEAD_LABEL="pr#${PR_NUMBER}@${HEAD_SHA:0:8}"
+            CHANGED="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" || true)"
+            if [ -n "$CHANGED" ] && ! grep -qE '^(rust/|gem/|bench/ci_rails_app/|bench/ci_perf_gate\.py|\.github/workflows/pr-perf-gate\.yml)' <<<"$CHANGED"; then
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              echo "No compiler/runtime/benchmark files changed — skipping benchmark while reporting PASS."
+              echo "## Rubun PR Performance Gate — ⏭️ Skipped (no compiler/runtime/benchmark changes)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            BASE_REF="${INPUT_BASE:-main}"
+            HEAD_REF="${INPUT_HEAD:-HEAD}"
+            if [[ ! "$BASE_REF" =~ ^[A-Za-z0-9._/@^~-]+$ ]] || [[ ! "$HEAD_REF" =~ ^[A-Za-z0-9._/@^~-]+$ ]]; then
+              echo "::error::Invalid git ref input"
+              exit 1
+            fi
+            git fetch --no-tags origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*" || true
+            BASE_SHA="$(git rev-parse "${BASE_REF}^{commit}" 2>/dev/null || git rev-parse "origin/${BASE_REF}^{commit}")"
+            HEAD_SHA="$(git rev-parse "${HEAD_REF}^{commit}" 2>/dev/null || git rev-parse "origin/${HEAD_REF}^{commit}")"
+            BASE_LABEL="${BASE_REF}@${BASE_SHA:0:8}"
+            HEAD_LABEL="${HEAD_REF}@${HEAD_SHA:0:8}"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base_label=$BASE_LABEL" >> "$GITHUB_OUTPUT"
+          echo "head_label=$HEAD_LABEL" >> "$GITHUB_OUTPUT"
+          echo "Comparing base=$BASE_LABEL ($BASE_SHA) vs head=$HEAD_LABEL ($HEAD_SHA)"
+
+      - name: Set up Ruby ${{ env.RUBY_VERSION }} + synthetic benchmark app bundle
+        if: steps.refs.outputs.should_run == 'true'
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: ${{ env.RUBY_VERSION }}
+          bundler-cache: true
+          working-directory: bench/ci_rails_app
+
+      - name: Set up Rust ${{ env.RUST_VERSION }}
+        if: steps.refs.outputs.should_run == 'true'
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96 # 1.93.1
+
+      - name: Cache Rust dependencies
+        if: steps.refs.outputs.should_run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          shared-key: rubun-perf-gate-1.93.1
+
+      - name: Restore cached base rubun binary
+        if: steps.refs.outputs.should_run == 'true'
+        id: base-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /tmp/rubun-base
+          key: rubun-base-bin-${{ runner.os }}-x86_64-ruby${{ env.RUBY_VERSION }}-rust${{ env.RUST_VERSION }}-${{ steps.refs.outputs.base_sha }}
+
+      - name: Build base rubun binary (on cache miss)
+        if: steps.refs.outputs.should_run == 'true' && steps.base-cache.outputs.cache-hit != 'true'
+        env:
+          BASE_SHA: ${{ steps.refs.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach /tmp/rubun-base-wt "$BASE_SHA"
+          trap 'git worktree remove --force /tmp/rubun-base-wt 2>/dev/null || rm -rf /tmp/rubun-base-wt' EXIT
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target" \
+            cargo build --manifest-path /tmp/rubun-base-wt/rust/Cargo.toml --release -p rubun-rt -p rubun-compiler
+          mkdir -p /tmp/rubun-base/deps
+          cp "$GITHUB_WORKSPACE/rust/target/release/rubun-rs" /tmp/rubun-base/rubun-rs
+          cp "$GITHUB_WORKSPACE/rust/target/release/librubun_rt.rlib" /tmp/rubun-base/librubun_rt.rlib
+          cp "$GITHUB_WORKSPACE/rust/target/release/deps"/liblibc-*.rlib /tmp/rubun-base/deps/
+          chmod 0755 /tmp/rubun-base/rubun-rs
+
+      - name: Build head (PR) rubun binary
+        if: steps.refs.outputs.should_run == 'true'
+        env:
+          HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            git worktree add --detach /tmp/rubun-head-wt "$HEAD_SHA"
+            trap 'git worktree remove --force /tmp/rubun-head-wt 2>/dev/null || rm -rf /tmp/rubun-head-wt' EXIT
+            MANIFEST="/tmp/rubun-head-wt/rust/Cargo.toml"
+          else
+            MANIFEST="$GITHUB_WORKSPACE/rust/Cargo.toml"
+          fi
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target" \
+            cargo clean --manifest-path "$MANIFEST" --release -p rubun-rt -p rubun-compiler
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target" \
+            cargo build --manifest-path "$MANIFEST" --release -p rubun-rt -p rubun-compiler
+          mkdir -p /tmp/rubun-head/deps
+          cp "$GITHUB_WORKSPACE/rust/target/release/rubun-rs" /tmp/rubun-head/rubun-rs
+          cp "$GITHUB_WORKSPACE/rust/target/release/librubun_rt.rlib" /tmp/rubun-head/librubun_rt.rlib
+          cp "$GITHUB_WORKSPACE/rust/target/release/deps"/liblibc-*.rlib /tmp/rubun-head/deps/
+          chmod 0755 /tmp/rubun-head/rubun-rs
+
+      - name: Run paired A/B performance regression gate
+        if: steps.refs.outputs.should_run == 'true'
+        id: bench
+        continue-on-error: true
+        env:
+          ROUNDS: ${{ inputs.rounds || '3' }}
+          BASE_LABEL: ${{ steps.refs.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.refs.outputs.head_label }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ROUNDS" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::Invalid rounds input: $ROUNDS"
+            exit 1
+          fi
+          python3 bench/ci_perf_gate.py \
+            --base-bin /tmp/rubun-base/rubun-rs \
+            --head-bin /tmp/rubun-head/rubun-rs \
+            --app-dir bench/ci_rails_app \
+            --base-label "$BASE_LABEL" \
+            --head-label "$HEAD_LABEL" \
+            --rounds "$ROUNDS" \
+            --test-rounds "$ROUNDS" \
+            --split-parts 8 \
+            --report-md /tmp/perf-gate-report.md \
+            --report-json /tmp/perf-gate-report.json
+
+      - name: Publish job summary
+        if: always() && steps.refs.outputs.should_run == 'true'
+        run: |
+          if [ -f /tmp/perf-gate-report.md ]; then
+            cat /tmp/perf-gate-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## ❌ Rubun PR Performance Gate failed before generating a report" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Post or update PR benchmark comment
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.refs.outputs.should_run == 'true'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- rubun-perf-gate -->";
+            const body = fs.existsSync("/tmp/perf-gate-report.md")
+              ? fs.readFileSync("/tmp/perf-gate-report.md", "utf8")
+              : `${marker}\n## ❌ Rubun PR Performance Gate failed before generating a report. Check workflow logs.`;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Upload benchmark report artifact
+        if: always() && steps.refs.outputs.should_run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-gate-report-${{ github.run_id }}
+          path: |
+            /tmp/perf-gate-report.md
+            /tmp/perf-gate-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce regression gate verdict
+        if: steps.refs.outputs.should_run == 'true' && steps.bench.outcome != 'success'
+        run: |
+          echo "::error::PR Performance Gate failed (regression or parity error detected). See PR comment / Job Summary."
+          exit 1

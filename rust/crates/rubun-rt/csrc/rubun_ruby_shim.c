@@ -1,0 +1,602 @@
+/*
+ * Thin portable C ABI shim compiled directly against target <ruby.h>.
+ *
+ * Guarantees compile-time ABI verification across macOS/Linux, ARM64/x86_64,
+ * and Ruby versions (3.4 / 4.0 / 4.1+), and exposes CRuby <ruby.h> macros,
+ * POSIX stat/mtime helpers, and OS-native synchronous file event watchers
+ * (kqueue EVFILT_VNODE on macOS, inotify on Linux).
+ */
+#include <ruby.h>
+#include <ruby/encoding.h>
+#include <ruby/io.h>
+#include <ruby/st.h>
+#include <ruby/version.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__APPLE__)
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <pthread.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sys/inotify.h>
+#include <sys/random.h>
+#endif
+
+_Static_assert(sizeof(VALUE) == sizeof(uintptr_t), "VALUE size must match Rust usize");
+_Static_assert(sizeof(ID) == sizeof(uintptr_t), "ID size must match Rust usize");
+
+int rubun_shim_ruby_api_version(void) {
+    return RUBY_API_VERSION_MAJOR * 10000 + RUBY_API_VERSION_MINOR * 100 + RUBY_API_VERSION_TEENY;
+}
+
+VALUE rubun_shim_obj_write(VALUE owner, VALUE *slot, VALUE val) {
+    return RB_OBJ_WRITE(owner, slot, val);
+}
+
+void rubun_shim_rarray_aset(VALUE ary, long idx, VALUE val) {
+    RARRAY_ASET(ary, idx, val);
+}
+
+VALUE *rubun_shim_robject_fields(VALUE obj) {
+    return ROBJECT_FIELDS(obj);
+}
+
+long rubun_shim_rstring_len(VALUE s) {
+    return RSTRING_LEN(s);
+}
+
+const char *rubun_shim_rstring_ptr(VALUE s) {
+    return RSTRING_PTR(s);
+}
+
+long rubun_shim_rarray_len(VALUE a) {
+    return RARRAY_LEN(a);
+}
+
+const VALUE *rubun_shim_rarray_const_ptr(VALUE a) {
+    return RARRAY_CONST_PTR(a);
+}
+
+/* PostgreSQL already interns result field names. For such strings the core
+ * unary minus method returns the receiver, so columns.each(&:-@) has no work. */
+VALUE rubun_shim_interned_columns(VALUE self, VALUE columns) {
+    ID each = rb_intern("each"), uminus = rb_intern("-@"), to_proc = rb_intern("to_proc");
+    if (!RB_TYPE_P(columns, T_ARRAY) || RBASIC_CLASS(columns) != rb_cArray ||
+        !rb_method_basic_definition_p(rb_cArray, each) ||
+        !rb_method_basic_definition_p(rb_cSymbol, to_proc) ||
+        !rb_method_basic_definition_p(rb_cString, uminus) ||
+        !rb_method_boundp(rb_cArray, each, 3) || !rb_method_boundp(rb_cString, uminus, 3))
+        return Qfalse;
+    long len = RARRAY_LEN(columns);
+    for (long i = 0; i < len; i++) {
+        VALUE column = RARRAY_AREF(columns, i);
+        if (!RB_TYPE_P(column, T_STRING) || RBASIC_CLASS(column) != rb_cString ||
+            !RB_FL_TEST_RAW(column, RSTRING_FSTR))
+            return Qfalse;
+    }
+    return Qtrue;
+}
+
+double rubun_shim_float_value(VALUE v) {
+    return RFLOAT_VALUE(v);
+}
+
+VALUE rubun_shim_class_of(VALUE v) {
+    return rb_class_of(v);
+}
+
+int rubun_shim_obj_frozen_p(VALUE v) {
+    return RB_OBJ_FROZEN(v) ? 1 : 0;
+}
+
+/* Returns:
+ *   1 = permanent named Class/Module or singleton class of a named Class/Module
+ *   2 = anonymous non-singleton Class inheriting from av_base (ActionView::Base subclass)
+ *   0 = ephemeral (instance singleton class e.g. Minitest::Mock/obj.extend, or anonymous Class.new)
+ */
+int rubun_shim_is_permanent_class(VALUE cls, VALUE av_base) {
+    if (RB_SPECIAL_CONST_P(cls) || cls == 0) return 0;
+    enum ruby_value_type t = RB_BUILTIN_TYPE(cls);
+    if (t == RUBY_T_MODULE) {
+        return !NIL_P(rb_mod_name(cls)) ? 1 : 0;
+    }
+    if (t != RUBY_T_CLASS) {
+        return 0;
+    }
+    if (FL_TEST_RAW(cls, FL_SINGLETON)) {
+        VALUE attached = rb_class_attached_object(cls);
+        if (RB_SPECIAL_CONST_P(attached) || attached == 0) return 0;
+        enum ruby_value_type at = RB_BUILTIN_TYPE(attached);
+        if (at == RUBY_T_CLASS || at == RUBY_T_MODULE) {
+            return !NIL_P(rb_mod_name(attached)) ? 1 : 0;
+        }
+        return 0;
+    }
+    if (!NIL_P(rb_mod_name(cls))) {
+        return 1;
+    }
+    if (!NIL_P(av_base) && rb_class_inherited_p(cls, av_base) == Qtrue) {
+        return 2;
+    }
+    return 0;
+}
+
+/* Only instance singleton classes cannot affect other receiver classes. */
+int rubun_shim_instance_singleton_p(VALUE cls) {
+    if (!RB_TYPE_P(cls, T_CLASS) || !FL_TEST_RAW(cls, FL_SINGLETON)) return 0;
+    VALUE obj = rb_class_attached_object(cls);
+    return !RB_TYPE_P(obj, T_CLASS) && !RB_TYPE_P(obj, T_MODULE);
+}
+
+/* If cls is the singleton class of a T_CLASS, return that attached Class; else Qnil. */
+VALUE rubun_shim_singleton_attached_class(VALUE cls) {
+    if (RB_SPECIAL_CONST_P(cls) || cls == 0) return Qnil;
+    if (RB_BUILTIN_TYPE(cls) == RUBY_T_CLASS && FL_TEST_RAW(cls, FL_SINGLETON)) {
+        VALUE attached = rb_class_attached_object(cls);
+        if (!RB_SPECIAL_CONST_P(attached) && attached != 0 && RB_BUILTIN_TYPE(attached) == RUBY_T_CLASS) {
+            return attached;
+        }
+    }
+    return Qnil;
+}
+
+int rubun_shim_enc_get_index(VALUE obj) {
+    return rb_enc_get_index(obj);
+}
+
+int rubun_shim_enc_coderange(VALUE obj) {
+    return (int)ENC_CODERANGE(obj);
+}
+
+void rubun_shim_enc_coderange_set(VALUE obj, int cr) {
+    ENC_CODERANGE_SET(obj, cr);
+}
+
+int rubun_shim_errno(void) {
+    return errno;
+}
+
+void rubun_shim_time_timespec(VALUE t, int64_t *sec, int64_t *nsec) {
+    struct timespec ts = rb_time_timespec(t);
+    *sec = (int64_t)ts.tv_sec;
+    *nsec = (int64_t)ts.tv_nsec;
+}
+
+VALUE rubun_shim_time_utc_new(int64_t sec, int64_t nsec) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)nsec;
+    return rb_time_timespec_new(&ts, INT_MAX - 1);
+}
+
+VALUE rubun_shim_time_offset_new(int64_t sec, int64_t nsec, int utc_offset_sec) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)nsec;
+    return rb_time_timespec_new(&ts, utc_offset_sec);
+}
+
+int rubun_shim_csprng_bytes(uint8_t *buf, size_t len) {
+#if defined(__APPLE__)
+    arc4random_buf(buf, len);
+    return 0;
+#elif defined(__linux__)
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = getrandom(buf + got, len - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
+#else
+    (void)buf; (void)len;
+    return -1;
+#endif
+}
+
+/* Fork-safe 4 KB thread-local CSPRNG pool (amortizes getentropy/arc4random_buf
+ * across 128 CSRF tokens per refill, zero stale state after fork()). */
+static volatile uint64_t rubun_csprng_fork_gen = 1;
+#if defined(__APPLE__) || defined(__linux__)
+static pthread_once_t rubun_csprng_atfork_once = PTHREAD_ONCE_INIT;
+static void rubun_csprng_on_fork_child(void) {
+    rubun_csprng_fork_gen++;
+}
+static void rubun_csprng_register_atfork(void) {
+    pthread_atfork(NULL, NULL, rubun_csprng_on_fork_child);
+}
+#endif
+
+int rubun_shim_csprng_pooled(uint8_t *buf, size_t len) {
+    if (len == 0) return 0;
+    if (len > 1024) {
+        return rubun_shim_csprng_bytes(buf, len);
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    pthread_once(&rubun_csprng_atfork_once, rubun_csprng_register_atfork);
+#endif
+    static _Thread_local uint8_t pool[4096];
+    static _Thread_local size_t pos = 4096;
+    static _Thread_local uint64_t gen = 0;
+
+    uint64_t cur_gen = rubun_csprng_fork_gen;
+    if (gen != cur_gen || pos + len > sizeof(pool)) {
+        if (rubun_shim_csprng_bytes(pool, sizeof(pool)) != 0) {
+            return -1;
+        }
+        pos = 0;
+        gen = cur_gen;
+    }
+    memcpy(buf, pool + pos, len);
+    /* Zero consumed bytes immediately (forward secrecy in memory) */
+    memset(pool + pos, 0, len);
+    pos += len;
+    return 0;
+}
+
+/* Native HMAC-SHA256 (32-byte digest into out32). Returns 0 on success, -1 if unavailable. */
+int rubun_shim_hmac_sha256(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out32
+) {
+#if defined(__APPLE__)
+    CCHmac(kCCHmacAlgSHA256, key, key_len, data, data_len, out32);
+    return 0;
+#else
+    (void)key; (void)key_len; (void)data; (void)data_len; (void)out32;
+    return -1;
+#endif
+}
+
+/* Computes weak ETag `W/"<first 32 hex chars of SHA256>"` directly in C without Ruby Digest allocs.
+ * Returns 0 on success (writes 36 bytes into out_etag), -1 if unavailable on platform. */
+int rubun_shim_sha256_etag(const uint8_t *const *ptrs, const size_t *lens, size_t count, char *out_etag) {
+#if defined(__APPLE__)
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    int any_nonempty = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (lens[i] > 0) {
+            any_nonempty = 1;
+            const uint8_t *p = ptrs[i];
+            size_t rem = lens[i];
+            while (rem > 0) {
+                CC_LONG chunk = (rem > 0x40000000UL) ? (CC_LONG)0x40000000UL : (CC_LONG)rem;
+                CC_SHA256_Update(&ctx, p, chunk);
+                p += chunk;
+                rem -= (size_t)chunk;
+            }
+        }
+    }
+    if (!any_nonempty) return 1; /* empty body -> nil digest */
+    uint8_t dig[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(dig, &ctx);
+    static const char hex[] = "0123456789abcdef";
+    out_etag[0] = 'W';
+    out_etag[1] = '/';
+    out_etag[2] = '"';
+    for (int i = 0; i < 16; i++) {
+        out_etag[3 + i * 2]     = hex[dig[i] >> 4];
+        out_etag[3 + i * 2 + 1] = hex[dig[i] & 0x0f];
+    }
+    out_etag[35] = '"';
+    return 0;
+#else
+    (void)ptrs; (void)lens; (void)count; (void)out_etag;
+    return -1;
+#endif
+}
+
+/* A generated constant cache stores a raw VALUE until the next namespace
+ * invalidation. Pin current-generation values during compaction, then let
+ * replaced constants become collectible together. */
+struct rubun_const_roots {
+    st_table *values;
+    uint64_t epoch;
+    const uint64_t *current_epoch;
+};
+static int rubun_mark_cached_constant(st_data_t key, st_data_t unused, st_data_t arg) {
+    rb_gc_mark((VALUE)key);
+    return ST_CONTINUE;
+}
+
+static void rubun_mark_const_roots(void *ptr) {
+    struct rubun_const_roots *roots = ptr;
+    if (roots->values && roots->epoch == *roots->current_epoch)
+        st_foreach(roots->values, rubun_mark_cached_constant, 0);
+}
+
+static void rubun_free_const_roots(void *ptr) {
+    struct rubun_const_roots *roots = ptr;
+    if (roots->values) st_free_table(roots->values);
+    ruby_xfree(ptr);
+}
+
+static size_t rubun_const_roots_size(const void *ptr) {
+    const struct rubun_const_roots *roots = ptr;
+    return sizeof(*roots) + (roots->values ? st_memsize(roots->values) : 0);
+}
+
+static const rb_data_type_t rubun_const_roots_type = {
+    "rubun/constant-cache",
+    {rubun_mark_const_roots, rubun_free_const_roots, rubun_const_roots_size},
+    NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED
+};
+
+void rubun_shim_root_cached_const(VALUE *holder, VALUE value, const uint64_t *current_epoch) {
+    struct rubun_const_roots *roots;
+    if (RB_SPECIAL_CONST_P(value)) return;
+    if (NIL_P(*holder)) {
+        rb_global_variable(holder);
+        *holder = TypedData_Make_Struct(
+            0, struct rubun_const_roots, &rubun_const_roots_type, roots);
+        roots->current_epoch = current_epoch;
+        roots->values = st_init_numtable();
+    } else {
+        roots = (struct rubun_const_roots *)RTYPEDDATA_DATA(*holder);
+    }
+    if (roots->epoch != *current_epoch) {
+        st_clear(roots->values);
+        roots->epoch = *current_epoch;
+    }
+    if (!st_insert(roots->values, (st_data_t)value, 0))
+        RB_OBJ_WRITTEN(*holder, Qundef, value);
+}
+
+/* A cached reader can first be created inside a native Enumerable callback.
+ * Compile it with a stable binding so it never captures that caller's frame. */
+__attribute__((cold, noinline))
+static VALUE rubun_make_constant_reader(ID id) {
+    VALUE name = rb_id2str(id);
+    VALUE code = rb_sprintf("->(owner) { [defined?(owner::%"PRIsVALUE"), owner::%"PRIsVALUE"] }", name, name);
+    VALUE top = rb_const_get_at(rb_cObject, rb_intern("TOPLEVEL_BINDING"));
+    return rb_funcallv(top, rb_intern("eval"), 1, &code);
+}
+
+/* CRuby's public rb_const_get_from allows private constants. Let a VM
+ * instruction resolve the qualified name on cache misses so that visibility,
+ * autoload, invalid namespaces and overridden const_missing retain Ruby's
+ * semantics. The ID comes from a constant-path node in the parsed source. */
+VALUE rubun_shim_qualified_constant(VALUE namespace, ID id, int *defined) {
+    static VALUE readers = Qnil;
+    if (NIL_P(readers)) {
+        rb_global_variable(&readers);
+        readers = rb_hash_new();
+    }
+    VALUE key = ID2SYM(id);
+    VALUE reader = rb_hash_lookup2(readers, key, Qundef);
+    if (reader == Qundef) {
+        reader = rubun_make_constant_reader(id);
+        rb_hash_aset(readers, key, reader);
+    }
+    VALUE pair = rb_proc_call_with_block(reader, 1, &namespace, Qnil);
+    if (defined) *defined = RTEST(rb_ary_entry(pair, 0));
+    return rb_ary_entry(pair, 1);
+}
+
+/* File.stat includes birth time on statx-enabled Ruby builds. Use the same
+ * result representation and leave unsupported filesystems to the original. */
+VALUE rubun_shim_file_stat_if_exists(VALUE path) {
+    VALUE os_path = rb_str_encode_ospath(rb_get_path(path));
+    const char *name = StringValueCStr(os_path);
+#if RUBY_USE_STATX
+    struct statx info;
+    if (statx(AT_FDCWD, name, 0, STATX_BASIC_STATS | STATX_BTIME, &info) == 0)
+        return rb_statx_new(&info);
+    if (errno == ENOSYS || errno == EINVAL) return Qundef;
+#else
+    struct stat info;
+    if (stat(name, &info) == 0) return rb_stat_new(&info);
+#endif
+    return (errno == ENOENT || errno == ENOTDIR) ? Qnil : Qundef;
+}
+
+int rubun_shim_stat_mtime(const char *path, int64_t *sec, int64_t *nsec, uint64_t *dev, uint64_t *ino, int *is_dir) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+#if defined(__APPLE__)
+    *sec = (int64_t)st.st_mtimespec.tv_sec;
+    *nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    *sec = (int64_t)st.st_mtim.tv_sec;
+    *nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    *dev = (uint64_t)st.st_dev;
+    *ino = (uint64_t)st.st_ino;
+    *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    return 0;
+}
+
+int rubun_shim_fstatat_mtime(int dirfd, const char *name, int64_t *sec, int64_t *nsec, uint64_t *dev, uint64_t *ino, int *is_dir) {
+    struct stat st;
+    if (fstatat(dirfd, name, &st, 0) != 0) return -1;
+#if defined(__APPLE__)
+    *sec = (int64_t)st.st_mtimespec.tv_sec;
+    *nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    *sec = (int64_t)st.st_mtim.tv_sec;
+    *nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    *dev = (uint64_t)st.st_dev;
+    *ino = (uint64_t)st.st_ino;
+    *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    return 0;
+}
+
+/* ── OS-Native Synchronous Event Watcher (kqueue on macOS, inotify on Linux) ── */
+#define RUBUN_FSWATCH_MAX_FDS 640
+#define RUBUN_FSWATCH_GLOBAL_FD_CAP 1280
+static int rubun_fswatch_global_fds = 0;
+
+typedef struct {
+    pid_t pid;
+    int   qfd; /* kqueue fd on macOS, inotify fd on Linux */
+#if defined(__APPLE__)
+    int   nfds;
+    int   fds[RUBUN_FSWATCH_MAX_FDS];
+#endif
+} RubunFsWatch;
+
+void *rubun_fswatch_create(void) {
+#if defined(__APPLE__)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 2048) {
+        return NULL;
+    }
+    if (rubun_fswatch_global_fds >= RUBUN_FSWATCH_GLOBAL_FD_CAP) {
+        return NULL;
+    }
+    int kq = kqueue();
+    if (kq < 0) return NULL;
+    fcntl(kq, F_SETFD, FD_CLOEXEC);
+    RubunFsWatch *w = (RubunFsWatch *)calloc(1, sizeof(RubunFsWatch));
+    if (!w) { close(kq); return NULL; }
+    w->pid = getpid();
+    w->qfd = kq;
+    w->nfds = 0;
+    rubun_fswatch_global_fds++;
+    return w;
+#elif defined(__linux__)
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) return NULL;
+    RubunFsWatch *w = (RubunFsWatch *)calloc(1, sizeof(RubunFsWatch));
+    if (!w) { close(ifd); return NULL; }
+    w->pid = getpid();
+    w->qfd = ifd;
+    rubun_fswatch_global_fds++;
+    return w;
+#else
+    return NULL;
+#endif
+}
+
+void rubun_fswatch_destroy(void *ptr) {
+    if (!ptr) return;
+    RubunFsWatch *w = (RubunFsWatch *)ptr;
+#if defined(__APPLE__)
+    for (int i = 0; i < w->nfds; i++) {
+        if (w->fds[i] >= 0) {
+            close(w->fds[i]);
+            if (rubun_fswatch_global_fds > 0) rubun_fswatch_global_fds--;
+        }
+    }
+#endif
+    if (w->qfd >= 0) {
+        close(w->qfd);
+        if (rubun_fswatch_global_fds > 0) rubun_fswatch_global_fds--;
+    }
+    free(w);
+}
+
+#if defined(__APPLE__)
+static int rubun_fswatch_reg_fd(RubunFsWatch *w, int fd) {
+    if (fd < 0) return -1;
+    if (w->nfds >= RUBUN_FSWATCH_MAX_FDS || rubun_fswatch_global_fds >= RUBUN_FSWATCH_GLOBAL_FD_CAP) {
+        close(fd);
+        return -1;
+    }
+    struct kevent ev;
+    unsigned int fflags = NOTE_WRITE | NOTE_DELETE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_REVOKE;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0, NULL);
+    if (kevent(w->qfd, &ev, 1, NULL, 0, NULL) < 0) {
+        close(fd);
+        return -1;
+    }
+    w->fds[w->nfds++] = fd;
+    rubun_fswatch_global_fds++;
+    return 0;
+}
+#endif
+
+int rubun_fswatch_add_dir(void *ptr, const char *path) {
+    if (!ptr || !path) return -1;
+    RubunFsWatch *w = (RubunFsWatch *)ptr;
+#if defined(__APPLE__)
+    int fd = open(path, O_EVTONLY | O_CLOEXEC);
+    return rubun_fswatch_reg_fd(w, fd);
+#elif defined(__linux__)
+    uint32_t mask = IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO |
+                    IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_CLOSE_WRITE;
+    int wd = inotify_add_watch(w->qfd, path, mask);
+    return (wd >= 0) ? 0 : -1;
+#else
+    (void)w;
+    return -1;
+#endif
+}
+
+int rubun_fswatch_add_dirfd_entry(void *ptr, int dirfd, const char *name, int is_dir) {
+    if (!ptr || !name) return -1;
+    RubunFsWatch *w = (RubunFsWatch *)ptr;
+#if defined(__APPLE__)
+    (void)is_dir;
+    int fd = openat(dirfd, name, O_EVTONLY | O_CLOEXEC);
+    return rubun_fswatch_reg_fd(w, fd);
+#elif defined(__linux__)
+    (void)w; (void)dirfd; (void)name; (void)is_dir;
+    /* On Linux, directory watches already cover all child file events; subdirs are added by path. */
+    return 0;
+#else
+    (void)w; (void)dirfd; (void)name; (void)is_dir;
+    return -1;
+#endif
+}
+
+int rubun_fswatch_add_file(void *ptr, const char *path) {
+    if (!ptr || !path) return -1;
+    RubunFsWatch *w = (RubunFsWatch *)ptr;
+#if defined(__APPLE__)
+    int fd = open(path, O_EVTONLY | O_CLOEXEC);
+    return rubun_fswatch_reg_fd(w, fd);
+#elif defined(__linux__)
+    uint32_t mask = IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_CLOSE_WRITE;
+    int wd = inotify_add_watch(w->qfd, path, mask);
+    return (wd >= 0) ? 0 : -1;
+#else
+    (void)w;
+    return -1;
+#endif
+}
+
+int rubun_fswatch_poll(void *ptr) {
+    if (!ptr) return 1;
+    RubunFsWatch *w = (RubunFsWatch *)ptr;
+    if (w->pid != getpid()) return -1;
+#if defined(__APPLE__)
+    if (w->qfd >= 0 && w->qfd < FD_SETSIZE) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(w->qfd, &rfds);
+        struct timeval zero_tv = { 0, 0 };
+        int n = select(w->qfd + 1, &rfds, NULL, NULL, &zero_tv);
+        return (n == 0) ? 0 : 1;
+    }
+    struct kevent ev;
+    struct timespec zero = { 0, 0 };
+    int n = kevent(w->qfd, NULL, 0, &ev, 1, &zero);
+    return (n == 0) ? 0 : 1;
+#elif defined(__linux__)
+    char buf[256];
+    ssize_t n = read(w->qfd, buf, sizeof(buf));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return 1;
+#else
+    return 1;
+#endif
+}

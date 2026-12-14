@@ -1,0 +1,3854 @@
+#![allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code, unused_variables, static_mut_refs)]
+
+use crate::ruby_ffi::*;
+use libc::{c_char, c_int, c_long, c_void};
+use std::ptr;
+
+/* ── Global State: Watchpoints, 2-Level Per-ID Epochs, Builtin IDs ──────── */
+pub const RUBUN_ID_EPOCH_CAP: usize = 16384;
+
+pub static mut rubun_mixin_epoch: u64 = 1u64 << 32;
+pub static mut rubun_id_epoch: [u32; RUBUN_ID_EPOCH_CAP] = [0; RUBUN_ID_EPOCH_CAP];
+pub static mut rubun_const_epoch: u64 = 1;
+pub static mut rubun_installing: c_int = 0;
+pub static mut rubun_disallow_eval: c_int = 0;
+pub static mut rubun_sealed_builtins: c_int = 1;
+pub static mut rubun_as_blank_sealed: c_int = 0;
+pub static mut rubun_yjit_active: bool = false;
+
+pub static mut rubun_cHWIA: VALUE = QNIL;
+pub static mut rubun_cRackHeaders: VALUE = QNIL;
+pub static mut rubun_cOrderedOptions: VALUE = QNIL;
+pub static mut rubun_cTimeWithZone: VALUE = QNIL;
+pub static mut rubun_cSafeBuffer: VALUE = QNIL;
+pub static mut rubun_cARBase: VALUE = QNIL;
+pub static mut rubun_cActionViewBase: VALUE = QNIL;
+
+pub static mut rubun_eEvalError: VALUE = QNIL;
+pub static mut rubun_top_self: VALUE = QNIL;
+pub static mut rubun_fstr_empty: VALUE = QNIL;
+pub static mut rubun_fstr_true: VALUE = QNIL;
+pub static mut rubun_fstr_false: VALUE = QNIL;
+
+static mut rubun_gc_roots: VALUE = QNIL;
+pub static mut rubun_mRT: VALUE = QNIL;
+static mut rubun_inc_patcher: Option<unsafe extern "C" fn(VALUE)> = None;
+
+/* Pre-interned common IDs */
+pub static mut rubun_id_plus: ID = 0;
+pub static mut rubun_id_minus: ID = 0;
+pub static mut rubun_id_mul: ID = 0;
+pub static mut rubun_id_div: ID = 0;
+pub static mut rubun_id_mod: ID = 0;
+pub static mut rubun_id_pow: ID = 0;
+pub static mut rubun_id_lt: ID = 0;
+pub static mut rubun_id_le: ID = 0;
+pub static mut rubun_id_gt: ID = 0;
+pub static mut rubun_id_ge: ID = 0;
+pub static mut rubun_id_eq: ID = 0;
+pub static mut rubun_id_neq: ID = 0;
+pub static mut rubun_id_eqq: ID = 0;
+pub static mut rubun_id_cmp: ID = 0;
+pub static mut rubun_id_lshift: ID = 0;
+pub static mut rubun_id_rshift: ID = 0;
+pub static mut rubun_id_band: ID = 0;
+pub static mut rubun_id_bor: ID = 0;
+pub static mut rubun_id_bxor: ID = 0;
+pub static mut rubun_id_uminus: ID = 0;
+pub static mut rubun_id_uplus: ID = 0;
+pub static mut rubun_id_tilde: ID = 0;
+pub static mut rubun_id_aref: ID = 0;
+static mut hash_identity_predicate: ID = 0;
+static mut string_eql_predicate: ID = 0;
+pub static mut rubun_id_aset: ID = 0;
+pub static mut rubun_id_to_s: ID = 0;
+pub static mut rubun_id_to_i: ID = 0;
+pub static mut rubun_id_to_f: ID = 0;
+pub static mut rubun_id_to_sym: ID = 0;
+pub static mut rubun_id_to_a: ID = 0;
+pub static mut rubun_id_to_h: ID = 0;
+pub static mut rubun_id_length: ID = 0;
+pub static mut rubun_id_size: ID = 0;
+pub static mut rubun_id_bytesize: ID = 0;
+pub static mut rubun_id_empty_p: ID = 0;
+pub static mut rubun_id_nil_p: ID = 0;
+pub static mut rubun_id_zero_p: ID = 0;
+pub static mut rubun_id_present_p: ID = 0;
+pub static mut rubun_id_blank_p: ID = 0;
+pub static mut rubun_id_include_p: ID = 0;
+pub static mut rubun_id_start_with_p: ID = 0;
+pub static mut rubun_id_end_with_p: ID = 0;
+pub static mut rubun_id_index: ID = 0;
+pub static mut rubun_id_split: ID = 0;
+pub static mut rubun_id_strip: ID = 0;
+pub static mut rubun_id_downcase: ID = 0;
+pub static mut rubun_id_upcase: ID = 0;
+pub static mut rubun_id_dup: ID = 0;
+pub static mut rubun_id_freeze: ID = 0;
+pub static mut rubun_id_push: ID = 0;
+pub static mut rubun_id_pop: ID = 0;
+pub static mut rubun_id_first: ID = 0;
+pub static mut rubun_id_last: ID = 0;
+pub static mut rubun_id_join: ID = 0;
+pub static mut rubun_id_key_p: ID = 0;
+pub static mut rubun_id_fetch: ID = 0;
+pub static mut rubun_id_delete: ID = 0;
+pub static mut rubun_id_merge: ID = 0;
+pub static mut rubun_id_keys: ID = 0;
+pub static mut rubun_id_values: ID = 0;
+pub static mut rubun_id_each: ID = 0;
+pub static mut rubun_id_map: ID = 0;
+pub static mut rubun_id_select: ID = 0;
+pub static mut rubun_id_reject: ID = 0;
+pub static mut rubun_id_new: ID = 0;
+pub static mut rubun_id_initialize: ID = 0;
+pub static mut rubun_id_call: ID = 0;
+pub static mut rubun_id_match_p: ID = 0;
+pub static mut rubun_id_match: ID = 0;
+pub static mut rubun_id_gsub: ID = 0;
+pub static mut rubun_id_sub: ID = 0;
+pub static mut rubun_id_is_a_p: ID = 0;
+pub static mut rubun_id_respond_to_p: ID = 0;
+pub static mut rubun_id_eval: ID = 0;
+pub static mut rubun_id_instance_eval: ID = 0;
+pub static mut rubun_id_class_eval: ID = 0;
+pub static mut rubun_id_module_eval: ID = 0;
+pub static mut rubun_id_method_missing: ID = 0;
+pub static mut rubun_id_format_percent: ID = 0;
+pub static mut rubun_id_match_op: ID = 0;
+pub static mut rubun_id_not_match_op: ID = 0;
+
+static mut id_imeth: ID = 0;
+static mut id_owner: ID = 0;
+static mut id_source_location: ID = 0;
+static mut id_allocate_m: ID = 0;
+static mut id_visibility_private: ID = 0;
+static mut id__make_lambda: ID = 0;
+static mut id__fcall_disp: ID = 0;
+static mut id_hash_pair_block: ID = 0;
+static mut id___send__: ID = 0;
+static mut id_class_m: ID = 0;
+static mut id_frozen_p: ID = 0;
+static mut id_presence: ID = 0;
+static mut id_name: ID = 0;
+
+#[inline(always)]
+pub unsafe fn rubun_intern_bytes(s: &[u8]) -> ID {
+    rb_intern2(s.as_ptr() as *const c_char, s.len() as c_long)
+}
+
+#[inline(always)]
+pub fn rubun_id_epoch_bucket(id: ID) -> usize {
+    (((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 50) as usize & (RUBUN_ID_EPOCH_CAP - 1)
+}
+
+#[inline(always)]
+pub unsafe fn rubun_epoch_for_id(id: ID) -> u64 {
+    rubun_mixin_epoch.wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id)] as u64)
+}
+
+#[inline(always)]
+pub unsafe fn rubun_bump_id_epoch(id: ID) {
+    let b = rubun_id_epoch_bucket(id);
+    rubun_id_epoch[b] = rubun_id_epoch[b].wrapping_add(1);
+}
+
+/* ── Per-Class `:new` Epoch (isolates `Time.singleton_class#new` stubs from global `.new` ICs) ── */
+const CLS_NEW_EPOCH_BUCKETS: usize = 4096;
+static mut rubun_cls_new_epoch: [u64; CLS_NEW_EPOCH_BUCKETS] = [0; CLS_NEW_EPOCH_BUCKETS];
+#[inline(always)]
+fn cls_new_bucket(rk: VALUE) -> usize {
+    (((rk as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & (CLS_NEW_EPOCH_BUCKETS - 1)
+}
+
+// Ask the VM on mutation. A user-defined inherited callback need not call super.
+#[cold]
+unsafe fn rubun_bump_epoch_for_class_id(cls: VALUE, id: ID) {
+    if id == rubun_id_new {
+        let attached = rubun_shim_singleton_attached_class(cls);
+        if !nil_p(attached) && rarray_len(rb_class_subclasses(attached)) == 0 {
+            let bucket = cls_new_bucket(cls);
+            rubun_cls_new_epoch[bucket] = rubun_cls_new_epoch[bucket].wrapping_add(1);
+            return;
+        }
+    }
+    rubun_bump_id_epoch(id);
+}
+
+/* ── GC Pinning & Deduped Permanent Class Pin Set ─────────────────────────
+ *
+ * CRITICAL (CRuby 4.0 Process.warmup / GC.compact):
+ * Storing a VALUE in a Ruby RArray only marks elements via `rb_gc_mark_movable`,
+ * so `GC.compact` STILL RELOCATES them and leaves raw `static mut VALUE` caches
+ * holding stale `T_MOVED` addresses (SIGABRT in `str_duplicate` / `heap_idx_for_size`).
+ * Calling `rb_gc_register_mark_object(v)` directly marks `v` via `rb_gc_mark`
+ * (TRUE non-movable pin) and `rb_gc_register_address(ptr)` pins mutable static slots!
+ */
+
+static mut RUBUN_PINNED_SET: Option<std::collections::HashSet<VALUE>> = None;
+static mut RUBUN_STATIC_ADDRS: Option<std::collections::HashSet<usize>> = None;
+static mut RUBUN_CACHED_CLASSES: Option<std::collections::HashSet<VALUE>> = None;
+static mut RUBUN_ANON_VIEW_PINNED: usize = 0;
+const RUBUN_ANON_VIEW_PIN_LIMIT: usize = 512;
+
+pub unsafe fn rubun_gc_pin(v: VALUE) {
+    if special_const_p(v) || v == 0 {
+        return;
+    }
+    let set = RUBUN_PINNED_SET.get_or_insert_with(|| std::collections::HashSet::with_capacity(4096));
+    if set.insert(v) {
+        rb_gc_register_mark_object(v);
+    }
+}
+
+// ID slots live in the compiled Ruby extension. CRuby calls all entries with
+// the GVL held, and interned IDs remain valid across garbage collections.
+pub struct RubunIdPool {
+    slots: *mut ID,
+    names: &'static [u8],
+    offsets: &'static [u32],
+}
+unsafe impl Sync for RubunIdPool {}
+
+impl RubunIdPool {
+    /// The extension owns one zero-initialized slot per name for its lifetime.
+    /// Offsets index the concatenated bytes, including a final end offset.
+    pub const unsafe fn new(slots: *mut ID, names: &'static [u8], offsets: &'static [u32]) -> Self {
+        Self { slots, names, offsets }
+    }
+
+    #[inline(always)]
+    pub unsafe fn get(&self, index: usize) -> ID {
+        let slot = self.slots.add(index);
+        if *slot == 0 {
+            return self.intern(index);
+        }
+        *slot
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn intern(&self, index: usize) -> ID {
+        let name = &self.names[self.offsets[index] as usize..self.offsets[index + 1] as usize];
+        let id = rb_intern2(name.as_ptr().cast(), name.len() as c_long);
+        *self.slots.add(index) = id;
+        id
+    }
+}
+
+/// Literal slots are accessed with the GVL. Pin only materialized objects, so
+/// a large bundle does not add its unused constants to every GC root scan.
+#[inline]
+pub unsafe fn rubun_string_literal(slot: *mut VALUE, bytes: &'static [u8]) -> VALUE {
+    if nil_p(*slot) {
+        let val = rb_enc_interned_str(bytes.as_ptr().cast(), bytes.len() as c_long, rb_utf8_encoding());
+        rubun_gc_pin(val);
+        *slot = val;
+    }
+    *slot
+}
+
+#[inline]
+pub unsafe fn rubun_regexp_literal(slot: *mut VALUE, bytes: &'static [u8], flags: c_int, binary: bool) -> VALUE {
+    if nil_p(*slot) {
+        let ptr = bytes.as_ptr().cast();
+        let len = bytes.len() as c_long;
+        let val = if binary {
+            rb_reg_new(ptr, len, flags)
+        } else {
+            rb_reg_new_str(rb_utf8_str_new(ptr, len), flags)
+        };
+        rb_obj_freeze(val);
+        rubun_gc_pin(val);
+        *slot = val;
+    }
+    *slot
+}
+
+pub unsafe fn rubun_pin_static(slot: *mut VALUE) {
+    if slot.is_null() {
+        return;
+    }
+    let addr = slot as usize;
+    let set = RUBUN_STATIC_ADDRS.get_or_insert_with(|| std::collections::HashSet::with_capacity(256));
+    if set.insert(addr) {
+        rb_gc_register_address(slot);
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_is_permanent_class(cls: VALUE) -> bool {
+    if special_const_p(cls) || cls == 0 {
+        return false;
+    }
+    if let Some(ref set) = RUBUN_CACHED_CLASSES {
+        if set.contains(&cls) {
+            return true;
+        }
+    }
+    match rubun_shim_is_permanent_class(cls, rubun_cActionViewBase) {
+        1 => true,
+        2 => RUBUN_ANON_VIEW_PINNED < RUBUN_ANON_VIEW_PIN_LIMIT,
+        _ => false,
+    }
+}
+
+pub unsafe fn rubun_gc_pin_class(cls: VALUE) {
+    if special_const_p(cls) || cls == 0 {
+        return;
+    }
+    let set = RUBUN_CACHED_CLASSES.get_or_insert_with(|| std::collections::HashSet::with_capacity(4096));
+    if set.insert(cls) {
+        if rubun_shim_is_permanent_class(cls, rubun_cActionViewBase) == 2 {
+            RUBUN_ANON_VIEW_PINNED += 1;
+        }
+        rubun_gc_pin(cls);
+    }
+}
+
+pub unsafe fn rubun_class_was_pinned(cls: VALUE) -> bool {
+    if special_const_p(cls) || cls == 0 {
+        return false;
+    }
+    if let Some(ref set) = RUBUN_CACHED_CLASSES {
+        set.contains(&cls)
+    } else {
+        false
+    }
+}
+
+/* ── Safe Once-Only Method Alias & RT Fastpath Protection Registry ────────── */
+
+static mut RUBUN_ALIASED_PAIRS: Option<std::collections::HashSet<(VALUE, ID)>> = None;
+static mut RUBUN_RT_PROTECTED: Option<std::collections::HashSet<(VALUE, ID)>> = None;
+
+/// Zero-heap RAII guard that preserves CRuby's frame-local `$~` / `$1` backref
+/// across AOT CFUNC calls (CRuby CFUNCs share the caller's svar frame).
+pub struct RubunBackrefGuard {
+    saved: VALUE,
+}
+
+impl RubunBackrefGuard {
+    #[inline(always)]
+    pub unsafe fn save() -> Self {
+        let saved = rb_backref_get();
+        if !nil_p(saved) {
+            // Detach caller's MatchData from svar before the callee runs any
+            // regex so CRuby cannot reuse/mutate the caller's MatchData in place,
+            // and so the callee starts with a fresh nil $~ just like Ruby frames.
+            rb_backref_set(QNIL);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for RubunBackrefGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            rb_backref_set(self.saved);
+        }
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_rt_protect_method(target: VALUE, mid: ID) {
+    if target == 0 || mid == 0 {
+        return;
+    }
+    rubun_gc_pin(target);
+    RUBUN_RT_PROTECTED
+        .get_or_insert_with(|| std::collections::HashSet::with_capacity(256))
+        .insert((target, mid));
+}
+
+#[inline]
+pub unsafe fn rubun_rt_is_protected(target: VALUE, mid: ID) -> bool {
+    if let Some(ref set) = RUBUN_RT_PROTECTED {
+        set.contains(&(target, mid))
+    } else {
+        false
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_orig_installed(klass: VALUE, orig_id: ID) -> bool {
+    if let Some(ref set) = RUBUN_ALIASED_PAIRS {
+        if set.contains(&(klass, orig_id)) {
+            return true;
+        }
+    }
+    rb_method_boundp(klass, orig_id, 0) != 0
+}
+
+#[inline]
+pub unsafe fn rubun_alias_once(klass: VALUE, new_id: ID, old_id: ID) {
+    rubun_gc_pin(klass);
+    RUBUN_ALIASED_PAIRS
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert((klass, new_id));
+    rubun_rt_protect_method(klass, old_id);
+    rb_alias(klass, new_id, old_id);
+}
+
+/* ── Fast O(1) AOT Method ID Set ────────────────────────────────────────── */
+const AOT_ID_SET_CAP: usize = 131072;
+static mut rubun_aot_ids: [ID; AOT_ID_SET_CAP] = [0; AOT_ID_SET_CAP];
+static mut rubun_aot_ids_overflow: Option<std::collections::HashSet<ID>> = None;
+
+pub(crate) unsafe fn rubun_aot_id_add(id: ID) {
+    if id == 0 {
+        return;
+    }
+    let mut slot = ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (AOT_ID_SET_CAP - 1);
+    for _ in 0..64 {
+        if rubun_aot_ids[slot] == id {
+            return;
+        }
+        if rubun_aot_ids[slot] == 0 {
+            rubun_aot_ids[slot] = id;
+            return;
+        }
+        slot = (slot + 1) & (AOT_ID_SET_CAP - 1);
+    }
+    rubun_aot_ids_overflow
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(id);
+}
+
+unsafe fn rubun_aot_id_has(id: ID) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let mut slot = ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (AOT_ID_SET_CAP - 1);
+    for _ in 0..64 {
+        let cur = rubun_aot_ids[slot];
+        if cur == id {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        slot = (slot + 1) & (AOT_ID_SET_CAP - 1);
+    }
+    if let Some(ref set) = rubun_aot_ids_overflow {
+        set.contains(&id)
+    } else {
+        false
+    }
+}
+
+/* ── Open-Addressed AOT Method Table & 16384-Entry MRO Cache ────────────── */
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct MtEntry {
+    pub klass: VALUE,
+    pub id: ID,
+    pub fast_fn: *mut c_void,
+    pub ivar_id: ID,
+    pub ov_ptr: *mut u8,
+    pub fast_arity: i8,
+    pub visibility: u8, // 0=public, 1=private, 2=protected
+    pub dual_entry: u8,
+    pub overridden: u8,
+}
+
+const MT_INIT_CAP: usize = 65536;
+static mut mt_table: *mut MtEntry = ptr::null_mut();
+static mut mt_cap: usize = 0;
+static mut mt_len: usize = 0;
+static mut MT_IDS_BY_KLASS: Option<std::collections::HashMap<VALUE, Vec<ID>>> = None;
+
+unsafe fn mt_ensure_init() {
+    if mt_table.is_null() {
+        mt_cap = MT_INIT_CAP;
+        mt_table = libc::calloc(mt_cap, std::mem::size_of::<MtEntry>()) as *mut MtEntry;
+    }
+}
+
+#[inline(always)]
+fn mt_hash(klass: VALUE, id: ID) -> usize {
+    let h = ((klass as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (h ^ (h >> 30)) as usize
+}
+
+unsafe fn mt_grow() {
+    let old_cap = mt_cap;
+    let old = mt_table;
+    mt_cap = old_cap * 2;
+    mt_table = libc::calloc(mt_cap, std::mem::size_of::<MtEntry>()) as *mut MtEntry;
+    let mask = mt_cap - 1;
+    for i in 0..old_cap {
+        let e = *old.add(i);
+        if e.klass != 0 && e.overridden == 0 {
+            let mut idx = mt_hash(e.klass, e.id) & mask;
+            while (*mt_table.add(idx)).klass != 0 {
+                idx = (idx + 1) & mask;
+            }
+            *mt_table.add(idx) = e;
+        }
+    }
+    // Resolved MRO entries point into the old allocation.
+    rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
+    libc::free(old as *mut c_void);
+}
+
+pub unsafe fn rubun_mt_put_ex(
+    klass: VALUE,
+    id: ID,
+    fast_fn: *mut c_void,
+    fast_arity: i8,
+    ivar_id: ID,
+    visibility: u8,
+    ov_ptr: *mut u8,
+    dual_entry: u8,
+) {
+    mt_ensure_init();
+    if mt_len * 2 >= mt_cap {
+        mt_grow();
+    }
+    rubun_aot_id_add(id);
+    rubun_gc_pin_class(klass);
+    let mask = mt_cap - 1;
+    let mut idx = mt_hash(klass, id) & mask;
+    loop {
+        let e = &mut *mt_table.add(idx);
+        if e.klass == 0 {
+            *e = MtEntry {
+                klass,
+                id,
+                fast_fn,
+                ivar_id,
+                ov_ptr,
+                fast_arity,
+                visibility,
+                dual_entry,
+                overridden: 0,
+            };
+            mt_len += 1;
+            MT_IDS_BY_KLASS
+                .get_or_insert_with(|| std::collections::HashMap::with_capacity(2048))
+                .entry(klass)
+                .or_default()
+                .push(id);
+            return;
+        }
+        if e.klass == klass && e.id == id {
+            e.fast_fn = fast_fn;
+            e.ivar_id = ivar_id;
+            e.ov_ptr = ov_ptr;
+            e.fast_arity = fast_arity;
+            e.visibility = visibility;
+            e.dual_entry = dual_entry;
+            e.overridden = 0;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+pub unsafe fn rubun_mt_put(
+    klass: VALUE,
+    id: ID,
+    fast_fn: *mut c_void,
+    fast_arity: i8,
+    visibility: u8,
+    ov_ptr: *mut u8,
+) {
+    rubun_mt_put_ex(klass, id, fast_fn, fast_arity, 0, visibility, ov_ptr, 0);
+}
+
+pub unsafe fn rubun_mt_lookup(klass: VALUE, id: ID) -> *mut MtEntry {
+    if mt_table.is_null() {
+        return ptr::null_mut();
+    }
+    let mask = mt_cap - 1;
+    let mut idx = mt_hash(klass, id) & mask;
+    loop {
+        let e = mt_table.add(idx);
+        if (*e).klass == 0 {
+            return ptr::null_mut();
+        }
+        if (*e).klass == klass && (*e).id == id {
+            return if (*e).overridden != 0 { ptr::null_mut() } else { e };
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+pub unsafe fn rubun_mt_invalidate(klass: VALUE, id: ID) {
+    if mt_table.is_null() {
+        return;
+    }
+    let mask = mt_cap - 1;
+    let mut idx = mt_hash(klass, id) & mask;
+    loop {
+        let e = &mut *mt_table.add(idx);
+        if e.klass == 0 {
+            return;
+        }
+        if e.klass == klass && e.id == id {
+            if !e.ov_ptr.is_null() {
+                *e.ov_ptr = 1;
+            }
+            e.fast_fn = ptr::null_mut();
+            e.overridden = 1;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+pub unsafe fn rubun_mt_invalidate_prepended(klass: VALUE, argc: c_int, argv: *const VALUE) {
+    if mt_table.is_null() {
+        return;
+    }
+    let Some(ref by_klass) = MT_IDS_BY_KLASS else {
+        return;
+    };
+    let Some(ids) = by_klass.get(&klass) else {
+        return;
+    };
+    for &id in ids.iter() {
+        let e_ptr = rubun_mt_lookup(klass, id);
+        if e_ptr.is_null() {
+            continue;
+        }
+        let e = &mut *e_ptr;
+        if e.overridden == 0 {
+            let mut shadowed = argc <= 0;
+            let mut j = 0;
+            while !shadowed && j < argc {
+                let m = *argv.offset(j as isize);
+                if rb_type_p(m, RUBY_T_MODULE) && rb_method_boundp(m, id, 0) != 0 {
+                    shadowed = true;
+                }
+                j += 1;
+            }
+            if shadowed {
+                if !e.ov_ptr.is_null() {
+                    *e.ov_ptr = 1;
+                }
+                e.fast_fn = ptr::null_mut();
+                e.overridden = 1;
+                rubun_bump_id_epoch(id);
+            }
+        }
+    }
+}
+
+/* Global 16384-Entry MRO Cache */
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct MroCacheEntry {
+    klass: VALUE,
+    id: ID,
+    epoch: u64,
+    entry: *mut MtEntry,
+}
+
+const MRO_CACHE_CAP: usize = 32768;
+static mut rubun_mro_cache: [MroCacheEntry; MRO_CACHE_CAP] = [MroCacheEntry {
+    klass: 0,
+    id: 0,
+    epoch: 0,
+    entry: ptr::null_mut(),
+}; MRO_CACHE_CAP];
+
+#[repr(C)]
+struct LookupArg {
+    klass: VALUE,
+    id: ID,
+}
+
+unsafe extern "C" fn lookup_imeth_cb(arg: VALUE) -> VALUE {
+    let la = &*(arg as *const LookupArg);
+    let sym = id2sym(la.id);
+    rb_funcallv(la.klass, id_imeth, 1, &sym)
+}
+
+unsafe fn rubun_resolve_aot_mro(klass: VALUE, id: ID) -> *mut MtEntry {
+    if !rubun_aot_id_has(id) {
+        return ptr::null_mut();
+    }
+    let mut ep = rubun_epoch_for_id(id);
+    if id == rubun_id_new {
+        ep = ep.wrapping_add(rubun_cls_new_epoch[cls_new_bucket(klass)]);
+    }
+    let slot = mt_hash(klass, id) & (MRO_CACHE_CAP - 1);
+    let cached = rubun_mro_cache[slot];
+    if cached.klass == klass && cached.id == id && cached.epoch == ep {
+        return cached.entry;
+    }
+    // Decorated instances often have a fresh singleton class per object.
+    // Method#owner reflection cannot be amortized there. Let the VM dispatch.
+    if !rubun_is_permanent_class(klass) {
+        return ptr::null_mut();
+    }
+
+    let mut result: *mut MtEntry = ptr::null_mut();
+    if rb_method_boundp(klass, id, 0) != 0 {
+        let mut state: c_int = 0;
+        let la = LookupArg { klass, id };
+        let um = rb_protect(lookup_imeth_cb, &la as *const LookupArg as VALUE, &mut state);
+        if state != 0 || nil_p(um) {
+            rb_set_errinfo(QNIL);
+        } else {
+            let owner = rb_funcallv(um, id_owner, 0, ptr::null());
+            let e = rubun_mt_lookup(owner, id);
+            if !e.is_null() && (*e).overridden == 0 {
+                if (*e).dual_entry != 0 || (*e).fast_arity == -2 || (*e).fast_arity == -3 {
+                    result = e;
+                } else {
+                    let loc = crate::patch_rt::rubun_raw_source_location(um);
+                    if nil_p(loc) {
+                        result = e;
+                    }
+                }
+            }
+        }
+    }
+
+    rubun_gc_pin_class(klass);
+    rubun_mro_cache[slot] = MroCacheEntry { klass, id, epoch: ep, entry: result };
+    result
+}
+
+/* Predicate cache for Class#new / Class#allocate AOT elision */
+#[derive(Clone, Copy)]
+struct PredCacheEntry {
+    klass: VALUE,
+    epoch: u64,
+    is_custom: u8,
+}
+
+const PRED_CACHE_CAP: usize = 4096;
+static mut new_m_cache: [PredCacheEntry; PRED_CACHE_CAP] = [PredCacheEntry {
+    klass: 0,
+    epoch: 0,
+    is_custom: 0,
+}; PRED_CACHE_CAP];
+static mut alloc_m_cache: [PredCacheEntry; PRED_CACHE_CAP] = [PredCacheEntry {
+    klass: 0,
+    epoch: 0,
+    is_custom: 0,
+}; PRED_CACHE_CAP];
+
+unsafe fn rubun_pred_is_custom(table: *mut PredCacheEntry, rk: VALUE, mid: ID, std_owner: VALUE) -> bool {
+    let mut ep = rubun_epoch_for_id(mid);
+    if mid == rubun_id_new {
+        ep = ep.wrapping_add(rubun_cls_new_epoch[cls_new_bucket(rk)]);
+    }
+    let slot = (((rk as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & (PRED_CACHE_CAP - 1);
+    let ce = &mut *table.add(slot);
+    if ce.klass == rk && ce.epoch == ep {
+        return ce.is_custom != 0;
+    }
+    let mut custom = true;
+    let mut state: c_int = 0;
+    let la = LookupArg { klass: rk, id: mid };
+    let um = rb_protect(lookup_imeth_cb, &la as *const LookupArg as VALUE, &mut state);
+    if state != 0 || nil_p(um) {
+        rb_set_errinfo(QNIL);
+    } else {
+        let owner = rb_funcallv(um, id_owner, 0, ptr::null());
+        if owner == std_owner {
+            custom = false;
+        }
+    }
+    if rubun_is_permanent_class(rk) {
+        ce.klass = rk;
+        ce.epoch = ep;
+        ce.is_custom = if custom { 1 } else { 0 };
+        rubun_gc_pin_class(rk);
+    }
+    custom
+}
+
+unsafe fn rubun_resolve_aot_new(klass: VALUE, argc: c_int) -> *mut MtEntry {
+    if !rb_type_p(klass, RUBY_T_CLASS) || argc < 0 || argc > 4 {
+        return ptr::null_mut();
+    }
+    let scls = rb_singleton_class(klass);
+    if rubun_pred_is_custom(new_m_cache.as_mut_ptr(), scls, rubun_id_new, rb_cClass) {
+        return ptr::null_mut();
+    }
+    if rubun_pred_is_custom(alloc_m_cache.as_mut_ptr(), scls, id_allocate_m, rb_cClass) {
+        return ptr::null_mut();
+    }
+    let ie = rubun_resolve_aot_mro(klass, rubun_id_initialize);
+    if !ie.is_null() && (*ie).fast_arity as c_int == argc && !(*ie).fast_fn.is_null() {
+        return ie;
+    }
+    ptr::null_mut()
+}
+
+/* ── 2-Entry Object-Shape Inline @ivar Cache (1.2ns vs 15ns rb_ivar_get!) ─ */
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct RubunIvarCache {
+    pub sid1: u32,
+    pub idx1: i32, // >=0: robject_fields(obj)[idx], -1: known undefined (QNIL), -2: empty
+    pub sid2: u32,
+    pub idx2: i32,
+}
+
+impl RubunIvarCache {
+    pub const fn new() -> Self {
+        Self { sid1: 0, idx1: -2, sid2: 0, idx2: -2 }
+    }
+}
+
+#[repr(C)]
+struct IvarProbe {
+    target: ID,
+    fields: *mut VALUE,
+    cur: i32,
+    found: i32,
+    valid: bool,
+}
+
+unsafe extern "C" fn rubun_ivar_probe_cb(key: ID, val: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut IvarProbe);
+    if ctx.cur >= 128 || *ctx.fields.offset(ctx.cur as isize) != val {
+        ctx.valid = false;
+        return ST_STOP;
+    }
+    if key == ctx.target {
+        ctx.found = ctx.cur;
+    }
+    ctx.cur += 1;
+    ST_CONTINUE
+}
+
+#[inline(always)]
+unsafe fn rubun_ivar_cache_put(ic: *mut RubunIvarCache, sid: u32, idx: i32) {
+    if (*ic).sid1 != sid && (*ic).sid1 != 0 {
+        (*ic).sid2 = (*ic).sid1;
+        (*ic).idx2 = (*ic).idx1;
+    }
+    (*ic).sid1 = sid;
+    (*ic).idx1 = idx;
+}
+
+const SHAPE_CACHE_CAP: usize = 16384;
+#[derive(Clone, Copy)]
+struct ShapeCacheEntry {
+    sid: u32,
+    ivar_id: ID,
+    idx: i32,
+}
+static mut shape_ivar_cache: [ShapeCacheEntry; SHAPE_CACHE_CAP] = [ShapeCacheEntry {
+    sid: 0,
+    ivar_id: 0,
+    idx: -2,
+}; SHAPE_CACHE_CAP];
+
+unsafe fn rubun_ivar_try_cache_shape(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> i32 {
+    if special_const_p(obj) || !rb_type_p(obj, RUBY_T_OBJECT) {
+        return -2;
+    }
+    let sid = rubun_obj_shape_id(obj);
+    if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+        return -2;
+    }
+    let slot = (((sid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((ivar_id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))) as usize
+        & (SHAPE_CACHE_CAP - 1);
+    let sc = &mut shape_ivar_cache[slot];
+    if sc.sid == sid && sc.ivar_id == ivar_id {
+        if sc.idx >= -1 {
+            rubun_ivar_cache_put(ic, sid, sc.idx);
+            return sc.idx;
+        }
+        return -2;
+    }
+    let mut probe = IvarProbe {
+        target: ivar_id,
+        fields: robject_fields(obj),
+        cur: 0,
+        found: -1,
+        valid: true,
+    };
+    rb_ivar_foreach(obj, rubun_ivar_probe_cb, &mut probe as *mut IvarProbe as VALUE);
+    if !probe.valid {
+        sc.sid = sid;
+        sc.ivar_id = ivar_id;
+        sc.idx = -2;
+        return -2;
+    }
+    sc.sid = sid;
+    sc.ivar_id = ivar_id;
+    sc.idx = probe.found;
+    rubun_ivar_cache_put(ic, sid, probe.found);
+    probe.found
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ivar_get_slow(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> VALUE {
+    let idx = rubun_ivar_try_cache_shape(ic, obj, ivar_id);
+    if idx >= 0 {
+        return *robject_fields(obj).offset(idx as isize);
+    }
+    if idx == -1 {
+        return QNIL;
+    }
+    rb_attr_get(obj, ivar_id)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ivar_set_slow(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID, val: VALUE) -> VALUE {
+    let pre_sid = if !special_const_p(obj) && rb_type_p(obj, RUBY_T_OBJECT) {
+        rubun_obj_shape_id(obj)
+    } else {
+        0
+    };
+    rb_ivar_set(obj, ivar_id, val);
+    if pre_sid != 0 && rubun_obj_shape_id(obj) == pre_sid {
+        rubun_ivar_try_cache_shape(ic, obj, ivar_id);
+    }
+    val
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ivar_defined_slow(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> VALUE {
+    let idx = rubun_ivar_try_cache_shape(ic, obj, ivar_id);
+    if idx >= 0 {
+        return QTRUE;
+    }
+    if idx == -1 {
+        return QFALSE;
+    }
+    rb_ivar_defined(obj, ivar_id)
+}
+
+#[inline]
+pub unsafe fn rubun_ivar_get_ic(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> VALUE {
+    if !special_const_p(obj) {
+        if rb_type_p(obj, RUBY_T_OBJECT) {
+            let sid = rubun_obj_shape_id(obj);
+            if sid == (*ic).sid1 && sid != 0 {
+                return if (*ic).idx1 >= 0 { *robject_fields(obj).offset((*ic).idx1 as isize) } else { QNIL };
+            }
+            if sid == (*ic).sid2 && sid != 0 {
+                return if (*ic).idx2 >= 0 { *robject_fields(obj).offset((*ic).idx2 as isize) } else { QNIL };
+            }
+            return rubun_ivar_get_slow(ic, obj, ivar_id);
+        }
+        return rb_attr_get(obj, ivar_id);
+    }
+    QNIL
+}
+
+#[inline]
+pub unsafe fn rubun_ivar_set_ic(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID, val: VALUE) -> VALUE {
+    if !special_const_p(obj) && rb_type_p(obj, RUBY_T_OBJECT) && !obj_frozen(obj) {
+        let sid = rubun_obj_shape_id(obj);
+        if sid == (*ic).sid1 && sid != 0 && (*ic).idx1 >= 0 {
+            rb_obj_write(obj, robject_fields(obj).offset((*ic).idx1 as isize), val);
+            return val;
+        }
+        if sid == (*ic).sid2 && sid != 0 && (*ic).idx2 >= 0 {
+            rb_obj_write(obj, robject_fields(obj).offset((*ic).idx2 as isize), val);
+            return val;
+        }
+    }
+    rubun_ivar_set_slow(ic, obj, ivar_id, val)
+}
+
+#[inline]
+pub unsafe fn rubun_ivar_defined_ic(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> VALUE {
+    if !special_const_p(obj) && rb_type_p(obj, RUBY_T_OBJECT) {
+        let sid = rubun_obj_shape_id(obj);
+        if sid == (*ic).sid1 && sid != 0 {
+            return if (*ic).idx1 >= 0 { QTRUE } else { QFALSE };
+        }
+        if sid == (*ic).sid2 && sid != 0 {
+            return if (*ic).idx2 >= 0 { QTRUE } else { QFALSE };
+        }
+    }
+    rubun_ivar_defined_slow(ic, obj, ivar_id)
+}
+
+/* ── 2-Entry Polymorphic Inline Call Cache (IC) + Const Cache ───────────── */
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct RubunIC {
+    pub klass: VALUE,
+    pub fast_fn: *mut c_void,
+    pub fast_arity: i8, // 0..6 fixed, -1 vararg, -2 ivar_get, -3 ivar_set, -4 non-AOT, -10..-14 AOT Class#new
+    pub ivar_id: ID,
+    pub epoch: u64,
+    pub klass2: VALUE,
+    pub fast_fn2: *mut c_void,
+    pub fast_arity2: i8,
+    pub ivar_id2: ID,
+    pub epoch2: u64,
+    pub ivc: RubunIvarCache,
+}
+
+impl RubunIC {
+    pub const fn new() -> Self {
+        Self {
+            klass: 0,
+            fast_fn: ptr::null_mut(),
+            fast_arity: 0,
+            ivar_id: 0,
+            epoch: u64::MAX,
+            klass2: 0,
+            fast_fn2: ptr::null_mut(),
+            fast_arity2: 0,
+            ivar_id2: 0,
+            epoch2: u64::MAX,
+            ivc: RubunIvarCache::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct RubunConstCache {
+    pub val: VALUE,
+    pub epoch: u64,
+}
+
+impl RubunConstCache {
+    pub const fn new() -> Self {
+        Self { val: QUNDEF, epoch: 0 }
+    }
+}
+
+#[inline]
+unsafe fn rubun_ic_epoch(rk: VALUE, id: ID) -> u64 {
+    let mut ep = rubun_epoch_for_id(id);
+    if id == rubun_id_new {
+        ep = ep.wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(rubun_id_initialize)] as u64)
+            .wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id_allocate_m)] as u64)
+            .wrapping_add(rubun_cls_new_epoch[cls_new_bucket(rk)]);
+    }
+    ep
+}
+
+#[inline]
+unsafe fn rubun_ic_populate(ic: *mut RubunIC, rk: VALUE, id: ID, f: *mut c_void, arity: i8, ivar_id: ID) {
+    if !rubun_is_permanent_class(rk) {
+        return;
+    }
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass != rk && (*ic).klass != 0 && (*ic).epoch == ep {
+        (*ic).klass2 = (*ic).klass;
+        (*ic).fast_fn2 = (*ic).fast_fn;
+        (*ic).fast_arity2 = (*ic).fast_arity;
+        (*ic).ivar_id2 = (*ic).ivar_id;
+        (*ic).epoch2 = (*ic).epoch;
+    }
+    (*ic).klass = rk;
+    (*ic).fast_fn = f;
+    (*ic).fast_arity = arity;
+    (*ic).ivar_id = ivar_id;
+    (*ic).epoch = ep;
+    rubun_gc_pin_class(rk);
+}
+
+#[inline]
+unsafe fn fast_class_of(v: VALUE) -> VALUE {
+    if !special_const_p(v) {
+        rbasic_class(v)
+    } else {
+        rb_class_of(v)
+    }
+}
+
+/// Guard a speculative direct self-call against the method CRuby currently
+/// resolves for this receiver. Singleton methods and late overrides can differ
+/// even when static analysis found a single definition in the source bundle.
+pub struct RubunDirectCache {
+    class: VALUE,
+    epoch: u64,
+    matches: bool,
+}
+
+impl RubunDirectCache {
+    pub const fn new() -> Self {
+        Self { class: 0, epoch: 0, matches: false }
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_direct_matches(
+    cache: *mut RubunDirectCache,
+    recv: VALUE,
+    mid: ID,
+    target: *mut c_void,
+) -> bool {
+    let class = fast_class_of(recv);
+    let epoch = rubun_ic_epoch(class, mid);
+    if (*cache).class == class && (*cache).epoch == epoch {
+        return (*cache).matches;
+    }
+    rubun_direct_refresh(cache, class, mid, target, epoch)
+}
+
+#[inline(never)]
+unsafe fn rubun_direct_refresh(
+    cache: *mut RubunDirectCache,
+    class: VALUE,
+    mid: ID,
+    target: *mut c_void,
+    epoch: u64,
+) -> bool {
+    if !rubun_is_permanent_class(class) {
+        return false;
+    }
+    let entry = rubun_resolve_aot_mro(class, mid);
+    let matches = !entry.is_null() && (*entry).fast_fn == target;
+    (*cache).class = class;
+    (*cache).matches = matches;
+    (*cache).epoch = epoch;
+    rubun_gc_pin_class(class);
+    matches
+}
+
+/* Fast IC Callers 0..4 + vararg */
+
+#[inline]
+pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
+    let rk = fast_class_of(recv);
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
+        if a == 0 {
+            let fun: RubunFn0 = std::mem::transmute((*ic).fast_fn);
+            return fun(recv);
+        }
+        if a == -2 {
+            return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
+        }
+        if a == -4 {
+            return rb_funcallv(recv, id, 0, ptr::null());
+        }
+        if a == -10 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn0 = std::mem::transmute((*ic).fast_fn);
+            fun(obj);
+            return obj;
+        }
+        if a == -1 {
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+            return fun(0, ptr::null_mut(), recv);
+        }
+    }
+    if (*ic).klass2 == rk && (*ic).epoch2 == ep {
+        let a = (*ic).fast_arity2;
+        if a == 0 {
+            let fun: RubunFn0 = std::mem::transmute((*ic).fast_fn2);
+            return fun(recv);
+        }
+        if a == -2 {
+            return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2);
+        }
+        if a == -4 {
+            return rb_funcallv(recv, id, 0, ptr::null());
+        }
+        if a == -10 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn0 = std::mem::transmute((*ic).fast_fn2);
+            fun(obj);
+            return obj;
+        }
+        if a == -1 {
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn2);
+            return fun(0, ptr::null_mut(), recv);
+        }
+    }
+    rubun_ic_call0_slow(ic, recv, id)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ic_call0_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
+    let rk = rb_class_of(recv);
+    if id == rubun_id_new && rb_type_p(recv, RUBY_T_CLASS) {
+        let ie = rubun_resolve_aot_new(recv, 0);
+        if !ie.is_null() {
+            rubun_ic_populate(ic, rb_class_of(recv), id, (*ie).fast_fn, -10, 0);
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn0 = std::mem::transmute((*ie).fast_fn);
+            fun(obj);
+            return obj;
+        }
+    }
+    let e = rubun_resolve_aot_mro(rk, id);
+    if !e.is_null() {
+        let a = (*e).fast_arity;
+        if a == 0 || a == -1 || a == -2 {
+            rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, (*e).ivar_id);
+            if a == 0 {
+                let fun: RubunFn0 = std::mem::transmute((*e).fast_fn);
+                return fun(recv);
+            }
+            if a == -2 {
+                return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*e).ivar_id);
+            }
+            let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+            return fun(0, ptr::null_mut(), recv);
+        }
+    }
+    rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+    rb_funcallv(recv, id, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_ic_call1(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE) -> VALUE {
+    let rk = fast_class_of(recv);
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
+        if a == 1 {
+            let fun: RubunFn1 = std::mem::transmute((*ic).fast_fn);
+            return fun(recv, a0);
+        }
+        if a == -3 {
+            return rubun_ivar_set_ic(&mut (*ic).ivc, recv, (*ic).ivar_id, a0);
+        }
+        if a == -4 {
+            return rb_funcallv(recv, id, 1, &a0);
+        }
+        if a == -11 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn1 = std::mem::transmute((*ic).fast_fn);
+            fun(obj, a0);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+            return fun(1, av.as_mut_ptr(), recv);
+        }
+    }
+    if (*ic).klass2 == rk && (*ic).epoch2 == ep {
+        let a = (*ic).fast_arity2;
+        if a == 1 {
+            let fun: RubunFn1 = std::mem::transmute((*ic).fast_fn2);
+            return fun(recv, a0);
+        }
+        if a == -3 {
+            return rubun_ivar_set_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2, a0);
+        }
+        if a == -4 {
+            return rb_funcallv(recv, id, 1, &a0);
+        }
+        if a == -11 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn1 = std::mem::transmute((*ic).fast_fn2);
+            fun(obj, a0);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn2);
+            return fun(1, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_call1_slow(ic, recv, id, a0)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ic_call1_slow(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE) -> VALUE {
+    let rk = rb_class_of(recv);
+    if id == rubun_id_new && rb_type_p(recv, RUBY_T_CLASS) {
+        let ie = rubun_resolve_aot_new(recv, 1);
+        if !ie.is_null() {
+            rubun_ic_populate(ic, rb_class_of(recv), id, (*ie).fast_fn, -11, 0);
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn1 = std::mem::transmute((*ie).fast_fn);
+            fun(obj, a0);
+            return obj;
+        }
+    }
+    let e = rubun_resolve_aot_mro(rk, id);
+    if !e.is_null() {
+        let a = (*e).fast_arity;
+        if a == 1 || a == -1 || a == -3 {
+            rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, (*e).ivar_id);
+            if a == 1 {
+                let fun: RubunFn1 = std::mem::transmute((*e).fast_fn);
+                return fun(recv, a0);
+            }
+            if a == -3 {
+                return rubun_ivar_set_ic(&mut (*ic).ivc, recv, (*e).ivar_id, a0);
+            }
+            let mut av = [a0];
+            let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+            return fun(1, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+    rb_funcallv(recv, id, 1, &a0)
+}
+
+#[inline]
+pub unsafe fn rubun_ic_call2(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE, a1: VALUE) -> VALUE {
+    let rk = fast_class_of(recv);
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
+        if a == 2 {
+            let fun: RubunFn2 = std::mem::transmute((*ic).fast_fn);
+            return fun(recv, a0, a1);
+        }
+        if a == -4 {
+            let av = [a0, a1];
+            return rb_funcallv(recv, id, 2, av.as_ptr());
+        }
+        if a == -12 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn2 = std::mem::transmute((*ic).fast_fn);
+            fun(obj, a0, a1);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0, a1];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+            return fun(2, av.as_mut_ptr(), recv);
+        }
+    }
+    if (*ic).klass2 == rk && (*ic).epoch2 == ep {
+        let a = (*ic).fast_arity2;
+        if a == 2 {
+            let fun: RubunFn2 = std::mem::transmute((*ic).fast_fn2);
+            return fun(recv, a0, a1);
+        }
+        if a == -4 {
+            let av = [a0, a1];
+            return rb_funcallv(recv, id, 2, av.as_ptr());
+        }
+        if a == -12 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn2 = std::mem::transmute((*ic).fast_fn2);
+            fun(obj, a0, a1);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0, a1];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn2);
+            return fun(2, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_call2_slow(ic, recv, id, a0, a1)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ic_call2_slow(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE, a1: VALUE) -> VALUE {
+    let rk = rb_class_of(recv);
+    if id == rubun_id_new && rb_type_p(recv, RUBY_T_CLASS) {
+        let ie = rubun_resolve_aot_new(recv, 2);
+        if !ie.is_null() {
+            rubun_ic_populate(ic, rb_class_of(recv), id, (*ie).fast_fn, -12, 0);
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn2 = std::mem::transmute((*ie).fast_fn);
+            fun(obj, a0, a1);
+            return obj;
+        }
+    }
+    let e = rubun_resolve_aot_mro(rk, id);
+    if !e.is_null() {
+        let a = (*e).fast_arity;
+        if a == 2 || a == -1 {
+            rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, 0);
+            if a == 2 {
+                let fun: RubunFn2 = std::mem::transmute((*e).fast_fn);
+                return fun(recv, a0, a1);
+            }
+            let mut av = [a0, a1];
+            let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+            return fun(2, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+    let av = [a0, a1];
+    rb_funcallv(recv, id, 2, av.as_ptr())
+}
+
+#[inline]
+pub unsafe fn rubun_ic_call3(
+    ic: *mut RubunIC,
+    recv: VALUE,
+    id: ID,
+    a0: VALUE,
+    a1: VALUE,
+    a2: VALUE,
+) -> VALUE {
+    let rk = fast_class_of(recv);
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
+        if a == 3 {
+            let fun: RubunFn3 = std::mem::transmute((*ic).fast_fn);
+            return fun(recv, a0, a1, a2);
+        }
+        if a == -4 {
+            let av = [a0, a1, a2];
+            return rb_funcallv(recv, id, 3, av.as_ptr());
+        }
+        if a == -13 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn3 = std::mem::transmute((*ic).fast_fn);
+            fun(obj, a0, a1, a2);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0, a1, a2];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+            return fun(3, av.as_mut_ptr(), recv);
+        }
+    }
+    if (*ic).klass2 == rk && (*ic).epoch2 == ep {
+        let a = (*ic).fast_arity2;
+        if a == 3 {
+            let fun: RubunFn3 = std::mem::transmute((*ic).fast_fn2);
+            return fun(recv, a0, a1, a2);
+        }
+        if a == -4 {
+            let av = [a0, a1, a2];
+            return rb_funcallv(recv, id, 3, av.as_ptr());
+        }
+        if a == -13 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn3 = std::mem::transmute((*ic).fast_fn2);
+            fun(obj, a0, a1, a2);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0, a1, a2];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn2);
+            return fun(3, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_call3_slow(ic, recv, id, a0, a1, a2)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ic_call3_slow(
+    ic: *mut RubunIC,
+    recv: VALUE,
+    id: ID,
+    a0: VALUE,
+    a1: VALUE,
+    a2: VALUE,
+) -> VALUE {
+    let rk = rb_class_of(recv);
+    if id == rubun_id_new && rb_type_p(recv, RUBY_T_CLASS) {
+        let ie = rubun_resolve_aot_new(recv, 3);
+        if !ie.is_null() {
+            rubun_ic_populate(ic, rb_class_of(recv), id, (*ie).fast_fn, -13, 0);
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn3 = std::mem::transmute((*ie).fast_fn);
+            fun(obj, a0, a1, a2);
+            return obj;
+        }
+    }
+    let e = rubun_resolve_aot_mro(rk, id);
+    if !e.is_null() {
+        let a = (*e).fast_arity;
+        if a == 3 || a == -1 {
+            rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, 0);
+            if a == 3 {
+                let fun: RubunFn3 = std::mem::transmute((*e).fast_fn);
+                return fun(recv, a0, a1, a2);
+            }
+            let mut av = [a0, a1, a2];
+            let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+            return fun(3, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+    let av = [a0, a1, a2];
+    rb_funcallv(recv, id, 3, av.as_ptr())
+}
+
+#[inline]
+pub unsafe fn rubun_ic_call4(
+    ic: *mut RubunIC,
+    recv: VALUE,
+    id: ID,
+    a0: VALUE,
+    a1: VALUE,
+    a2: VALUE,
+    a3: VALUE,
+) -> VALUE {
+    let rk = fast_class_of(recv);
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
+        if a == 4 {
+            let fun: RubunFn4 = std::mem::transmute((*ic).fast_fn);
+            return fun(recv, a0, a1, a2, a3);
+        }
+        if a == -4 {
+            let av = [a0, a1, a2, a3];
+            return rb_funcallv(recv, id, 4, av.as_ptr());
+        }
+        if a == -14 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn4 = std::mem::transmute((*ic).fast_fn);
+            fun(obj, a0, a1, a2, a3);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0, a1, a2, a3];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+            return fun(4, av.as_mut_ptr(), recv);
+        }
+    }
+    if (*ic).klass2 == rk && (*ic).epoch2 == ep {
+        let a = (*ic).fast_arity2;
+        if a == 4 {
+            let fun: RubunFn4 = std::mem::transmute((*ic).fast_fn2);
+            return fun(recv, a0, a1, a2, a3);
+        }
+        if a == -4 {
+            let av = [a0, a1, a2, a3];
+            return rb_funcallv(recv, id, 4, av.as_ptr());
+        }
+        if a == -14 {
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn4 = std::mem::transmute((*ic).fast_fn2);
+            fun(obj, a0, a1, a2, a3);
+            return obj;
+        }
+        if a == -1 {
+            let mut av = [a0, a1, a2, a3];
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn2);
+            return fun(4, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_call4_slow(ic, recv, id, a0, a1, a2, a3)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ic_call4_slow(
+    ic: *mut RubunIC,
+    recv: VALUE,
+    id: ID,
+    a0: VALUE,
+    a1: VALUE,
+    a2: VALUE,
+    a3: VALUE,
+) -> VALUE {
+    let rk = rb_class_of(recv);
+    if id == rubun_id_new && rb_type_p(recv, RUBY_T_CLASS) {
+        let ie = rubun_resolve_aot_new(recv, 4);
+        if !ie.is_null() {
+            rubun_ic_populate(ic, rb_class_of(recv), id, (*ie).fast_fn, -14, 0);
+            let obj = rb_obj_alloc(recv);
+            let fun: RubunFn4 = std::mem::transmute((*ie).fast_fn);
+            fun(obj, a0, a1, a2, a3);
+            return obj;
+        }
+    }
+    let e = rubun_resolve_aot_mro(rk, id);
+    if !e.is_null() {
+        let a = (*e).fast_arity;
+        if a == 4 || a == -1 {
+            rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, 0);
+            if a == 4 {
+                let fun: RubunFn4 = std::mem::transmute((*e).fast_fn);
+                return fun(recv, a0, a1, a2, a3);
+            }
+            let mut av = [a0, a1, a2, a3];
+            let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+            return fun(4, av.as_mut_ptr(), recv);
+        }
+    }
+    rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+    let av = [a0, a1, a2, a3];
+    rb_funcallv(recv, id, 4, av.as_ptr())
+}
+
+pub unsafe fn rubun_ic_callv(
+    ic: *mut RubunIC,
+    recv: VALUE,
+    id: ID,
+    argc: c_int,
+    argv: *mut VALUE,
+    kw_splat: c_int,
+) -> VALUE {
+    if kw_splat == 0 {
+        let rk = rb_class_of(recv);
+        let ep = rubun_ic_epoch(rk, id);
+        if (*ic).klass == rk && (*ic).epoch == ep {
+            let a = (*ic).fast_arity;
+            if a == -4 {
+                return rb_funcallv(recv, id, argc, argv as *const VALUE);
+            }
+            if a == -1 {
+                let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+                return fun(argc, argv, recv);
+            }
+            if a as c_int == argc {
+                return match argc {
+                    0 => (std::mem::transmute::<*mut c_void, RubunFn0>((*ic).fast_fn))(recv),
+                    1 => (std::mem::transmute::<*mut c_void, RubunFn1>((*ic).fast_fn))(recv, *argv),
+                    2 => (std::mem::transmute::<*mut c_void, RubunFn2>((*ic).fast_fn))(recv, *argv, *argv.add(1)),
+                    3 => (std::mem::transmute::<*mut c_void, RubunFn3>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2)),
+                    4 => (std::mem::transmute::<*mut c_void, RubunFn4>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3)),
+                    5 => (std::mem::transmute::<*mut c_void, RubunFn5>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4)),
+                    6 => (std::mem::transmute::<*mut c_void, RubunFn6>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5)),
+                    _ => rb_funcallv(recv, id, argc, argv as *const VALUE),
+                };
+            }
+        }
+        let e = rubun_resolve_aot_mro(rk, id);
+        if !e.is_null() && ((*e).fast_arity == -1 || (*e).fast_arity as c_int == argc) {
+            let a = (*e).fast_arity;
+            rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, 0);
+            if a == -1 {
+                let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+                return fun(argc, argv, recv);
+            }
+            return match argc {
+                0 => (std::mem::transmute::<*mut c_void, RubunFn0>((*e).fast_fn))(recv),
+                1 => (std::mem::transmute::<*mut c_void, RubunFn1>((*e).fast_fn))(recv, *argv),
+                2 => (std::mem::transmute::<*mut c_void, RubunFn2>((*e).fast_fn))(recv, *argv, *argv.add(1)),
+                3 => (std::mem::transmute::<*mut c_void, RubunFn3>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2)),
+                4 => (std::mem::transmute::<*mut c_void, RubunFn4>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3)),
+                5 => (std::mem::transmute::<*mut c_void, RubunFn5>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4)),
+                6 => (std::mem::transmute::<*mut c_void, RubunFn6>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5)),
+                _ => rb_funcallv(recv, id, argc, argv as *const VALUE),
+            };
+        }
+        rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+        return rb_funcallv(recv, id, argc, argv as *const VALUE);
+    }
+    rb_funcallv_kw(recv, id, argc, argv as *const VALUE, kw_splat)
+}
+
+/* ── Method & Runtime Fast-Path Installation ────────────────────────────── */
+
+pub unsafe fn rubun_register_rt_fast(
+    target: VALUE,
+    id: ID,
+    fast_fn: *mut c_void,
+    fast_arity: c_int,
+    visibility: c_int,
+) {
+    rubun_mt_put(target, id, fast_fn, fast_arity as i8, visibility as u8, ptr::null_mut());
+    rubun_bump_id_epoch(id);
+}
+
+pub unsafe fn rubun_define_rt_method(
+    klass: VALUE,
+    name: *const c_char,
+    func: *const c_void,
+    cruby_arity: c_int,
+    fast_fn: *mut c_void,
+    fast_arity: c_int,
+    is_singleton: c_int,
+    visibility: c_int,
+) {
+    rubun_installing = 1;
+    let target = if is_singleton != 0 {
+        rb_singleton_class(klass)
+    } else {
+        klass
+    };
+    if visibility == 1 {
+        rb_define_private_method(target, name, func, cruby_arity);
+    } else if visibility == 2 {
+        rb_define_protected_method(target, name, func, cruby_arity);
+    } else {
+        rb_define_method(target, name, func, cruby_arity);
+    }
+    rubun_installing = 0;
+    let id = rb_intern(name);
+    rubun_rt_protect_method(target, id);
+    if !fast_fn.is_null() {
+        rubun_register_rt_fast(target, id, fast_fn, fast_arity, visibility);
+    } else {
+        rubun_bump_id_epoch(id);
+    }
+}
+
+pub unsafe fn rubun_install_method(
+    klass: VALUE,
+    is_singleton: c_int,
+    name: *const c_char,
+    wrapper: *const c_void,
+    cruby_arity: c_int,
+    fast_fn: *mut c_void,
+    fast_arity: c_int,
+    ov_ptr: *mut u8,
+    visibility: c_int,
+) {
+    let target = if is_singleton != 0 {
+        rb_singleton_class(klass)
+    } else {
+        klass
+    };
+    rubun_installing = 1;
+    if visibility == 1 {
+        rb_define_private_method(target, name, wrapper, cruby_arity);
+    } else if visibility == 2 {
+        rb_define_protected_method(target, name, wrapper, cruby_arity);
+    } else {
+        rb_define_method(target, name, wrapper, cruby_arity);
+    }
+    rubun_installing = 0;
+    let id = rb_intern(name);
+    if !ov_ptr.is_null() {
+        *ov_ptr = 0;
+    }
+    if !fast_fn.is_null() {
+        rubun_mt_put(target, id, fast_fn, fast_arity as i8, visibility as u8, ov_ptr);
+    }
+    rubun_bump_id_epoch(id);
+}
+
+pub unsafe fn rubun_install_dual_method(
+    klass: VALUE,
+    id: ID,
+    fast_fn: *mut c_void,
+    fast_arity: c_int,
+    ov_ptr: *mut u8,
+    is_singleton: c_int,
+    visibility: c_int,
+) {
+    let target = if is_singleton != 0 {
+        rb_singleton_class(klass)
+    } else {
+        klass
+    };
+    if !ov_ptr.is_null() {
+        *ov_ptr = 0;
+    }
+    rubun_mt_put_ex(target, id, fast_fn, fast_arity as i8, 0, visibility as u8, ov_ptr, 1);
+    rubun_bump_id_epoch(id);
+}
+
+pub unsafe fn rubun_install_dual_ivar(
+    klass: VALUE,
+    method_id: ID,
+    ivar_id: ID,
+    is_writer: c_int,
+    ov_ptr: *mut u8,
+    is_singleton: c_int,
+    visibility: c_int,
+) {
+    let target = if is_singleton != 0 {
+        rb_singleton_class(klass)
+    } else {
+        klass
+    };
+    if !ov_ptr.is_null() {
+        *ov_ptr = 0;
+    }
+    rubun_mt_put_ex(
+        target,
+        method_id,
+        ptr::null_mut(),
+        if is_writer != 0 { -3 } else { -2 },
+        ivar_id,
+        visibility as u8,
+        ov_ptr,
+        1,
+    );
+    rubun_bump_id_epoch(method_id);
+}
+
+pub unsafe fn rubun_install_memo_ivar(
+    klass: VALUE,
+    id: ID,
+    cold_id: ID,
+    wrapper: RubunFn0,
+    ov_ptr: *mut u8,
+    is_singleton: c_int,
+    visibility: c_int,
+) {
+    let target = if is_singleton != 0 {
+        rb_singleton_class(klass)
+    } else {
+        klass
+    };
+    let prev_inst = rubun_installing;
+    rubun_installing = 1;
+    if rb_method_boundp(target, cold_id, 0) == 0 {
+        rb_alias(target, cold_id, id);
+        let sym = id2sym(cold_id);
+        rb_funcallv(target, id_visibility_private, 1, &sym);
+    }
+    rubun_installing = prev_inst;
+    let cname = rb_id2name(id);
+    rubun_install_method(
+        klass,
+        is_singleton,
+        cname,
+        wrapper as *const c_void,
+        0,
+        wrapper as *mut c_void,
+        0,
+        ov_ptr,
+        visibility,
+    );
+}
+
+pub unsafe fn rubun_install_attr_reader(
+    klass: VALUE,
+    method_id: ID,
+    ivar_id: ID,
+    ov_ptr: *mut u8,
+    visibility: c_int,
+) {
+    rubun_installing = 1;
+    rb_attr(klass, method_id, 1, 0, if visibility != 0 { 1 } else { 0 });
+    rubun_installing = 0;
+    if !ov_ptr.is_null() {
+        *ov_ptr = 0;
+    }
+    rubun_mt_put_ex(klass, method_id, ptr::null_mut(), -2, ivar_id, visibility as u8, ov_ptr, 0);
+    rubun_bump_id_epoch(method_id);
+}
+
+pub unsafe fn rubun_install_attr_writer(
+    klass: VALUE,
+    method_id: ID,
+    ivar_id: ID,
+    ov_ptr: *mut u8,
+    visibility: c_int,
+) {
+    rubun_installing = 1;
+    let name_c = rb_id2name(method_id);
+    let len = libc::strlen(name_c);
+    let base_id = if len > 0 && *name_c.add(len - 1) as u8 == b'=' {
+        rb_intern2(name_c, (len - 1) as c_long)
+    } else {
+        method_id
+    };
+    rb_attr(klass, base_id, 0, 1, if visibility != 0 { 1 } else { 0 });
+    rubun_installing = 0;
+    if !ov_ptr.is_null() {
+        *ov_ptr = 0;
+    }
+    rubun_mt_put_ex(klass, method_id, ptr::null_mut(), -3, ivar_id, visibility as u8, ov_ptr, 0);
+    rubun_bump_id_epoch(method_id);
+}
+
+pub unsafe fn rubun_define_yarv_method(
+    target_mod: VALUE,
+    src: *const c_char,
+    len: usize,
+    file: *const c_char,
+    line: c_int,
+) {
+    let args = [
+        rb_utf8_str_new(src, len as c_long),
+        rb_utf8_str_new_cstr(file),
+        int2fix(line as i64),
+    ];
+    if rb_type_p(target_mod, RUBY_T_CLASS) || rb_type_p(target_mod, RUBY_T_MODULE) {
+        rb_funcallv(target_mod, rubun_id_module_eval, 3, args.as_ptr());
+    } else {
+        static mut id_instance_eval: ID = 0;
+        if id_instance_eval == 0 {
+            id_instance_eval = rb_intern(c"instance_eval".as_ptr());
+        }
+        rb_funcallv(target_mod, id_instance_eval, 3, args.as_ptr());
+    }
+}
+
+/* ── Class / Module Definition & Constant Lookup ────────────────────────── */
+
+pub unsafe fn rubun_define_class(parent: VALUE, name: *const c_char, super_cls: VALUE) -> VALUE {
+    let id = rb_intern(name);
+    if rb_const_defined_at(parent, id) != 0 {
+        let existing = rb_const_get_at(parent, id);
+        if rb_type_p(existing, RUBY_T_CLASS) {
+            return existing;
+        }
+    }
+    let s = if nil_p(super_cls) { rb_cObject } else { super_cls };
+    let c = if parent == rb_cObject {
+        rb_define_class(name, s)
+    } else {
+        rb_define_class_under(parent, name, s)
+    };
+    rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    c
+}
+
+pub unsafe fn rubun_define_module(parent: VALUE, name: *const c_char) -> VALUE {
+    let id = rb_intern(name);
+    if rb_const_defined_at(parent, id) != 0 {
+        let existing = rb_const_get_at(parent, id);
+        if rb_type_p(existing, RUBY_T_MODULE) {
+            return existing;
+        }
+    }
+    let m = if parent == rb_cObject {
+        rb_define_module(name)
+    } else {
+        rb_define_module_under(parent, name)
+    };
+    rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    m
+}
+
+#[inline]
+pub unsafe fn rubun_const_get_nested(
+    cc: *mut RubunConstCache,
+    nesting: *const VALUE,
+    nlen: c_int,
+    self_val: VALUE,
+    id: ID,
+) -> VALUE {
+    if (*cc).val != QUNDEF && (*cc).epoch == rubun_const_epoch {
+        return (*cc).val;
+    }
+    rubun_const_get_nested_slow(cc, nesting, nlen, self_val, id)
+}
+
+#[inline]
+pub unsafe fn rubun_const_get_path(cc: *mut RubunConstCache, base: VALUE, id: ID) -> VALUE {
+    if (*cc).val != QUNDEF && (*cc).epoch == rubun_const_epoch {
+        return (*cc).val;
+    }
+    rubun_const_get_path_slow(cc, base, id)
+}
+
+pub unsafe fn rubun_const_set(mod_val: VALUE, id: ID, val: VALUE) {
+    rb_const_set(mod_val, id, val);
+    rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+}
+
+#[inline]
+pub unsafe fn rubun_const_cache_store(cc: *mut RubunConstCache, v: VALUE) -> VALUE {
+    static mut ROOT_HOLDER: VALUE = QNIL;
+    rubun_shim_root_cached_const(ptr::addr_of_mut!(ROOT_HOLDER), v, ptr::addr_of!(rubun_const_epoch));
+    (*cc).val = v;
+    (*cc).epoch = rubun_const_epoch;
+    v
+}
+
+pub unsafe fn rubun_const_get_nested_slow(
+    cc: *mut RubunConstCache,
+    nesting: *const VALUE,
+    nlen: c_int,
+    _self_val: VALUE,
+    id: ID,
+) -> VALUE {
+    let epoch = rubun_const_epoch;
+    for i in (0..nlen).rev() {
+        let m = *nesting.offset(i as isize);
+        if !nil_p(m) && rb_const_defined_at(m, id) != 0 {
+            let v = rb_const_get_at(m, id);
+            return if rubun_const_epoch == epoch { rubun_const_cache_store(cc, v) } else { v };
+        }
+    }
+    let inner = if nlen > 0 { *nesting.offset((nlen - 1) as isize) } else { QNIL };
+    let cls = if nil_p(inner) { rb_cObject } else { inner };
+    let defined = rb_const_defined(cls, id) != 0;
+    let value = rb_const_get(cls, id);
+    if defined && rubun_const_epoch == epoch { rubun_const_cache_store(cc, value) } else { value }
+}
+
+pub unsafe fn rubun_const_defined_nested(
+    nesting: *const VALUE,
+    nlen: c_int,
+    _self_val: VALUE,
+    id: ID,
+) -> bool {
+    for i in (0..nlen).rev() {
+        let m = *nesting.offset(i as isize);
+        if !nil_p(m) && rb_const_defined_at(m, id) != 0 {
+            return true;
+        }
+    }
+    let inner = if nlen > 0 { *nesting.offset((nlen - 1) as isize) } else { QNIL };
+    let cls = if nil_p(inner) { rb_cObject } else { inner };
+    rb_const_defined(cls, id) != 0
+}
+
+pub unsafe fn rubun_const_get_path_slow(cc: *mut RubunConstCache, base: VALUE, id: ID) -> VALUE {
+    let epoch = rubun_const_epoch;
+    let mut defined = 0;
+    let v = rubun_shim_qualified_constant(base, id, &mut defined);
+    if defined != 0 && rubun_const_epoch == epoch { rubun_const_cache_store(cc, v) } else { v }
+}
+
+/* ── Watchpoints & Runtime Init ─────────────────────────────────────────── */
+
+unsafe extern "C" fn rubun_make_lambda_m(_self: VALUE) -> VALUE {
+    rb_block_lambda()
+}
+
+unsafe extern "C" fn rubun_fcall_disp_m(argc: c_int, argv: *mut VALUE, _self: VALUE) -> VALUE {
+    if argc < 3 {
+        return QNIL;
+    }
+    let recv = *argv.offset(0);
+    let kw_splat = fix2long(*argv.offset(1)) as c_int;
+    rb_funcall_passing_block_kw(recv, id___send__, argc - 2, argv.offset(2) as *const VALUE, kw_splat)
+}
+
+unsafe extern "C" fn rubun_hook_method_event(_self: VALUE, mod_val: VALUE, sym: VALUE) -> VALUE {
+    if rubun_installing != 0 {
+        return QNIL;
+    }
+    if symbol_p(sym) {
+        let id = sym2id(sym);
+        if rubun_aot_id_has(id) {
+            rubun_mt_invalidate(mod_val, id);
+            rubun_bump_id_epoch(id);
+        }
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_hook_singleton_event(_self: VALUE, obj: VALUE, sym: VALUE) -> VALUE {
+    if rubun_installing != 0 {
+        return QNIL;
+    }
+    if symbol_p(sym) {
+        let id = sym2id(sym);
+        if rubun_aot_id_has(id) {
+            let sc = rb_singleton_class(obj);
+            rubun_mt_invalidate(sc, id);
+            rubun_bump_id_epoch(id);
+        }
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_hook_mixin_event(_self: VALUE, mod_val: VALUE) -> VALUE {
+    if rubun_installing != 0 {
+        return QNIL;
+    }
+    if rubun_class_was_pinned(mod_val) {
+        rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_hook_eval_event(_self: VALUE) -> VALUE {
+    rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
+    rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    QNIL
+}
+
+unsafe extern "C" fn rubun_hook_check_eval_allowed(_self: VALUE) -> VALUE {
+    if rubun_disallow_eval != 0 {
+        rb_raise(
+            rubun_eEvalError,
+            c"Code generation from strings disallowed (--disallow-code-generation-from-strings)".as_ptr(),
+        );
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_hook_on_require(_self: VALUE, path: VALUE) -> VALUE {
+    if let Some(f) = rubun_inc_patcher {
+        f(path);
+    }
+    QNIL
+}
+
+pub unsafe fn rubun_register_incremental_patcher(f: unsafe extern "C" fn(VALUE)) {
+    rubun_inc_patcher = Some(f);
+}
+
+pub unsafe fn rubun_refresh_runtime_fastpaths() {
+    crate::rails_rt::rubun_install_rails_fastpaths();
+}
+
+pub static mut rubun_mRubun: VALUE = QNIL;
+static mut wp_installed: bool = false;
+static mut rubun_in_inc_patch: bool = false;
+static mut rubun_mModMethodCbWp: VALUE = QNIL;
+static mut id_wp_method_added: ID = 0;
+static mut id_wp_method_removed: ID = 0;
+static mut id_wp_method_undefined: ID = 0;
+
+unsafe extern "C" fn rubun_wp_mod_method(self_val: VALUE, sym: VALUE) -> VALUE {
+    if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
+        let id = if symbol_p(sym) {
+            sym2id(sym)
+        } else if nil_p(sym) {
+            0
+        } else {
+            rb_to_id(sym)
+        };
+        if id == rubun_id_blank_p || id == rubun_id_present_p {
+            rubun_as_blank_sealed = 0;
+        }
+        if rubun_aot_id_has(id) {
+            rubun_mt_invalidate(self_val, id);
+            rubun_bump_epoch_for_class_id(self_val, id);
+            crate::patch_rt::rubun_srcloc_clear(self_val, id);
+        }
+    }
+    rb_call_super(1, &sym)
+}
+
+unsafe fn rubun_wp_invalidate_method(owner: VALUE, name: VALUE) {
+    let id = if symbol_p(name) {
+        sym2id(name)
+    } else if rb_type_p(name, RUBY_T_STRING) {
+        rb_to_id(name)
+    } else {
+        return;
+    };
+    if id == rubun_id_blank_p || id == rubun_id_present_p {
+        rubun_as_blank_sealed = 0;
+    }
+    if rubun_aot_id_has(id) {
+        rubun_mt_invalidate(owner, id);
+        rubun_bump_epoch_for_class_id(owner, id);
+        crate::patch_rt::rubun_srcloc_clear(owner, id);
+    }
+}
+
+unsafe extern "C" fn rubun_wp_mod_mutator_first(argc: c_int, argv: *mut VALUE, owner: VALUE) -> VALUE {
+    let result = rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+    if rubun_installing == 0 && argc > 0 && rubun_shim_instance_singleton_p(owner) == 0 {
+        rubun_wp_invalidate_method(owner, *argv);
+    }
+    result
+}
+
+unsafe extern "C" fn rubun_wp_mod_mutator(argc: c_int, argv: *mut VALUE, owner: VALUE) -> VALUE {
+    let result = rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+    if rubun_installing == 0 && rubun_shim_instance_singleton_p(owner) == 0 {
+        for i in 0..argc {
+            rubun_wp_invalidate_method(owner, *argv.add(i as usize));
+        }
+    }
+    result
+}
+
+unsafe extern "C" fn rubun_wp_mod_mixin(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    let r = rb_call_super(argc, argv as *const VALUE);
+    if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
+        rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    }
+    if rubun_installing == 0 && rubun_class_was_pinned(self_val) {
+        rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
+    }
+    r
+}
+
+unsafe extern "C" fn rubun_wp_mod_prepend(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    let r = rb_call_super(argc, argv as *const VALUE);
+    if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
+        rubun_mt_invalidate_prepended(self_val, argc, argv as *const VALUE);
+        rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
+        rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    }
+    r
+}
+
+unsafe extern "C" fn rubun_wp_mod_const(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
+        rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    }
+    rb_call_super(argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> VALUE {
+    if rubun_installing == 0
+        && (rb_type_p(self_val, RUBY_T_CLASS) || rb_type_p(self_val, RUBY_T_MODULE))
+    {
+        let id = if symbol_p(sym) {
+            sym2id(sym)
+        } else if nil_p(sym) {
+            0
+        } else {
+            rb_to_id(sym)
+        };
+        let scls = rb_singleton_class(self_val);
+        if id == rubun_id_blank_p || id == rubun_id_present_p {
+            rubun_as_blank_sealed = 0;
+        }
+        if rubun_aot_id_has(id) {
+            rubun_mt_invalidate(scls, id);
+            rubun_bump_epoch_for_class_id(scls, id);
+            crate::patch_rt::rubun_srcloc_clear(scls, id);
+        }
+        // If a class/module defines custom `def self.method_added` (without calling `super`),
+        // prepend our lightweight callback watchpoint onto its singleton class so subsequent
+        // method definitions on that class still invalidate AOT caches cleanly.
+        if !nil_p(rubun_mModMethodCbWp)
+            && (id == id_wp_method_added || id == id_wp_method_removed || id == id_wp_method_undefined)
+        {
+            rubun_installing = 1;
+            rb_prepend_module(scls, rubun_mModMethodCbWp);
+            rubun_installing = 0;
+        }
+    }
+    rb_call_super(1, &sym)
+}
+
+unsafe extern "C" fn rubun_wp_require(argc: c_int, argv: *mut VALUE, _self: VALUE) -> VALUE {
+    let res = rb_call_super(argc, argv as *const VALUE);
+    if rtest(res) && !rubun_in_inc_patch {
+        if let Some(f) = rubun_inc_patcher {
+            rubun_in_inc_patch = true;
+            let path = if argc >= 1 && rb_type_p(*argv, RUBY_T_STRING) {
+                *argv
+            } else {
+                QNIL
+            };
+            rubun_refresh_runtime_fastpaths();
+            f(path);
+            rubun_in_inc_patch = false;
+        }
+    }
+    res
+}
+
+pub unsafe fn rubun_install_watchpoints() {
+    if !wp_installed {
+        wp_installed = true;
+        rubun_installing = 1;
+        let m_rubun = rb_define_module(c"Rubun".as_ptr());
+        rubun_mRubun = m_rubun;
+        rubun_gc_pin(m_rubun);
+
+        let m_mod_cb_wp = rb_define_module_under(m_rubun, c"ModuleMethodCbWatchpoint".as_ptr());
+        rb_define_private_method(m_mod_cb_wp, c"method_added".as_ptr(), rubun_wp_mod_method as *const c_void, 1);
+        rb_define_private_method(m_mod_cb_wp, c"method_removed".as_ptr(), rubun_wp_mod_method as *const c_void, 1);
+        rb_define_private_method(m_mod_cb_wp, c"method_undefined".as_ptr(), rubun_wp_mod_method as *const c_void, 1);
+        rubun_mModMethodCbWp = m_mod_cb_wp;
+        rubun_gc_pin(m_mod_cb_wp);
+        id_wp_method_added = rb_intern(c"method_added".as_ptr());
+        id_wp_method_removed = rb_intern(c"method_removed".as_ptr());
+        id_wp_method_undefined = rb_intern(c"method_undefined".as_ptr());
+
+        let m_mod_wp = rb_define_module_under(m_rubun, c"ModuleWatchpoint".as_ptr());
+        rb_define_method(m_mod_wp, c"include".as_ptr(), rubun_wp_mod_mixin as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"prepend".as_ptr(), rubun_wp_mod_prepend as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"define_method".as_ptr(), rubun_wp_mod_mutator_first as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"alias_method".as_ptr(), rubun_wp_mod_mutator_first as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"remove_method".as_ptr(), rubun_wp_mod_mutator as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"undef_method".as_ptr(), rubun_wp_mod_mutator as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"const_set".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
+        rb_define_private_method(m_mod_wp, c"const_added".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"private_constant".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"public_constant".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
+        rb_define_private_method(m_mod_wp, c"remove_const".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
+        rb_prepend_module(rb_cModule, m_mod_cb_wp);
+        rb_prepend_module(rb_cModule, m_mod_wp);
+
+        let m_sing_wp = rb_define_module_under(m_rubun, c"SingletonWatchpoint".as_ptr());
+        rb_define_private_method(m_sing_wp, c"singleton_method_added".as_ptr(), rubun_wp_singleton_method as *const c_void, 1);
+        rb_define_private_method(m_sing_wp, c"singleton_method_removed".as_ptr(), rubun_wp_singleton_method as *const c_void, 1);
+        rb_define_private_method(m_sing_wp, c"singleton_method_undefined".as_ptr(), rubun_wp_singleton_method as *const c_void, 1);
+        rb_prepend_module(rb_cBasicObject, m_sing_wp);
+
+        if rubun_inc_patcher.is_some() {
+            let m_req_wp = rb_define_module_under(m_rubun, c"RequireWatchpoint".as_ptr());
+            rb_define_method(m_req_wp, c"require".as_ptr(), rubun_wp_require as *const c_void, -1);
+            rb_prepend_module(rb_mKernel, m_req_wp);
+            rb_prepend_module(rb_singleton_class(rb_mKernel), m_req_wp);
+        }
+        rubun_installing = 0;
+        if rubun_disallow_eval != 0 {
+            let disallow_rb = c"
+module ::RubunDisallowEvalKernel
+  def eval(*a, **kw, &b); ::RubunRT.__check_eval; super; end
+end
+::Kernel.prepend(::RubunDisallowEvalKernel)
+module ::RubunDisallowEvalObj
+  def instance_eval(*a, &b); ::RubunRT.__check_eval if a.first.is_a?(String); super; end
+end
+::BasicObject.prepend(::RubunDisallowEvalObj)
+module ::RubunDisallowEvalMod
+  def class_eval(*a, &b); ::RubunRT.__check_eval if a.first.is_a?(String); super; end
+  def module_eval(*a, &b); ::RubunRT.__check_eval if a.first.is_a?(String); super; end
+end
+::Module.prepend(::RubunDisallowEvalMod)
+";
+            rb_eval_string(disallow_rb.as_ptr());
+        }
+    }
+}
+
+unsafe fn rubun_init_common(disallow_eval: c_int, sealed_builtins: c_int) {
+    static mut INITED: bool = false;
+    if INITED {
+        return;
+    }
+    INITED = true;
+    rubun_disallow_eval = disallow_eval;
+    rubun_sealed_builtins = sealed_builtins;
+    mt_ensure_init();
+
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cHWIA));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cRackHeaders));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cOrderedOptions));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cTimeWithZone));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cSafeBuffer));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cARBase));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_cActionViewBase));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_eEvalError));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_mRT));
+    rubun_pin_static(ptr::addr_of_mut!(rubun_mModMethodCbWp));
+
+    rubun_top_self = rb_eval_string(c"self".as_ptr());
+    rubun_gc_pin(rubun_top_self);
+
+    rubun_fstr_empty = rb_utf8_str_new(c"".as_ptr(), 0);
+    rb_obj_freeze(rubun_fstr_empty);
+    rubun_gc_pin(rubun_fstr_empty);
+
+    rubun_fstr_true = rb_utf8_str_new(c"true".as_ptr(), 4);
+    rb_obj_freeze(rubun_fstr_true);
+    rubun_gc_pin(rubun_fstr_true);
+
+    // Startup ABI self-check against compiled <ruby.h> C shim
+    let expected_api = RUBY_API_VER_MAJOR * 10000 + RUBY_API_VER_MINOR * 100 + RUBY_API_VER_TEENY;
+    let shim_api = rubun_shim_ruby_api_version();
+    if shim_api != expected_api || rubun_shim_rstring_len(rubun_fstr_true) as isize != rstring_len(rubun_fstr_true) {
+        rb_raise(
+            rb_eRuntimeError,
+            c"rubun-rt ABI mismatch between compiled headers and linked libruby".as_ptr(),
+        );
+    }
+
+    rubun_fstr_false = rb_utf8_str_new(c"false".as_ptr(), 5);
+    rb_obj_freeze(rubun_fstr_false);
+    rubun_gc_pin(rubun_fstr_false);
+
+    let m_rubun = rb_define_module(c"Rubun".as_ptr());
+    rubun_eEvalError = rb_define_class_under(m_rubun, c"EvalError".as_ptr(), rb_eSecurityError);
+
+    rubun_mRT = rb_define_module(c"RubunRT".as_ptr());
+    rb_define_singleton_method(rubun_mRT, c"__make_lambda".as_ptr(), rubun_make_lambda_m as *const c_void, 0);
+    rb_define_singleton_method(rubun_mRT, c"__fcall_disp".as_ptr(), rubun_fcall_disp_m as *const c_void, -1);
+    rb_define_singleton_method(rubun_mRT, c"__method_ev".as_ptr(), rubun_hook_method_event as *const c_void, 2);
+    rb_define_singleton_method(rubun_mRT, c"__smethod_ev".as_ptr(), rubun_hook_singleton_event as *const c_void, 2);
+    rb_define_singleton_method(rubun_mRT, c"__mixin_ev".as_ptr(), rubun_hook_mixin_event as *const c_void, 1);
+    rb_define_singleton_method(rubun_mRT, c"__eval_ev".as_ptr(), rubun_hook_eval_event as *const c_void, 0);
+    rb_define_singleton_method(rubun_mRT, c"__check_eval".as_ptr(), rubun_hook_check_eval_allowed as *const c_void, 0);
+    rb_define_singleton_method(rubun_mRT, c"__on_require".as_ptr(), rubun_hook_on_require as *const c_void, 1);
+
+    id_imeth = rb_intern(c"instance_method".as_ptr());
+    id_owner = rb_intern(c"owner".as_ptr());
+    id_source_location = rb_intern(c"source_location".as_ptr());
+    id_allocate_m = rb_intern(c"allocate".as_ptr());
+    id_visibility_private = rb_intern(c"private".as_ptr());
+    id__make_lambda = rb_intern(c"__make_lambda".as_ptr());
+    id__fcall_disp = rb_intern(c"__fcall_disp".as_ptr());
+    id___send__ = rb_intern(c"__send__".as_ptr());
+    id_class_m = rb_intern(c"class".as_ptr());
+    id_frozen_p = rb_intern(c"frozen?".as_ptr());
+    id_presence = rb_intern(c"presence".as_ptr());
+    id_name = rb_intern(c"name".as_ptr());
+
+    rubun_id_plus = rb_intern(c"+".as_ptr());
+    rubun_id_minus = rb_intern(c"-".as_ptr());
+    rubun_id_mul = rb_intern(c"*".as_ptr());
+    rubun_id_div = rb_intern(c"/".as_ptr());
+    rubun_id_mod = rb_intern(c"%".as_ptr());
+    rubun_id_pow = rb_intern(c"**".as_ptr());
+    rubun_id_lt = rb_intern(c"<".as_ptr());
+    rubun_id_le = rb_intern(c"<=".as_ptr());
+    rubun_id_gt = rb_intern(c">".as_ptr());
+    rubun_id_ge = rb_intern(c">=".as_ptr());
+    rubun_id_eq = rb_intern(c"==".as_ptr());
+    rubun_id_neq = rb_intern(c"!=".as_ptr());
+    rubun_id_eqq = rb_intern(c"===".as_ptr());
+    rubun_id_cmp = rb_intern(c"<=>".as_ptr());
+    rubun_id_lshift = rb_intern(c"<<".as_ptr());
+    rubun_id_rshift = rb_intern(c">>".as_ptr());
+    rubun_id_band = rb_intern(c"&".as_ptr());
+    rubun_id_bor = rb_intern(c"|".as_ptr());
+    rubun_id_bxor = rb_intern(c"^".as_ptr());
+    rubun_id_uminus = rb_intern(c"-@".as_ptr());
+    rubun_id_uplus = rb_intern(c"+@".as_ptr());
+    rubun_id_tilde = rb_intern(c"~".as_ptr());
+    rubun_id_aref = rb_intern(c"[]".as_ptr());
+    hash_identity_predicate = rb_intern(c"compare_by_identity?".as_ptr());
+    string_eql_predicate = rb_intern(c"eql?".as_ptr());
+    rubun_id_aset = rb_intern(c"[]=".as_ptr());
+    rubun_id_to_s = rb_intern(c"to_s".as_ptr());
+    rubun_id_to_i = rb_intern(c"to_i".as_ptr());
+    rubun_id_to_f = rb_intern(c"to_f".as_ptr());
+    rubun_id_to_sym = rb_intern(c"to_sym".as_ptr());
+    rubun_id_to_a = rb_intern(c"to_a".as_ptr());
+    rubun_id_to_h = rb_intern(c"to_h".as_ptr());
+    rubun_id_length = rb_intern(c"length".as_ptr());
+    rubun_id_size = rb_intern(c"size".as_ptr());
+    rubun_id_bytesize = rb_intern(c"bytesize".as_ptr());
+    rubun_id_empty_p = rb_intern(c"empty?".as_ptr());
+    rubun_id_nil_p = rb_intern(c"nil?".as_ptr());
+    rubun_id_zero_p = rb_intern(c"zero?".as_ptr());
+    rubun_id_present_p = rb_intern(c"present?".as_ptr());
+    rubun_id_blank_p = rb_intern(c"blank?".as_ptr());
+    rubun_id_include_p = rb_intern(c"include?".as_ptr());
+    rubun_id_start_with_p = rb_intern(c"start_with?".as_ptr());
+    rubun_id_end_with_p = rb_intern(c"end_with?".as_ptr());
+    rubun_id_index = rb_intern(c"index".as_ptr());
+    rubun_id_split = rb_intern(c"split".as_ptr());
+    rubun_id_strip = rb_intern(c"strip".as_ptr());
+    rubun_id_downcase = rb_intern(c"downcase".as_ptr());
+    rubun_id_upcase = rb_intern(c"upcase".as_ptr());
+    rubun_id_dup = rb_intern(c"dup".as_ptr());
+    rubun_id_freeze = rb_intern(c"freeze".as_ptr());
+    rubun_id_push = rb_intern(c"push".as_ptr());
+    rubun_id_pop = rb_intern(c"pop".as_ptr());
+    rubun_id_first = rb_intern(c"first".as_ptr());
+    rubun_id_last = rb_intern(c"last".as_ptr());
+    rubun_id_join = rb_intern(c"join".as_ptr());
+    rubun_id_key_p = rb_intern(c"key?".as_ptr());
+    rubun_id_fetch = rb_intern(c"fetch".as_ptr());
+    rubun_id_delete = rb_intern(c"delete".as_ptr());
+    rubun_id_merge = rb_intern(c"merge".as_ptr());
+    rubun_id_keys = rb_intern(c"keys".as_ptr());
+    rubun_id_values = rb_intern(c"values".as_ptr());
+    rubun_id_each = rb_intern(c"each".as_ptr());
+    rubun_id_map = rb_intern(c"map".as_ptr());
+    rubun_id_select = rb_intern(c"select".as_ptr());
+    rubun_id_reject = rb_intern(c"reject".as_ptr());
+    rubun_id_new = rb_intern(c"new".as_ptr());
+    // Constructor ICs depend on these even when neither method is AOT compiled.
+    rubun_aot_id_add(rubun_id_new);
+    rubun_aot_id_add(id_allocate_m);
+    rubun_id_initialize = rb_intern(c"initialize".as_ptr());
+    rubun_id_call = rb_intern(c"call".as_ptr());
+    rubun_id_match_p = rb_intern(c"match?".as_ptr());
+    rubun_id_match = rb_intern(c"match".as_ptr());
+    rubun_id_gsub = rb_intern(c"gsub".as_ptr());
+    rubun_id_sub = rb_intern(c"sub".as_ptr());
+    rubun_id_is_a_p = rb_intern(c"is_a?".as_ptr());
+    rubun_id_respond_to_p = rb_intern(c"respond_to?".as_ptr());
+    rubun_id_eval = rb_intern(c"eval".as_ptr());
+    rubun_id_instance_eval = rb_intern(c"instance_eval".as_ptr());
+    rubun_id_class_eval = rb_intern(c"class_eval".as_ptr());
+    rubun_id_module_eval = rb_intern(c"module_eval".as_ptr());
+    rubun_id_method_missing = rb_intern(c"method_missing".as_ptr());
+    rubun_id_format_percent = rb_intern(c"%".as_ptr());
+    rubun_id_match_op = rb_intern(c"=~".as_ptr());
+    rubun_id_not_match_op = rb_intern(c"!~".as_ptr());
+}
+
+pub unsafe fn rubun_rt_init(disallow_eval: c_int, sealed_builtins: c_int) {
+    rubun_init_common(disallow_eval, sealed_builtins);
+    rubun_install_watchpoints();
+    rubun_refresh_runtime_fastpaths();
+}
+
+pub unsafe fn rubun_rt_init_deferred(disallow_eval: c_int, sealed_builtins: c_int) {
+    rubun_init_common(disallow_eval, sealed_builtins);
+}
+
+pub unsafe fn rubun_check_as_blank_sealed() {
+    if rb_method_boundp(rb_cString, rubun_id_blank_p, 0) != 0
+        && rb_method_boundp(rb_cNilClass, rubun_id_blank_p, 0) != 0
+    {
+        rubun_as_blank_sealed = 1;
+    }
+}
+
+/* ── Fast Inline Operators & Sealed Built-ins ───────────────────────────── */
+
+#[inline]
+pub unsafe fn rubun_add(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        let x = fix2long(a);
+        let y = fix2long(b);
+        if let Some(r) = x.checked_add(y) {
+            if fixable(r) {
+                return long2fix(r);
+            }
+        }
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return rb_float_new(rfloat_value(a) + rfloat_value(b));
+    }
+    if exact_str_p(a) && exact_str_p(b) {
+        return rb_str_plus(a, b);
+    }
+    rb_funcallv(a, rubun_id_plus, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_sub(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        let x = fix2long(a);
+        let y = fix2long(b);
+        if let Some(r) = x.checked_sub(y) {
+            if fixable(r) {
+                return long2fix(r);
+            }
+        }
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return rb_float_new(rfloat_value(a) - rfloat_value(b));
+    }
+    rb_funcallv(a, rubun_id_minus, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_mul(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        let x = fix2long(a);
+        let y = fix2long(b);
+        if let Some(r) = x.checked_mul(y) {
+            if fixable(r) {
+                return long2fix(r);
+            }
+        }
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return rb_float_new(rfloat_value(a) * rfloat_value(b));
+    }
+    rb_funcallv(a, rubun_id_mul, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_div(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        let y = fix2long(b);
+        if y != 0 {
+            let x = fix2long(a);
+            if !(x == i64::MIN && y == -1) {
+                let mut q = x / y;
+                let r = x % y;
+                if r != 0 && ((x ^ y) < 0) {
+                    q -= 1;
+                }
+                if fixable(q) {
+                    return long2fix(q);
+                }
+            }
+        }
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return rb_float_new(rfloat_value(a) / rfloat_value(b));
+    }
+    rb_funcallv(a, rubun_id_div, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_mod(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        let y = fix2long(b);
+        if y != 0 {
+            let x = fix2long(a);
+            if !(x == i64::MIN && y == -1) {
+                let mut r = x % y;
+                if r != 0 && ((r ^ y) < 0) {
+                    r += y;
+                }
+                return long2fix(r);
+            }
+        }
+    }
+    rb_funcallv(a, rubun_id_mod, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_lt(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return if (a as isize) < (b as isize) { QTRUE } else { QFALSE };
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return if rfloat_value(a) < rfloat_value(b) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(a, rubun_id_lt, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_le(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return if (a as isize) <= (b as isize) { QTRUE } else { QFALSE };
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return if rfloat_value(a) <= rfloat_value(b) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(a, rubun_id_le, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_gt(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return if (a as isize) > (b as isize) { QTRUE } else { QFALSE };
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return if rfloat_value(a) > rfloat_value(b) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(a, rubun_id_gt, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_ge(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return if (a as isize) >= (b as isize) { QTRUE } else { QFALSE };
+    }
+    if rb_float_type_p(a) && rb_float_type_p(b) {
+        return if rfloat_value(a) >= rfloat_value(b) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(a, rubun_id_ge, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_eq(a: VALUE, b: VALUE) -> VALUE {
+    if a == b {
+        if flonum_p(a) || rb_type_p(a, RUBY_T_FLOAT) {
+            let d = rfloat_value(a);
+            return if d == d { QTRUE } else { QFALSE };
+        }
+        return QTRUE;
+    }
+    if fixnum_p(a) && fixnum_p(b) {
+        return QFALSE;
+    }
+    if symbol_p(a) && symbol_p(b) {
+        return QFALSE;
+    }
+    if exact_str_p(a) && exact_str_p(b) {
+        return rb_str_equal(a, b);
+    }
+    if (a == QNIL || a == QTRUE || a == QFALSE) && (b == QNIL || b == QTRUE || b == QFALSE) {
+        return QFALSE;
+    }
+    rb_funcallv(a, rubun_id_eq, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_neq(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return if a != b { QTRUE } else { QFALSE };
+    }
+    if symbol_p(a) && symbol_p(b) {
+        return if a != b { QTRUE } else { QFALSE };
+    }
+    if exact_str_p(a) && exact_str_p(b) {
+        return if rtest(rb_str_equal(a, b)) { QFALSE } else { QTRUE };
+    }
+    rb_funcallv(a, rubun_id_neq, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_lshift(a: VALUE, b: VALUE) -> VALUE {
+    if exact_ary_p(a) && !obj_frozen(a) {
+        return rb_ary_push(a, b);
+    }
+    if exact_str_p(a) && exact_str_p(b) && !obj_frozen(a) {
+        return rb_str_concat(a, b);
+    }
+    rb_funcallv(a, rubun_id_lshift, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_utf8_buf_new(cap: isize) -> VALUE {
+    let s = rb_str_buf_new(cap as c_long);
+    rb_enc_associate_index(s, rb_utf8_encindex());
+    s
+}
+
+#[inline]
+pub unsafe fn rubun_interpolation_part(value: VALUE) -> VALUE {
+    if rb_type_p(value, RUBY_T_STRING) {
+        return value;
+    }
+    if fixnum_p(value) && rb_method_basic_definition_p(rb_cInteger, rubun_id_to_s) != 0 {
+        return value;
+    }
+    rb_obj_as_string(value)
+}
+
+pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
+    let mut small = [0u8; 128];
+    let mut used = 0;
+    let utf8 = rb_utf8_encindex();
+    let mut has_utf8 = false;
+    for &part in parts {
+        let mut digits = [0; 24];
+        let bytes = if fixnum_p(part) {
+            fmt_i64_bytes(fix2long(part), &mut digits)
+        } else if string_encoding_index(part) == utf8 {
+            has_utf8 = true;
+            std::slice::from_raw_parts(rstring_ptr(part), rstring_len(part) as usize)
+        } else {
+            return interpolate_long_or_mixed(parts);
+        };
+        if bytes.len() > small.len() - used {
+            return interpolate_long_or_mixed(parts);
+        }
+        small[used..used + bytes.len()].copy_from_slice(bytes);
+        used += bytes.len();
+    }
+    if has_utf8 {
+        rb_utf8_str_new(small.as_ptr().cast(), used as c_long)
+    } else {
+        rb_usascii_str_new(small.as_ptr().cast(), used as c_long)
+    }
+}
+
+#[inline(never)]
+unsafe fn interpolate_long_or_mixed(parts: &[VALUE]) -> VALUE {
+    let ascii = rb_usascii_encindex();
+    let first = parts[0];
+    let first_encoding = if fixnum_p(first) { ascii } else { string_encoding_index(first) };
+    let out = rb_str_buf_new(128);
+    rb_enc_associate_index(out, first_encoding);
+    for &part in parts {
+        let string = if fixnum_p(part) {
+            let mut digits = [0; 24];
+            let bytes = fmt_i64_bytes(fix2long(part), &mut digits);
+            rb_usascii_str_new(bytes.as_ptr().cast(), bytes.len() as c_long)
+        } else {
+            part
+        };
+        let enc = string_encoding_index(string);
+        rb_str_buf_append(out, string);
+        if enc != ascii && string_encoding_index(out) == ascii {
+            rb_enc_associate_index(out, enc);
+        }
+    }
+    out
+}
+
+#[inline]
+pub unsafe fn rubun_str_append_val(buf: VALUE, v: VALUE) {
+    if exact_str_p(v) {
+        rb_str_buf_append(buf, v);
+        return;
+    }
+    if fixnum_p(v) {
+        let mut tmp = [0u8; 32];
+        let n = fix2long(v);
+        let neg = n < 0;
+        let mut u = if neg { (-(n + 1)) as u64 + 1 } else { n as u64 };
+        let mut idx = tmp.len();
+        loop {
+            idx -= 1;
+            tmp[idx] = b'0' + (u % 10) as u8;
+            u /= 10;
+            if u == 0 {
+                break;
+            }
+        }
+        if neg {
+            idx -= 1;
+            tmp[idx] = b'-';
+        }
+        rb_str_cat(buf, tmp.as_ptr().add(idx) as *const c_char, (tmp.len() - idx) as c_long);
+        return;
+    }
+    if nil_p(v) {
+        return;
+    }
+    let s = rb_obj_as_string(v);
+    rb_str_buf_append(buf, s);
+}
+
+#[inline]
+pub unsafe fn rubun_to_s(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        return v;
+    }
+    if nil_p(v) {
+        return rubun_fstr_empty;
+    }
+    if fixnum_p(v) {
+        let mut tmp = [0u8; 32];
+        let n = fix2long(v);
+        let neg = n < 0;
+        let mut u = if neg { (-(n + 1)) as u64 + 1 } else { n as u64 };
+        let mut idx = tmp.len();
+        loop {
+            idx -= 1;
+            tmp[idx] = b'0' + (u % 10) as u8;
+            u /= 10;
+            if u == 0 {
+                break;
+            }
+        }
+        if neg {
+            idx -= 1;
+            tmp[idx] = b'-';
+        }
+        return rb_utf8_str_new(tmp.as_ptr().add(idx) as *const c_char, (tmp.len() - idx) as c_long);
+    }
+    if symbol_p(v) {
+        return rb_sym2str(v);
+    }
+    if v == QTRUE {
+        return rubun_fstr_true;
+    }
+    if v == QFALSE {
+        return rubun_fstr_false;
+    }
+    rb_funcallv(v, rubun_id_to_s, 0, ptr::null())
+}
+
+#[inline]
+unsafe fn string_literal_arg<const FROZEN: bool>(literal: VALUE) -> VALUE {
+    if FROZEN { literal } else { rb_str_dup(literal) }
+}
+
+#[inline]
+pub unsafe fn rubun_str_eq_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, lit_len: isize, lit_val: VALUE) -> VALUE {
+    if exact_str_p(recv) {
+        if rstring_len(recv) != lit_len {
+            return QFALSE;
+        }
+        return if libc::memcmp(rstring_ptr(recv) as *const c_void, lit as *const c_void, lit_len as usize) == 0 {
+            QTRUE
+        } else {
+            QFALSE
+        };
+    }
+    if nil_p(recv) || recv == QTRUE || recv == QFALSE || fixnum_p(recv) || symbol_p(recv) {
+        return QFALSE;
+    }
+    rb_equal(recv, string_literal_arg::<FROZEN>(lit_val))
+}
+
+#[inline]
+pub unsafe fn rubun_str_neq_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, lit_len: isize, lit_val: VALUE) -> VALUE {
+    if exact_str_p(recv) {
+        return if rtest(rubun_str_eq_cstr::<FROZEN>(recv, lit, lit_len, lit_val)) { QFALSE } else { QTRUE };
+    }
+    let argument = string_literal_arg::<FROZEN>(lit_val);
+    rb_funcallv(recv, rb_intern(c"!=".as_ptr()), 1, &argument)
+}
+
+#[inline]
+pub unsafe fn rubun_length(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        return long2fix(rb_str_strlen(v) as i64);
+    }
+    if exact_ary_p(v) {
+        return long2fix(rarray_len(v) as i64);
+    }
+    if exact_hash_p(v) {
+        return long2fix(rhash_size(v) as i64);
+    }
+    rb_funcallv(v, rubun_id_length, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_size(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        return long2fix(rb_str_strlen(v) as i64);
+    }
+    if exact_ary_p(v) {
+        return long2fix(rarray_len(v) as i64);
+    }
+    if exact_hash_p(v) {
+        return long2fix(rhash_size(v) as i64);
+    }
+    rb_funcallv(v, rubun_id_size, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_bytesize(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        return long2fix(rstring_len(v) as i64);
+    }
+    rb_funcallv(v, rubun_id_bytesize, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_empty_p(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        return if rstring_len(v) == 0 { QTRUE } else { QFALSE };
+    }
+    if exact_ary_p(v) {
+        return if rarray_len(v) == 0 { QTRUE } else { QFALSE };
+    }
+    if exact_hash_p(v) {
+        return if rhash_empty_p(v) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(v, rubun_id_empty_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_nil_p(x: VALUE) -> VALUE {
+    if nil_p(x) {
+        return QTRUE;
+    }
+    if special_const_p(x) || exact_str_p(x) || exact_ary_p(x) || exact_hash_p(x) {
+        return QFALSE;
+    }
+    if rb_method_basic_definition_p(rb_class_of(x), rubun_id_nil_p) == 0 {
+        return rb_funcallv(x, rubun_id_nil_p, 0, ptr::null());
+    }
+    QFALSE
+}
+
+#[inline]
+pub unsafe fn rubun_zero_p(v: VALUE) -> VALUE {
+    if fixnum_p(v) {
+        return if v == int2fix(0) { QTRUE } else { QFALSE };
+    }
+    if rb_float_type_p(v) {
+        return if rfloat_value(v) == 0.0 { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(v, rubun_id_zero_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_lower_ascii_key(key: VALUE) -> VALUE {
+    let len = rstring_len(key) as usize;
+    let p = rstring_ptr(key);
+    let mut has_upper = false;
+    for i in 0..len {
+        let c = *p.add(i);
+        if c > 0x7f {
+            return QUNDEF;
+        }
+        if c >= b'A' && c <= b'Z' {
+            has_upper = true;
+        }
+    }
+    if !has_upper {
+        return key;
+    }
+    if len <= 128 {
+        let mut buf = [0u8; 128];
+        for i in 0..len {
+            let c = *p.add(i);
+            buf[i] = if c >= b'A' && c <= b'Z' { c | 0x20 } else { c };
+        }
+        return rb_utf8_str_new(buf.as_ptr() as *const c_char, len as c_long);
+    }
+    QUNDEF
+}
+
+// A mutable literal must be materialized if an override or the hash default can
+// observe it. For a normal Hash hit, CRuby compares ordinary String keys by
+// their contents and the temporary object never escapes.
+#[inline]
+pub unsafe fn rubun_aref_mutable_literal(recv: VALUE, literal: VALUE) -> VALUE {
+    if exact_hash_p(recv)
+        && rb_method_basic_definition_p(rb_cHash, rubun_id_aref) != 0
+        && rb_method_basic_definition_p(rb_cString, string_eql_predicate) != 0
+        && rb_method_basic_definition_p(rb_cHash, hash_identity_predicate) != 0
+        && !rtest(rb_funcallv(recv, hash_identity_predicate, 0, ptr::null()))
+    {
+        let hit = rb_hash_lookup2(recv, literal, QUNDEF);
+        if hit != QUNDEF {
+            return hit;
+        }
+        let key = rb_str_dup(literal);
+        return rb_hash_aref(recv, key);
+    }
+    let key = rb_str_dup(literal);
+    rb_funcallv_public(recv, rubun_id_aref, 1, &key)
+}
+
+#[inline]
+pub unsafe fn rubun_aref1(recv: VALUE, k: VALUE) -> VALUE {
+    if !special_const_p(recv) {
+        let cls = rbasic_class(recv);
+        if cls == rb_cHash {
+            return rb_hash_aref(recv, k);
+        }
+        if cls == rb_cArray && fixnum_p(k) {
+            let mut idx = fix2long(k) as isize;
+            let len = rarray_len(recv);
+            if idx < 0 {
+                idx += len;
+            }
+            if idx >= 0 && idx < len {
+                return rarray_aref(recv, idx);
+            }
+            return QNIL;
+        }
+        if cls == rubun_cHWIA {
+            let kk = if symbol_p(k) { rb_sym2str(k) } else { k };
+            return rb_hash_aref(recv, kk);
+        }
+        if cls == rubun_cRackHeaders && exact_str_p(k) {
+            let lk = rubun_lower_ascii_key(k);
+            if lk != QUNDEF {
+                return rb_hash_aref(recv, lk);
+            }
+        }
+        if cls == rubun_cOrderedOptions {
+            let kk = if symbol_p(k) {
+                k
+            } else if exact_str_p(k) {
+                rb_str_intern(k)
+            } else {
+                QUNDEF
+            };
+            if kk != QUNDEF {
+                return rb_hash_aref(recv, kk);
+            }
+        }
+    }
+    rb_funcallv(recv, rubun_id_aref, 1, &k)
+}
+
+#[inline]
+pub unsafe fn rubun_aref2(recv: VALUE, a0: VALUE, a1: VALUE) -> VALUE {
+    if !special_const_p(recv) && fixnum_p(a0) && fixnum_p(a1) {
+        let cls = rbasic_class(recv);
+        if cls == rb_cString {
+            return rb_str_substr(recv, fix2long(a0) as c_long, fix2long(a1) as c_long);
+        }
+        if cls == rb_cArray {
+            let mut beg = fix2long(a0) as c_long;
+            let len = fix2long(a1) as c_long;
+            if beg < 0 {
+                beg += rarray_len(recv) as c_long;
+                if beg < 0 {
+                    return QNIL;
+                }
+            }
+            return rb_ary_subseq(recv, beg, len);
+        }
+    }
+    let av = [a0, a1];
+    rb_funcallv(recv, rubun_id_aref, 2, av.as_ptr())
+}
+
+#[inline]
+pub unsafe fn rubun_aset2(recv: VALUE, k: VALUE, val: VALUE) -> VALUE {
+    if !special_const_p(recv) && !obj_frozen(recv) {
+        let cls = rbasic_class(recv);
+        if cls == rb_cHash {
+            rb_hash_aset(recv, k, val);
+            return val;
+        }
+        if cls == rb_cArray && fixnum_p(k) {
+            let idx = fix2long(k);
+            if idx >= 0 {
+                rb_ary_store(recv, idx as c_long, val);
+                return val;
+            }
+        }
+    }
+    let av = [k, val];
+    rb_funcallv(recv, rubun_id_aset, 2, av.as_ptr());
+    val
+}
+
+#[inline]
+pub unsafe fn rubun_literal_array_includes(values: &[VALUE], needle: VALUE) -> VALUE {
+    if rb_method_basic_definition_p(rb_cArray, rubun_id_include_p) != 0 {
+        for &value in values {
+            if value == needle || rtest(rb_equal(value, needle)) {
+                return QTRUE;
+            }
+        }
+        return QFALSE;
+    }
+    let array = rb_ary_new_from_values(values.len() as c_long, values.as_ptr());
+    // Like CRuby's opt_newarray_send / opt_duparray_send instructions, call
+    // a replacement implementation with the materialized, mutable receiver.
+    rb_funcallv(array, rubun_id_include_p, 1, &needle)
+}
+
+#[inline]
+pub unsafe fn rubun_include_p(recv: VALUE, arg: VALUE) -> VALUE {
+    if exact_ary_p(recv) {
+        if rb_method_basic_definition_p(rb_cArray, rubun_id_include_p) != 0
+            && rb_method_boundp(rb_cArray, rubun_id_include_p, 3) == 1
+        {
+            return rb_ary_includes(recv, arg);
+        }
+        return rb_funcallv_public(recv, rubun_id_include_p, 1, &arg);
+    }
+    if exact_hash_p(recv) {
+        return if rb_hash_lookup2(recv, arg, QUNDEF) != QUNDEF { QTRUE } else { QFALSE };
+    }
+    if exact_str_p(recv) && exact_str_p(arg) {
+        let n = rstring_len(recv) as usize;
+        let m = rstring_len(arg) as usize;
+        if m == 0 {
+            return QTRUE;
+        }
+        if m > n {
+            return QFALSE;
+        }
+        let hay = std::slice::from_raw_parts(rstring_ptr(recv), n);
+        let ndl = std::slice::from_raw_parts(rstring_ptr(arg), m);
+        if m == 1 {
+            return if hay.contains(&ndl[0]) { QTRUE } else { QFALSE };
+        }
+        return if hay.windows(m).any(|w| w == ndl) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(recv, rubun_id_include_p, 1, &arg)
+}
+
+#[inline]
+pub unsafe fn rubun_key_p(recv: VALUE, k: VALUE) -> VALUE {
+    if exact_hash_p(recv) {
+        return if rb_hash_lookup2(recv, k, QUNDEF) != QUNDEF { QTRUE } else { QFALSE };
+    }
+    if !special_const_p(recv) && rbasic_class(recv) == rubun_cHWIA {
+        let kk = if symbol_p(k) { rb_sym2str(k) } else { k };
+        return if rb_hash_lookup2(recv, kk, QUNDEF) != QUNDEF { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(recv, rubun_id_key_p, 1, &k)
+}
+
+#[inline]
+pub unsafe fn rubun_fetch2(recv: VALUE, k: VALUE, def: VALUE) -> VALUE {
+    if exact_hash_p(recv) {
+        let v = rb_hash_lookup2(recv, k, QUNDEF);
+        return if v != QUNDEF { v } else { def };
+    }
+    let av = [k, def];
+    rb_funcallv(recv, rubun_id_fetch, 2, av.as_ptr())
+}
+
+#[inline]
+pub unsafe fn rubun_delete1(recv: VALUE, k: VALUE) -> VALUE {
+    if exact_hash_p(recv) && !obj_frozen(recv) {
+        return rb_hash_delete(recv, k);
+    }
+    rb_funcallv(recv, rubun_id_delete, 1, &k)
+}
+
+#[inline]
+pub unsafe fn rubun_start_with_p(recv: VALUE, pref: VALUE) -> VALUE {
+    if exact_str_p(recv) && exact_str_p(pref) {
+        let n = rstring_len(recv) as usize;
+        let m = rstring_len(pref) as usize;
+        if m > n {
+            return QFALSE;
+        }
+        return if libc::memcmp(rstring_ptr(recv) as *const c_void, rstring_ptr(pref) as *const c_void, m) == 0 {
+            QTRUE
+        } else {
+            QFALSE
+        };
+    }
+    rb_funcallv(recv, rubun_id_start_with_p, 1, &pref)
+}
+
+#[inline]
+pub unsafe fn rubun_end_with_p(recv: VALUE, suf: VALUE) -> VALUE {
+    if exact_str_p(recv) && exact_str_p(suf) {
+        let n = rstring_len(recv) as usize;
+        let m = rstring_len(suf) as usize;
+        if m > n {
+            return QFALSE;
+        }
+        return if libc::memcmp(
+            rstring_ptr(recv).add(n - m) as *const c_void,
+            rstring_ptr(suf) as *const c_void,
+            m,
+        ) == 0
+        {
+            QTRUE
+        } else {
+            QFALSE
+        };
+    }
+    rb_funcallv(recv, rubun_id_end_with_p, 1, &suf)
+}
+
+/// A regex can raise for malformed bytes anywhere in the string, including after visible text.
+#[inline]
+pub(crate) unsafe fn rubun_ascii_string_blank(string: VALUE) -> Option<VALUE> {
+    let len = rstring_len(string) as usize;
+    if len == 0 {
+        return Some(QTRUE);
+    }
+    let mut range = rb_enc_coderange(string);
+    if range == RUBY_ENC_CODERANGE_UNKNOWN {
+        range = rb_enc_str_coderange(string) as usize;
+    }
+    let bytes = std::slice::from_raw_parts(rstring_ptr(string), len);
+    if range == RUBY_ENC_CODERANGE_7BIT {
+        return Some(if bytes.iter().all(|byte| matches!(*byte, b' ' | 9..=13)) { QTRUE } else { QFALSE });
+    }
+    // In a validated UTF-8 or binary string an ASCII nonspace prefix decides the result.
+    if range == RUBY_ENC_CODERANGE_VALID && matches!(bytes[0], 0x21..=0x7f) {
+        let encoding = string_encoding_index(string);
+        if encoding == rb_utf8_encindex() || encoding == rb_ascii8bit_encindex() {
+            return Some(QFALSE);
+        }
+    }
+    None
+}
+
+#[inline]
+pub unsafe fn rubun_blank_p(v: VALUE) -> VALUE {
+    if rubun_as_blank_sealed != 0 {
+        if v == QNIL || v == QFALSE {
+            return QTRUE;
+        }
+        if v == QTRUE || fixnum_p(v) || flonum_p(v) {
+            return QFALSE;
+        }
+        if exact_str_p(v) {
+            if let Some(blank) = rubun_ascii_string_blank(v) {
+                return blank;
+            }
+        }
+        if exact_ary_p(v) {
+            return if rarray_len(v) == 0 { QTRUE } else { QFALSE };
+        }
+        if exact_hash_p(v) {
+            return if rhash_empty_p(v) { QTRUE } else { QFALSE };
+        }
+    }
+    rb_funcallv(v, rubun_id_blank_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_present_p(v: VALUE) -> VALUE {
+    if rubun_as_blank_sealed != 0 {
+        return if rtest(rubun_blank_p(v)) { QFALSE } else { QTRUE };
+    }
+    rb_funcallv(v, rubun_id_present_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_presence(v: VALUE) -> VALUE {
+    if rubun_as_blank_sealed != 0 {
+        return if rtest(rubun_present_p(v)) { v } else { QNIL };
+    }
+    rb_funcallv(v, id_presence, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_ary_push1(a: VALUE, v: VALUE) -> VALUE {
+    if exact_ary_p(a) && !obj_frozen(a) {
+        return rb_ary_push(a, v);
+    }
+    rb_funcallv(a, rubun_id_push, 1, &v)
+}
+
+#[inline]
+pub unsafe fn rubun_ary_join1(a: VALUE, sep: VALUE) -> VALUE {
+    if exact_ary_p(a) {
+        return rb_ary_join(a, sep);
+    }
+    rb_funcallv(a, rubun_id_join, 1, &sep)
+}
+
+#[inline]
+pub unsafe fn rubun_sym_name(v: VALUE) -> VALUE {
+    if symbol_p(v) {
+        return rb_sym2str(v);
+    }
+    rb_funcallv(v, id_name, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_obj_class(v: VALUE) -> VALUE {
+    if special_const_p(v) || exact_str_p(v) || exact_ary_p(v) || exact_hash_p(v) {
+        return rb_class_of(v);
+    }
+    if rb_method_basic_definition_p(rb_class_of(v), id_class_m) != 0 {
+        return rb_obj_class(v);
+    }
+    rb_funcallv(v, id_class_m, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_frozen_p(v: VALUE) -> VALUE {
+    if special_const_p(v) || exact_str_p(v) || exact_ary_p(v) || exact_hash_p(v) {
+        return if obj_frozen(v) { QTRUE } else { QFALSE };
+    }
+    if rb_method_basic_definition_p(rb_class_of(v), id_frozen_p) != 0 {
+        return if obj_frozen(v) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(v, id_frozen_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_is_a_p(recv: VALUE, mod_val: VALUE) -> VALUE {
+    if rb_method_basic_definition_p(rb_class_of(recv), rubun_id_is_a_p) != 0 {
+        rb_obj_is_kind_of(recv, mod_val)
+    } else {
+        rb_funcallv(recv, rubun_id_is_a_p, 1, &mod_val)
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_case_eq(pattern: VALUE, val: VALUE) -> VALUE {
+    if rb_type_p(pattern, RUBY_T_CLASS) || rb_type_p(pattern, RUBY_T_MODULE) {
+        if rb_method_basic_definition_p(rb_class_of(pattern), rubun_id_eqq) != 0 {
+            return rb_obj_is_kind_of(val, pattern);
+        }
+        return rb_funcallv(pattern, rubun_id_eqq, 1, &val);
+    }
+    if symbol_p(pattern) || fixnum_p(pattern) || nil_p(pattern) || pattern == QTRUE || pattern == QFALSE {
+        return if pattern == val { QTRUE } else { QFALSE };
+    }
+    if exact_str_p(pattern) && exact_str_p(val) {
+        return rubun_eq(pattern, val);
+    }
+    rb_funcallv(pattern, rubun_id_eqq, 1, &val)
+}
+
+/* ── Closure Env, Multi-Assign, Kwargs, Hash Merge, Eval, Block Callers ─── */
+
+#[inline]
+pub unsafe fn rubun_env_new(count: c_int, self_val: VALUE) -> VALUE {
+    let a = rb_ary_hidden_new(count as c_long);
+    rb_ary_store(a, (count - 1) as c_long, QNIL);
+    rarray_aset(a, 0, self_val);
+    a
+}
+
+#[inline]
+pub unsafe fn rubun_env_get(env_obj: VALUE, idx: isize) -> VALUE {
+    rarray_aref(env_obj, idx)
+}
+
+#[inline]
+pub unsafe fn rubun_env_set(env_obj: VALUE, idx: isize, val: VALUE) -> VALUE {
+    rarray_aset(env_obj, idx, val);
+    val
+}
+
+pub unsafe fn rubun_concat_splat(out: VALUE, value: VALUE) {
+    if nil_p(value) { return; }
+    let ary = rb_check_convert_type(value, RUBY_T_ARRAY as c_int, c"Array".as_ptr(), c"to_a".as_ptr());
+    if nil_p(ary) { rb_ary_push(out, value); } else { rb_ary_concat(out, ary); }
+}
+
+pub unsafe fn rubun_to_ary_for_masgn(v: VALUE) -> VALUE {
+    if exact_ary_p(v) {
+        return v;
+    }
+    let a = rb_check_array_type(v);
+    if !nil_p(a) {
+        return a;
+    }
+    rb_ary_new_from_values(1, &v)
+}
+
+pub unsafe fn rubun_kw_extract(argc: c_int, argv: *mut VALUE, out_kw_hash: *mut VALUE) -> VALUE {
+    if argc > 0 && rb_keyword_given_p() != 0 {
+        let last = *argv.offset((argc - 1) as isize);
+        if rb_type_p(last, RUBY_T_HASH) {
+            *out_kw_hash = last;
+            return long2fix((argc - 1) as i64);
+        }
+    }
+    *out_kw_hash = QNIL;
+    long2fix(argc as i64)
+}
+
+pub unsafe fn rubun_kw_get(kw_hash: VALUE, sym_key: VALUE, def_val: VALUE) -> VALUE {
+    if nil_p(kw_hash) {
+        return def_val;
+    }
+    let v = rb_hash_lookup2(kw_hash, sym_key, QUNDEF);
+    if v == QUNDEF { def_val } else { v }
+}
+
+pub unsafe fn rubun_kw_get_req(kw_hash: VALUE, sym_key: VALUE, name: *const c_char) -> VALUE {
+    if !nil_p(kw_hash) {
+        let v = rb_hash_lookup2(kw_hash, sym_key, QUNDEF);
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_raise(rb_eArgError, c"missing keyword: :%s".as_ptr(), name);
+}
+
+unsafe extern "C" fn hash_merge_i(key: VALUE, val: VALUE, dst: VALUE) -> c_int {
+    rb_hash_aset(dst, key, val);
+    ST_CONTINUE
+}
+
+pub unsafe fn rubun_hash_merge_bang(dst: VALUE, src: VALUE) {
+    if nil_p(src) {
+        return;
+    }
+    if rb_type_p(src, RUBY_T_HASH) {
+        rb_hash_foreach(src, hash_merge_i, dst);
+    } else {
+        let h = rb_funcallv(src, rubun_id_to_h, 0, ptr::null());
+        if rb_type_p(h, RUBY_T_HASH) {
+            rb_hash_foreach(h, hash_merge_i, dst);
+        }
+    }
+}
+
+pub unsafe fn rubun_eval_call(recv: VALUE, id: ID, argc: c_int, argv: *mut VALUE) -> VALUE {
+    if rubun_disallow_eval != 0 && argc > 0 && rb_type_p(*argv, RUBY_T_STRING) {
+        rb_raise(
+            rubun_eEvalError,
+            c"Code generation from strings disallowed (--disallow-code-generation-from-strings)".as_ptr(),
+        );
+    }
+    let res = rb_funcallv(recv, id, argc, argv as *const VALUE);
+    rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
+    rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+    res
+}
+
+unsafe extern "C" fn yield_hash_pair(key: VALUE, value: VALUE, _data: VALUE) -> c_int {
+    rb_yield_values2(2, [key, value].as_ptr());
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn yield_hash_pairs(_rt: VALUE, hash: VALUE) -> VALUE {
+    rb_hash_foreach(hash, yield_hash_pair, 0);
+    hash
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn install_hash_pair_yielder() {
+    // Only applications with a native two-parameter Hash iterator need a Ruby frame here.
+    id_hash_pair_block = rb_intern(c"__each_hash_pair".as_ptr());
+    rb_define_private_method(rb_singleton_class(rubun_mRT), c"__each_hash_pair".as_ptr(), yield_hash_pairs as *const c_void, 1);
+}
+
+// CRuby recognizes a two-argument ISeq block and yields the key and value separately.
+// A native block has no ISeq arity, so ordinary Hash#each would allocate a pair per entry.
+pub unsafe fn rubun_hash_pair_block(hash: VALUE, mid: ID, cb: RbBlockCallFunc, data: VALUE) -> VALUE {
+    if rb_class_of(hash) == rb_cHash && rb_method_basic_definition_p(rb_cHash, mid) != 0
+        && rb_method_boundp(rb_cHash, mid, 3) == 1
+    {
+        if id_hash_pair_block == 0 {
+            install_hash_pair_yielder();
+        }
+        return rb_block_call(rubun_mRT, id_hash_pair_block, 1, &hash, cb, data);
+    }
+    rb_block_call_kw(hash, mid, 0, ptr::null(), cb, data, RB_NO_KEYWORDS)
+}
+
+pub unsafe fn rubun_fcall_block_kw(
+    recv: VALUE,
+    id: ID,
+    argc: c_int,
+    argv: *const VALUE,
+    cb: RbBlockCallFunc,
+    data: VALUE,
+    kw_splat: c_int,
+) -> VALUE {
+    if rb_respond_to(recv, id) != 0 {
+        return rb_block_call_kw(recv, id, argc, argv, cb, data, kw_splat);
+    }
+    let mut stack_buf = [0usize; 16];
+    let n = (argc + 3) as usize;
+    if n <= 16 {
+        stack_buf[0] = recv;
+        stack_buf[1] = int2fix(kw_splat as i64);
+        stack_buf[2] = id2sym(id);
+        if argc > 0 {
+            ptr::copy_nonoverlapping(argv, stack_buf.as_mut_ptr().add(3), argc as usize);
+        }
+        rb_block_call(rubun_mRT, id__fcall_disp, argc + 3, stack_buf.as_ptr(), cb, data)
+    } else {
+        let ary = rb_ary_new_capa(n as c_long);
+        rb_ary_push(ary, recv);
+        rb_ary_push(ary, int2fix(kw_splat as i64));
+        rb_ary_push(ary, id2sym(id));
+        for i in 0..(argc as isize) {
+            rb_ary_push(ary, *argv.offset(i));
+        }
+        rb_block_call(rubun_mRT, id__fcall_disp, rarray_len(ary) as c_int, rarray_const_ptr(ary), cb, data)
+    }
+}
+
+pub unsafe fn rubun_fcall_with_block_kw(
+    recv: VALUE,
+    id: ID,
+    argc: c_int,
+    argv: *const VALUE,
+    proc_val: VALUE,
+    kw_splat: c_int,
+) -> VALUE {
+    if rb_respond_to(recv, id) != 0 {
+        return rb_funcall_with_block_kw(recv, id, argc, argv, proc_val, kw_splat);
+    }
+    let mut stack_buf = [0usize; 16];
+    let n = (argc + 3) as usize;
+    if n <= 16 {
+        stack_buf[0] = recv;
+        stack_buf[1] = int2fix(kw_splat as i64);
+        stack_buf[2] = id2sym(id);
+        if argc > 0 {
+            ptr::copy_nonoverlapping(argv, stack_buf.as_mut_ptr().add(3), argc as usize);
+        }
+        rb_funcall_with_block_kw(rubun_mRT, id__fcall_disp, argc + 3, stack_buf.as_ptr(), proc_val, RB_NO_KEYWORDS)
+    } else {
+        let ary = rb_ary_new_capa(n as c_long);
+        rb_ary_push(ary, recv);
+        rb_ary_push(ary, int2fix(kw_splat as i64));
+        rb_ary_push(ary, id2sym(id));
+        for i in 0..(argc as isize) {
+            rb_ary_push(ary, *argv.offset(i));
+        }
+        rb_funcall_with_block_kw(rubun_mRT, id__fcall_disp, rarray_len(ary) as c_int, rarray_const_ptr(ary), proc_val, RB_NO_KEYWORDS)
+    }
+}
+
+pub unsafe fn rubun_fcall_passing_block_kw(
+    recv: VALUE,
+    id: ID,
+    argc: c_int,
+    argv: *const VALUE,
+    kw_splat: c_int,
+) -> VALUE {
+    if rb_respond_to(recv, id) != 0 {
+        return rb_funcall_passing_block_kw(recv, id, argc, argv, kw_splat);
+    }
+    let mut stack_buf = [0usize; 16];
+    let n = (argc + 1) as usize;
+    if n <= 16 {
+        stack_buf[0] = id2sym(id);
+        if argc > 0 {
+            ptr::copy_nonoverlapping(argv, stack_buf.as_mut_ptr().add(1), argc as usize);
+        }
+        rb_funcall_passing_block_kw(recv, id___send__, argc + 1, stack_buf.as_ptr(), kw_splat)
+    } else {
+        let ary = rb_ary_new_capa(n as c_long);
+        rb_ary_push(ary, id2sym(id));
+        for i in 0..(argc as isize) {
+            rb_ary_push(ary, *argv.offset(i));
+        }
+        rb_funcall_passing_block_kw(recv, id___send__, rarray_len(ary) as c_int, rarray_const_ptr(ary), kw_splat)
+    }
+}
+
+pub unsafe fn rubun_lambda_new(cb: RbBlockCallFunc, data: VALUE) -> VALUE {
+    rb_block_call(rubun_mRT, id__make_lambda, 0, ptr::null(), cb, data)
+}
+
+/* ── Extra Sealed Built-In Fast Paths Used by Codegen ───────────────────── */
+
+pub unsafe fn rubun_install_method_by_id(
+    klass: VALUE,
+    id: ID,
+    wrapper: *const c_void,
+    cruby_arity: c_int,
+    fast_fn: *mut c_void,
+    fast_arity: c_int,
+    ov_ptr: *mut u8,
+    is_singleton: c_int,
+    visibility: c_int,
+) {
+    let cname = rb_id2name(id);
+    rubun_install_method(
+        klass,
+        is_singleton,
+        cname,
+        wrapper,
+        cruby_arity,
+        fast_fn,
+        fast_arity,
+        ov_ptr,
+        visibility,
+    );
+}
+
+#[inline]
+pub unsafe fn rubun_rshift(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        let s = fix2long(b);
+        if s >= 0 && s < 63 {
+            return long2fix(fix2long(a) >> s);
+        }
+    }
+    rb_funcallv(a, rubun_id_rshift, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_band(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return a & b;
+    }
+    rb_funcallv(a, rubun_id_band, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_bor(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return a | b;
+    }
+    rb_funcallv(a, rubun_id_bor, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_bxor(a: VALUE, b: VALUE) -> VALUE {
+    if fixnum_p(a) && fixnum_p(b) {
+        return long2fix(fix2long(a) ^ fix2long(b));
+    }
+    rb_funcallv(a, rubun_id_bxor, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_uminus(v: VALUE) -> VALUE {
+    if fixnum_p(v) {
+        let n = fix2long(v);
+        if fixable(-n) {
+            return long2fix(-n);
+        }
+    }
+    rb_funcallv(v, rubun_id_uminus, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_aset1(recv: VALUE, k: VALUE, val: VALUE) -> VALUE {
+    rubun_aset2(recv, k, val)
+}
+
+#[inline]
+pub unsafe fn rubun_ary_concat1(a: VALUE, other: VALUE) -> VALUE {
+    if exact_ary_p(a) && !obj_frozen(a) && exact_ary_p(other) {
+        return rb_ary_concat(a, other);
+    }
+    rb_funcallv(a, rb_intern(c"concat".as_ptr()), 1, &other)
+}
+
+#[inline]
+pub unsafe fn rubun_ary_unshift1(a: VALUE, v: VALUE) -> VALUE {
+    if exact_ary_p(a) && !obj_frozen(a) {
+        return rb_ary_unshift(a, v);
+    }
+    rb_funcallv(a, rb_intern(c"unshift".as_ptr()), 1, &v)
+}
+
+#[inline]
+pub unsafe fn rubun_ary_first(a: VALUE) -> VALUE {
+    if exact_ary_p(a) {
+        return if rarray_len(a) > 0 { rarray_aref(a, 0) } else { QNIL };
+    }
+    rb_funcallv(a, rubun_id_first, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_ary_last(a: VALUE) -> VALUE {
+    if exact_ary_p(a) {
+        let len = rarray_len(a);
+        return if len > 0 { rarray_aref(a, len - 1) } else { QNIL };
+    }
+    rb_funcallv(a, rubun_id_last, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_ary_pop0(a: VALUE) -> VALUE {
+    if exact_ary_p(a) && !obj_frozen(a) {
+        return rb_ary_pop(a);
+    }
+    rb_funcallv(a, rubun_id_pop, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_ary_shift0(a: VALUE) -> VALUE {
+    if exact_ary_p(a) && !obj_frozen(a) {
+        return rb_ary_shift(a);
+    }
+    rb_funcallv(a, rb_intern(c"shift".as_ptr()), 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_hash_keys0(h: VALUE) -> VALUE {
+    rb_funcallv(h, rubun_id_keys, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_hash_values0(h: VALUE) -> VALUE {
+    rb_funcallv(h, rubun_id_values, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_hash_delete(h: VALUE, k: VALUE) -> VALUE {
+    rubun_delete1(h, k)
+}
+
+#[inline]
+pub unsafe fn rubun_hash_fetch2(h: VALUE, k: VALUE, def: VALUE) -> VALUE {
+    rubun_fetch2(h, k, def)
+}
+
+#[inline]
+pub unsafe fn rubun_to_i(v: VALUE) -> VALUE {
+    if fixnum_p(v) {
+        return v;
+    }
+    if nil_p(v) {
+        return int2fix(0);
+    }
+    if exact_str_p(v) {
+        return rb_str_to_inum(v, 10, 0);
+    }
+    rb_funcallv(v, rubun_id_to_i, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_to_sym(v: VALUE) -> VALUE {
+    if symbol_p(v) {
+        return v;
+    }
+    if exact_str_p(v) {
+        return rb_str_intern(v);
+    }
+    rb_funcallv(v, rubun_id_to_sym, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_dup(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        return rb_str_dup(v);
+    }
+    if exact_ary_p(v) {
+        return rb_ary_dup(v);
+    }
+    if exact_hash_p(v) {
+        return rb_hash_dup(v);
+    }
+    rb_funcallv(v, rubun_id_dup, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_freeze(v: VALUE) -> VALUE {
+    if exact_str_p(v) || exact_ary_p(v) || exact_hash_p(v) {
+        return rb_obj_freeze(v);
+    }
+    rb_funcallv(v, rubun_id_freeze, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_downcase(v: VALUE) -> VALUE {
+    if exact_str_p(v) {
+        let len = rstring_len(v);
+        if len >= 0 && len <= 128 {
+            let p = rstring_ptr(v);
+            let mut has_upper = false;
+            let mut non_ascii = false;
+            for i in 0..(len as usize) {
+                let c = *p.add(i);
+                if c >= 0x80 {
+                    non_ascii = true;
+                    break;
+                }
+                if c >= b'A' && c <= b'Z' {
+                    has_upper = true;
+                }
+            }
+            if !non_ascii {
+                if !has_upper {
+                    return rb_str_dup(v);
+                }
+                let mut buf = [0u8; 128];
+                for i in 0..(len as usize) {
+                    let c = *p.add(i);
+                    buf[i] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+                }
+                let out = rb_str_new(buf.as_ptr() as *const c_char, len as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            }
+        }
+    }
+    rb_funcallv(v, rubun_id_downcase, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_strip(v: VALUE) -> VALUE {
+    rb_funcallv(v, rubun_id_strip, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_clear0(v: VALUE) -> VALUE {
+    if exact_ary_p(v) && !obj_frozen(v) {
+        return rb_ary_clear(v);
+    }
+    if exact_hash_p(v) && !obj_frozen(v) {
+        return rb_hash_clear(v);
+    }
+    rb_funcallv(v, rb_intern(c"clear".as_ptr()), 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_thread_current(recv: VALUE) -> VALUE {
+    if recv == rb_cThread {
+        return rb_thread_current();
+    }
+    rb_funcallv(recv, rb_intern(c"current".as_ptr()), 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_lshift_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, len: isize, lit_val: VALUE) -> VALUE {
+    if exact_str_p(recv) && !obj_frozen(recv) {
+        return rb_str_cat(recv, lit as *const c_char, len as c_long);
+    }
+    if exact_ary_p(recv) && !obj_frozen(recv) {
+        return rb_ary_push(recv, string_literal_arg::<FROZEN>(lit_val));
+    }
+    let argument = string_literal_arg::<FROZEN>(lit_val);
+    rb_funcallv(recv, rubun_id_lshift, 1, &argument)
+}
+
+#[inline]
+pub unsafe fn rubun_str_start_with_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, len: isize, lit_val: VALUE) -> VALUE {
+    if exact_str_p(recv) {
+        let rlen = rstring_len(recv);
+        if rlen >= len && (len == 0 || libc::memcmp(rstring_ptr(recv) as *const c_void, lit as *const c_void, len as usize) == 0) {
+            return QTRUE;
+        }
+        return QFALSE;
+    }
+    let argument = string_literal_arg::<FROZEN>(lit_val);
+    rb_funcallv(recv, rubun_id_start_with_p, 1, &argument)
+}
+
+#[inline]
+pub unsafe fn rubun_str_end_with_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, len: isize, lit_val: VALUE) -> VALUE {
+    if exact_str_p(recv) {
+        let rlen = rstring_len(recv);
+        if rlen >= len && (len == 0 || libc::memcmp(rstring_ptr(recv).offset(rlen - len) as *const c_void, lit as *const c_void, len as usize) == 0) {
+            return QTRUE;
+        }
+        return QFALSE;
+    }
+    let argument = string_literal_arg::<FROZEN>(lit_val);
+    rb_funcallv(recv, rubun_id_end_with_p, 1, &argument)
+}
+
+#[inline]
+pub unsafe fn rubun_str_include_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, len: isize, lit_val: VALUE) -> VALUE {
+    if exact_str_p(recv) {
+        let rlen = rstring_len(recv);
+        if len == 0 {
+            return QTRUE;
+        }
+        if rlen < len {
+            return QFALSE;
+        }
+        let hay = std::slice::from_raw_parts(rstring_ptr(recv), rlen as usize);
+        let ndl = std::slice::from_raw_parts(lit, len as usize);
+        return if hay.windows(ndl.len()).any(|w| w == ndl) { QTRUE } else { QFALSE };
+    }
+    let argument = string_literal_arg::<FROZEN>(lit_val);
+    rb_funcallv(recv, rubun_id_include_p, 1, &argument)
+}
+
+#[inline]
+pub unsafe fn rubun_is_a(recv: VALUE, mod_val: VALUE) -> VALUE {
+    rubun_is_a_p(recv, mod_val)
+}
+
+#[inline]
+pub unsafe fn rubun_kind_of(recv: VALUE, module: VALUE) -> VALUE {
+    let mid = rb_intern(c"kind_of?".as_ptr());
+    if rb_method_basic_definition_p(rb_class_of(recv), mid) != 0 {
+        rb_obj_is_kind_of(recv, module)
+    } else {
+        rb_funcallv(recv, mid, 1, &module)
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_respond_to_id(recv: VALUE, mid: ID, sym: VALUE) -> VALUE {
+    if special_const_p(recv) || exact_str_p(recv) || exact_ary_p(recv) || exact_hash_p(recv) {
+        return if rb_respond_to(recv, mid) != 0 { QTRUE } else { QFALSE };
+    }
+    if rb_method_basic_definition_p(rb_class_of(recv), rubun_id_respond_to_p) != 0 {
+        return if rb_respond_to(recv, mid) != 0 { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(recv, rubun_id_respond_to_p, 1, &sym)
+}

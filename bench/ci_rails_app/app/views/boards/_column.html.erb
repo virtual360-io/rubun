@@ -1,0 +1,11 @@
+<div class="kanban-column" data-column-id="<%= column.id %>" data-over-wip="<%= column.over_wip?(items.size) %>">
+  <header class="column-head">
+    <h2><%= column.name %></h2>
+    <span class="column-count"><%= items.size %><%= "/#{column.wip_limit}" if column.wip_limit %></span>
+  </header>
+  <div class="column-items">
+    <% items.each do |item| %>
+      <%= render "boards/item_tile", board: board, item: item %>
+    <% end %>
+  </div>
+</div>

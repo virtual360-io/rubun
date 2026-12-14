@@ -1,0 +1,15 @@
+<% content_for :title, "TaskPulse — API Reference" %>
+<section class="api-docs">
+  <h1>TaskPulse API Reference</h1>
+  <p>Endpoints documented: <%= @sections.size %> · Generated at <%= @generated_at.iso8601 %></p>
+  <nav class="docs-toc">
+    <ul>
+      <% @sections.each do |sec| %>
+        <li><a href="#<%= sec[:id] %>"><code><%= sec[:method] %></code> <%= sec[:path] %></a></li>
+      <% end %>
+    </ul>
+  </nav>
+  <% @sections.each do |sec| %>
+    <%= render "docs/endpoint_section", sec: sec %>
+  <% end %>
+</section>

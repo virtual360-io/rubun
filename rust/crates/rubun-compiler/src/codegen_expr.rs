@@ -1,0 +1,4026 @@
+use crate::ast_util::{
+    bytes_string, cid_str, cid_string, fixable_i64, fixed_block_args, integer_to_decimal_string, integer_to_i64,
+    resolve_const_path_str,
+};
+use crate::codegen::{Codegen, Ctx, LoopEntry};
+use crate::erb::{extract_safe_append_literal, fusable_tag_call};
+use crate::sema::{can_inline_block_call, ArityKind};
+use ruby_prism::{
+    ArrayNode, BeginNode, BlockNode, CallNode, CaseNode, IfNode, LambdaNode, MultiWriteNode, Node,
+    NodeList, RescueModifierNode, RescueNode, UnlessNode,
+};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+fn builtin_1arg_fn(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "+" => "rubun_add",
+        "-" => "rubun_sub",
+        "*" => "rubun_mul",
+        "/" => "rubun_div",
+        "%" => "rubun_mod",
+        "<" => "rubun_lt",
+        "<=" => "rubun_le",
+        ">" => "rubun_gt",
+        ">=" => "rubun_ge",
+        "==" => "rubun_eq",
+        "!=" => "rubun_neq",
+        "===" => "rubun_case_eq",
+        "<<" => "rubun_lshift",
+        ">>" => "rubun_rshift",
+        "&" => "rubun_band",
+        "|" => "rubun_bor",
+        "^" => "rubun_bxor",
+        "[]" => "rubun_aref1",
+        "push" => "rubun_ary_push1",
+        "concat" => "rubun_ary_concat1",
+        "unshift" => "rubun_ary_unshift1",
+        "join" => "rubun_ary_join1",
+        "key?" | "has_key?" => "rubun_key_p",
+        "delete" => "rubun_hash_delete",
+        "include?" => "rubun_include_p",
+        "is_a?" => "rubun_is_a",
+        "kind_of?" => "rubun_kind_of",
+        _ => return None,
+    })
+}
+
+impl<'a> Codegen<'a> {
+    pub fn emit_expr(&mut self, ctx: &mut Ctx, node: &Node<'a>) -> String {
+        if let Some(stmts) = node.as_statements_node() {
+            let body: Vec<Node<'a>> = stmts.body().iter().collect();
+            if ctx.in_erb {
+                let mut last = "QNIL".to_string();
+                let mut i = 0;
+                while i < body.len() {
+                    if let Some(lit) = extract_safe_append_literal(&body[i]) {
+                        let mut merged = lit;
+                        let mut j = i + 1;
+                        while j < body.len() {
+                            if let Some(lit2) = extract_safe_append_literal(&body[j]) {
+                                merged.extend_from_slice(&lit2);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        self.emit_erb_static_lit(ctx, &merged);
+                        if j == body.len() {
+                            last = "erb_ob".to_string();
+                        }
+                        i = j;
+                        continue;
+                    }
+                    let v = self.emit_expr(ctx, &body[i]);
+                    if i + 1 < body.len() {
+                        if !matches!(v.as_str(), "QNIL" | "QTRUE" | "QFALSE" | "erb_ob") {
+                            let _ = writeln!(ctx.out, "    let _ = {};", v);
+                        }
+                    } else {
+                        last = v;
+                    }
+                    i += 1;
+                }
+                return last;
+            }
+            let mut last = "QNIL".to_string();
+            for (idx, s) in body.iter().enumerate() {
+                let v = self.emit_expr(ctx, s);
+                if idx + 1 < body.len() {
+                    if !matches!(v.as_str(), "QNIL" | "QTRUE" | "QFALSE") {
+                        let _ = writeln!(ctx.out, "    let _ = {};", v);
+                    }
+                } else {
+                    last = v;
+                }
+            }
+            return last;
+        }
+
+        if node.as_nil_node().is_some() {
+            return "QNIL".to_string();
+        }
+        if node.as_true_node().is_some() {
+            return "QTRUE".to_string();
+        }
+        if node.as_false_node().is_some() {
+            return "QFALSE".to_string();
+        }
+        if node.as_self_node().is_some() {
+            return ctx.self_expr.clone();
+        }
+        if let Some(intn) = node.as_integer_node() {
+            let iv = intn.value();
+            if let Some(v) = integer_to_i64(&iv) {
+                if fixable_i64(v) {
+                    return format!("long2fix({}_i64)", v);
+                }
+            }
+            let dec = integer_to_decimal_string(&iv);
+            return format!("rb_cstr_to_inum({}, 10, 0)", Self::rs_cstr(dec.as_bytes()));
+        }
+        if let Some(fln) = node.as_float_node() {
+            return format!("rb_float_new({})", Self::rs_float(fln.value()));
+        }
+        if let Some(rat) = node.as_rational_node() {
+            let num_i = rat.numerator();
+            let num = integer_to_i64(&num_i)
+                .map(|v| format!("long2num({}_i64)", v))
+                .unwrap_or_else(|| {
+                    let s = integer_to_decimal_string(&num_i);
+                    format!("rb_cstr_to_inum({}, 10, 0)", Self::rs_cstr(s.as_bytes()))
+                });
+            let den_i = rat.denominator();
+            let den = integer_to_i64(&den_i)
+                .map(|v| format!("long2num({}_i64)", v))
+                .unwrap_or_else(|| {
+                    let s = integer_to_decimal_string(&den_i);
+                    format!("rb_cstr_to_inum({}, 10, 0)", Self::rs_cstr(s.as_bytes()))
+                });
+            return format!("rb_rational_new({}, {})", num, den);
+        }
+        if let Some(sym) = node.as_symbol_node() {
+            let id = self.intern_id(&bytes_string(sym.unescaped()));
+            return format!("id2sym({})", id);
+        }
+        if let Some(isym) = node.as_interpolated_symbol_node() {
+            let s = self.emit_interpolated_string(ctx, isym.parts());
+            return format!("id2sym(rb_intern_str({}))", s);
+        }
+        if let Some(sn) = node.as_string_node() {
+            return self.emit_string_literal(ctx, sn.unescaped());
+        }
+        if let Some(isn) = node.as_interpolated_string_node() {
+            return self.emit_interpolated_string(ctx, isn.parts());
+        }
+        if let Some(es) = node.as_embedded_statements_node() {
+            return match es.statements() {
+                Some(s) => self.emit_expr(ctx, &s.as_node()),
+                None => "QNIL".to_string(),
+            };
+        }
+        if let Some(ev) = node.as_embedded_variable_node() {
+            return self.emit_expr(ctx, &ev.variable());
+        }
+        if let Some(re) = node.as_regular_expression_node() {
+            let mut flags = 0i32;
+            if re.is_ignore_case() {
+                flags |= 1;
+            }
+            if re.is_extended() {
+                flags |= 2;
+            }
+            if re.is_multi_line() {
+                flags |= 4;
+            }
+            if re.is_ascii_8bit() {
+                flags |= 32; // Regexp::NOENCODING (/n), independent of the pattern's bytes.
+            }
+            return self.intern_regexp(re.unescaped(), flags, re.is_ascii_8bit());
+        }
+        if let Some(ire) = node.as_interpolated_regular_expression_node() {
+            let s = self.emit_interpolated_string(ctx, ire.parts());
+            let mut flags = 0i32;
+            if ire.is_ignore_case() {
+                flags |= 1;
+            }
+            if ire.is_extended() {
+                flags |= 2;
+            }
+            if ire.is_multi_line() {
+                flags |= 4;
+            }
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_reg_new_str({}, {});", t, s, flags);
+            return t;
+        }
+        if node.as_source_file_node().is_some() {
+            let fp = match ctx.file_id {
+                Some(fid) if fid < self.sema.files.len() => self.sema.files[fid].path.to_string(),
+                _ => ctx.rel_path.clone(),
+            };
+            return self.intern_fstr(fp.as_bytes());
+        }
+        if let Some(sl) = node.as_source_line_node() {
+            let line = sl.location().start_line();
+            return format!("long2fix({}_i64)", line);
+        }
+        if node.as_source_encoding_node().is_some() {
+            return "rb_enc_from_encoding(rb_utf8_encoding())".to_string();
+        }
+        if let Some(xs) = node.as_x_string_node() {
+            let cmd = self.emit_string_literal(ctx, xs.unescaped());
+            let t = self.next_tmp();
+            let id = self.intern_id("`");
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_funcallv({}, {}, 1, &{});",
+                t, ctx.self_expr, id, cmd
+            );
+            return t;
+        }
+        if let Some(ixs) = node.as_interpolated_x_string_node() {
+            let cmd = self.emit_interpolated_string(ctx, ixs.parts());
+            let t = self.next_tmp();
+            let id = self.intern_id("`");
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_funcallv({}, {}, 1, &{});",
+                t, ctx.self_expr, id, cmd
+            );
+            return t;
+        }
+        if let Some(p) = node.as_parentheses_node() {
+            return match p.body() {
+                Some(b) => self.emit_expr(ctx, &b),
+                None => "QNIL".to_string(),
+            };
+        }
+        if let Some(im) = node.as_implicit_node() {
+            return self.emit_expr(ctx, &im.value());
+        }
+
+        // ── Variables ──
+        let local = if let Some(lv) = node.as_local_variable_read_node() {
+            Some(self.lvar_lvalue(ctx, cid_str(&lv.name())))
+        } else if node.as_it_local_variable_read_node().is_some() {
+            Some(self.lvar_lvalue(ctx, "__rubun_it"))
+        } else {
+            None
+        };
+        if let Some(local) = local {
+            // The receiver, argument or key is evaluated before later expressions
+            // can reassign its slot, including a slot shared with a Ruby block.
+            let value = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {value}: VALUE = {local};");
+            return value;
+        }
+        if let Some(lvw) = node.as_local_variable_write_node() {
+            let val = self.emit_expr(ctx, &lvw.value());
+            let t = self.next_tmp();
+            let w = self.emit_lvar_write(ctx, cid_str(&lvw.name()), &t);
+            let _ = writeln!(ctx.out, "    let {}: VALUE = {}; {};", t, val, w);
+            return t;
+        }
+        if let Some(lvo) = node.as_local_variable_or_write_node() {
+            let nm = cid_string(lvo.name());
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};", t, self.lvar_lvalue(ctx, &nm));
+            let _ = writeln!(ctx.out, "    if !rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &lvo.value());
+            let w = self.emit_lvar_write(ctx, &nm, &t);
+            let _ = writeln!(ctx.out, "        {} = {}; {};", t, val, w);
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+        if let Some(lva) = node.as_local_variable_and_write_node() {
+            let nm = cid_string(lva.name());
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};", t, self.lvar_lvalue(ctx, &nm));
+            let _ = writeln!(ctx.out, "    if rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &lva.value());
+            let w = self.emit_lvar_write(ctx, &nm, &t);
+            let _ = writeln!(ctx.out, "        {} = {}; {};", t, val, w);
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+        if let Some(lvop) = node.as_local_variable_operator_write_node() {
+            let nm = cid_string(lvop.name());
+            let cur = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = {};", cur, self.lvar_lvalue(ctx, &nm));
+            let rhs = self.emit_expr(ctx, &lvop.value());
+            let res = self.emit_binary_op(ctx, cid_str(&lvop.binary_operator()), &cur, &rhs);
+            let t = self.next_tmp();
+            let w = self.emit_lvar_write(ctx, &nm, &t);
+            let _ = writeln!(ctx.out, "    let {}: VALUE = {}; {};", t, res, w);
+            return t;
+        }
+
+        if let Some(iv) = node.as_instance_variable_read_node() {
+            let nm = cid_str(&iv.name());
+            if ctx.in_erb && nm == "@output_buffer" {
+                return "erb_ob".to_string();
+            }
+            let t = self.next_tmp();
+            let ivc = self.next_ivc();
+            let id = self.intern_id(nm);
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), {}, {});",
+                t, ivc, ctx.self_expr, id
+            );
+            return t;
+        }
+        if let Some(ivw) = node.as_instance_variable_write_node() {
+            let nm = cid_string(ivw.name());
+            let val = self.emit_expr(ctx, &ivw.value());
+            let t = self.next_tmp();
+            let ivc = self.next_ivc();
+            let id = self.intern_id(&nm);
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rubun_ivar_set_ic(core::ptr::addr_of_mut!({}), {}, {}, {});",
+                t, val, ivc, ctx.self_expr, id, t
+            );
+            if ctx.in_erb && nm == "@output_buffer" {
+                let _ = writeln!(
+                    ctx.out,
+                    "    erb_ob = {}; erb_raw_buf = rubun_erb_output_buffer_raw(erb_ob);",
+                    t
+                );
+            }
+            return t;
+        }
+        if let Some(ivo) = node.as_instance_variable_or_write_node() {
+            let id = self.intern_id(cid_str(&ivo.name()));
+            let t = self.next_tmp();
+            let ivc = self.next_ivc();
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    let mut {}: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), {}, {});",
+                t, ivc, ctx.self_expr, id
+            );
+            let _ = writeln!(ctx.out, "    if !rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &ivo.value());
+            let _ = writeln!(
+                ctx.out,
+                "        {} = {}; rubun_ivar_set_ic(core::ptr::addr_of_mut!({}), {}, {}, {});",
+                t, val, ivc, ctx.self_expr, id, t
+            );
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+        if let Some(iva) = node.as_instance_variable_and_write_node() {
+            let id = self.intern_id(cid_str(&iva.name()));
+            let t = self.next_tmp();
+            let ivc = self.next_ivc();
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    let mut {}: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), {}, {});",
+                t, ivc, ctx.self_expr, id
+            );
+            let _ = writeln!(ctx.out, "    if rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &iva.value());
+            let _ = writeln!(
+                ctx.out,
+                "        {} = {}; rubun_ivar_set_ic(core::ptr::addr_of_mut!({}), {}, {}, {});",
+                t, val, ivc, ctx.self_expr, id, t
+            );
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+        if let Some(ivop) = node.as_instance_variable_operator_write_node() {
+            let id = self.intern_id(cid_str(&ivop.name()));
+            let cur = self.next_tmp();
+            let ivc = self.next_ivc();
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), {}, {});",
+                cur, ivc, ctx.self_expr, id
+            );
+            let rhs = self.emit_expr(ctx, &ivop.value());
+            let res = self.emit_binary_op(ctx, cid_str(&ivop.binary_operator()), &cur, &rhs);
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rubun_ivar_set_ic(core::ptr::addr_of_mut!({}), {}, {}, {});",
+                t, res, ivc, ctx.self_expr, id, t
+            );
+            return t;
+        }
+
+        if let Some(cv) = node.as_class_variable_read_node() {
+            let owner = self.enclosing_cvar_owner(ctx);
+            let id = self.intern_id(cid_str(&cv.name()));
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_cvar_get({}, {});", t, owner, id);
+            return t;
+        }
+        if let Some(cvw) = node.as_class_variable_write_node() {
+            let owner = self.enclosing_cvar_owner(ctx);
+            let val = self.emit_expr(ctx, &cvw.value());
+            let id = self.intern_id(cid_str(&cvw.name()));
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rb_cvar_set({}, {}, {});",
+                t, val, owner, id, t
+            );
+            return t;
+        }
+        if let Some(cvo) = node.as_class_variable_or_write_node() {
+            let owner = self.enclosing_cvar_owner(ctx);
+            let id = self.intern_id(cid_str(&cvo.name()));
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let mut {}: VALUE = if rtest(rb_cvar_defined({}, {})) {{ rb_cvar_get({}, {}) }} else {{ QNIL }};",
+                t, owner, id, owner, id
+            );
+            let _ = writeln!(ctx.out, "    if !rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &cvo.value());
+            let _ = writeln!(
+                ctx.out,
+                "        {} = {}; rb_cvar_set({}, {}, {});",
+                t, val, owner, id, t
+            );
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+        if let Some(cvop) = node.as_class_variable_operator_write_node() {
+            let owner = self.enclosing_cvar_owner(ctx);
+            let id = self.intern_id(cid_str(&cvop.name()));
+            let cur = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_cvar_get({}, {});", cur, owner, id);
+            let rhs = self.emit_expr(ctx, &cvop.value());
+            let res = self.emit_binary_op(ctx, cid_str(&cvop.binary_operator()), &cur, &rhs);
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rb_cvar_set({}, {}, {});",
+                t, res, owner, id, t
+            );
+            return t;
+        }
+
+        if let Some(gv) = node.as_global_variable_read_node() {
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_gv_get({});",
+                t,
+                Self::rs_cstr(gv.name().as_slice())
+            );
+            return t;
+        }
+        if let Some(gvw) = node.as_global_variable_write_node() {
+            let val = self.emit_expr(ctx, &gvw.value());
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rb_gv_set({}, {});",
+                t,
+                val,
+                Self::rs_cstr(gvw.name().as_slice()),
+                t
+            );
+            return t;
+        }
+        if let Some(br) = node.as_back_reference_read_node() {
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_gv_get({});",
+                t,
+                Self::rs_cstr(br.name().as_slice())
+            );
+            return t;
+        }
+        if let Some(nr) = node.as_numbered_reference_read_node() {
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_reg_nth_match({}, rb_backref_get());",
+                t,
+                nr.number()
+            );
+            return t;
+        }
+
+        // ── Constants ──
+        if let Some(cr) = node.as_constant_read_node() {
+            return self.emit_const_read(ctx, cid_str(&cr.name()), None);
+        }
+        if let Some(cp) = node.as_constant_path_node() {
+            return self.emit_const_path_read(ctx, &cp);
+        }
+        if let Some(cw) = node.as_constant_write_node() {
+            let val = self.emit_expr(ctx, &cw.value());
+            let owner = ctx
+                .nesting_vars
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "rb_cObject".to_string());
+            let id = self.intern_id(cid_str(&cw.name()));
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rubun_const_set({}, {}, {});",
+                t, val, owner, id, t
+            );
+            return t;
+        }
+        if let Some(cpw) = node.as_constant_path_write_node() {
+            let target = cpw.target();
+            let parent = match target.parent() {
+                Some(p) => self.emit_expr(ctx, &p),
+                None => "rb_cObject".to_string(),
+            };
+            let val = self.emit_expr(ctx, &cpw.value());
+            let id = self.intern_id(&target.name().map(cid_string).unwrap_or_default());
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rubun_const_set({}, {}, {});",
+                t, val, parent, id, t
+            );
+            return t;
+        }
+        if let Some(co) = node.as_constant_or_write_node() {
+            let owner = ctx
+                .nesting_vars
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "rb_cObject".to_string());
+            let id = self.intern_id(cid_str(&co.name()));
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let mut {}: VALUE = if rb_const_defined_at({}, {}) != 0 {{ rb_const_get_at({}, {}) }} else {{ QNIL }};",
+                t, owner, id, owner, id
+            );
+            let _ = writeln!(ctx.out, "    if !rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &co.value());
+            let _ = writeln!(
+                ctx.out,
+                "        {} = {}; rubun_const_set({}, {}, {});",
+                t, val, owner, id, t
+            );
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+        if let Some(cpo) = node.as_constant_path_or_write_node() {
+            let target = cpo.target();
+            let parent = match target.parent() {
+                Some(p) => self.emit_expr(ctx, &p),
+                None => "rb_cObject".to_string(),
+            };
+            let id = self.intern_id(&target.name().map(cid_string).unwrap_or_default());
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let mut {}: VALUE = if rb_const_defined_at({}, {}) != 0 {{ rb_const_get_at({}, {}) }} else {{ QNIL }};",
+                t, parent, id, parent, id
+            );
+            let _ = writeln!(ctx.out, "    if !rtest({}) {{", t);
+            let val = self.emit_expr(ctx, &cpo.value());
+            let _ = writeln!(
+                ctx.out,
+                "        {} = {}; rubun_const_set({}, {}, {});",
+                t, val, parent, id, t
+            );
+            ctx.out.push_str("    }\n");
+            return t;
+        }
+
+        // ── Collections & Ranges ──
+        if let Some(ary) = node.as_array_node() {
+            return self.emit_array_node(ctx, &ary);
+        }
+        if let Some(h) = node.as_hash_node() {
+            return self.emit_hash_elements(ctx, h.elements());
+        }
+        if let Some(kh) = node.as_keyword_hash_node() {
+            return self.emit_hash_elements(ctx, kh.elements());
+        }
+        if let Some(rn) = node.as_range_node() {
+            let beg = match rn.left() {
+                Some(l) => self.emit_expr(ctx, &l),
+                None => "QNIL".to_string(),
+            };
+            let end = match rn.right() {
+                Some(r) => self.emit_expr(ctx, &r),
+                None => "QNIL".to_string(),
+            };
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_range_new({}, {}, {});",
+                t,
+                beg,
+                end,
+                if rn.is_exclude_end() { 1 } else { 0 }
+            );
+            return t;
+        }
+
+        // ── Control Flow ──
+        if let Some(ifn) = node.as_if_node() {
+            return self.emit_if_node(ctx, &ifn, false);
+        }
+        if let Some(un) = node.as_unless_node() {
+            return self.emit_unless_node(ctx, &un, false);
+        }
+        if let Some(en) = node.as_else_node() {
+            return match en.statements() {
+                Some(s) => self.emit_expr(ctx, &s.as_node()),
+                None => "QNIL".to_string(),
+            };
+        }
+        if let Some(an) = node.as_and_node() {
+            let t = self.next_tmp();
+            let l = self.emit_expr(ctx, &an.left());
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};\n    if rtest({}) {{", t, l, t);
+            let r = self.emit_expr(ctx, &an.right());
+            let _ = writeln!(ctx.out, "        {} = {};\n    }}", t, r);
+            return t;
+        }
+        if let Some(on) = node.as_or_node() {
+            let t = self.next_tmp();
+            let l = self.emit_expr(ctx, &on.left());
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};\n    if !rtest({}) {{", t, l, t);
+            let r = self.emit_expr(ctx, &on.right());
+            let _ = writeln!(ctx.out, "        {} = {};\n    }}", t, r);
+            return t;
+        }
+        if let Some(cn) = node.as_case_node() {
+            return self.emit_case_node(ctx, &cn);
+        }
+        if let Some(wn) = node.as_while_node() {
+            return self.emit_while_node(
+                ctx,
+                &wn.predicate(),
+                wn.statements().map(|s| s.as_node()),
+                wn.is_begin_modifier(),
+                false,
+            );
+        }
+        if let Some(un) = node.as_until_node() {
+            return self.emit_while_node(
+                ctx,
+                &un.predicate(),
+                un.statements().map(|s| s.as_node()),
+                un.is_begin_modifier(),
+                true,
+            );
+        }
+        if let Some(bn) = node.as_break_node() {
+            return self.emit_break_node(ctx, bn.arguments());
+        }
+        if let Some(nn) = node.as_next_node() {
+            return self.emit_next_node(ctx, nn.arguments());
+        }
+        if let Some(rn) = node.as_return_node() {
+            return self.emit_return_node(ctx, rn.arguments());
+        }
+
+        // ── Exceptions ──
+        if let Some(bn) = node.as_begin_node() {
+            return self.emit_begin_node(ctx, &bn);
+        }
+        if let Some(rm) = node.as_rescue_modifier_node() {
+            return self.emit_rescue_modifier(ctx, &rm);
+        }
+
+        // ── Multi-Write & Compound Assignments ──
+        if let Some(mw) = node.as_multi_write_node() {
+            return self.emit_multi_write(ctx, &mw);
+        }
+        if let Some(io) = node.as_index_or_write_node() {
+            return self.emit_index_op_write(ctx, io.receiver(), io.arguments(), &io.value(), "||");
+        }
+        if let Some(ia) = node.as_index_and_write_node() {
+            return self.emit_index_op_write(ctx, ia.receiver(), ia.arguments(), &ia.value(), "&&");
+        }
+        if let Some(iop) = node.as_index_operator_write_node() {
+            return self.emit_index_op_write(
+                ctx,
+                iop.receiver(),
+                iop.arguments(),
+                &iop.value(),
+                cid_str(&iop.binary_operator()),
+            );
+        }
+        if let Some(co) = node.as_call_or_write_node() {
+            return self.emit_call_op_write(
+                ctx,
+                co.receiver(),
+                cid_str(&co.read_name()),
+                cid_str(&co.write_name()),
+                &co.value(),
+                co.is_safe_navigation(),
+                "||",
+            );
+        }
+        if let Some(ca) = node.as_call_and_write_node() {
+            return self.emit_call_op_write(
+                ctx,
+                ca.receiver(),
+                cid_str(&ca.read_name()),
+                cid_str(&ca.write_name()),
+                &ca.value(),
+                ca.is_safe_navigation(),
+                "&&",
+            );
+        }
+        if let Some(cop) = node.as_call_operator_write_node() {
+            return self.emit_call_op_write(
+                ctx,
+                cop.receiver(),
+                cid_str(&cop.read_name()),
+                cid_str(&cop.write_name()),
+                &cop.value(),
+                cop.is_safe_navigation(),
+                cid_str(&cop.binary_operator()),
+            );
+        }
+
+        // ── Calls, Lambdas, Yield, Super, Alias, Defined? ──
+        if let Some(cn) = node.as_call_node() {
+            return self.emit_call_node(ctx, &cn);
+        }
+        if let Some(ln) = node.as_lambda_node() {
+            return self.emit_lambda_node(ctx, &ln);
+        }
+        if let Some(yn) = node.as_yield_node() {
+            return self.emit_yield_node(ctx, yn.arguments());
+        }
+        if let Some(sn) = node.as_super_node() {
+            return self.emit_super_node(ctx, sn.arguments());
+        }
+        if node.as_forwarding_super_node().is_some() {
+            return self.emit_forwarding_super_node(ctx);
+        }
+        if let Some(an) = node.as_alias_method_node() {
+            let new_n = self.emit_expr(ctx, &an.new_name());
+            let old_n = self.emit_expr(ctx, &an.old_name());
+            let target = if ctx.nesting_vars.is_empty() {
+                "rb_cObject".to_string()
+            } else {
+                ctx.self_expr.clone()
+            };
+            let _ = writeln!(ctx.out, "    rb_alias({}, sym2id({}), sym2id({}));", target, new_n, old_n);
+            return "QNIL".to_string();
+        }
+        if let Some(dn) = node.as_defined_node() {
+            return self.emit_defined_node(ctx, &dn);
+        }
+
+        "QNIL".to_string()
+    }
+
+    // ── Strings & Interpolation ─────────────────────────────────────────────
+
+    fn emit_string_literal(&mut self, ctx: &mut Ctx, bytes: &[u8]) -> String {
+        let fvar = self.intern_fstr(bytes);
+        if ctx.frozen_string_literal {
+            fvar
+        } else {
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_str_dup({});", t, fvar);
+            t
+        }
+    }
+
+    fn emit_interpolated_string(&mut self, ctx: &mut Ctx, parts: NodeList<'a>) -> String {
+        // Ruby coerces the parts left to right, then concatenates. A later
+        // interpolation can mutate a String returned by an earlier part.
+        let mut values = Vec::new();
+        if parts.len() == 1 {
+            values.push(self.intern_fstr(b""));
+        }
+        for part in parts.iter() {
+            if let Some(literal) = part.as_string_node() {
+                values.push(self.intern_fstr(literal.unescaped()));
+            } else {
+                let value = self.emit_expr(ctx, &part);
+                let converted = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {converted} = rubun_interpolation_part({value});");
+                values.push(converted);
+            }
+        }
+        let result = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {result} = rubun_interpolate(&[{}]);", values.join(", "));
+        result
+    }
+
+    // ── Constants ───────────────────────────────────────────────────────────
+
+    fn enclosing_cvar_owner(&mut self, ctx: &mut Ctx) -> String {
+        if let Some(v) = ctx.nesting_vars.last() {
+            return v.clone();
+        }
+        if ctx.nesting_names.is_empty() {
+            return "rb_cObject".to_string();
+        }
+        let owner = ctx.nesting_names.last().unwrap().clone();
+        let cc = self.next_cc();
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    static mut {}: RubunConstCache = RubunConstCache::new();", cc);
+        let _ = writeln!(ctx.out, "    let {}: VALUE = if {}.val != QUNDEF && {}.epoch == rubun_const_epoch {{", t, cc, cc);
+        let _ = writeln!(ctx.out, "        {}.val", cc);
+        ctx.out.push_str("    } else {\n");
+        let mut cur = "rb_cObject".to_string();
+        for nm in owner.split("::") {
+            let nxt = self.next_tmp();
+            let id = self.intern_id(nm);
+            let _ = writeln!(ctx.out, "        let {}: VALUE = rb_const_get({}, {});", nxt, cur, id);
+            cur = nxt;
+        }
+        let _ = writeln!(
+            ctx.out,
+            "        rubun_const_cache_store(core::ptr::addr_of_mut!({cc}), {cur})\n    }};"
+        );
+        t
+    }
+
+    // Only syntactically opened modules belong in Module.nesting.
+    // Opening A::B gives one lexical scope, while nesting module A; module B gives two.
+    fn emit_lexical_scopes(&mut self, ctx: &mut Ctx, temp: &str) {
+        for (idx, path) in ctx.nesting_names.iter().enumerate() {
+            let literal = Self::rs_cstr(path.as_bytes());
+            let _ = writeln!(ctx.out, "        nest_{temp}[{idx}] = rubun_lookup_const_path({literal});");
+        }
+        if ctx.in_sclass {
+            let idx = ctx.nesting_names.len();
+            if idx == 0 {
+                let _ = writeln!(ctx.out, "        nest_{temp}[0] = rb_singleton_class({});", ctx.self_expr);
+            } else {
+                let _ = writeln!(ctx.out, "        let owner = nest_{temp}[{}];", idx - 1);
+                let _ = writeln!(ctx.out, "        nest_{temp}[{idx}] = if nil_p(owner) {{ QNIL }} else {{ rb_singleton_class(owner) }};");
+            }
+        }
+    }
+
+    fn emit_const_read(&mut self, ctx: &mut Ctx, name: &str, path_cacheable: Option<&str>) -> String {
+        let id = self.intern_id(name);
+        let cc = self.next_cc();
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    static mut {}: RubunConstCache = RubunConstCache::new();", cc);
+        if ctx.nesting_names.is_empty() && !ctx.in_sclass {
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rubun_const_get_nested(core::ptr::addr_of_mut!({}), core::ptr::null(), 0, {}, {});",
+                t, cc, ctx.self_expr, id
+            );
+        } else {
+            let extra_sclass = if ctx.in_sclass { 1 } else { 0 };
+            let n = ctx.nesting_names.len() + extra_sclass;
+
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = if {}.val != QUNDEF && {}.epoch == rubun_const_epoch {{\n        {}.val\n    }} else {{",
+                t, cc, cc, cc
+            );
+            let _ = writeln!(ctx.out, "        let mut nest_{}: [VALUE; {}] = [QNIL; {}];", t, n, n);
+            self.emit_lexical_scopes(ctx, &t);
+            let _ = writeln!(
+                ctx.out,
+                "        rubun_const_get_nested_slow(core::ptr::addr_of_mut!({}), nest_{}.as_ptr(), {}, {}, {})\n    }};",
+                cc, t, n, ctx.self_expr, id
+            );
+        }
+        if let Some(valid) = path_cacheable {
+            let _ = writeln!(ctx.out, "        {valid} &= {cc}.val != QUNDEF && {cc}.epoch == rubun_const_epoch;");
+        }
+        t
+    }
+
+    fn emit_const_path_read(&mut self, ctx: &mut Ctx, node: &ruby_prism::ConstantPathNode<'a>) -> String {
+        if Self::static_const_path(&node.as_node()) {
+            let cc = self.next_cc();
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    static mut {}: RubunConstCache = RubunConstCache::new();", cc);
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
+            let _ = writeln!(
+                ctx.out,
+                "    if {}.val != QUNDEF && {}.epoch == rubun_const_epoch {{\n        {} = {}.val;\n    }} else {{",
+                cc, cc, t, cc
+            );
+            let valid = self.next_tmp();
+            let epoch = self.next_tmp();
+            let _ = writeln!(ctx.out, "        let {epoch} = rubun_const_epoch; let mut {valid} = true;");
+            let val = self.emit_const_path_uncached(ctx, &node.as_node(), &valid);
+            let _ = writeln!(
+                ctx.out,
+                "        {t} = if {valid} && {epoch} == rubun_const_epoch {{ rubun_const_cache_store(core::ptr::addr_of_mut!({cc}), {val}) }} else {{ {val} }};\n    }}"
+            );
+            return t;
+        }
+        let parent = match node.parent() {
+            Some(p) => self.emit_expr(ctx, &p),
+            None => "rb_cObject".to_string(),
+        };
+        let id = self.intern_id(&node.name().map(cid_string).unwrap_or_default());
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {t}: VALUE = rubun_shim_qualified_constant({parent}, {id}, core::ptr::null_mut());");
+        t
+    }
+
+    pub fn static_const_path(node: &Node<'_>) -> bool {
+        if node.as_constant_read_node().is_some() {
+            true
+        } else if let Some(cp) = node.as_constant_path_node() {
+            match cp.parent() {
+                None => true,
+                Some(p) => Self::static_const_path(&p),
+            }
+        } else {
+            false
+        }
+    }
+
+    fn emit_const_path_uncached(&mut self, ctx: &mut Ctx, node: &Node<'a>, valid: &str) -> String {
+        if let Some(cr) = node.as_constant_read_node() {
+            self.emit_const_read(ctx, cid_str(&cr.name()), Some(valid))
+        } else if let Some(cp) = node.as_constant_path_node() {
+            let base = match cp.parent() {
+                Some(p) => self.emit_const_path_uncached(ctx, &p, valid),
+                None => "rb_cObject".to_string(),
+            };
+            let id = self.intern_id(&cp.name().map(cid_string).unwrap_or_default());
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "        let mut defined_{t} = 0; let {t} = rubun_shim_qualified_constant({base}, {id}, &mut defined_{t});");
+            let _ = writeln!(ctx.out, "        {valid} &= defined_{t} != 0;");
+            t
+        } else {
+            "QNIL".to_string()
+        }
+    }
+
+    // ── Arrays & Hashes ─────────────────────────────────────────────────────
+
+    fn emit_array_node(&mut self, ctx: &mut Ctx, node: &ArrayNode<'a>) -> String {
+        let elems: Vec<Node<'a>> = node.elements().iter().collect();
+        let t = self.next_tmp();
+        if elems.is_empty() {
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_ary_new();", t);
+            return t;
+        }
+        let has_splat = elems.iter().any(|e| e.as_splat_node().is_some());
+        if !has_splat {
+            let arr_v = self.emit_array_values(ctx, &elems);
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_ary_new_from_values({} as c_long, {}.as_ptr());",
+                t,
+                elems.len(),
+                arr_v
+            );
+        } else {
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_ary_new_capa({} as c_long);",
+                t,
+                elems.len()
+            );
+            for e in &elems {
+                if let Some(sp) = e.as_splat_node() {
+                    let sv = match sp.expression() {
+                        Some(ex) => self.emit_expr(ctx, &ex),
+                        None => "QNIL".to_string(),
+                    };
+                    let _ = writeln!(
+                        ctx.out,
+                        "    rubun_concat_splat({}, {});",
+                        t, sv
+                    );
+                } else {
+                    let ev = self.emit_expr(ctx, e);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", t, ev);
+                }
+            }
+        }
+        t
+    }
+
+    fn emit_array_values(&mut self, ctx: &mut Ctx, elems: &[Node<'a>]) -> String {
+        let array = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {array}: [VALUE; {}] = [QNIL; {}];", elems.len(), elems.len());
+        for (index, elem) in elems.iter().enumerate() {
+            let value = self.emit_expr(ctx, elem);
+            // A later element or call argument can assign to the same local.
+            let _ = writeln!(ctx.out, "    {array}[{index}] = {value};");
+        }
+        array
+    }
+
+    fn emit_hash_key(&mut self, ctx: &mut Ctx, key: &Node<'a>) -> String {
+        // Ruby interns literal String keys even in files with mutable strings.
+        if let Some(string) = key.as_string_node() {
+            self.intern_fstr(string.unescaped())
+        } else {
+            self.emit_expr(ctx, key)
+        }
+    }
+
+    fn shareable_hash_value(node: &Node<'a>, frozen_strings: bool) -> bool {
+        node.as_nil_node().is_some()
+            || node.as_true_node().is_some()
+            || node.as_false_node().is_some()
+            || node.as_symbol_node().is_some()
+            || (frozen_strings && node.as_string_node().is_some())
+            || node.as_integer_node().is_some_and(|n| integer_to_i64(&n.value()).is_some_and(fixable_i64))
+    }
+
+    fn emit_hash_elements(&mut self, ctx: &mut Ctx, elements: NodeList<'a>) -> String {
+        let elems: Vec<Node<'a>> = elements.iter().collect();
+        let t = self.next_tmp();
+        if elems.is_empty() {
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_hash_new();", t);
+            return t;
+        }
+        let has_splat = elems.iter().any(|e| e.as_assoc_splat_node().is_some());
+        if !has_splat && elems.len() >= 2 {
+            // Like CRuby's duphash, copy a literal template. Mutable values and
+            // expressions still run on every evaluation. Build only on first use.
+            let template = elems.len() >= 4 && elems.iter().all(|entry| {
+                entry.as_assoc_node().is_some_and(|a| {
+                    let k = a.key();
+                    (k.as_string_node().is_some() || k.as_symbol_node().is_some())
+                        && Self::shareable_hash_value(&a.value(), ctx.frozen_string_literal)
+                })
+            });
+            if template {
+                let _ = writeln!(ctx.out, "    static mut {t}_template: VALUE = QNIL;");
+                let _ = writeln!(ctx.out, "    if {t}_template == QNIL {{");
+            }
+            let mut kv_vals = Vec::with_capacity(elems.len() * 2);
+            for el in &elems {
+                if let Some(a) = el.as_assoc_node() {
+                    kv_vals.push(self.emit_hash_key(ctx, &a.key()));
+                    kv_vals.push(self.emit_expr(ctx, &a.value()));
+                }
+            }
+            let kv_arr = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: [VALUE; {}] = [{}];",
+                kv_arr,
+                kv_vals.len(),
+                kv_vals.join(", ")
+            );
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_hash_new_capa({} as c_long);",
+                t,
+                elems.len()
+            );
+            let _ = writeln!(
+                ctx.out,
+                "    rb_hash_bulk_insert({} as c_long, {}.as_ptr(), {});",
+                kv_vals.len(),
+                kv_arr,
+                t
+            );
+            if template {
+                let _ = writeln!(ctx.out, "    {t}_template = rb_obj_freeze({t}); rubun_gc_pin({t}_template);");
+                let _ = writeln!(ctx.out, "    }}");
+                let _ = writeln!(ctx.out, "    let {t}: VALUE = rb_hash_dup({t}_template);");
+            }
+            return t;
+        }
+        let _ = writeln!(
+            ctx.out,
+            "    let {}: VALUE = rb_hash_new_capa({} as c_long);",
+            t,
+            elems.len()
+        );
+        for el in &elems {
+            if let Some(a) = el.as_assoc_node() {
+                let k = self.emit_hash_key(ctx, &a.key());
+                let v = self.emit_expr(ctx, &a.value());
+                let _ = writeln!(ctx.out, "    rb_hash_aset({}, {}, {});", t, k, v);
+            } else if let Some(sp) = el.as_assoc_splat_node() {
+                let sv = match sp.value() {
+                    Some(v) => self.emit_expr(ctx, &v),
+                    None => "QNIL".to_string(),
+                };
+                let _ = writeln!(ctx.out, "    rubun_hash_merge_bang({}, {});", t, sv);
+            }
+        }
+        t
+    }
+
+    // ── Control Flow ────────────────────────────────────────────────────────
+
+    pub fn emit_if_node(&mut self, ctx: &mut Ctx, node: &IfNode<'a>, top_level: bool) -> String {
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
+        let cond = self.emit_cond_expr(ctx, &node.predicate());
+        let _ = writeln!(ctx.out, "    if {} {{", cond);
+        if let Some(s) = node.statements() {
+            let v = if top_level {
+                self.emit_top_statements(ctx, Some(s.as_node()))
+            } else {
+                self.emit_expr(ctx, &s.as_node())
+            };
+            let _ = writeln!(ctx.out, "        {} = {};", t, v);
+        }
+        if let Some(sub) = node.subsequent() {
+            ctx.out.push_str("    } else {\n");
+            let v2 = if top_level {
+                if let Some(en) = sub.as_else_node() {
+                    self.emit_top_statements(ctx, en.statements().map(|s| s.as_node()))
+                } else if let Some(if2) = sub.as_if_node() {
+                    self.emit_if_node(ctx, &if2, true)
+                } else {
+                    self.emit_expr(ctx, &sub)
+                }
+            } else {
+                self.emit_expr(ctx, &sub)
+            };
+            let _ = writeln!(ctx.out, "        {} = {};", t, v2);
+        }
+        ctx.out.push_str("    }\n");
+        t
+    }
+
+    pub fn emit_unless_node(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &UnlessNode<'a>,
+        top_level: bool,
+    ) -> String {
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
+        let cond = self.emit_cond_expr(ctx, &node.predicate());
+        let _ = writeln!(ctx.out, "    if !({}) {{", cond);
+        if let Some(s) = node.statements() {
+            let v = if top_level {
+                self.emit_top_statements(ctx, Some(s.as_node()))
+            } else {
+                self.emit_expr(ctx, &s.as_node())
+            };
+            let _ = writeln!(ctx.out, "        {} = {};", t, v);
+        }
+        if let Some(ec) = node.else_clause() {
+            ctx.out.push_str("    } else {\n");
+            let v2 = if top_level {
+                self.emit_top_statements(ctx, ec.statements().map(|s| s.as_node()))
+            } else {
+                self.emit_expr(ctx, &ec.as_node())
+            };
+            let _ = writeln!(ctx.out, "        {} = {};", t, v2);
+        }
+        ctx.out.push_str("    }\n");
+        t
+    }
+
+    fn emit_cond_expr(&mut self, ctx: &mut Ctx, node: &Node<'a>) -> String {
+        if let Some(p) = node.as_parentheses_node() {
+            if let Some(stmts) = p.body().and_then(|b| b.as_statements_node()) {
+                if stmts.body().len() == 1 {
+                    return self.emit_cond_expr(ctx, &stmts.body().first().unwrap());
+                }
+            }
+        }
+        if let Some(c) = node.as_call_node() {
+            if !c.is_safe_navigation() && c.block().is_none() {
+                if let Some(recv) = c.receiver() {
+                    let nm = cid_str(&c.name());
+                    let argc = c.arguments().map_or(0, |a| a.arguments().len());
+                    if nm == "!" && argc == 0 {
+                        return format!("!({})", self.emit_cond_expr(ctx, &recv));
+                    }
+                    if nm == "nil?" && argc == 0 {
+                        let r = self.emit_expr(ctx, &recv);
+                        return format!("rtest(rubun_nil_p({}))", r);
+                    }
+                    if nm == "zero?" && argc == 0 {
+                        let r = self.emit_expr(ctx, &recv);
+                        let tr = self.next_tmp();
+                        let _ = writeln!(ctx.out, "    let {}: VALUE = {};", tr, r);
+                        return format!(
+                            "(if fixnum_p({}) {{ {} == int2fix(0) }} else {{ rtest(rubun_zero_p({})) }})",
+                            tr, tr, tr
+                        );
+                    }
+                    if matches!(nm, "<" | "<=" | ">" | ">=") && argc == 1 {
+                        let a0 = c.arguments().unwrap().arguments().first().unwrap();
+                        let l = self.emit_expr(ctx, &recv);
+                        let r = self.emit_expr(ctx, &a0);
+                        let tl = self.next_tmp();
+                        let tr = self.next_tmp();
+                        let _ = writeln!(ctx.out, "    let {}: VALUE = {}; let {}: VALUE = {};", tl, l, tr, r);
+                        let fn_name = match nm {
+                            "<" => "rubun_lt",
+                            "<=" => "rubun_le",
+                            ">" => "rubun_gt",
+                            _ => "rubun_ge",
+                        };
+                        return format!(
+                            "(if fixnum_p({}) && fixnum_p({}) {{ ({} as isize) {} ({} as isize) }} else {{ rtest({}({}, {})) }})",
+                            tl, tr, tl, nm, tr, fn_name, tl, tr
+                        );
+                    }
+                }
+            }
+        }
+        format!("rtest({})", self.emit_expr(ctx, node))
+    }
+
+    fn emit_case_node(&mut self, ctx: &mut Ctx, node: &CaseNode<'a>) -> String {
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
+        let pred = node.predicate().map(|p| self.emit_expr(ctx, &p));
+        let done_lbl = self.next_label("case_done");
+        let _ = writeln!(ctx.out, "    {}: {{", done_lbl);
+        for w_node in node.conditions().iter() {
+            let Some(w) = w_node.as_when_node() else { continue };
+            let matched = self.next_tmp();
+            let _ = writeln!(ctx.out, "        let mut {}: bool = false;", matched);
+            for cond in w.conditions().iter() {
+                let _ = writeln!(ctx.out, "        if !{} {{", matched);
+                if let Some(sp) = cond.as_splat_node() {
+                    let ary = match sp.expression() {
+                        Some(ex) => self.emit_expr(ctx, &ex),
+                        None => "QNIL".to_string(),
+                    };
+                    let _ = writeln!(ctx.out, "            let _sa: VALUE = rubun_to_ary_for_masgn({});", ary);
+                    ctx.out.push_str("            for _si in 0..rarray_len(_sa) {\n");
+                    if let Some(ref p) = pred {
+                        let _ = writeln!(
+                            ctx.out,
+                            "                if rtest(rubun_case_eq(rarray_aref(_sa, _si), {})) {{ {} = true; break; }}",
+                            p, matched
+                        );
+                    } else {
+                        let _ = writeln!(
+                            ctx.out,
+                            "                if rtest(rarray_aref(_sa, _si)) {{ {} = true; break; }}",
+                            matched
+                        );
+                    }
+                    ctx.out.push_str("            }\n");
+                } else {
+                    let cv = self.emit_expr(ctx, &cond);
+                    if let Some(ref p) = pred {
+                        let _ = writeln!(
+                            ctx.out,
+                            "            if rtest(rubun_case_eq({}, {})) {{ {} = true; }}",
+                            cv, p, matched
+                        );
+                    } else {
+                        let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = true; }}", cv, matched);
+                    }
+                }
+                ctx.out.push_str("        }\n");
+            }
+            let _ = writeln!(ctx.out, "        if {} {{", matched);
+            if let Some(s) = w.statements() {
+                let v = self.emit_expr(ctx, &s.as_node());
+                let _ = writeln!(ctx.out, "            {} = {};", t, v);
+            }
+            let _ = writeln!(ctx.out, "            break {};\n        }}", done_lbl);
+        }
+        if let Some(ec) = node.else_clause() {
+            let v = self.emit_expr(ctx, &ec.as_node());
+            let _ = writeln!(ctx.out, "        {} = {};", t, v);
+        }
+        ctx.out.push_str("    }\n");
+        t
+    }
+
+    fn emit_while_node(
+        &mut self,
+        ctx: &mut Ctx,
+        pred: &Node<'a>,
+        stmts: Option<Node<'a>>,
+        begin_mod: bool,
+        negated: bool,
+    ) -> String {
+        let res = self.next_tmp();
+        let brk_lbl = self.next_label("wbrk");
+        let nxt_lbl = self.next_label("wnxt");
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", res);
+        ctx.loop_stack.push(LoopEntry {
+            is_while: true,
+            res_var: res.clone(),
+            elem_res_var: String::new(),
+            break_label: brk_lbl.clone(),
+            next_label: nxt_lbl.clone(),
+        });
+
+        let _ = writeln!(ctx.out, "    {}: loop {{", brk_lbl);
+        if begin_mod {
+            let _ = writeln!(ctx.out, "        {}: {{", nxt_lbl);
+            if let Some(s) = stmts {
+                let bv = self.emit_expr(ctx, &s);
+                if bv != "QNIL" {
+                    let _ = writeln!(ctx.out, "            let _ = {};", bv);
+                }
+            }
+            ctx.out.push_str("        }\n");
+            let cond = self.emit_cond_expr(ctx, pred);
+            let test = if negated { cond } else { format!("!({})", cond) };
+            let _ = writeln!(ctx.out, "        if {} {{ break {}; }}", test, brk_lbl);
+        } else {
+            let cond = self.emit_cond_expr(ctx, pred);
+            let test = if negated { cond } else { format!("!({})", cond) };
+            let _ = writeln!(ctx.out, "        if {} {{ break {}; }}", test, brk_lbl);
+            let _ = writeln!(ctx.out, "        {}: {{", nxt_lbl);
+            if let Some(s) = stmts {
+                let bv = self.emit_expr(ctx, &s);
+                if bv != "QNIL" {
+                    let _ = writeln!(ctx.out, "            let _ = {};", bv);
+                }
+            }
+            ctx.out.push_str("        }\n");
+        }
+        ctx.out.push_str("    }\n");
+        ctx.loop_stack.pop();
+        res
+    }
+
+    fn emit_break_node(&mut self, ctx: &mut Ctx, args: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
+        let val = self.emit_jump_value(ctx, args);
+        if let Some(top) = ctx.loop_stack.last().cloned() {
+            let _ = writeln!(ctx.out, "    {} = {}; break {};", top.res_var, val, top.break_label);
+        } else if ctx.in_lambda {
+            let _ = writeln!(ctx.out, "    return {};", val);
+        } else {
+            let _ = writeln!(ctx.out, "    rb_iter_break_value({});", val);
+        }
+        "QNIL".to_string()
+    }
+
+    fn emit_next_node(&mut self, ctx: &mut Ctx, args: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
+        let val = self.emit_jump_value(ctx, args);
+        if let Some(top) = ctx.loop_stack.last().cloned() {
+            if top.is_while {
+                let _ = writeln!(ctx.out, "    let _ = {}; break {};", val, top.next_label);
+            } else {
+                let _ = writeln!(
+                    ctx.out,
+                    "    {} = {}; break {};",
+                    top.elem_res_var, val, top.next_label
+                );
+            }
+        } else {
+            let _ = writeln!(ctx.out, "    return {};", val);
+        }
+        "QNIL".to_string()
+    }
+
+    fn emit_return_node(&mut self, ctx: &mut Ctx, args: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
+        let val = self.emit_jump_value(ctx, args);
+        if let Some(ref pe) = ctx.prev_exc_var {
+            let _ = writeln!(ctx.out, "    rb_set_errinfo({});", pe);
+        }
+        if ctx.in_lambda {
+            let _ = writeln!(ctx.out, "    return {};", val);
+        } else if ctx.has_frame {
+            let _ = writeln!(ctx.out, "    (*f).ret_val = {}; (*f).returned = 1;", val);
+            if ctx.in_rescue_cb {
+                ctx.out.push_str("    return QNIL;\n");
+            } else {
+                ctx.out.push_str("    return (*f).ret_val;\n");
+            }
+        } else {
+            let _ = writeln!(ctx.out, "    return {};", val);
+        }
+        "QNIL".to_string()
+    }
+
+    fn emit_jump_value(&mut self, ctx: &mut Ctx, args_opt: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
+        let Some(args_node) = args_opt else {
+            return "QNIL".to_string();
+        };
+        let args: Vec<Node<'a>> = args_node.arguments().iter().collect();
+        if args.is_empty() {
+            return "QNIL".to_string();
+        }
+        if args.len() == 1 && args[0].as_splat_node().is_none() {
+            return self.emit_expr(ctx, &args[0]);
+        }
+        let t = self.next_tmp();
+        let _ = writeln!(
+            ctx.out,
+            "    let {}: VALUE = rb_ary_new_capa({} as c_long);",
+            t,
+            args.len()
+        );
+        for a in &args {
+            if let Some(sp) = a.as_splat_node() {
+                let sv = match sp.expression() {
+                    Some(e) => self.emit_expr(ctx, &e),
+                    None => "QNIL".to_string(),
+                };
+                let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", t, sv);
+            } else {
+                let av = self.emit_expr(ctx, a);
+                let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", t, av);
+            }
+        }
+        t
+    }
+
+    // ── Exceptions ──────────────────────────────────────────────────────────
+
+    pub fn emit_begin_node(&mut self, ctx: &mut Ctx, node: &BeginNode<'a>) -> String {
+        if node.rescue_clause().is_none() && node.ensure_clause().is_none() {
+            return match node.statements() {
+                Some(s) => self.emit_expr(ctx, &s.as_node()),
+                None => "QNIL".to_string(),
+            };
+        }
+        let frame_type = if ctx.has_frame {
+            ctx.method_idx
+                .map(|mi| format!("RubunFrame_{}", self.sema.methods[mi].sym_hash))
+        } else {
+            None
+        };
+        let Some(frame_type) = frame_type else {
+            return self.emit_top_begin_node(ctx, node);
+        };
+
+        let try_fn = self.next_helper();
+        let mut try_ctx = ctx.clone();
+        try_ctx.out = String::new();
+        try_ctx.in_rescue_cb = true;
+        try_ctx.loop_stack.clear();
+        let try_res = match node.statements() {
+            Some(s) => self.emit_expr(&mut try_ctx, &s.as_node()),
+            None => "QNIL".to_string(),
+        };
+
+        let mut h = String::new();
+        let _ = writeln!(h, "\nunsafe extern \"C\" fn {}(fp: VALUE) -> VALUE {{", try_fn);
+        let _ = writeln!(h, "    let f: *mut {} = fp as *mut {};", frame_type, frame_type);
+        h.push_str(&try_ctx.out);
+        let _ = writeln!(h, "    {}\n}}", try_res);
+        self.part_defs[ctx.part].push_str(&h);
+
+        let res_var = self.next_tmp();
+        let st_var = self.next_tmp();
+        let prev_exc = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {}: VALUE = rb_errinfo();", prev_exc);
+        let _ = writeln!(ctx.out, "    let mut {}: c_int = 0;", st_var);
+        let _ = writeln!(
+            ctx.out,
+            "    let mut {}: VALUE = rb_protect({}, f as VALUE, &mut {});",
+            res_var, try_fn, st_var
+        );
+
+        if let Some(rc) = node.rescue_clause() {
+            let _ = writeln!(ctx.out, "    if {} != 0 {{", st_var);
+            ctx.out.push_str("        let _exc: VALUE = rb_errinfo();\n");
+            ctx.out.push_str("        if !nil_p(_exc) {\n");
+            self.emit_rescue_chain(ctx, &rc, &res_var, &st_var, &prev_exc);
+            ctx.out.push_str("        }\n");
+            if let Some(ec) = node.else_clause() {
+                ctx.out.push_str("    } else if (*f).returned == 0 {\n");
+                let el_v = self.emit_expr(ctx, &ec.as_node());
+                let _ = writeln!(ctx.out, "        {} = {};", res_var, el_v);
+            }
+            ctx.out.push_str("    }\n");
+        } else if let Some(ec) = node.else_clause() {
+            let _ = writeln!(ctx.out, "    if {} == 0 && (*f).returned == 0 {{", st_var);
+            let el_v = self.emit_expr(ctx, &ec.as_node());
+            let _ = writeln!(ctx.out, "        {} = {};\n    }}", res_var, el_v);
+        }
+
+        if let Some(ens) = node.ensure_clause() {
+            if let Some(es) = ens.statements() {
+                let saved_ret = self.next_tmp();
+                let saved_val = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: c_int = (*f).returned; let {}: VALUE = (*f).ret_val;",
+                    saved_ret, saved_val
+                );
+                ctx.out.push_str("    (*f).returned = 0;\n");
+                let ev = self.emit_expr(ctx, &es.as_node());
+                if ev != "QNIL" {
+                    let _ = writeln!(ctx.out, "    let _ = {};", ev);
+                }
+                let _ = writeln!(
+                    ctx.out,
+                    "    if (*f).returned == 0 {{ (*f).returned = {}; (*f).ret_val = {}; }}",
+                    saved_ret, saved_val
+                );
+            }
+        }
+
+        let _ = writeln!(ctx.out, "    if {} != 0 {{ rb_jump_tag({}); }}", st_var, st_var);
+        if ctx.in_rescue_cb {
+            ctx.out.push_str("    if (*f).returned != 0 { return QNIL; }\n");
+        } else {
+            ctx.out.push_str("    if (*f).returned != 0 { return (*f).ret_val; }\n");
+        }
+        res_var
+    }
+
+    fn emit_rescue_chain(
+        &mut self,
+        ctx: &mut Ctx,
+        first: &RescueNode<'a>,
+        res_var: &str,
+        st_var: &str,
+        prev_exc: &str,
+    ) {
+        let mut depth = 0usize;
+        let mut cur_opt: Option<RescueNode<'a>> = Some(first.as_node().as_rescue_node().unwrap());
+        while let Some(cur) = cur_opt {
+            let mvar = self.next_tmp();
+            let _ = writeln!(ctx.out, "            let mut {}: bool = false;", mvar);
+            let exs: Vec<Node<'a>> = cur.exceptions().iter().collect();
+            if exs.is_empty() {
+                let _ = writeln!(
+                    ctx.out,
+                    "            {} = rtest(rb_obj_is_kind_of(_exc, rb_eStandardError));",
+                    mvar
+                );
+            } else {
+                for ex_expr in &exs {
+                    let _ = writeln!(ctx.out, "            if !{} {{", mvar);
+                    if let Some(sp) = ex_expr.as_splat_node() {
+                        let sv = match sp.expression() {
+                            Some(e) => self.emit_expr(ctx, &e),
+                            None => "QNIL".to_string(),
+                        };
+                        let _ = writeln!(ctx.out, "                let _ra: VALUE = rubun_to_ary_for_masgn({});", sv);
+                        ctx.out.push_str("                for _ri in 0..rarray_len(_ra) {\n");
+                        let _ = writeln!(
+                            ctx.out,
+                            "                    if rtest(rubun_case_eq(rarray_aref(_ra, _ri), _exc)) {{ {} = true; break; }}",
+                            mvar
+                        );
+                        ctx.out.push_str("                }\n");
+                    } else {
+                        let ev = self.emit_expr(ctx, ex_expr);
+                        let _ = writeln!(
+                            ctx.out,
+                            "                if rtest(rubun_case_eq({}, _exc)) {{ {} = true; }}",
+                            ev, mvar
+                        );
+                    }
+                    ctx.out.push_str("            }\n");
+                }
+            }
+            let _ = writeln!(ctx.out, "            if {} {{", mvar);
+            let _ = writeln!(ctx.out, "                {} = 0;", st_var);
+            let saved_prev = ctx.prev_exc_var.replace(prev_exc.to_string());
+            if let Some(ref_node) = cur.reference() {
+                self.emit_target_assign(ctx, &ref_node, "_exc");
+            }
+            if let Some(s) = cur.statements() {
+                let rv = self.emit_expr(ctx, &s.as_node());
+                let _ = writeln!(ctx.out, "                {} = {};", res_var, rv);
+            } else {
+                let _ = writeln!(ctx.out, "                {} = QNIL;", res_var);
+            }
+            ctx.prev_exc_var = saved_prev;
+            let _ = writeln!(ctx.out, "                rb_set_errinfo({});", prev_exc);
+            ctx.out.push_str("            }\n");
+
+            cur_opt = cur.subsequent();
+            if cur_opt.is_some() {
+                let _ = writeln!(ctx.out, "            if {} != 0 {{", st_var);
+                depth += 1;
+            }
+        }
+        for _ in 0..depth {
+            ctx.out.push_str("            }\n");
+        }
+    }
+
+    fn emit_rescue_modifier(&mut self, ctx: &mut Ctx, node: &RescueModifierNode<'a>) -> String {
+        let frame_type = if ctx.has_frame {
+            ctx.method_idx
+                .map(|mi| format!("RubunFrame_{}", self.sema.methods[mi].sym_hash))
+        } else {
+            None
+        };
+        let Some(frame_type) = frame_type else {
+            return self.emit_top_rescue_modifier(ctx, node);
+        };
+
+        let try_fn = self.next_helper();
+        let mut try_ctx = ctx.clone();
+        try_ctx.out = String::new();
+        try_ctx.in_rescue_cb = true;
+        try_ctx.loop_stack.clear();
+        let try_res = self.emit_expr(&mut try_ctx, &node.expression());
+
+        let mut h = String::new();
+        let _ = writeln!(h, "\nunsafe extern \"C\" fn {}(fp: VALUE) -> VALUE {{", try_fn);
+        let _ = writeln!(h, "    let f: *mut {} = fp as *mut {};", frame_type, frame_type);
+        h.push_str(&try_ctx.out);
+        let _ = writeln!(h, "    {}\n}}", try_res);
+        self.part_defs[ctx.part].push_str(&h);
+
+        let res_var = self.next_tmp();
+        let st_var = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {}: c_int = 0;", st_var);
+        let _ = writeln!(
+            ctx.out,
+            "    let mut {}: VALUE = rb_protect({}, f as VALUE, &mut {});",
+            res_var, try_fn, st_var
+        );
+        let _ = writeln!(ctx.out, "    if {} != 0 {{", st_var);
+        ctx.out.push_str("        let _exc: VALUE = rb_errinfo();\n");
+        ctx.out.push_str("        if !nil_p(_exc) && rtest(rb_obj_is_kind_of(_exc, rb_eStandardError)) {\n");
+        let _ = writeln!(ctx.out, "            rb_set_errinfo(QNIL); {} = 0;", st_var);
+        let rv = self.emit_expr(ctx, &node.rescue_expression());
+        let _ = writeln!(ctx.out, "            {} = {};", res_var, rv);
+        let _ = writeln!(ctx.out, "        }} else {{ rb_jump_tag({}); }}", st_var);
+        ctx.out.push_str("    }\n");
+        if ctx.in_rescue_cb {
+            ctx.out.push_str("    if (*f).returned != 0 { return QNIL; }\n");
+        } else {
+            ctx.out.push_str("    if (*f).returned != 0 { return (*f).ret_val; }\n");
+        }
+        res_var
+    }
+
+    fn emit_top_begin_node(&mut self, ctx: &mut Ctx, node: &BeginNode<'a>) -> String {
+        let try_fn = self.next_helper();
+        let mut try_ctx = ctx.clone();
+        try_ctx.out = String::new();
+        try_ctx.self_expr = "rubun_top_self".to_string();
+        try_ctx.env_var = Some("t_env".to_string());
+        try_ctx.in_rescue_cb = true;
+        try_ctx.loop_stack.clear();
+        let try_res = match node.statements() {
+            Some(s) => self.emit_expr(&mut try_ctx, &s.as_node()),
+            None => "QNIL".to_string(),
+        };
+
+        let mut h = String::new();
+        let _ = writeln!(h, "\nunsafe extern \"C\" fn {}(t_env: VALUE) -> VALUE {{", try_fn);
+        h.push_str(&try_ctx.out);
+        let _ = writeln!(h, "    {}\n}}", try_res);
+        self.part_defs[ctx.part].push_str(&h);
+
+        let res_var = self.next_tmp();
+        let st_var = self.next_tmp();
+        let prev_exc = self.next_tmp();
+        let env_arg = ctx.env_var.clone().unwrap_or_else(|| "QNIL".to_string());
+        let _ = writeln!(ctx.out, "    let {}: VALUE = rb_errinfo();", prev_exc);
+        let _ = writeln!(ctx.out, "    let mut {}: c_int = 0;", st_var);
+        let _ = writeln!(
+            ctx.out,
+            "    let mut {}: VALUE = rb_protect({}, {}, &mut {});",
+            res_var, try_fn, env_arg, st_var
+        );
+        if let Some(rc) = node.rescue_clause() {
+            let _ = writeln!(ctx.out, "    if {} != 0 {{", st_var);
+            ctx.out.push_str("        let _exc: VALUE = rb_errinfo();\n");
+            ctx.out.push_str("        if !nil_p(_exc) {\n");
+            self.emit_rescue_chain(ctx, &rc, &res_var, &st_var, &prev_exc);
+            ctx.out.push_str("        }\n");
+            if let Some(ec) = node.else_clause() {
+                ctx.out.push_str("    } else {\n");
+                let el_v = self.emit_expr(ctx, &ec.as_node());
+                let _ = writeln!(ctx.out, "        {} = {};", res_var, el_v);
+            }
+            ctx.out.push_str("    }\n");
+        } else if let Some(ec) = node.else_clause() {
+            let _ = writeln!(ctx.out, "    if {} == 0 {{", st_var);
+            let el_v = self.emit_expr(ctx, &ec.as_node());
+            let _ = writeln!(ctx.out, "        {} = {};\n    }}", res_var, el_v);
+        }
+        if let Some(ens) = node.ensure_clause() {
+            if let Some(es) = ens.statements() {
+                let ev = self.emit_expr(ctx, &es.as_node());
+                if ev != "QNIL" {
+                    let _ = writeln!(ctx.out, "    let _ = {};", ev);
+                }
+            }
+        }
+        let _ = writeln!(ctx.out, "    if {} != 0 {{ rb_jump_tag({}); }}", st_var, st_var);
+        res_var
+    }
+
+    fn emit_top_rescue_modifier(&mut self, ctx: &mut Ctx, node: &RescueModifierNode<'a>) -> String {
+        let try_fn = self.next_helper();
+        let mut try_ctx = ctx.clone();
+        try_ctx.out = String::new();
+        try_ctx.self_expr = "rubun_top_self".to_string();
+        try_ctx.env_var = Some("t_env".to_string());
+        try_ctx.in_rescue_cb = true;
+        try_ctx.loop_stack.clear();
+        let try_res = self.emit_expr(&mut try_ctx, &node.expression());
+
+        let mut h = String::new();
+        let _ = writeln!(h, "\nunsafe extern \"C\" fn {}(t_env: VALUE) -> VALUE {{", try_fn);
+        h.push_str(&try_ctx.out);
+        let _ = writeln!(h, "    {}\n}}", try_res);
+        self.part_defs[ctx.part].push_str(&h);
+
+        let res_var = self.next_tmp();
+        let st_var = self.next_tmp();
+        let env_arg = ctx.env_var.clone().unwrap_or_else(|| "QNIL".to_string());
+        let _ = writeln!(ctx.out, "    let mut {}: c_int = 0;", st_var);
+        let _ = writeln!(
+            ctx.out,
+            "    let mut {}: VALUE = rb_protect({}, {}, &mut {});",
+            res_var, try_fn, env_arg, st_var
+        );
+        let _ = writeln!(ctx.out, "    if {} != 0 {{", st_var);
+        ctx.out.push_str("        let _exc: VALUE = rb_errinfo();\n");
+        ctx.out.push_str("        if !nil_p(_exc) && rtest(rb_obj_is_kind_of(_exc, rb_eStandardError)) {\n");
+        let _ = writeln!(ctx.out, "            rb_set_errinfo(QNIL); {} = 0;", st_var);
+        let rv = self.emit_expr(ctx, &node.rescue_expression());
+        let _ = writeln!(ctx.out, "            {} = {};", res_var, rv);
+        let _ = writeln!(ctx.out, "        }} else {{ rb_jump_tag({}); }}", st_var);
+        ctx.out.push_str("    }\n");
+        res_var
+    }
+
+    // ── Multi-Write & Compound Assignments ──────────────────────────────────
+
+    fn emit_multi_write(&mut self, ctx: &mut Ctx, node: &MultiWriteNode<'a>) -> String {
+        let rhs = self.emit_expr(ctx, &node.value());
+        let ary = self.next_tmp();
+        let len_v = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {}: VALUE = rubun_to_ary_for_masgn({});", ary, rhs);
+        let _ = writeln!(ctx.out, "    let {}: isize = rarray_len({});", len_v, ary);
+        let lefts: Vec<Node<'a>> = node.lefts().iter().collect();
+        let rights: Vec<Node<'a>> = node.rights().iter().collect();
+
+        for (i, target) in lefts.iter().enumerate() {
+            let el = format!(
+                "(if {} > {} {{ rarray_aref({}, {}) }} else {{ QNIL }})",
+                len_v, i, ary, i
+            );
+            self.emit_target_assign(ctx, target, &el);
+        }
+
+        if let Some(rest) = node.rest() {
+            if rest.as_implicit_rest_node().is_none() {
+                let rest_target = if let Some(sp) = rest.as_splat_node() {
+                    sp.expression()
+                } else {
+                    Some(rest)
+                };
+                if let Some(rt) = rest_target {
+                    let rstart = lefts.len();
+                    let min_len = rstart + rights.len();
+                    let rval = self.next_tmp();
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = if {} > {} {{ rb_ary_subseq({}, {}, ({} - {}) as c_long) }} else {{ rb_ary_new() }};",
+                        rval, len_v, min_len, ary, rstart, len_v, min_len
+                    );
+                    self.emit_target_assign(ctx, &rt, &rval);
+                }
+            }
+        }
+
+        if !rights.is_empty() {
+            let post = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {} = ({} - {}).max({});", post, len_v, rights.len(), lefts.len());
+            for (i, target) in rights.iter().enumerate() {
+                let el = format!("(if {post} + {i} < {len_v} {{ rarray_aref({ary}, {post} + {i}) }} else {{ QNIL }})");
+                self.emit_target_assign(ctx, target, &el);
+            }
+        }
+
+        rhs
+    }
+
+    fn emit_target_assign(&mut self, ctx: &mut Ctx, target: &Node<'a>, val_expr: &str) {
+        if let Some(lt) = target.as_local_variable_target_node() {
+            let w = self.emit_lvar_write(ctx, cid_str(&lt.name()), val_expr);
+            let _ = writeln!(ctx.out, "    {};", w);
+        } else if let Some(ivt) = target.as_instance_variable_target_node() {
+            let ivc = self.next_ivc();
+            let id = self.intern_id(cid_str(&ivt.name()));
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    rubun_ivar_set_ic(core::ptr::addr_of_mut!({}), {}, {}, {});",
+                ivc, ctx.self_expr, id, val_expr
+            );
+        } else if let Some(cvt) = target.as_class_variable_target_node() {
+            let owner = self.enclosing_cvar_owner(ctx);
+            let id = self.intern_id(cid_str(&cvt.name()));
+            let _ = writeln!(ctx.out, "    rb_cvar_set({}, {}, {});", owner, id, val_expr);
+        } else if let Some(gvt) = target.as_global_variable_target_node() {
+            let _ = writeln!(
+                ctx.out,
+                "    rb_gv_set({}, {});",
+                Self::rs_cstr(gvt.name().as_slice()),
+                val_expr
+            );
+        } else if let Some(ct) = target.as_constant_target_node() {
+            let owner = ctx
+                .nesting_vars
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "rb_cObject".to_string());
+            let id = self.intern_id(cid_str(&ct.name()));
+            let _ = writeln!(ctx.out, "    rubun_const_set({}, {}, {});", owner, id, val_expr);
+        } else if let Some(cpt) = target.as_constant_path_target_node() {
+            let parent = match cpt.parent() {
+                Some(p) => self.emit_expr(ctx, &p),
+                None => "rb_cObject".to_string(),
+            };
+            let id = self.intern_id(&cpt.name().map(cid_string).unwrap_or_default());
+            let _ = writeln!(ctx.out, "    rubun_const_set({}, {}, {});", parent, id, val_expr);
+        } else if let Some(it) = target.as_index_target_node() {
+            let recv = self.emit_expr(ctx, &it.receiver());
+            let args: Vec<String> = it
+                .arguments()
+                .map(|a| a.arguments().iter().map(|x| self.emit_expr(ctx, &x)).collect())
+                .unwrap_or_default();
+            self.emit_aset_stmt(ctx, &recv, &args, val_expr);
+        } else if let Some(ct) = target.as_call_target_node() {
+            let recv = self.emit_expr(ctx, &ct.receiver());
+            let id = self.intern_id(cid_str(&ct.name()));
+            let v = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}; rb_funcallv({}, {}, 1, &{});",
+                v, val_expr, recv, id, v
+            );
+        }
+    }
+
+    fn emit_index_op_write(
+        &mut self,
+        ctx: &mut Ctx,
+        recv_node: Option<Node<'a>>,
+        args_node: Option<ruby_prism::ArgumentsNode<'a>>,
+        val_node: &Node<'a>,
+        op: &str,
+    ) -> String {
+        let recv = match recv_node {
+            Some(r) => self.emit_expr(ctx, &r),
+            None => ctx.self_expr.clone(),
+        };
+        let args: Vec<String> = args_node
+            .map(|a| a.arguments().iter().map(|x| self.emit_expr(ctx, &x)).collect())
+            .unwrap_or_default();
+        let cur = self.next_tmp();
+        if args.len() == 1 {
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = rubun_aref1({}, {});", cur, recv, args[0]);
+        } else {
+            let av = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, args.len(), args.join(", "));
+            let _ = writeln!(
+                ctx.out,
+                "    let mut {}: VALUE = rb_funcallv({}, rubun_id_aref, {}, {}.as_ptr());",
+                cur,
+                recv,
+                args.len(),
+                av
+            );
+        }
+        if op == "||" {
+            let _ = writeln!(ctx.out, "    if !rtest({}) {{", cur);
+            let v = self.emit_expr(ctx, val_node);
+            let _ = writeln!(ctx.out, "        {} = {};", cur, v);
+            self.emit_aset_stmt(ctx, &recv, &args, &cur);
+            ctx.out.push_str("    }\n");
+        } else if op == "&&" {
+            let _ = writeln!(ctx.out, "    if rtest({}) {{", cur);
+            let v = self.emit_expr(ctx, val_node);
+            let _ = writeln!(ctx.out, "        {} = {};", cur, v);
+            self.emit_aset_stmt(ctx, &recv, &args, &cur);
+            ctx.out.push_str("    }\n");
+        } else {
+            let rhs = self.emit_expr(ctx, val_node);
+            let res = self.emit_binary_op(ctx, op, &cur, &rhs);
+            let _ = writeln!(ctx.out, "    {} = {};", cur, res);
+            self.emit_aset_stmt(ctx, &recv, &args, &cur);
+        }
+        cur
+    }
+
+    fn emit_aset_stmt(&mut self, ctx: &mut Ctx, recv: &str, args: &[String], val: &str) {
+        if args.len() == 1 {
+            let _ = writeln!(ctx.out, "        rubun_aset1({}, {}, {});", recv, args[0], val);
+        } else {
+            let av = self.next_tmp();
+            let mut all = args.to_vec();
+            all.push(val.to_string());
+            let _ = writeln!(ctx.out, "        let {}: [VALUE; {}] = [{}];", av, all.len(), all.join(", "));
+            let _ = writeln!(
+                ctx.out,
+                "        rb_funcallv({}, rubun_id_aset, {}, {}.as_ptr());",
+                recv,
+                all.len(),
+                av
+            );
+        }
+    }
+
+    fn emit_call_op_write(
+        &mut self,
+        ctx: &mut Ctx,
+        recv_node: Option<Node<'a>>,
+        read_name: &str,
+        write_name: &str,
+        val_node: &Node<'a>,
+        safe_nav: bool,
+        op: &str,
+    ) -> String {
+        let recv = match recv_node {
+            Some(r) => self.emit_expr(ctx, &r),
+            None => ctx.self_expr.clone(),
+        };
+        let rid = self.intern_id(read_name);
+        let wid = self.intern_id(write_name);
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
+        if safe_nav {
+            let _ = writeln!(ctx.out, "    if !nil_p({}) {{", recv);
+        } else {
+            ctx.out.push_str("    {\n");
+        }
+        let ic_r = self.next_ic();
+        let _ = writeln!(ctx.out, "        static mut {}: RubunIC = RubunIC::new();", ic_r);
+        let _ = writeln!(
+            ctx.out,
+            "        {} = rubun_ic_call0(core::ptr::addr_of_mut!({}), {}, {});",
+            t, ic_r, recv, rid
+        );
+        if op == "||" {
+            let _ = writeln!(ctx.out, "        if !rtest({}) {{", t);
+            let v = self.emit_expr(ctx, val_node);
+            let _ = writeln!(ctx.out, "            {} = {}; rb_funcallv({}, {}, 1, &{});", t, v, recv, wid, t);
+            ctx.out.push_str("        }\n");
+        } else if op == "&&" {
+            let _ = writeln!(ctx.out, "        if rtest({}) {{", t);
+            let v = self.emit_expr(ctx, val_node);
+            let _ = writeln!(ctx.out, "            {} = {}; rb_funcallv({}, {}, 1, &{});", t, v, recv, wid, t);
+            ctx.out.push_str("        }\n");
+        } else {
+            let rhs = self.emit_expr(ctx, val_node);
+            let res = self.emit_binary_op(ctx, op, &t, &rhs);
+            let _ = writeln!(ctx.out, "        {} = {}; rb_funcallv({}, {}, 1, &{});", t, res, recv, wid, t);
+        }
+        ctx.out.push_str("    }\n");
+        t
+    }
+
+    // ── Method Calls ────────────────────────────────────────────────────────
+
+    fn emit_literal_membership(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if cid_str(&node.name()) != "include?" || node.block().is_some() || node.is_safe_navigation() {
+            return None;
+        }
+        let array = node.receiver()?.as_array_node()?;
+        let args = node.arguments()?.arguments();
+        if args.len() != 1 || array.elements().len() > 16 {
+            return None;
+        }
+        let needle = args.first()?;
+        // Both VM array-literal membership instructions accept these argument
+        // loads. Other expressions can generate an ordinary public send.
+        if needle.as_local_variable_read_node().is_none()
+            && needle.as_instance_variable_read_node().is_none()
+            && needle.as_self_node().is_none()
+        {
+            return None;
+        }
+        let elems: Vec<_> = array.elements().iter().collect();
+        if elems.iter().any(|elem| elem.as_splat_node().is_some()) {
+            return None;
+        }
+        let values = self.emit_array_values(ctx, &elems);
+        let needle = self.emit_expr(ctx, &needle);
+        let result = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {result} = rubun_literal_array_includes(&{values}, {needle});");
+        Some(result)
+    }
+
+    fn emit_call_node(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> String {
+        if let Some(result) = self.emit_literal_membership(ctx, node) {
+            return result;
+        }
+        if ctx.in_erb && !node.is_safe_navigation() {
+            if let Some(lit) = extract_safe_append_literal(&node.as_node()) {
+                self.emit_erb_static_lit(ctx, &lit);
+                return "erb_ob".to_string();
+            }
+            if node.block().is_none() {
+                if let Some(iv) = node.receiver().and_then(|r| r.as_instance_variable_read_node()) {
+                    if cid_str(&iv.name()) == "@output_buffer" {
+                        if let Some(args) = node.arguments() {
+                            if args.arguments().len() == 1 {
+                                let arg0 = args.arguments().first().unwrap();
+                                let nm = cid_str(&node.name());
+                                if nm == "append=" {
+                                    if !ctx.in_c_block {
+                                        if let Some(fused) = fusable_tag_call(&node.as_node()) {
+                                            self.emit_erb_fused_tag(ctx, fused);
+                                            return "erb_ob".to_string();
+                                        }
+                                    }
+                                    // Unwrap `@output_buffer.append=( render(...) )` ParenthesesNode wrapper
+                                    let inner_expr = if let Some(pn) = arg0.as_parentheses_node() {
+                                        pn.body()
+                                            .and_then(|b| b.as_statements_node())
+                                            .and_then(|st| if st.body().len() == 1 { st.body().first() } else { None })
+                                    } else {
+                                        None
+                                    };
+                                    let render_target = inner_expr.as_ref().unwrap_or(&arg0);
+                                    if let Some(rc) = render_target.as_call_node() {
+                                        if rc.receiver().is_none()
+                                            && rc.block().is_none()
+                                            && !rc.is_safe_navigation()
+                                            && cid_str(&rc.name()) == "render"
+                                            && !ctx.erb_bare_locals.as_ref().map_or(false, |s| s.contains("render"))
+                                        {
+                                            let rargs: Vec<Node<'a>> = rc
+                                                .arguments()
+                                                .map(|a| a.arguments().iter().collect())
+                                                .unwrap_or_default();
+                                            let has_splat = rargs.iter().any(|a| a.as_splat_node().is_some());
+                                            if (rargs.len() == 1 || rargs.len() == 2) && !has_splat {
+                                                let has_kw = rargs.iter().any(|a| a.as_keyword_hash_node().is_some());
+                                                let kw_flag = if has_kw { "RB_PASS_KEYWORDS" } else { "RB_NO_KEYWORDS" };
+                                                let vals: Vec<String> = rargs.iter().map(|a| self.emit_expr(ctx, a)).collect();
+                                                let av = self.next_tmp();
+                                                let rv = self.next_tmp();
+                                                let se = ctx.self_expr.clone();
+                                                let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                                                let _ = writeln!(
+                                                    ctx.out,
+                                                    "    let {}: VALUE = rubun_erb_render_into_or_call({}, erb_ob, erb_raw_buf, {}, {}.as_ptr(), {});",
+                                                    rv, se, vals.len(), av, kw_flag
+                                                );
+                                                let _ = writeln!(
+                                                    ctx.out,
+                                                    "    rubun_erb_append_expr(erb_ob, erb_raw_buf, {});",
+                                                    rv
+                                                );
+                                                return "erb_ob".to_string();
+                                            }
+                                        }
+                                    }
+                                    if !ctx.in_c_block {
+                                        if let Some(yn) = render_target.as_yield_node() {
+                                            if yn.arguments().is_none() {
+                                                let _ = writeln!(
+                                                    ctx.out,
+                                                    "    rubun_erb_append_yield0(erb_ob, erb_raw_buf);"
+                                                );
+                                                return "erb_ob".to_string();
+                                            }
+                                        }
+                                    }
+                                    let v = self.emit_expr(ctx, &arg0);
+                                    let _ = writeln!(
+                                        ctx.out,
+                                        "    rubun_erb_append_expr(erb_ob, erb_raw_buf, {});",
+                                        v
+                                    );
+                                    return "erb_ob".to_string();
+                                } else if nm == "safe_expr_append=" {
+                                    let v = self.emit_expr(ctx, &arg0);
+                                    let _ = writeln!(
+                                        ctx.out,
+                                        "    rubun_erb_append_safe_expr(erb_ob, erb_raw_buf, {});",
+                                        v
+                                    );
+                                    return "erb_ob".to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if node.receiver().is_none() && node.arguments().is_none() && node.block().is_none() {
+                let nm = cid_str(&node.name());
+                if ctx.erb_bare_locals.as_ref().map_or(false, |s| s.contains(nm)) {
+                    let loc_key = format!("__erb_loc_{}", nm);
+                    let loc_expr = self.lvar_lvalue(ctx, &loc_key);
+                    let is_assigned_lvar =
+                        ctx.local_vars.iter().any(|l| l == nm) && !ctx.block_locals.contains(nm);
+                    let t = self.next_tmp();
+                    if is_assigned_lvar {
+                        let lv_expr = self.lvar_lvalue(ctx, nm);
+                        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
+                        let _ = writeln!(ctx.out, "    if {} != QUNDEF {{", loc_expr);
+                        let _ = writeln!(ctx.out, "        {} = {};", t, lv_expr);
+                        ctx.out.push_str("    } else {\n");
+                        let se = ctx.self_expr.clone();
+                        let fb = self.emit_call_with_recv(ctx, node, &se);
+                        let _ = writeln!(ctx.out, "        {} = {};\n    }}", t, fb);
+                    } else {
+                        let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};", t, loc_expr);
+                        let _ = writeln!(ctx.out, "    if {} == QUNDEF {{", t);
+                        let se = ctx.self_expr.clone();
+                        let fb = self.emit_call_with_recv(ctx, node, &se);
+                        let _ = writeln!(ctx.out, "        {} = {};\n    }}", t, fb);
+                    }
+                    return t;
+                }
+            }
+        }
+
+        if can_inline_block_call(node) {
+            return self.emit_inlined_block_call(ctx, node);
+        }
+        if node.is_safe_navigation() {
+            let recv = self.emit_expr(ctx, &node.receiver().unwrap());
+            let t = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;\n    if !nil_p({}) {{", t, recv);
+            let res = if let Some(b) = node.block() {
+                if b.as_block_node().is_some() {
+                    self.emit_general_block_call_with_recv(ctx, node, &recv, None)
+                } else if b.as_block_argument_node().is_some() {
+                    self.emit_block_pass_call_with_recv(ctx, node, &recv)
+                } else {
+                    self.emit_call_with_recv(ctx, node, &recv)
+                }
+            } else {
+                self.emit_call_with_recv(ctx, node, &recv)
+            };
+            let _ = writeln!(ctx.out, "        {} = {};\n    }}", t, res);
+            return t;
+        }
+
+        if let Some(b) = node.block() {
+            if b.as_block_node().is_some() {
+                return self.emit_general_block_call(ctx, node);
+            }
+            if b.as_block_argument_node().is_some() {
+                let recv = match node.receiver() {
+                    Some(r) => self.emit_expr(ctx, &r),
+                    None => ctx.self_expr.clone(),
+                };
+                return self.emit_block_pass_call_with_recv(ctx, node, &recv);
+            }
+        }
+
+        let recv = match node.receiver() {
+            Some(r) => self.emit_expr(ctx, &r),
+            None => ctx.self_expr.clone(),
+        };
+        self.emit_call_with_recv(ctx, node, &recv)
+    }
+
+    fn emit_call_with_recv(&mut self, ctx: &mut Ctx, node: &CallNode<'a>, recv: &str) -> String {
+        let name = cid_string(node.name());
+        let args: Vec<Node<'a>> = node
+            .arguments()
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let has_splat = args.iter().any(|a| a.as_splat_node().is_some());
+        let has_kw = args.iter().any(|a| a.as_keyword_hash_node().is_some());
+
+        if matches!(name.as_str(), "eval" | "instance_eval" | "class_eval" | "module_eval")
+            && !has_splat
+            && !has_kw
+        {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            let t = self.next_tmp();
+            let id = self.intern_id(&name);
+            if vals.is_empty() {
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rubun_eval_call({}, {}, 0, core::ptr::null_mut());",
+                    t, recv, id
+                );
+            } else {
+                let av = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let mut {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rubun_eval_call({}, {}, {}, {}.as_mut_ptr());",
+                    t,
+                    recv,
+                    id,
+                    vals.len(),
+                    av
+                );
+            }
+            return t;
+        }
+
+        if self.sealed_builtins && !has_splat && !has_kw && node.receiver().is_some() {
+            if let Some(fast) = self.try_emit_builtin_call(ctx, node, recv, &name, &args) {
+                return fast;
+            }
+        }
+
+        if node.receiver().is_none() && args.is_empty() && matches!(name.as_str(), "block_given?" | "iterator?") {
+            return if ctx.no_block_variant {
+                "QFALSE".to_string()
+            } else {
+                "(if rb_block_given_p() != 0 { QTRUE } else { QFALSE })".to_string()
+            };
+        }
+
+        if !has_splat && !has_kw {
+            if let Some(devirt) = self.try_emit_devirt_call(ctx, node, recv, &name, &args) {
+                return devirt;
+            }
+        }
+
+        let return_rhs =
+            node.is_attribute_write() && args.len() == 1 && !has_splat && !has_kw && name != "[]=";
+        self.emit_ic_call(ctx, recv, &name, &args, has_splat, has_kw, return_rhs)
+    }
+
+    fn bind_tmp(&mut self, ctx: &mut Ctx, expr: &str) -> String {
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {}: VALUE = {};", t, expr);
+        t
+    }
+
+    fn try_emit_builtin_call(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+        name: &str,
+        args: &[Node<'a>],
+    ) -> Option<String> {
+        match args.len() {
+            0 => {
+                let expr = match name {
+                    "!" => format!("(if rtest({}) {{ QFALSE }} else {{ QTRUE }})", recv),
+                    "nil?" => format!("rubun_nil_p({})", recv),
+                    "zero?" => format!("rubun_zero_p({})", recv),
+                    "empty?" => format!("rubun_empty_p({})", recv),
+                    "blank?" => format!("rubun_blank_p({})", recv),
+                    "present?" => format!("rubun_present_p({})", recv),
+                    "presence" => format!("rubun_presence({})", recv),
+                    "class" => format!("rubun_obj_class({})", recv),
+                    "name" => format!("rubun_sym_name({})", recv),
+                    "keys" => format!("rubun_hash_keys0({})", recv),
+                    "values" => format!("rubun_hash_values0({})", recv),
+                    "length" => format!("rubun_length({})", recv),
+                    "size" => format!("rubun_size({})", recv),
+                    "bytesize" => format!("rubun_bytesize({})", recv),
+                    "to_s" => format!("rubun_to_s({})", recv),
+                    "to_i" => format!("rubun_to_i({})", recv),
+                    "to_sym" => format!("rubun_to_sym({})", recv),
+                    "dup" => format!("rubun_str_dup({})", recv),
+                    "freeze" => format!("rubun_str_freeze({})", recv),
+                    "frozen?" => format!("rubun_frozen_p({})", recv),
+                    "downcase" => format!("rubun_str_downcase({})", recv),
+                    "strip" => format!("rubun_str_strip({})", recv),
+                    "first" => format!("rubun_ary_first({})", recv),
+                    "last" => format!("rubun_ary_last({})", recv),
+                    "pop" => format!("rubun_ary_pop0({})", recv),
+                    "shift" => format!("rubun_ary_shift0({})", recv),
+                    "clear" => format!("rubun_clear0({})", recv),
+                    "current" => format!("rubun_thread_current({})", recv),
+                    "-@" => format!("rubun_uminus({})", recv),
+                    "+@" => {
+                        if let Some(s) = node.receiver().and_then(|r| r.as_string_node()) {
+                            let fvar = self.intern_fstr(s.unescaped());
+                            format!("rb_str_dup({})", fvar)
+                        } else {
+                            format!("rubun_str_dup({})", recv)
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(self.bind_tmp(ctx, &expr))
+            }
+            1 => {
+                let a0_node = &args[0];
+                if let Some(sn) = a0_node.as_string_node() {
+                    let lit = sn.unescaped();
+                    match name {
+                        "[]" if !ctx.frozen_string_literal => {
+                            let key = self.intern_fstr(lit);
+                            return Some(self.bind_tmp(ctx, &format!("rubun_aref_mutable_literal({recv}, {key})")));
+                        }
+                        "<<" | "==" | "!=" | "start_with?" | "end_with?" | "include?" => {
+                            let fvar = self.intern_fstr(lit);
+                            let fn_nm = match name {
+                                "<<" => "rubun_lshift_cstr",
+                                "==" => "rubun_str_eq_cstr",
+                                "!=" => "rubun_str_neq_cstr",
+                                "start_with?" => "rubun_str_start_with_cstr",
+                                "end_with?" => "rubun_str_end_with_cstr",
+                                _ => "rubun_str_include_cstr",
+                            };
+                            let expr = format!(
+                                "{}::<{}>({}, {}.as_ptr(), {} as isize, {})",
+                                fn_nm,
+                                ctx.frozen_string_literal,
+                                recv,
+                                Self::rs_bytes(lit),
+                                lit.len(),
+                                fvar
+                            );
+                            return Some(self.bind_tmp(ctx, &expr));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(fn_nm) = builtin_1arg_fn(name) {
+                    let a0 = self.emit_expr(ctx, a0_node);
+                    return Some(self.bind_tmp(ctx, &format!("{}({}, {})", fn_nm, recv, a0)));
+                }
+                if name == "equal?" {
+                    let a0 = self.emit_expr(ctx, a0_node);
+                    return Some(self.bind_tmp(ctx, &format!("(if {} == {} {{ QTRUE }} else {{ QFALSE }})", recv, a0)));
+                }
+                if name == "respond_to?" {
+                    if let Some(sym) = a0_node.as_symbol_node() {
+                        let mid = self.intern_id(&bytes_string(sym.unescaped()));
+                        return Some(self.bind_tmp(ctx, &format!("rubun_respond_to_id({}, {}, id2sym({}))", recv, mid, mid)));
+                    }
+                }
+                None
+            }
+            2 => {
+                if name == "[]" {
+                    let a0 = self.emit_expr(ctx, &args[0]);
+                    let a1 = self.emit_expr(ctx, &args[1]);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_aref2({}, {}, {})", recv, a0, a1)));
+                }
+                if name == "[]=" {
+                    let k = self.emit_expr(ctx, &args[0]);
+                    let v = self.emit_expr(ctx, &args[1]);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_aset1({}, {}, {})", recv, k, v)));
+                }
+                if name == "fetch" {
+                    let k = self.emit_expr(ctx, &args[0]);
+                    let d = self.emit_expr(ctx, &args[1]);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_hash_fetch2({}, {}, {})", recv, k, d)));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_binary_op(&mut self, ctx: &mut Ctx, op: &str, lhs: &str, rhs: &str) -> String {
+        match op {
+            "+" => format!("rubun_add({}, {})", lhs, rhs),
+            "-" => format!("rubun_sub({}, {})", lhs, rhs),
+            "*" => format!("rubun_mul({}, {})", lhs, rhs),
+            "/" => format!("rubun_div({}, {})", lhs, rhs),
+            "%" => format!("rubun_mod({}, {})", lhs, rhs),
+            "<<" => format!("rubun_lshift({}, {})", lhs, rhs),
+            ">>" => format!("rubun_rshift({}, {})", lhs, rhs),
+            "&" => format!("rubun_band({}, {})", lhs, rhs),
+            "|" => format!("rubun_bor({}, {})", lhs, rhs),
+            "^" => format!("rubun_bxor({}, {})", lhs, rhs),
+            _ => {
+                let t = self.next_tmp();
+                let id = self.intern_id(op);
+                let _ = writeln!(ctx.out, "    let _rhs_{}: VALUE = {};", t, rhs);
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rb_funcallv({}, {}, 1, &_rhs_{});",
+                    t, lhs, id, t
+                );
+                t
+            }
+        }
+    }
+
+    fn try_emit_devirt_call(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+        name: &str,
+        args: &[Node<'a>],
+    ) -> Option<String> {
+        let self_call = node.receiver().is_none()
+            || node.receiver().as_ref().is_some_and(|r| r.as_self_node().is_some());
+        let target = if self_call {
+            self.method_info(ctx).filter(|mi| !mi.is_singleton).and_then(|mi| {
+                let found = self.sema.resolve_static_instance(&mi.owner_path, name, args.len())?;
+                if self.patch_mode() && (found.owner_path != mi.owner_path
+                    || (found.visibility != crate::sema::Visibility::Private && self.sema.subclasses.contains_key(&mi.owner_path)))
+                { return None; }
+                Some(found)
+            })
+        } else if let Some(rnode) = node.receiver() {
+            if Self::static_const_path(&rnode) {
+                let cpath = resolve_const_path_str(ctx.nesting_names.last().map(std::slice::from_ref).unwrap_or_default(), &rnode);
+                let mut found = cpath
+                    .as_deref()
+                    .and_then(|cp| self.sema.resolve_static_singleton(cp, name, args.len()));
+                if found.is_none() && !ctx.nesting_names.is_empty() {
+                    if let Some(bare) = resolve_const_path_str(&[], &rnode) {
+                        found = self.sema.resolve_static_singleton(&bare, name, args.len());
+                    }
+                }
+                found
+            } else {
+                None
+            }
+        } else {
+            None
+        }?;
+
+        if self.patch_mode() && target.owner_path.is_empty() {
+            return None;
+        }
+
+        let target_ov = target.ov_sym.clone();
+        let target_cname = target.c_name.clone();
+        let target_ak = target.arity_kind;
+        let target_fixed_arity = target.fixed_arity;
+        let target_part = self.file_part(target.file_id);
+        if target_part != ctx.part {
+            self.part_needed_externs
+                .insert(format!("pub static mut {}: u8;", target_ov));
+            let proto = if matches!(target_ak, ArityKind::Fixed | ArityKind::MemoIvarReader) {
+                let mut sig_parts = vec!["self_val: VALUE".to_string()];
+                for i in 0..target_fixed_arity {
+                    sig_parts.push(format!("p_{}: VALUE", i));
+                }
+                format!("pub fn {}({}) -> VALUE;", target_cname, sig_parts.join(", "))
+            } else {
+                format!(
+                    "pub fn {}(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE;",
+                    target_cname
+                )
+            };
+            self.part_needed_externs.insert(proto);
+        }
+        let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+        let t = self.next_tmp();
+        let mid = self.intern_id(name);
+
+        let guard = if self.patch_mode() && self_call {
+            let cache = self.next_tmp();
+            let _ = writeln!(ctx.out, "    static mut {cache}: RubunDirectCache = RubunDirectCache::new();");
+            format!("{target_ov} == 0 && rubun_direct_matches(core::ptr::addr_of_mut!({cache}), {recv}, {mid}, {target_cname} as *mut c_void)")
+        } else {
+            format!("{target_ov} == 0")
+        };
+        if matches!(target_ak, ArityKind::Fixed | ArityKind::MemoIvarReader) {
+            let mut cargs = vec![recv.to_string()];
+            cargs.extend(vals.iter().cloned());
+            let slow = if vals.is_empty() {
+                format!("rb_funcallv({}, {}, 0, core::ptr::null())", recv, mid)
+            } else {
+                let av = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                format!("rb_funcallv({}, {}, {}, {}.as_ptr())", recv, mid, vals.len(), av)
+            };
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = if {} {{ {}({}) }} else {{ {} }};",
+                t,
+                guard,
+                target_cname,
+                cargs.join(", "),
+                slow
+            );
+        } else if vals.is_empty() {
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = if {} {{ {}(0, core::ptr::null_mut(), {}) }} else {{ rb_funcallv({}, {}, 0, core::ptr::null()) }};",
+                t, guard, target_cname, recv, recv, mid
+            );
+        } else {
+            let av = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let mut {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = if {} {{ {}({}, {}.as_mut_ptr(), {}) }} else {{ rb_funcallv({}, {}, {}, {}.as_ptr()) }};",
+                t, guard, target_cname, vals.len(), av, recv, recv, mid, vals.len(), av
+            );
+        }
+        Some(t)
+    }
+
+    fn emit_ic_call(
+        &mut self,
+        ctx: &mut Ctx,
+        recv: &str,
+        name: &str,
+        args: &[Node<'a>],
+        has_splat: bool,
+        has_kw: bool,
+        return_rhs: bool,
+    ) -> String {
+        let mid = self.intern_id(name);
+        let t = self.next_tmp();
+
+        if !has_splat && !has_kw {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            if !self.sema.aot_method_names.contains(name) {
+                match vals.len() {
+                    0 => {
+                        let _ = writeln!(
+                            ctx.out,
+                            "    let {}: VALUE = rb_funcallv({}, {}, 0, core::ptr::null());",
+                            t, recv, mid
+                        );
+                    }
+                    1 => {
+                        let av = self.next_tmp();
+                        let _ = writeln!(ctx.out, "    let {}: VALUE = {};", av, vals[0]);
+                        let _ = writeln!(
+                            ctx.out,
+                            "    let {}: VALUE = rb_funcallv({}, {}, 1, &{});",
+                            t, recv, mid, av
+                        );
+                        if return_rhs {
+                            let _ = writeln!(ctx.out, "    let _ = {};", t);
+                            return av;
+                        }
+                    }
+                    _ => {
+                        let av = self.next_tmp();
+                        let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                        let _ = writeln!(
+                            ctx.out,
+                            "    let {}: VALUE = rb_funcallv({}, {}, {}, {}.as_ptr());",
+                            t,
+                            recv,
+                            mid,
+                            vals.len(),
+                            av
+                        );
+                    }
+                }
+                return t;
+            }
+
+            let ic = self.next_ic();
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIC = RubunIC::new();", ic);
+            match vals.len() {
+                0 => {
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = rubun_ic_call0(core::ptr::addr_of_mut!({}), {}, {});",
+                        t, ic, recv, mid
+                    );
+                }
+                1 => {
+                    let av = self.next_tmp();
+                    let _ = writeln!(ctx.out, "    let {}: VALUE = {};", av, vals[0]);
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = rubun_ic_call1(core::ptr::addr_of_mut!({}), {}, {}, {});",
+                        t, ic, recv, mid, av
+                    );
+                    if return_rhs {
+                        let _ = writeln!(ctx.out, "    let _ = {};", t);
+                        return av;
+                    }
+                }
+                2 => {
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = rubun_ic_call2(core::ptr::addr_of_mut!({}), {}, {}, {}, {});",
+                        t, ic, recv, mid, vals[0], vals[1]
+                    );
+                }
+                3 => {
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = rubun_ic_call3(core::ptr::addr_of_mut!({}), {}, {}, {}, {}, {});",
+                        t, ic, recv, mid, vals[0], vals[1], vals[2]
+                    );
+                }
+                4 => {
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = rubun_ic_call4(core::ptr::addr_of_mut!({}), {}, {}, {}, {}, {}, {});",
+                        t, ic, recv, mid, vals[0], vals[1], vals[2], vals[3]
+                    );
+                }
+                _ => {
+                    let av = self.next_tmp();
+                    let _ = writeln!(ctx.out, "    let mut {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = rubun_ic_callv(core::ptr::addr_of_mut!({}), {}, {}, {}, {}.as_mut_ptr(), 0);",
+                        t, ic, recv, mid, vals.len(), av
+                    );
+                }
+            }
+            return t;
+        }
+
+        if !has_splat && has_kw {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            let av = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_funcallv_kw({}, {}, {}, {}.as_ptr(), RB_PASS_KEYWORDS);",
+                t,
+                recv,
+                mid,
+                vals.len(),
+                av
+            );
+            return t;
+        }
+
+        let arg_ary = self.next_tmp();
+        let _ = writeln!(
+            ctx.out,
+            "    let {}: VALUE = rb_ary_new_capa({} as c_long);",
+            arg_ary,
+            args.len()
+        );
+        let mut kw_flag = "RB_NO_KEYWORDS";
+        for (i, a) in args.iter().enumerate() {
+            if let Some(sp) = a.as_splat_node() {
+                let sv = match sp.expression() {
+                    Some(e) => self.emit_expr(ctx, &e),
+                    None => "QNIL".to_string(),
+                };
+                let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", arg_ary, sv);
+            } else if a.as_keyword_hash_node().is_some() && i + 1 == args.len() {
+                kw_flag = "RB_PASS_KEYWORDS";
+                let av = self.emit_expr(ctx, a);
+                let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+            } else {
+                let av = self.emit_expr(ctx, a);
+                let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+            }
+        }
+        let _ = writeln!(
+            ctx.out,
+            "    let {}: VALUE = rb_funcallv_kw({}, {}, rarray_len({}) as c_int, rarray_const_ptr({}), {});\n    core::hint::black_box({});",
+            t, recv, mid, arg_ary, arg_ary, kw_flag, arg_ary
+        );
+        t
+    }
+
+    // ── Inlined Block Loops ─────────────────────────────────────────────────
+
+    fn emit_inlined_block_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> String {
+        let m = cid_string(node.name());
+        let bnode = node.block().unwrap().as_block_node().unwrap();
+        let (p0_name, p1_name, mut b_locals) = match bnode.parameters() {
+            Some(bp) if bp.as_it_parameters_node().is_some() => {
+                let mut s = HashSet::new();
+                s.insert("__rubun_it".to_string());
+                (Some("__rubun_it".to_string()), None, s)
+            }
+            Some(bp) if bp.as_numbered_parameters_node().is_some() => {
+                let np = bp.as_numbered_parameters_node().unwrap();
+                let mut s = HashSet::new();
+                for k in 1..=np.maximum() {
+                    s.insert(format!("_{}", k));
+                }
+                let p1 = if np.maximum() >= 2 { Some("_2".to_string()) } else { None };
+                (Some("_1".to_string()), p1, s)
+            }
+            Some(bp) if bp.as_block_parameters_node().is_some() => {
+                let mut reqs = Vec::new();
+                let bparams = bp.as_block_parameters_node().unwrap();
+                if let Some(ps) = bparams.parameters() {
+                    for r in ps.requireds().iter() {
+                        if let Some(rp) = r.as_required_parameter_node() {
+                            reqs.push(cid_string(rp.name()));
+                        }
+                    }
+                }
+                let mut s: HashSet<String> = reqs.iter().cloned().collect();
+                for bl in bparams.locals().iter() {
+                    if let Some(blv) = bl.as_block_local_variable_node() {
+                        s.insert(cid_string(blv.name()));
+                    }
+                }
+                (reqs.get(0).cloned(), reqs.get(1).cloned(), s)
+            }
+            _ => (None, None, HashSet::new()),
+        };
+        for lv in bnode.locals().iter() {
+            let lvs = cid_string(lv);
+            if !ctx.local_vars.contains(&lvs) && !ctx.block_locals.contains(&lvs) {
+                b_locals.insert(lvs);
+            }
+        }
+        b_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
+
+        // Always snapshot recv (and upto/downto limit) into fresh immutable temps so
+        // block parameters/locals with the same name (e.g. `hash.reject { |hash| ... }`)
+        // or reassignments inside the block (`arr.each { |x| arr = nil }`) never shadow
+        // or clobber the iterated receiver inside the loop body.
+        let recv_raw = self.emit_expr(ctx, &node.receiver().unwrap());
+        let recv = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {}: VALUE = {};", recv, recv_raw);
+        let res = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", res);
+        if node.is_safe_navigation() {
+            let _ = writeln!(ctx.out, "    if !nil_p({}) {{", recv);
+        }
+        let arg0 = if matches!(m.as_str(), "upto" | "downto" | "each_with_object") {
+            let a0_raw = self.emit_expr(ctx, &node.arguments().unwrap().arguments().first().unwrap());
+            let a0 = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = {};", a0, a0_raw);
+            Some(a0)
+        } else {
+            None
+        };
+
+        match m.as_str() {
+            "times" => self.emit_inlined_times(ctx, node, &bnode, &recv, p0_name.as_deref(), &b_locals, &res),
+            "upto" | "downto" => self.emit_inlined_upto(
+                ctx,
+                node,
+                &bnode,
+                &recv,
+                arg0.as_deref().unwrap(),
+                m == "upto",
+                p0_name.as_deref(),
+                &b_locals,
+                &res,
+            ),
+            _ => self.emit_inlined_array_iter(
+                ctx,
+                node,
+                &bnode,
+                &recv,
+                &m,
+                arg0.as_deref(),
+                p0_name.as_deref(),
+                p1_name.as_deref(),
+                &b_locals,
+                &res,
+            ),
+        }
+        if node.is_safe_navigation() {
+            ctx.out.push_str("    }\n");
+        }
+        res
+    }
+
+    fn emit_inlined_param_write(&self, ctx: &Ctx, name: &str, expr: &str) -> String {
+        if let Some(&(depth, slot)) = ctx.captured_map.get(name) {
+            format!("rubun_env_set({}, {}, {})", self.env_expr_at(ctx, depth), slot, expr)
+        } else {
+            format!("{} = {}", Self::rs_ident(name), expr)
+        }
+    }
+
+    fn collect_captured_block_locals(
+        ctx: &Ctx,
+        bp_node: Option<Node<'a>>,
+        node_locals: &[String],
+    ) -> Vec<String> {
+        let mut cap_bl: Vec<String> = Vec::new();
+        if let Some(bp) = bp_node {
+            if bp.as_it_parameters_node().is_some() {
+                if ctx.captured_map.contains_key("__rubun_it") {
+                    cap_bl.push("__rubun_it".to_string());
+                }
+            } else if let Some(np) = bp.as_numbered_parameters_node() {
+                for k in 1..=np.maximum() {
+                    let nm = format!("_{}", k);
+                    if ctx.captured_map.contains_key(&nm) {
+                        cap_bl.push(nm);
+                    }
+                }
+            } else if let Some(bparams) = bp.as_block_parameters_node() {
+                if let Some(ps) = bparams.parameters() {
+                    for r in ps.requireds().iter() {
+                        if let Some(rp) = r.as_required_parameter_node() {
+                            let nm = cid_string(rp.name());
+                            if ctx.captured_map.contains_key(&nm) {
+                                cap_bl.push(nm);
+                            }
+                        }
+                    }
+                    for op in ps.optionals().iter() {
+                        if let Some(o) = op.as_optional_parameter_node() {
+                            let nm = cid_string(o.name());
+                            if ctx.captured_map.contains_key(&nm) {
+                                cap_bl.push(nm);
+                            }
+                        }
+                    }
+                    if let Some(rest) = ps.rest().and_then(|r| r.as_rest_parameter_node()) {
+                        if let Some(nm_id) = rest.name() {
+                            let nm = cid_string(nm_id);
+                            if ctx.captured_map.contains_key(&nm) {
+                                cap_bl.push(nm);
+                            }
+                        }
+                    }
+                }
+                for bl in bparams.locals().iter() {
+                    if let Some(blv) = bl.as_block_local_variable_node() {
+                        let nm = cid_string(blv.name());
+                        if ctx.captured_map.contains_key(&nm) {
+                            cap_bl.push(nm);
+                        }
+                    }
+                }
+            }
+        }
+        for lv in node_locals {
+            if ctx.captured_map.contains_key(lv) {
+                cap_bl.push(lv.clone());
+            }
+        }
+        cap_bl.sort();
+        cap_bl.dedup();
+        cap_bl
+    }
+
+    /// Allocate a fresh per-iteration child lexical env if this inlined block introduces
+    /// any block-local variables (params or locals) that are captured by an inner closure.
+    /// Ensures deferred closures inside loops (`items.each { |x| defer { x } }`) each see
+    /// their own iteration's values while still sharing outer captured variables via slot 1.
+    fn push_inlined_iter_env(
+        &mut self,
+        ctx: &mut Ctx,
+        bnode: &BlockNode<'a>,
+    ) -> Option<(Option<String>, usize, HashMap<String, (usize, usize)>)> {
+        let locals: Vec<String> = bnode.locals().iter().map(cid_string).collect();
+        let cap_bl = Self::collect_captured_block_locals(ctx, bnode.parameters(), &locals);
+        if cap_bl.is_empty() {
+            return None;
+        }
+        let saved = (ctx.env_var.clone(), ctx.env_depth, ctx.captured_map.clone());
+        let ienv = self.next_tmp();
+        let parent_expr = ctx.env_var.as_deref().unwrap_or("QNIL");
+        let _ = writeln!(
+            ctx.out,
+            "            let {}: VALUE = rubun_env_new({}, {});",
+            ienv,
+            cap_bl.len() + 2,
+            ctx.self_expr
+        );
+        let _ = writeln!(ctx.out, "            rubun_env_set({}, 1, {});", ienv, parent_expr);
+        let new_depth = ctx.env_depth + 1;
+        ctx.env_var = Some(ienv);
+        ctx.env_depth = new_depth;
+        for (i, lv) in cap_bl.into_iter().enumerate() {
+            ctx.captured_map.insert(lv, (new_depth, i + 2));
+        }
+        Some(saved)
+    }
+
+    fn pop_inlined_iter_env(
+        ctx: &mut Ctx,
+        saved: Option<(Option<String>, usize, HashMap<String, (usize, usize)>)>,
+    ) {
+        if let Some((ev, depth, cmap)) = saved {
+            ctx.env_var = ev;
+            ctx.env_depth = depth;
+            ctx.captured_map = cmap;
+        }
+    }
+
+    fn emit_inlined_block_body(
+        &mut self,
+        ctx: &mut Ctx,
+        bnode: &BlockNode<'a>,
+        b_locals: &HashSet<String>,
+        elem_res: &str,
+        brk_lbl: &str,
+        nxt_lbl: &str,
+        res_var: &str,
+    ) {
+        let old_bl = ctx.block_locals.clone();
+        ctx.block_locals.extend(b_locals.iter().cloned());
+        ctx.loop_stack.push(LoopEntry {
+            is_while: false,
+            res_var: res_var.to_string(),
+            elem_res_var: elem_res.to_string(),
+            break_label: brk_lbl.to_string(),
+            next_label: nxt_lbl.to_string(),
+        });
+        let _ = writeln!(ctx.out, "            {}: {{", nxt_lbl);
+        // Any captured block-locals in bnode.locals()/params already got a fresh QNIL-initialized
+        // per-iteration child env via push_inlined_iter_env() at the start of this iteration.
+        let v = match bnode.body() {
+            Some(b) => self.emit_expr(ctx, &b),
+            None => "QNIL".to_string(),
+        };
+        let _ = writeln!(ctx.out, "                {} = {};", elem_res, v);
+        ctx.out.push_str("            }\n");
+        ctx.loop_stack.pop();
+        ctx.block_locals = old_bl;
+    }
+
+    fn emit_inlined_fallback(&mut self, ctx: &mut Ctx, node: &CallNode<'a>, recv: &str, bound: Option<&str>) -> String {
+        let lazy_vars: Vec<String> = if ctx.env_var.is_none() {
+            self.method_info(ctx)
+                .map(|mi| {
+                    let mut v: Vec<String> = mi.inlined_captured_locals.iter().cloned().collect();
+                    v.sort();
+                    v
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !lazy_vars.is_empty() {
+            let mut lazy_map = HashMap::new();
+            for (i, lv) in lazy_vars.iter().enumerate() {
+                lazy_map.insert(lv.clone(), (0usize, i + 1));
+            }
+            let lenv = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "        let {}: VALUE = rubun_env_new({}, {});",
+                lenv,
+                lazy_vars.len() + 1,
+                ctx.self_expr
+            );
+            for lv in &lazy_vars {
+                let _ = writeln!(
+                    ctx.out,
+                    "        rubun_env_set({}, {}, {});",
+                    lenv,
+                    lazy_map[lv].1,
+                    self.lvar_lvalue(ctx, lv)
+                );
+            }
+            let saved_env = ctx.env_var.replace(lenv.clone());
+            let saved_depth = ctx.env_depth;
+            ctx.env_depth = 0;
+            let saved_map = std::mem::replace(&mut ctx.captured_map, lazy_map.clone());
+            let fb = self.emit_general_block_call_with_recv(ctx, node, recv, bound);
+            ctx.env_var = saved_env;
+            ctx.env_depth = saved_depth;
+            ctx.captured_map = saved_map;
+            for lv in &lazy_vars {
+                let w = self.emit_lvar_write(
+                    ctx,
+                    lv,
+                    &format!("rubun_env_get({}, {})", lenv, lazy_map[lv].1),
+                );
+                let _ = writeln!(ctx.out, "        {};", w);
+            }
+            fb
+        } else {
+            self.emit_general_block_call_with_recv(ctx, node, recv, bound)
+        }
+    }
+
+    fn emit_inlined_times(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+        recv: &str,
+        p0_name: Option<&str>,
+        b_locals: &HashSet<String>,
+        res: &str,
+    ) {
+        let brk_lbl = self.next_label("tbrk");
+        let nxt_lbl = self.next_label("tnxt");
+        let er = self.next_tmp();
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        let mid = self.intern_id("times");
+        let _ = writeln!(ctx.out, "    if fixnum_p({recv}) && rb_method_basic_definition_p(rb_cInteger, {mid}) != 0 {{");
+        let _ = writeln!(ctx.out, "        let _n: i64 = fix2long({});", recv);
+        let _ = writeln!(ctx.out, "        {} = {};", res, recv);
+        let _ = writeln!(ctx.out, "        {}: for _i in 0.._n {{", brk_lbl);
+        for lv in &bl_sorted {
+            let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
+        if let Some(p0) = p0_name {
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "long2fix(_i)"));
+        }
+        let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
+        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        Self::pop_inlined_iter_env(ctx, saved_ienv);
+        let _ = writeln!(ctx.out, "            let _ = {};", er);
+        ctx.out.push_str("        }\n    } else {\n");
+        let fb = self.emit_inlined_fallback(ctx, node, recv, None);
+        let _ = writeln!(ctx.out, "        {} = {};\n    }}", res, fb);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inlined_upto(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+        recv: &str,
+        lim: &str,
+        is_up: bool,
+        p0_name: Option<&str>,
+        b_locals: &HashSet<String>,
+        res: &str,
+    ) {
+        let brk_lbl = self.next_label("ubrk");
+        let nxt_lbl = self.next_label("unxt");
+        let er = self.next_tmp();
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        let mid = self.intern_id(if is_up { "upto" } else { "downto" });
+        let _ = writeln!(ctx.out, "    if fixnum_p({recv}) && fixnum_p({lim}) && rb_method_basic_definition_p(rb_cInteger, {mid}) != 0 {{");
+        let _ = writeln!(
+            ctx.out,
+            "        let mut _i: i64 = fix2long({}); let _b: i64 = fix2long({});",
+            recv, lim
+        );
+        let _ = writeln!(ctx.out, "        {} = {};", res, recv);
+        let cond = if is_up { "_i <= _b" } else { "_i >= _b" };
+        let _ = writeln!(ctx.out, "        {}: while {} {{", brk_lbl, cond);
+        for lv in &bl_sorted {
+            let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
+        if let Some(p0) = p0_name {
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "long2fix(_i)"));
+        }
+        let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
+        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        Self::pop_inlined_iter_env(ctx, saved_ienv);
+        let _ = writeln!(ctx.out, "            let _ = {};", er);
+        if is_up {
+            ctx.out.push_str("            _i += 1;\n");
+        } else {
+            ctx.out.push_str("            _i -= 1;\n");
+        }
+        ctx.out.push_str("        }\n    } else {\n");
+        let fb = self.emit_inlined_fallback(ctx, node, recv, Some(lim));
+        let _ = writeln!(ctx.out, "        {} = {};\n    }}", res, fb);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inlined_array_iter(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+        recv: &str,
+        m: &str,
+        memo: Option<&str>,
+        p0_name: Option<&str>,
+        p1_name: Option<&str>,
+        b_locals: &HashSet<String>,
+        res: &str,
+    ) {
+        let brk_lbl = self.next_label("ibrk");
+        let nxt_lbl = self.next_label("inxt");
+        let er = self.next_tmp();
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        let mid = self.intern_id(m);
+        let each_id = self.intern_id("each");
+        let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+        let _ = writeln!(ctx.out, "        let _len: isize = rarray_len({});", recv);
+        let mut has_cnt = false;
+        match m {
+            "map" | "collect" => {
+                let _ = writeln!(ctx.out, "        {} = rb_ary_new_capa(_len as c_long);", res);
+            }
+            "filter_map" | "select" | "filter" | "reject" => {
+                let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
+            }
+            "count" => {
+                has_cnt = true;
+                let _ = writeln!(ctx.out, "        let mut _cnt: i64 = 0;\n        {} = int2fix(0);", res);
+            }
+            "any?" => {
+                let _ = writeln!(ctx.out, "        {} = QFALSE;", res);
+            }
+            "all?" | "none?" => {
+                let _ = writeln!(ctx.out, "        {} = QTRUE;", res);
+            }
+            "find" | "detect" => {
+                let _ = writeln!(ctx.out, "        {} = QNIL;", res);
+            }
+            _ => {
+                let _ = writeln!(ctx.out, "        {} = {};", res, memo.unwrap_or(recv));
+            }
+        }
+        let _ = writeln!(ctx.out, "        let mut _i: isize = 0;");
+        let _ = writeln!(ctx.out, "        {brk_lbl}: {{");
+        let _ = writeln!(ctx.out, "        while _i < rarray_len({recv}) {{");
+        for lv in &bl_sorted {
+            let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
+        let _ = writeln!(ctx.out, "            let _el: VALUE = rarray_aref({}, _i);", recv);
+        if m == "each_with_index" || memo.is_some() {
+            if let Some(p0) = p0_name {
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_el"));
+            }
+            if let Some(p1) = p1_name {
+                let _ = writeln!(
+                    ctx.out,
+                    "            {};",
+                    self.emit_inlined_param_write(ctx, p1, memo.unwrap_or("long2fix(_i as i64)"))
+                );
+            }
+        } else if let Some(p1) = p1_name {
+            ctx.out.push_str("            let _pair: VALUE = rubun_to_ary_for_masgn(_el);\n");
+            if let Some(p0) = p0_name {
+                let _ = writeln!(
+                    ctx.out,
+                    "            {};",
+                    self.emit_inlined_param_write(
+                        ctx,
+                        p0,
+                        "if rarray_len(_pair) > 0 { rarray_aref(_pair, 0) } else { QNIL }"
+                    )
+                );
+            }
+            let _ = writeln!(
+                ctx.out,
+                "            {};",
+                self.emit_inlined_param_write(
+                    ctx,
+                    p1,
+                    "if rarray_len(_pair) > 1 { rarray_aref(_pair, 1) } else { QNIL }"
+                )
+            );
+        } else if let Some(p0) = p0_name {
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_el"));
+        }
+        let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
+        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        Self::pop_inlined_iter_env(ctx, saved_ienv);
+
+        match m {
+            "map" | "collect" => {
+                let _ = writeln!(ctx.out, "            rb_ary_push({}, {});", res, er);
+            }
+            "filter_map" => {
+                let _ = writeln!(ctx.out, "            if rtest({}) {{ rb_ary_push({}, {}); }}", er, res, er);
+            }
+            "select" | "filter" => {
+                let _ = writeln!(ctx.out, "            if rtest({}) {{ rb_ary_push({}, _el); }}", er, res);
+            }
+            "reject" => {
+                let _ = writeln!(ctx.out, "            if !rtest({}) {{ rb_ary_push({}, _el); }}", er, res);
+            }
+            "count" => {
+                let _ = writeln!(ctx.out, "            if rtest({}) {{ _cnt += 1; }}", er);
+            }
+            "any?" => {
+                let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = QTRUE; break {}; }}", er, res, brk_lbl);
+            }
+            "all?" => {
+                let _ = writeln!(ctx.out, "            if !rtest({}) {{ {} = QFALSE; break {}; }}", er, res, brk_lbl);
+            }
+            "none?" => {
+                let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = QFALSE; break {}; }}", er, res, brk_lbl);
+            }
+            "find" | "detect" => {
+                let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = _el; break {}; }}", er, res, brk_lbl);
+            }
+            _ => {
+                let _ = writeln!(ctx.out, "            let _ = {};", er);
+            }
+        }
+        ctx.out.push_str("            _i += 1;\n        }\n");
+        if has_cnt {
+            let _ = writeln!(ctx.out, "        {} = long2num(_cnt);", res);
+        }
+        ctx.out.push_str("        }\n    } else {\n");
+        let fb = self.emit_inlined_fallback(ctx, node, recv, memo);
+        let _ = writeln!(ctx.out, "        {} = {};\n    }}", res, fb);
+    }
+
+    // ── General Blocks & Lambdas ────────────────────────────────────────────
+
+    fn emit_general_block_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> String {
+        let recv = match node.receiver() {
+            Some(r) => self.emit_expr(ctx, &r),
+            None => ctx.self_expr.clone(),
+        };
+        self.emit_general_block_call_with_recv(ctx, node, &recv, None)
+    }
+
+    fn emit_general_block_call_with_recv(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+        bound: Option<&str>,
+    ) -> String {
+        let bnode = node.block().unwrap().as_block_node().unwrap();
+        let args: Vec<Node<'a>> = node
+            .arguments()
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let nm = cid_string(node.name());
+        let is_kernel_or_fcall = node.receiver().is_none()
+            || node
+                .receiver()
+                .and_then(|r| r.as_constant_read_node())
+                .map_or(false, |cr| cid_str(&cr.name()) == "Kernel");
+
+        if is_kernel_or_fcall && args.is_empty() {
+            if nm == "lambda" {
+                let (cb_name, data_expr) = self.emit_block_callback(ctx, &bnode, true, false);
+                let t = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: VALUE = rubun_lambda_new({}, {});", t, cb_name, data_expr);
+                return t;
+            }
+            if nm == "proc" {
+                let (cb_name, data_expr) = self.emit_block_callback(ctx, &bnode, false, false);
+                let t = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: VALUE = rb_proc_new({}, {});", t, cb_name, data_expr);
+                return t;
+            }
+        }
+
+        if is_kernel_or_fcall
+            && nm == "catch"
+            && args.len() == 1
+            && args[0].as_splat_node().is_none()
+            && args[0].as_keyword_hash_node().is_none()
+            && bnode.parameters().is_none()
+        {
+            let tag_val = self.emit_expr(ctx, &args[0]);
+            let (cb_name, data_expr) = self.emit_block_callback(ctx, &bnode, false, false);
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_catch_obj({}, {}, {});",
+                t, tag_val, cb_name, data_expr
+            );
+            return t;
+        }
+
+        let rebind = matches!(
+            nm.as_str(),
+            "instance_eval"
+                | "class_eval"
+                | "module_eval"
+                | "instance_exec"
+                | "class_exec"
+                | "module_exec"
+                | "define_method"
+                | "define_singleton_method"
+                | "redefine_method"
+        ) || (nm == "new"
+            && node.receiver().map_or(false, |r| {
+                r.as_constant_read_node()
+                    .map_or(false, |cr| matches!(cid_str(&cr.name()), "Class" | "Module" | "Struct"))
+                    || r.as_constant_path_node()
+                        .and_then(|cp| cp.name())
+                        .map_or(false, |id| matches!(cid_str(&id), "Class" | "Module" | "Struct"))
+            }))
+            || (nm == "define"
+                && node
+                    .receiver()
+                    .and_then(|r| r.as_constant_read_node())
+                    .map_or(false, |cr| cid_str(&cr.name()) == "Data"));
+
+        let (cb_name, data_expr) = self.emit_block_callback(ctx, &bnode, false, rebind);
+        let has_splat = args.iter().any(|a| a.as_splat_node().is_some());
+        let has_kw = args.iter().any(|a| a.as_keyword_hash_node().is_some());
+        let mid = self.intern_id(&nm);
+        let t = self.next_tmp();
+        let is_fcall = node.receiver().is_none()
+            || node.receiver().map_or(false, |r| r.as_self_node().is_some());
+        if !ctx.in_erb && !is_fcall && args.is_empty() && matches!(nm.as_str(), "each" | "each_pair")
+            && fixed_block_args(&bnode, 2)
+        {
+            let _ = writeln!(ctx.out, "    let {t}: VALUE = rubun_hash_pair_block({recv}, {mid}, {cb_name}, {data_expr});");
+            return t;
+        }
+        let single_arg = ctx.in_erb && fixed_block_args(&bnode, 1);
+        let (blk_fn, block_args) = if ctx.in_erb && (single_arg || bnode.parameters().is_none()) {
+            let with_block = if is_fcall { "rubun_fcall_with_block_kw" } else { "rb_funcall_with_block_kw" };
+            (with_block, format!("rubun_erb_helper_proc({}, {}, {}, {single_arg})", ctx.self_expr, cb_name, data_expr))
+        } else {
+            let call = if is_fcall { "rubun_fcall_block_kw" } else { "rb_block_call_kw" };
+            (call, format!("{}, {}", cb_name, data_expr))
+        };
+
+        if !has_splat && !has_kw {
+            let vals: Vec<String> = match bound {
+                Some(bound) => vec![bound.to_owned()],
+                None => args.iter().map(|a| self.emit_expr(ctx, a)).collect(),
+            };
+            if vals.is_empty() {
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = {}({}, {}, 0, core::ptr::null(), {}, RB_NO_KEYWORDS);",
+                    t, blk_fn, recv, mid, block_args
+                );
+            } else {
+                let av = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = {}({}, {}, {}, {}.as_ptr(), {}, RB_NO_KEYWORDS);",
+                    t, blk_fn, recv, mid, vals.len(), av, block_args
+                );
+            }
+        } else if !has_splat && has_kw {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            let av = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}({}, {}, {}, {}.as_ptr(), {}, RB_PASS_KEYWORDS);",
+                t, blk_fn, recv, mid, vals.len(), av, block_args
+            );
+        } else {
+            let arg_ary = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_ary_new_capa({} as c_long);", arg_ary, args.len());
+            let mut kw_flag = "RB_NO_KEYWORDS";
+            for (i, a) in args.iter().enumerate() {
+                if let Some(sp) = a.as_splat_node() {
+                    let sv = match sp.expression() {
+                        Some(e) => self.emit_expr(ctx, &e),
+                        None => "QNIL".to_string(),
+                    };
+                    let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", arg_ary, sv);
+                } else if a.as_keyword_hash_node().is_some() && i + 1 == args.len() {
+                    kw_flag = "RB_PASS_KEYWORDS";
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                } else {
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                }
+            }
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}({}, {}, rarray_len({}) as c_int, rarray_const_ptr({}), {}, {});\n    core::hint::black_box({});",
+                t, blk_fn, recv, mid, arg_ary, arg_ary, block_args, kw_flag, arg_ary
+            );
+        }
+        t
+    }
+
+    fn emit_block_pass_call_with_recv(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+    ) -> String {
+        let ba = node.block().unwrap().as_block_argument_node().unwrap();
+        let args: Vec<Node<'a>> = node
+            .arguments()
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let has_splat = args.iter().any(|a| a.as_splat_node().is_some());
+        let has_kw = args.iter().any(|a| a.as_keyword_hash_node().is_some());
+        let mid = self.intern_id(cid_str(&node.name()));
+        let t = self.next_tmp();
+        let is_fcall = node.receiver().is_none()
+            || node.receiver().map_or(false, |r| r.as_self_node().is_some());
+
+        let bexpr_node = ba.expression();
+        let fwd_name = self
+            .method_info(ctx)
+            .and_then(|mi| mi.forward_only_block_param.as_deref());
+        let is_fwd_named = !ctx.in_c_block
+            && fwd_name.is_some()
+            && bexpr_node
+                .as_ref()
+                .and_then(|e| e.as_local_variable_read_node())
+                .map_or(false, |lv| Some(cid_str(&lv.name())) == fwd_name);
+        let is_fwd_anon = !ctx.in_c_block
+            && self.method_info(ctx).map_or(false, |mi| mi.anon_forward_block)
+            && bexpr_node.is_none();
+
+        if is_fwd_named || is_fwd_anon {
+            if ctx.no_block_variant {
+                return self.emit_call_with_recv(ctx, node, recv);
+            }
+            let pass_fn = if is_fcall {
+                "rubun_fcall_passing_block_kw"
+            } else {
+                "rb_funcall_passing_block_kw"
+            };
+            if !has_splat {
+                let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+                let kw_flag = if has_kw { "RB_PASS_KEYWORDS" } else { "RB_NO_KEYWORDS" };
+                if vals.is_empty() {
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = {}({}, {}, 0, core::ptr::null(), {});",
+                        t, pass_fn, recv, mid, kw_flag
+                    );
+                } else {
+                    let av = self.next_tmp();
+                    let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = {}({}, {}, {}, {}.as_ptr(), {});",
+                        t, pass_fn, recv, mid, vals.len(), av, kw_flag
+                    );
+                }
+            } else {
+                let arg_ary = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: VALUE = rb_ary_new_capa({} as c_long);", arg_ary, args.len());
+                let mut kw_flag = "RB_NO_KEYWORDS";
+                for (i, a) in args.iter().enumerate() {
+                    if let Some(sp) = a.as_splat_node() {
+                        let sv = match sp.expression() {
+                            Some(e) => self.emit_expr(ctx, &e),
+                            None => "QNIL".to_string(),
+                        };
+                        let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", arg_ary, sv);
+                    } else if a.as_keyword_hash_node().is_some() && i + 1 == args.len() {
+                        kw_flag = "RB_PASS_KEYWORDS";
+                        let av = self.emit_expr(ctx, a);
+                        let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                    } else {
+                        let av = self.emit_expr(ctx, a);
+                        let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                    }
+                }
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = {}({}, {}, rarray_len({}) as c_int, rarray_const_ptr({}), {});\n    core::hint::black_box({});",
+                    t, pass_fn, recv, mid, arg_ary, arg_ary, kw_flag, arg_ary
+                );
+            }
+            return t;
+        }
+
+        let bexpr = match bexpr_node {
+            Some(e) => self.emit_expr(ctx, &e),
+            None => "QNIL".to_string(),
+        };
+        let call_fn = if is_fcall {
+            "rubun_fcall_with_block_kw"
+        } else {
+            "rb_funcall_with_block_kw"
+        };
+        let bp = self.next_tmp();
+        let to_proc_id = self.intern_id("to_proc");
+        let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};", bp, bexpr);
+        let _ = writeln!(
+            ctx.out,
+            "    if !nil_p({}) && !rtest(rb_obj_is_proc({})) {{ {} = rb_funcallv({}, {}, 0, core::ptr::null()); }}",
+            bp, bp, bp, bp, to_proc_id
+        );
+
+        if !has_splat {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            let kw_flag = if has_kw { "RB_PASS_KEYWORDS" } else { "RB_NO_KEYWORDS" };
+            if vals.is_empty() {
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = {}({}, {}, 0, core::ptr::null(), {}, {});",
+                    t, call_fn, recv, mid, bp, kw_flag
+                );
+            } else {
+                let av = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = {}({}, {}, {}, {}.as_ptr(), {}, {});",
+                    t, call_fn, recv, mid, vals.len(), av, bp, kw_flag
+                );
+            }
+        } else {
+            let arg_ary = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_ary_new_capa({} as c_long);", arg_ary, args.len());
+            let mut kw_flag = "RB_NO_KEYWORDS";
+            for (i, a) in args.iter().enumerate() {
+                if let Some(sp) = a.as_splat_node() {
+                    let sv = match sp.expression() {
+                        Some(e) => self.emit_expr(ctx, &e),
+                        None => "QNIL".to_string(),
+                    };
+                    let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", arg_ary, sv);
+                } else if a.as_keyword_hash_node().is_some() && i + 1 == args.len() {
+                    kw_flag = "RB_PASS_KEYWORDS";
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                } else {
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                }
+            }
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = {}({}, {}, rarray_len({}) as c_int, rarray_const_ptr({}), {}, {});\n    core::hint::black_box({});",
+                t, call_fn, recv, mid, arg_ary, arg_ary, bp, kw_flag, arg_ary
+            );
+        }
+        t
+    }
+
+    fn emit_lambda_node(&mut self, ctx: &mut Ctx, node: &LambdaNode<'a>) -> String {
+        let (cb_name, data_expr) = self.emit_lambda_callback(ctx, node);
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {}: VALUE = rubun_lambda_new({}, {});", t, cb_name, data_expr);
+        t
+    }
+
+    fn emit_block_callback(
+        &mut self,
+        ctx: &mut Ctx,
+        bnode: &BlockNode<'a>,
+        is_lambda: bool,
+        rebind_self: bool,
+    ) -> (String, String) {
+        let locals: Vec<String> = bnode.locals().iter().map(cid_string).collect();
+        self.emit_closure_callback_common(ctx, bnode.parameters(), bnode.body(), &locals, is_lambda, rebind_self)
+    }
+
+    fn emit_lambda_callback(&mut self, ctx: &mut Ctx, lnode: &LambdaNode<'a>) -> (String, String) {
+        let locals: Vec<String> = lnode.locals().iter().map(cid_string).collect();
+        self.emit_closure_callback_common(ctx, lnode.parameters(), lnode.body(), &locals, true, false)
+    }
+
+    fn emit_closure_callback_common(
+        &mut self,
+        ctx: &mut Ctx,
+        bp_node: Option<Node<'a>>,
+        body: Option<Node<'a>>,
+        node_locals: &[String],
+        is_lambda: bool,
+        rebind_self: bool,
+    ) -> (String, String) {
+        let cb_name = self.next_helper();
+        let has_outer_env = ctx.env_var.is_some();
+        let pack_var = ctx.env_var.clone().unwrap_or_else(|| ctx.self_expr.clone());
+
+        let is_it = bp_node.as_ref().map_or(false, |b| b.as_it_parameters_node().is_some());
+        let num_max = bp_node
+            .as_ref()
+            .and_then(|b| b.as_numbered_parameters_node())
+            .map(|n| n.maximum() as usize);
+        let bparams_node = bp_node
+            .as_ref()
+            .and_then(|b| b.as_block_parameters_node());
+        let bparams = bparams_node.as_ref().and_then(|bp| bp.parameters());
+
+        let mut b_locals: HashSet<String> = HashSet::new();
+        if is_it {
+            b_locals.insert("__rubun_it".to_string());
+        } else if let Some(mx) = num_max {
+            for k in 1..=mx {
+                b_locals.insert(format!("_{}", k));
+            }
+        } else {
+            if let Some(ref ps) = bparams {
+                for rp in ps.requireds().iter() {
+                    if let Some(r) = rp.as_required_parameter_node() {
+                        b_locals.insert(cid_string(r.name()));
+                    } else if let Some(mt) = rp.as_multi_target_node() {
+                        for l in mt.lefts().iter() {
+                            if let Some(r) = l.as_required_parameter_node() {
+                                b_locals.insert(cid_string(r.name()));
+                            } else if let Some(lt) = l.as_local_variable_target_node() {
+                                b_locals.insert(cid_string(lt.name()));
+                            }
+                        }
+                    }
+                }
+                for op in ps.optionals().iter() {
+                    if let Some(o) = op.as_optional_parameter_node() {
+                        b_locals.insert(cid_string(o.name()));
+                    }
+                }
+                if let Some(rest) = ps.rest().and_then(|r| r.as_rest_parameter_node()) {
+                    if let Some(nm) = rest.name() {
+                        b_locals.insert(cid_string(nm));
+                    }
+                }
+            }
+            if let Some(ref bpn) = bparams_node {
+                for bl in bpn.locals().iter() {
+                    if let Some(blv) = bl.as_block_local_variable_node() {
+                        b_locals.insert(cid_string(blv.name()));
+                    }
+                }
+            }
+        }
+        for lv in node_locals {
+            if !ctx.captured_map.contains_key(lv) {
+                b_locals.insert(lv.clone());
+            }
+        }
+        b_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
+
+        let mut bctx = ctx.clone();
+        bctx.self_expr = "b_self".to_string();
+        bctx.env_var = if has_outer_env { Some("b_outer_env".to_string()) } else { None };
+        bctx.has_frame = false;
+        bctx.in_rescue_cb = false;
+        bctx.in_c_block = true;
+        bctx.in_lambda = is_lambda;
+        bctx.block_locals.extend(b_locals.iter().cloned());
+        bctx.block_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
+        bctx.loop_stack.clear();
+        bctx.out = String::new();
+
+        if rebind_self {
+            bctx.out.push_str("    let b_self: VALUE = rb_current_receiver();\n");
+        } else if ctx.in_erb {
+            let lex_self = if has_outer_env { "rubun_env_get(data, 0)" } else { "data" };
+            let _ = writeln!(
+                bctx.out,
+                "    let _vm_self: VALUE = rb_current_receiver();\n    let b_self: VALUE = if _vm_self != rubun_mRubun {{ _vm_self }} else {{ {} }};",
+                lex_self
+            );
+        } else if has_outer_env {
+            bctx.out.push_str("    let b_self: VALUE = rubun_env_get(data, 0);\n");
+        } else {
+            bctx.out.push_str("    let b_self: VALUE = data;\n");
+        }
+        if has_outer_env {
+            bctx.out.push_str("    let b_outer_env: VALUE = data;\n");
+        }
+        if ctx.in_erb {
+            let ob_ivc = self.next_ivc();
+            let ob_id = self.intern_id("@output_buffer");
+            let _ = writeln!(bctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ob_ivc);
+            let _ = writeln!(
+                bctx.out,
+                "    let mut erb_ob: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), b_self, {});",
+                ob_ivc, ob_id
+            );
+            bctx.out.push_str("    let mut erb_raw_buf: VALUE = rubun_erb_output_buffer_raw(erb_ob);\n");
+        }
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        for lv in &bl_sorted {
+            let _ = writeln!(bctx.out, "    let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let cap_bl = Self::collect_captured_block_locals(ctx, bp_node, node_locals);
+        if !cap_bl.is_empty() {
+            let parent_expr = if has_outer_env { "b_outer_env" } else { "QNIL" };
+            let _ = writeln!(
+                bctx.out,
+                "    let b_child_env: VALUE = rubun_env_new({}, b_self);",
+                cap_bl.len() + 2
+            );
+            let _ = writeln!(bctx.out, "    rubun_env_set(b_child_env, 1, {});", parent_expr);
+            bctx.env_var = Some("b_child_env".to_string());
+            bctx.env_depth = ctx.env_depth + 1;
+            for (i, lv) in cap_bl.into_iter().enumerate() {
+                bctx.captured_map.insert(lv, (bctx.env_depth, i + 2));
+            }
+        }
+
+        let total_named = if is_it {
+            1
+        } else if let Some(mx) = num_max {
+            mx
+        } else if let Some(ref ps) = bparams {
+            ps.requireds().len() + ps.optionals().len()
+        } else {
+            0
+        };
+
+        let has_rest = bparams.as_ref().is_some_and(|params| params.rest().is_some());
+        let use_splat_ary = !is_lambda && (total_named > 1 || (total_named > 0 && has_rest));
+        if use_splat_ary {
+            bctx.out.push_str("    let mut _splat_ary: VALUE = QNIL;\n    let mut _bargc: c_int = argc;\n");
+            bctx.out.push_str("    if argc == 1 && rb_type_p(*argv, RUBY_T_ARRAY) {\n");
+            bctx.out.push_str("        _splat_ary = *argv;\n        _bargc = rarray_len(_splat_ary) as c_int;\n    }\n");
+        } else {
+            bctx.out.push_str("    let _bargv: *const VALUE = argv;\n    let _bargc: c_int = argc;\n");
+        }
+        let arg_at = |i: usize| -> String {
+            if use_splat_ary {
+                format!("if !nil_p(_splat_ary) {{ rarray_aref(_splat_ary, {}) }} else {{ *argv.add({}) }}", i, i)
+            } else {
+                format!("*_bargv.add({})", i)
+            }
+        };
+
+        if is_it {
+            let w = self.emit_lvar_write(&bctx, "__rubun_it", "if _bargc > 0 { *_bargv } else { QNIL }");
+            let _ = writeln!(bctx.out, "    {};", w);
+        } else if let Some(mx) = num_max {
+            for i in 0..mx {
+                let w = self.emit_lvar_write(
+                    &bctx,
+                    &format!("_{}", i + 1),
+                    &format!("if _bargc > {} {{ {} }} else {{ QNIL }}", i, arg_at(i)),
+                );
+                let _ = writeln!(bctx.out, "    {};", w);
+            }
+        } else if let Some(ref ps) = bparams {
+            let req_len = ps.requireds().len();
+            let opt_len = ps.optionals().len();
+            for (i, rp) in ps.requireds().iter().enumerate() {
+                if let Some(r) = rp.as_required_parameter_node() {
+                    let w = self.emit_lvar_write(
+                        &bctx,
+                        cid_str(&r.name()),
+                        &format!("if _bargc > {} {{ {} }} else {{ QNIL }}", i, arg_at(i)),
+                    );
+                    let _ = writeln!(bctx.out, "    {};", w);
+                } else if let Some(mt) = rp.as_multi_target_node() {
+                    let _ = writeln!(
+                        bctx.out,
+                        "    {{ let _mt = rubun_to_ary_for_masgn(if _bargc > {} {{ {} }} else {{ QNIL }});",
+                        i, arg_at(i)
+                    );
+                    for (j, l) in mt.lefts().iter().enumerate() {
+                        let lname = l
+                            .as_required_parameter_node()
+                            .map(|r| cid_string(r.name()))
+                            .or_else(|| l.as_local_variable_target_node().map(|lt| cid_string(lt.name())));
+                        if let Some(ln) = lname {
+                            let w = self.emit_lvar_write(
+                                &bctx,
+                                &ln,
+                                &format!("if rarray_len(_mt) > {} {{ rarray_aref(_mt, {}) }} else {{ QNIL }}", j, j),
+                            );
+                            let _ = writeln!(bctx.out, "        {};", w);
+                        }
+                    }
+                    bctx.out.push_str("    }\n");
+                }
+            }
+            for (i, op) in ps.optionals().iter().enumerate() {
+                if let Some(o) = op.as_optional_parameter_node() {
+                    let idx = req_len + i;
+                    let nm = cid_string(o.name());
+                    let _ = writeln!(bctx.out, "    if _bargc > {} {{", idx);
+                    let w1 = self.emit_lvar_write(&bctx, &nm, &arg_at(idx));
+                    let _ = writeln!(bctx.out, "        {};", w1);
+                    bctx.out.push_str("    } else {\n");
+                    let dv = self.emit_expr(&mut bctx, &o.value());
+                    let w2 = self.emit_lvar_write(&bctx, &nm, &dv);
+                    let _ = writeln!(bctx.out, "        {};", w2);
+                    bctx.out.push_str("    }\n");
+                }
+            }
+            if let Some(rest) = ps.rest().and_then(|r| r.as_rest_parameter_node()) {
+                if let Some(nm) = rest.name() {
+                    let rs = req_len + opt_len;
+                    let expr = if use_splat_ary {
+                        format!(
+                            "if _bargc > {} {{ if !nil_p(_splat_ary) {{ let _ra = rb_ary_new_capa((_bargc - {}) as c_long); for _ri in {}.._bargc {{ rb_ary_push(_ra, rarray_aref(_splat_ary, _ri as isize)); }} _ra }} else {{ rb_ary_new_from_values((_bargc - {}) as c_long, argv.add({})) }} }} else {{ rb_ary_new() }}",
+                            rs, rs, rs, rs, rs
+                        )
+                    } else {
+                        format!(
+                            "if _bargc > {} {{ rb_ary_new_from_values((_bargc - {}) as c_long, _bargv.add({})) }} else {{ rb_ary_new() }}",
+                            rs, rs, rs
+                        )
+                    };
+                    let w = self.emit_lvar_write(&bctx, cid_str(&nm), &expr);
+                    let _ = writeln!(bctx.out, "    {};", w);
+                }
+            }
+        }
+
+        let res = match body {
+            Some(b) => self.emit_expr(&mut bctx, &b),
+            None => "QNIL".to_string(),
+        };
+        let _ = writeln!(bctx.out, "    {}", res);
+
+        let mut h = String::with_capacity(bctx.out.len() + 128);
+        let _ = writeln!(
+            h,
+            "\nunsafe extern \"C\" fn {}(_yielded_arg: VALUE, data: VALUE, argc: c_int, argv: *const VALUE, _blockarg: VALUE) -> VALUE {{",
+            cb_name
+        );
+        h.push_str(&bctx.out);
+        h.push_str("}\n");
+        self.part_defs[ctx.part].push_str(&h);
+
+        (cb_name, pack_var)
+    }
+
+    // ── Yield, Super, Defined? ──────────────────────────────────────────────
+
+    fn emit_yield_node(&mut self, ctx: &mut Ctx, args_opt: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
+        let args: Vec<Node<'a>> = args_opt
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let has_splat = args.iter().any(|a| a.as_splat_node().is_some());
+        let has_kw = args.iter().any(|a| a.as_keyword_hash_node().is_some());
+        let t = self.next_tmp();
+        if args.is_empty() {
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_yield_values2(0, core::ptr::null());", t);
+        } else if !has_splat && !has_kw && args.len() == 1 {
+            let v = self.emit_expr(ctx, &args[0]);
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_yield({});", t, v);
+        } else if !has_splat {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            let av = self.next_tmp();
+            let kw_flag = if has_kw { "RB_PASS_KEYWORDS" } else { "RB_NO_KEYWORDS" };
+            let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_yield_values_kw({}, {}.as_ptr(), {});",
+                t, vals.len(), av, kw_flag
+            );
+        } else {
+            let arg_ary = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_ary_new_capa({} as c_long);", arg_ary, args.len());
+            let mut kw_flag = "RB_NO_KEYWORDS";
+            for (i, a) in args.iter().enumerate() {
+                if let Some(sp) = a.as_splat_node() {
+                    let sv = match sp.expression() {
+                        Some(e) => self.emit_expr(ctx, &e),
+                        None => "QNIL".to_string(),
+                    };
+                    let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", arg_ary, sv);
+                } else if a.as_keyword_hash_node().is_some() && i + 1 == args.len() {
+                    kw_flag = "RB_PASS_KEYWORDS";
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                } else {
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                }
+            }
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_yield_values_kw(rarray_len({}) as c_int, rarray_const_ptr({}), {});\n    core::hint::black_box({});",
+                t, arg_ary, arg_ary, kw_flag, arg_ary
+            );
+        }
+        t
+    }
+
+    fn emit_super_node(&mut self, ctx: &mut Ctx, args_opt: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
+        let args: Vec<Node<'a>> = args_opt
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        let has_splat = args.iter().any(|a| a.as_splat_node().is_some());
+        let has_kw = args.iter().any(|a| a.as_keyword_hash_node().is_some());
+        let t = self.next_tmp();
+        if !has_splat {
+            let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
+            let kw_flag = if has_kw { "RB_PASS_KEYWORDS" } else { "RB_NO_KEYWORDS" };
+            if vals.is_empty() {
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rb_call_super_kw(0, core::ptr::null(), {});",
+                    t, kw_flag
+                );
+            } else {
+                let av = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rb_call_super_kw({}, {}.as_ptr(), {});",
+                    t, vals.len(), av, kw_flag
+                );
+            }
+        } else {
+            let arg_ary = self.next_tmp();
+            let _ = writeln!(ctx.out, "    let {}: VALUE = rb_ary_new_capa({} as c_long);", arg_ary, args.len());
+            let mut kw_flag = "RB_NO_KEYWORDS";
+            for (i, a) in args.iter().enumerate() {
+                if let Some(sp) = a.as_splat_node() {
+                    let sv = match sp.expression() {
+                        Some(e) => self.emit_expr(ctx, &e),
+                        None => "QNIL".to_string(),
+                    };
+                    let _ = writeln!(ctx.out, "    rubun_concat_splat({}, {});", arg_ary, sv);
+                } else if a.as_keyword_hash_node().is_some() && i + 1 == args.len() {
+                    kw_flag = "RB_PASS_KEYWORDS";
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                } else {
+                    let av = self.emit_expr(ctx, a);
+                    let _ = writeln!(ctx.out, "    rb_ary_push({}, {});", arg_ary, av);
+                }
+            }
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_call_super_kw(rarray_len({}) as c_int, rarray_const_ptr({}), {});\n    core::hint::black_box({});",
+                t, arg_ary, arg_ary, kw_flag, arg_ary
+            );
+        }
+        t
+    }
+
+    fn emit_forwarding_super_node(&mut self, ctx: &mut Ctx) -> String {
+        let t = self.next_tmp();
+        let mi = self.method_info(ctx).unwrap();
+        let params = mi.def_node.parameters();
+        let req_names: Vec<String> = params
+            .as_ref()
+            .map(|p| {
+                p.requireds()
+                    .iter()
+                    .filter_map(|r| r.as_required_parameter_node().map(|rp| cid_string(rp.name())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let opt_names: Vec<String> = params
+            .as_ref()
+            .map(|p| {
+                p.optionals()
+                    .iter()
+                    .filter_map(|o| o.as_optional_parameter_node().map(|op| cid_string(op.name())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let post_names: Vec<String> = params
+            .as_ref()
+            .map(|p| {
+                p.posts()
+                    .iter()
+                    .filter_map(|r| r.as_required_parameter_node().map(|rp| cid_string(rp.name())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_rest = params.as_ref().map_or(false, |p| p.rest().is_some());
+        let has_destructured = params.as_ref().map_or(false, |p| {
+            p.requireds().len() != req_names.len() || p.posts().len() != post_names.len()
+        });
+        let simple_pos = !mi.uses_keywords && !has_rest && !has_destructured;
+
+        if simple_pos {
+            let mut all_names = req_names;
+            all_names.extend(opt_names);
+            all_names.extend(post_names);
+            if all_names.is_empty() {
+                let _ = writeln!(ctx.out, "    let {}: VALUE = rb_call_super(0, core::ptr::null());", t);
+            } else {
+                let av = self.next_tmp();
+                let vals: Vec<String> = all_names.iter().map(|nm| self.lvar_lvalue(ctx, nm)).collect();
+                let _ = writeln!(ctx.out, "    let {}: [VALUE; {}] = [{}];", av, vals.len(), vals.join(", "));
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rb_call_super({}, {}.as_ptr());",
+                    t, vals.len(), av
+                );
+            }
+        } else if ctx.has_frame {
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_call_super_kw((*f)._argc, (*f)._argv as *const VALUE, rb_pass_called_keywords());",
+                t
+            );
+        } else {
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_call_super_kw(argc, argv as *const VALUE, rb_pass_called_keywords());",
+                t
+            );
+        }
+        t
+    }
+
+    fn emit_defined_node(&mut self, ctx: &mut Ctx, node: &ruby_prism::DefinedNode<'a>) -> String {
+        let v = node.value();
+        let t = self.next_tmp();
+        if let Some(cr) = v.as_constant_read_node() {
+            let id = self.intern_id(cid_str(&cr.name()));
+            let fs = self.intern_fstr(b"constant");
+            if ctx.nesting_names.is_empty() && !ctx.in_sclass {
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = if rubun_const_defined_nested(core::ptr::null(), 0, {}, {}) {{ {} }} else {{ QNIL }};",
+                    t, ctx.self_expr, id, fs
+                );
+            } else {
+                let extra_sclass = if ctx.in_sclass { 1 } else { 0 };
+                let n = ctx.nesting_names.len() + extra_sclass;
+
+                let _ = writeln!(ctx.out, "    let {}: VALUE = {{", t);
+                let _ = writeln!(ctx.out, "        let mut nest_{}: [VALUE; {}] = [QNIL; {}];", t, n, n);
+                self.emit_lexical_scopes(ctx, &t);
+                let _ = writeln!(
+                    ctx.out,
+                    "        if rubun_const_defined_nested(nest_{}.as_ptr(), {}, {}, {}) {{ {} }} else {{ QNIL }}\n    }};",
+                    t, n, ctx.self_expr, id, fs
+                );
+            }
+        } else if let Some(cp) = v.as_constant_path_node() {
+            if cp.parent().is_none() {
+                let id = self.intern_id(&cp.name().map(cid_string).unwrap_or_default());
+                let fs = self.intern_fstr(b"constant");
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = if rb_const_defined(rb_cObject, {}) != 0 {{ {} }} else {{ QNIL }};",
+                    t, id, fs
+                );
+            } else {
+                let sl = String::from_utf8_lossy(v.location().as_slice());
+                let code = format!("defined?({})", sl);
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rb_eval_string({});",
+                    t,
+                    Self::rs_cstr(code.as_bytes())
+                );
+            }
+        } else if let Some(iv) = v.as_instance_variable_read_node() {
+            let ivc = self.next_ivc();
+            let id = self.intern_id(cid_str(&iv.name()));
+            let fs = self.intern_fstr(b"instance-variable");
+            let _ = writeln!(ctx.out, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = if rtest(rubun_ivar_defined_ic(core::ptr::addr_of_mut!({}), {}, {})) {{ {} }} else {{ QNIL }};",
+                t, ivc, ctx.self_expr, id, fs
+            );
+        } else if v.as_local_variable_read_node().is_some() {
+            let fs = self.intern_fstr(b"local-variable");
+            let _ = writeln!(ctx.out, "    let {}: VALUE = {};", t, fs);
+        } else if v.as_yield_node().is_some() {
+            let fs = self.intern_fstr(b"yield");
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = if rb_block_given_p() != 0 {{ {} }} else {{ QNIL }};",
+                t, fs
+            );
+        } else {
+            let sl = String::from_utf8_lossy(v.location().as_slice());
+            let code = format!("defined?({})", sl);
+            let _ = writeln!(
+                ctx.out,
+                "    let {}: VALUE = rb_eval_string({});",
+                t,
+                Self::rs_cstr(code.as_bytes())
+            );
+        }
+        t
+    }
+}

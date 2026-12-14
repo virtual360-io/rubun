@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rubun-rt",
+    "crates/rubun-compiler",
+]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"

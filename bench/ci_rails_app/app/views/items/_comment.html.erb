@@ -1,0 +1,10 @@
+<div class="comment-card<%= " pinned" if comment.pinned %>" data-comment-id="<%= comment.id %>">
+  <header class="comment-meta">
+    <strong><%= comment.author_email %></strong>
+    <span><%= time_ago_in_words(comment.created_at) %> ago</span>
+    <% if comment.pinned %><span class="pin-flag">pinned</span><% end %>
+  </header>
+  <div class="comment-body">
+    <%= render_safe_markdown(comment.body_html) %>
+  </div>
+</div>

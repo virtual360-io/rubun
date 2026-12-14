@@ -1,0 +1,21 @@
+<section class="endpoint-doc" id="<%= sec[:id] %>">
+  <h2><span class="http-method method-<%= sec[:method].downcase %>"><%= sec[:method] %></span> <code><%= sec[:path] %></code></h2>
+  <p class="summary"><%= sec[:summary] %></p>
+  <p class="desc"><%= sec[:description] %></p>
+  <table>
+    <thead>
+      <tr><th>Parameter</th><th>Type</th><th>Required</th><th>Description</th></tr>
+    </thead>
+    <tbody>
+      <% sec[:params].each do |p| %>
+        <tr>
+          <td><code><%= p[:name] %></code></td>
+          <td><%= p[:type] %></td>
+          <td><%= p[:required] ? "yes" : "no" %></td>
+          <td><%= p[:desc] %></td>
+        </tr>
+      <% end %>
+    </tbody>
+  </table>
+  <pre><code><%= sec[:example_json] %></code></pre>
+</section>

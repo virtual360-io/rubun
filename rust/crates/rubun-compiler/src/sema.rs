@@ -1,0 +1,2475 @@
+use crate::ast_util::{
+    bytes_string, cid_str, cid_string, extract_block_own_locals, extract_lambda_own_locals,
+    fnv1a_hex, integer_to_i64, is_supported_node, loc_key, node_type_name, resolve_const_path_str,
+    single_body_stmt, NodeKey,
+};
+use crate::loader::ParsedFile;
+use ruby_prism::{BlockNode, CallNode, DefNode, LambdaNode, Node, Visit};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Public = 0,
+    Private = 1,
+    Protected = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArityKind {
+    Fixed,
+    Vararg,
+    CrubyFrame,
+    MemoIvarReader,
+    YarvFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualEntry {
+    None,
+    Method,
+    IvarReader,
+    IvarWriter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrKind {
+    Reader,
+    Writer,
+}
+
+pub struct MethodInfo<'a> {
+    pub sym_hash: String,
+    pub c_name: String,
+    pub ov_sym: String,
+    pub owner_path: String,
+    pub name: String,
+    pub is_singleton: bool,
+    pub in_sclass: bool,
+    pub visibility: Visibility,
+    pub file_id: usize,
+    pub def_node: DefNode<'a>,
+    pub nesting: Vec<String>,
+    pub conditional: bool,
+    pub arity_kind: ArityKind,
+    pub fixed_arity: usize,
+    pub fallback_reason: Option<String>,
+    pub uses_super: bool,
+    pub uses_yield: bool,
+    pub uses_keywords: bool,
+    pub has_rescue: bool,
+    pub has_block_param: bool,
+    pub forward_only_block_param: Option<String>,
+    pub anon_forward_block: bool,
+    pub has_non_inlined_block: bool,
+    pub captured_locals: HashSet<String>,
+    pub inlined_captured_locals: HashSet<String>,
+    pub all_locals: Vec<String>,
+    pub unboxed_int_fn: bool,
+    pub ambiguous: bool,
+    pub dual_entry: DualEntry,
+    pub dual_ivar_name: Option<String>,
+    pub memo_ivar_name: Option<String>,
+    pub hoist_guard_count: usize,
+    pub may_clobber_backref: bool,
+}
+
+pub struct AttrInfo {
+    pub owner_path: String,
+    pub method_name: String,
+    pub ivar_name: String,
+    pub kind: AttrKind,
+    pub visibility: Visibility,
+}
+
+#[derive(Default)]
+pub struct SemaStats {
+    pub total_methods: usize,
+    pub aot_fixed: usize,
+    pub aot_vararg: usize,
+    pub aot_cruby_frame: usize,
+    pub aot_dual_entry: usize,
+    pub aot_memo_ivar: usize,
+    pub yarv_fallback: usize,
+    pub unboxed_int_fns: usize,
+    pub fallback_reasons: HashMap<String, usize>,
+}
+
+impl SemaStats {
+    pub fn merge(&mut self, other: Self) {
+        self.total_methods += other.total_methods;
+        self.aot_fixed += other.aot_fixed;
+        self.aot_vararg += other.aot_vararg;
+        self.aot_cruby_frame += other.aot_cruby_frame;
+        self.aot_dual_entry += other.aot_dual_entry;
+        self.aot_memo_ivar += other.aot_memo_ivar;
+        self.yarv_fallback += other.yarv_fallback;
+        self.unboxed_int_fns += other.unboxed_int_fns;
+        for (reason, count) in other.fallback_reasons {
+            *self.fallback_reasons.entry(reason).or_default() += count;
+        }
+    }
+}
+
+pub fn is_inline_block_method(name: &str) -> bool {
+    matches!(
+        name,
+        "each"
+            | "each_with_index"
+            | "each_with_object"
+            | "map"
+            | "collect"
+            | "filter_map"
+            | "select"
+            | "filter"
+            | "reject"
+            | "any?"
+            | "all?"
+            | "none?"
+            | "find"
+            | "detect"
+            | "count"
+            | "times"
+            | "upto"
+            | "downto"
+    )
+}
+
+const RUNTIME_FASTPATH_NAMES: &[&str] = &[
+    "[]", "[]=", "fetch", "key?", "has_key?", "include?", "member?", "delete",
+    "safe_concat", "safe_append=", "<<", "concat", "append=", "safe_expr_append=", "add_bind",
+    "value", "_read_attribute", "read_attribute", "id", "fetch_value", "changed?", "change_to_attribute",
+    "lookup", "visit", "serialize", "filter_param", "value_for_key",
+    "column_for_attribute", "type_for_attribute", "resolve_attribute_name", "attribute_types",
+    "type_cast", "quote_column_name", "quote_table_name",
+    "connected_to_stack", "connection_handler",
+    "from_database", "with_value_from_database", "forgetting_assignment",
+    "value_for_database", "original_value", "original_value_for_database", "changed_in_place?",
+    "initialized?", "has_been_read?", "came_from_user?",
+    "groups_for", "build_handle", "filter", "instance",
+    "__getobj__", "is_a?", "kind_of?", "respond_to?",
+    "blank?", "present?", "presence", "html_safe?", "to_s",
+    "unwrapped_html_escape", "html_escape", "h", "xml_name_escape",
+    "tag_options", "content_tag_string", "self_closing_tag_string", "dom_id",
+    "escape_segment", "escape_path", "escape_fragment",
+    "fetch_header", "get_header", "has_header?", "set_header",
+    "local_level", "now", "now_cpu", "join", "write", "call", "invoke_before", "invoke_after",
+    "attribute_aliases", "logger", "_reflections", "default_connection_handler",
+    "__callbacks", "_validators", "table_name_prefix", "time_zone_aware_attributes",
+    "immutable_strings_by_default", "backtrace_cleaner", "paper_trail_options",
+];
+
+const C_RUNTIME_OVERRIDDEN_NAMES: &[&str] = &[
+    "visit", "add_bind", "safe_concat", "safe_append=", "safe_expr_append=",
+    "fetch_value", "_read_attribute", "change_to_attribute", "lookup",
+    "column_for_attribute", "type_for_attribute", "resolve_attribute_name", "attribute_types",
+    "quote_column_name", "quote_table_name", "connected_to_stack", "connection_handler",
+    "from_database", "with_value_from_database", "forgetting_assignment",
+    "value_for_database", "original_value", "original_value_for_database", "changed_in_place?",
+    "groups_for", "build_handle", "__getobj__", "filter_param", "value_for_key",
+    "unwrapped_html_escape", "html_escape", "xml_name_escape", "local_level",
+    "fetch_header", "get_header", "has_header?", "set_header",
+    "attribute_aliases", "_reflections", "default_connection_handler",
+    "symbolize_keys", "stringify_keys", "deep_symbolize_keys", "deep_stringify_keys",
+];
+
+const POLY_YARV_NAMES: &[&str] = &[
+    "call", "serialize", "deserialize", "type_cast", "each", "fetch", "[]", "[]=", "<<", "add",
+    "value", "id", "new", "initialize", "to_s", "inspect", "==", "!=", "===", "<=>", "hash",
+    "eql?", "method_missing", "respond_to?", "is_a?", "kind_of?", "freeze", "frozen?", "dup",
+    "clone", "write", "join", "send", "public_send", "__send__",
+];
+
+fn is_builtin_fast_name(name: &str) -> bool {
+    matches!(
+        name,
+        "!" | "nil?" | "zero?" | "empty?" | "blank?" | "present?" | "presence" | "class" | "name"
+            | "keys" | "values" | "length" | "size" | "bytesize" | "to_s" | "to_i" | "to_sym"
+            | "dup" | "freeze" | "frozen?" | "downcase" | "strip" | "first" | "last" | "pop"
+            | "shift" | "clear" | "-@" | "+@" | "current" | "+" | "-" | "*" | "/" | "%" | "<"
+            | "<=" | ">" | ">=" | "==" | "!=" | "===" | "<<" | ">>" | "&" | "|" | "^" | "[]"
+            | "[]=" | "push" | "concat" | "unshift" | "join" | "key?" | "has_key?" | "delete"
+            | "include?" | "start_with?" | "end_with?" | "fetch" | "is_a?" | "kind_of?" | "equal?"
+            | "respond_to?"
+    )
+}
+
+pub struct Sema<'a> {
+    pub files: &'a [ParsedFile<'a>],
+    pub abi_cost_model: bool,
+    pub methods: Vec<MethodInfo<'a>>,
+    pub attrs: Vec<AttrInfo>,
+    pub aot_method_names: HashSet<String>,
+    pub yarv_method_names: HashSet<String>,
+    pub pure_aot_method_names: HashSet<String>,
+    pub ruby2_keywords_methods: HashSet<(String, bool, String)>,
+    pub node_to_method: HashMap<NodeKey, usize>,
+    pub node_to_attrs: HashMap<NodeKey, Vec<usize>>,
+    pub singleton_registry: HashMap<String, HashMap<String, usize>>,
+    pub instance_registry: HashMap<String, HashMap<String, usize>>,
+    pub class_parents: HashMap<String, String>,
+    pub subclasses: HashMap<String, HashSet<String>>,
+    per_file_method_occ: HashMap<(usize, String, bool, String), usize>,
+    pub stats: SemaStats,
+}
+
+impl<'a> Sema<'a> {
+    pub fn new(files: &'a [ParsedFile<'a>], abi_cost_model: bool) -> Self {
+        Self {
+            files,
+            abi_cost_model,
+            methods: Vec::new(),
+            attrs: Vec::new(),
+            aot_method_names: HashSet::new(),
+            yarv_method_names: HashSet::new(),
+            pure_aot_method_names: HashSet::new(),
+            ruby2_keywords_methods: HashSet::new(),
+            node_to_method: HashMap::new(),
+            node_to_attrs: HashMap::new(),
+            singleton_registry: HashMap::new(),
+            instance_registry: HashMap::new(),
+            class_parents: HashMap::new(),
+            subclasses: HashMap::new(),
+            per_file_method_occ: HashMap::new(),
+            stats: SemaStats::default(),
+        }
+    }
+
+    pub fn analyze(mut self) -> Self {
+        for f in self.files {
+            let root = f.result.node();
+            self.walk_top(f.id, &root, &[], &[], false, Visibility::Public, false);
+        }
+        self.apply_ruby2_keywords_fallback();
+        self.compute_inheritance_overrides();
+        self.rebuild_aot_method_names();
+        if self.abi_cost_model {
+            for _ in 0..3 {
+                self.filter_unprofitable_glue();
+                self.rebuild_aot_method_names();
+            }
+            self.classify_dual_entry();
+        }
+        self
+    }
+
+    fn rebuild_aot_method_names(&mut self) {
+        self.aot_method_names.clear();
+        for &n in RUNTIME_FASTPATH_NAMES {
+            self.aot_method_names.insert(n.to_string());
+        }
+        self.yarv_method_names.clear();
+        for &n in POLY_YARV_NAMES {
+            self.yarv_method_names.insert(n.to_string());
+        }
+        for m in &self.methods {
+            if m.arity_kind == ArityKind::YarvFallback {
+                self.yarv_method_names.insert(m.name.clone());
+            } else {
+                self.aot_method_names.insert(m.name.clone());
+            }
+        }
+        for a in &self.attrs {
+            self.aot_method_names.insert(a.method_name.clone());
+        }
+        self.pure_aot_method_names.clear();
+        for n in &self.aot_method_names {
+            if !self.yarv_method_names.contains(n) {
+                self.pure_aot_method_names.insert(n.clone());
+            }
+        }
+        for &n in C_RUNTIME_OVERRIDDEN_NAMES {
+            self.pure_aot_method_names.insert(n.to_string());
+        }
+    }
+
+    fn filter_unprofitable_glue(&mut self) {
+        for idx in 0..self.methods.len() {
+            if matches!(
+                self.methods[idx].arity_kind,
+                ArityKind::YarvFallback | ArityKind::MemoIvarReader
+            ) {
+                continue;
+            }
+            if self.methods[idx].hoist_guard_count > 0 {
+                continue;
+            }
+            let (native_ops, ext_calls, has_loop) = self.score_aot_roi(&self.methods[idx]);
+            let keyword_glue = self.methods[idx].uses_keywords && !has_loop && native_ops < 16;
+            let profitable = if keyword_glue {
+                false
+            } else if has_loop {
+                native_ops >= ext_calls * 3
+            } else if ext_calls == 0 {
+                true
+            } else if self.methods[idx].arity_kind == ArityKind::Vararg {
+                native_ops >= ext_calls * 6
+            } else {
+                native_ops >= ext_calls * 4
+            };
+            if profitable {
+                continue;
+            }
+            if let Some(iv_name) = single_memo_ivar_name(&self.methods[idx].def_node) {
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                    ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                    _ => {}
+                }
+                self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                self.methods[idx].fixed_arity = 0;
+                self.methods[idx].memo_ivar_name = Some(iv_name);
+                self.methods[idx].dual_entry = DualEntry::Method;
+                self.stats.aot_memo_ivar += 1;
+                self.stats.aot_dual_entry += 1;
+                continue;
+            }
+            match self.methods[idx].arity_kind {
+                ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                _ => {}
+            }
+            self.methods[idx].arity_kind = ArityKind::YarvFallback;
+            let reason = if keyword_glue { "abi_cost:keywords" } else { "abi_cost:thin_glue" };
+            self.methods[idx].fallback_reason = Some(reason.to_string());
+            self.stats.yarv_fallback += 1;
+            *self
+                .stats
+                .fallback_reasons
+                .entry(reason.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn classify_dual_entry(&mut self) {
+        for idx in 0..self.methods.len() {
+            if self.methods[idx].arity_kind != ArityKind::Fixed
+                || self.methods[idx].dual_entry != DualEntry::None
+                || self.methods[idx].has_rescue
+                || self.methods[idx].uses_super
+                || self.methods[idx].uses_yield
+                || self.methods[idx].uses_keywords
+                || self.methods[idx].has_block_param
+                || self.methods[idx].hoist_guard_count > 0
+            {
+                continue;
+            }
+            let stmt = single_body_stmt(self.methods[idx].def_node.body());
+            if self.methods[idx].fixed_arity == 0 {
+                if let Some(iv) = stmt.as_ref().and_then(|s| s.as_instance_variable_read_node()) {
+                    self.methods[idx].dual_entry = DualEntry::IvarReader;
+                    self.methods[idx].dual_ivar_name = Some(cid_string(iv.name()));
+                    self.stats.aot_dual_entry += 1;
+                    continue;
+                }
+            }
+            if self.methods[idx].fixed_arity == 1 {
+                if let Some(ivw) = stmt.as_ref().and_then(|s| s.as_instance_variable_write_node()) {
+                    let p0_name = self.methods[idx]
+                        .def_node
+                        .parameters()
+                        .and_then(|p| p.requireds().first())
+                        .and_then(|r| r.as_required_parameter_node())
+                        .map(|r| cid_string(r.name()));
+                    if let (Some(p0), Some(lv)) = (p0_name, ivw.value().as_local_variable_read_node())
+                    {
+                        if cid_str(&lv.name()) == p0 {
+                            self.methods[idx].dual_entry = DualEntry::IvarWriter;
+                            self.methods[idx].dual_ivar_name = Some(cid_string(ivw.name()));
+                            self.stats.aot_dual_entry += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let (native_ops, ext_calls, has_loop) = self.score_aot_roi(&self.methods[idx]);
+            if ext_calls == 0 && !has_loop && native_ops <= 4 {
+                self.methods[idx].dual_entry = DualEntry::Method;
+                self.stats.aot_dual_entry += 1;
+            }
+        }
+    }
+
+    pub fn is_hot_loop_method(&self, m: &MethodInfo<'a>) -> bool {
+        let (native_ops, _ext_calls, has_loop) = self.score_aot_roi(m);
+        has_loop || native_ops >= 8
+    }
+
+    fn score_aot_roi(&self, m: &MethodInfo<'a>) -> (usize, usize, bool) {
+        let Some(body) = m.def_node.body() else {
+            return (0, 0, false);
+        };
+        struct V<'s> {
+            pure_aot: &'s HashSet<String>,
+            native_ops: usize,
+            ext_calls: usize,
+            has_loop: bool,
+        }
+        impl<'pr, 's> Visit<'pr> for V<'s> {
+            fn visit_while_node(&mut self, n: &ruby_prism::WhileNode<'pr>) {
+                self.native_ops += 16;
+                self.has_loop = true;
+                ruby_prism::visit_while_node(self, n);
+            }
+            fn visit_until_node(&mut self, n: &ruby_prism::UntilNode<'pr>) {
+                self.native_ops += 16;
+                self.has_loop = true;
+                ruby_prism::visit_until_node(self, n);
+            }
+            fn visit_interpolated_string_node(&mut self, n: &ruby_prism::InterpolatedStringNode<'pr>) {
+                self.native_ops += 4;
+                ruby_prism::visit_interpolated_string_node(self, n);
+            }
+            fn visit_if_node(&mut self, n: &ruby_prism::IfNode<'pr>) {
+                self.native_ops += 2;
+                ruby_prism::visit_if_node(self, n);
+            }
+            fn visit_unless_node(&mut self, n: &ruby_prism::UnlessNode<'pr>) {
+                self.native_ops += 2;
+                ruby_prism::visit_unless_node(self, n);
+            }
+            fn visit_case_node(&mut self, n: &ruby_prism::CaseNode<'pr>) {
+                self.native_ops += 2;
+                ruby_prism::visit_case_node(self, n);
+            }
+            fn visit_and_node(&mut self, n: &ruby_prism::AndNode<'pr>) {
+                self.native_ops += 2;
+                ruby_prism::visit_and_node(self, n);
+            }
+            fn visit_or_node(&mut self, n: &ruby_prism::OrNode<'pr>) {
+                self.native_ops += 2;
+                ruby_prism::visit_or_node(self, n);
+            }
+            fn visit_instance_variable_read_node(&mut self, _n: &ruby_prism::InstanceVariableReadNode<'pr>) {
+                self.native_ops += 2;
+            }
+            fn visit_instance_variable_write_node(&mut self, n: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+                self.native_ops += 2;
+                ruby_prism::visit_instance_variable_write_node(self, n);
+            }
+            fn visit_instance_variable_or_write_node(
+                &mut self,
+                n: &ruby_prism::InstanceVariableOrWriteNode<'pr>,
+            ) {
+                self.native_ops += 2;
+                ruby_prism::visit_instance_variable_or_write_node(self, n);
+            }
+            fn visit_instance_variable_and_write_node(
+                &mut self,
+                n: &ruby_prism::InstanceVariableAndWriteNode<'pr>,
+            ) {
+                self.native_ops += 2;
+                ruby_prism::visit_instance_variable_and_write_node(self, n);
+            }
+            fn visit_instance_variable_operator_write_node(
+                &mut self,
+                n: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>,
+            ) {
+                self.native_ops += 2;
+                ruby_prism::visit_instance_variable_operator_write_node(self, n);
+            }
+            fn visit_call_node(&mut self, n: &CallNode<'pr>) {
+                if n.block().and_then(|b| b.as_block_node()).is_some() && can_inline_block_call(n) {
+                    self.native_ops += 16;
+                    self.has_loop = true;
+                } else {
+                    let mut has_splat_or_kw = false;
+                    if let Some(args) = n.arguments() {
+                        for a in args.arguments().iter() {
+                            if a.as_splat_node().is_some() || a.as_keyword_hash_node().is_some() {
+                                has_splat_or_kw = true;
+                                break;
+                            }
+                        }
+                    }
+                    let nm = cid_str(&n.name());
+                    if n.block().and_then(|b| b.as_block_argument_node()).is_some() {
+                        self.ext_calls += 2;
+                    } else if matches!(nm, "send" | "public_send" | "__send__") {
+                        self.ext_calls += 3;
+                    } else if has_splat_or_kw {
+                        self.ext_calls += 3;
+                    } else if n.receiver().is_some() && is_builtin_fast_name(nm) {
+                        self.native_ops += 3;
+                    } else if self.pure_aot.contains(nm) {
+                        self.native_ops += 2;
+                    } else {
+                        self.ext_calls += 1;
+                    }
+                }
+                ruby_prism::visit_call_node(self, n);
+            }
+        }
+        let mut v = V {
+            pure_aot: &self.pure_aot_method_names,
+            native_ops: 0,
+            ext_calls: 0,
+            has_loop: false,
+        };
+        v.visit(&body);
+        (v.native_ops, v.ext_calls, v.has_loop)
+    }
+
+    pub fn resolve_static_singleton(
+        &self,
+        owner_path: &str,
+        name: &str,
+        argc: usize,
+    ) -> Option<&MethodInfo<'a>> {
+        let idx = *self.singleton_registry.get(owner_path)?.get(name)?;
+        let m = &self.methods[idx];
+        if m.ambiguous
+            || m.conditional
+            || matches!(m.arity_kind, ArityKind::YarvFallback | ArityKind::CrubyFrame)
+            || matches!(m.dual_entry, DualEntry::IvarReader | DualEntry::IvarWriter)
+        {
+            return None;
+        }
+        if matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
+            && m.fixed_arity != argc
+        {
+            return None;
+        }
+        Some(m)
+    }
+
+    pub fn resolve_static_instance(
+        &self,
+        owner_path: &str,
+        name: &str,
+        argc: usize,
+    ) -> Option<&MethodInfo<'a>> {
+        if owner_path.is_empty() || self.subclass_overrides(owner_path, name) {
+            return None;
+        }
+        let mut cur: Option<&str> = Some(owner_path);
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(c) = cur {
+            if !visited.insert(c) {
+                break;
+            }
+            if let Some(&idx) = self.instance_registry.get(c).and_then(|m| m.get(name)) {
+                let m = &self.methods[idx];
+                if m.ambiguous
+                    || m.conditional
+                    || matches!(m.arity_kind, ArityKind::YarvFallback | ArityKind::CrubyFrame)
+                    || matches!(m.dual_entry, DualEntry::IvarReader | DualEntry::IvarWriter)
+                {
+                    return None;
+                }
+                if matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
+                    && m.fixed_arity != argc
+                {
+                    return None;
+                }
+                return Some(m);
+            }
+            cur = self.class_parents.get(c).map(|s| s.as_str());
+        }
+        None
+    }
+
+    fn subclass_overrides(&self, owner_path: &str, name: &str) -> bool {
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        if let Some(subs) = self.subclasses.get(owner_path) {
+            for s in subs {
+                queue.push_back(s.as_str());
+            }
+        }
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(sub) = queue.pop_front() {
+            if !visited.insert(sub) {
+                continue;
+            }
+            if self
+                .instance_registry
+                .get(sub)
+                .map_or(false, |m| m.contains_key(name))
+            {
+                return true;
+            }
+            if let Some(subs) = self.subclasses.get(sub) {
+                for s in subs {
+                    queue.push_back(s.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    fn walk_top(
+        &mut self,
+        file_id: usize,
+        node: &Node<'a>,
+        nesting: &[String],
+        lexical_nesting: &[String],
+        in_sclass: bool,
+        vis: Visibility,
+        conditional: bool,
+    ) {
+        if let Some(prog) = node.as_program_node() {
+            self.walk_top(
+                file_id,
+                &prog.statements().as_node(),
+                nesting,
+                lexical_nesting,
+                in_sclass,
+                vis,
+                conditional,
+            );
+        } else if let Some(stmts) = node.as_statements_node() {
+            let mut cur_vis = vis;
+            for stmt in stmts.body().iter() {
+                if let Some(c) = stmt.as_call_node() {
+                    if c.receiver().is_none() && c.arguments().is_none() && c.block().is_none() {
+                        match cid_str(&c.name()) {
+                            "private" => {
+                                cur_vis = Visibility::Private;
+                                continue;
+                            }
+                            "protected" => {
+                                cur_vis = Visibility::Protected;
+                                continue;
+                            }
+                            "public" => {
+                                cur_vis = Visibility::Public;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.walk_top(file_id, &stmt, nesting, lexical_nesting, in_sclass, cur_vis, conditional);
+            }
+        } else if let Some(mn) = node.as_module_node() {
+            let new_nesting = match resolve_const_path_str(nesting, &mn.constant_path()) {
+                Some(mp) => mp.split("::").map(|s| s.to_string()).collect::<Vec<_>>(),
+                None => nesting.to_vec(),
+            };
+            let mut new_lex = lexical_nesting.to_vec();
+            new_lex.push(new_nesting.join("::"));            if let Some(body) = mn.body() {
+                self.walk_top(file_id, &body, &new_nesting, &new_lex, false, Visibility::Public, conditional);
+            }
+        } else if let Some(cn) = node.as_class_node() {
+            let cls_path = resolve_const_path_str(nesting, &cn.constant_path());
+            let new_nesting = match &cls_path {
+                Some(cp) => cp.split("::").map(|s| s.to_string()).collect::<Vec<_>>(),
+                None => nesting.to_vec(),
+            };
+            let mut new_lex = lexical_nesting.to_vec();
+            new_lex.push(new_nesting.join("::"));            if let (Some(cp), Some(sup_node)) = (&cls_path, cn.superclass()) {
+                if let Some(sup) = resolve_const_path_str(nesting, &sup_node) {
+                    self.class_parents.insert(cp.clone(), sup);
+                }
+            }
+            if let Some(body) = cn.body() {
+                self.walk_top(file_id, &body, &new_nesting, &new_lex, false, Visibility::Public, conditional);
+            }
+        } else if let Some(sc) = node.as_singleton_class_node() {
+            if sc.expression().as_self_node().is_some() {
+                if let Some(body) = sc.body() {
+                    self.walk_top(file_id, &body, nesting, lexical_nesting, true, Visibility::Public, conditional);
+                }
+            }
+        } else if let Some(ifn) = node.as_if_node() {
+            if let Some(s) = ifn.statements() {
+                self.walk_top(file_id, &s.as_node(), nesting, lexical_nesting, in_sclass, vis, true);
+            }
+            if let Some(sub) = ifn.subsequent() {
+                self.walk_top(file_id, &sub, nesting, lexical_nesting, in_sclass, vis, true);
+            }
+        } else if let Some(un) = node.as_unless_node() {
+            if let Some(s) = un.statements() {
+                self.walk_top(file_id, &s.as_node(), nesting, lexical_nesting, in_sclass, vis, true);
+            }
+            if let Some(ec) = un.else_clause() {
+                self.walk_top(file_id, &ec.as_node(), nesting, lexical_nesting, in_sclass, vis, true);
+            }
+        } else if let Some(en) = node.as_else_node() {
+            if let Some(s) = en.statements() {
+                self.walk_top(file_id, &s.as_node(), nesting, lexical_nesting, in_sclass, vis, true);
+            }
+        } else if let Some(bn) = node.as_begin_node() {
+            if let Some(s) = bn.statements() {
+                self.walk_top(file_id, &s.as_node(), nesting, lexical_nesting, in_sclass, vis, conditional);
+            }
+        } else if let Some(c) = node.as_call_node() {
+            let nm = cid_str(&c.name());
+            if matches!(nm, "attr_reader" | "attr_writer" | "attr_accessor") && c.arguments().is_some()
+            {
+                if c.receiver().is_none() {
+                    self.register_attrs(file_id, nesting, in_sclass, vis, &c);
+                } else if let Some(recv) = c.receiver() {
+                    if recv.as_constant_read_node().is_some()
+                        || recv.as_constant_path_node().is_some()
+                    {
+                        if let Some(tp) = resolve_const_path_str(&[], &recv) {
+                            let parts: Vec<String> = tp.split("::").map(|s| s.to_string()).collect();
+                            self.register_attrs(file_id, &parts, false, Visibility::Public, &c);
+                        }
+                    }
+                }
+            } else if c.receiver().is_none() && nm == "ruby2_keywords" {
+                if let Some(args) = c.arguments() {
+                    let owner_path = nesting.join("::");
+                    for arg in args.arguments().iter() {
+                        let sym = if let Some(s) = arg.as_symbol_node() {
+                            Some(bytes_string(s.unescaped()))
+                        } else if let Some(s) = arg.as_string_node() {
+                            Some(bytes_string(s.unescaped()))
+                        } else {
+                            None
+                        };
+                        if let Some(s) = sym {
+                            self.ruby2_keywords_methods
+                                .insert((owner_path.clone(), in_sclass, s));
+                        }
+                    }
+                }
+            } else if c.receiver().is_none()
+                && nm == "class_methods"
+                && c.arguments().is_none()
+                && !in_sclass
+                && !nesting.is_empty()
+            {
+                if let Some(blk) = c.block().and_then(|b| b.as_block_node()) {
+                    if let Some(body) = blk.body() {
+                        // ActiveSupport::Concern#class_methods runs ClassMethods.module_eval(&block):
+                        // methods are owned by Owner::ClassMethods, while lexical cref (@@cvar & constants)
+                        // remains the enclosing module (`lexical_nesting`)!
+                        let mut cm_nest = nesting.to_vec();
+                        cm_nest.push("ClassMethods".to_string());
+                        self.walk_top(file_id, &body, &cm_nest, lexical_nesting, false, Visibility::Public, conditional);
+                    }
+                }
+            }
+        } else if let Some(dn) = node.as_def_node() {
+            self.register_method(file_id, dn, nesting, lexical_nesting, in_sclass, vis, conditional);
+        }
+    }
+
+    fn register_attrs(
+        &mut self,
+        file_id: usize,
+        nesting: &[String],
+        in_sclass: bool,
+        vis: Visibility,
+        node: &CallNode<'a>,
+    ) {
+        if in_sclass || nesting.is_empty() {
+            return;
+        }
+        let Some(args) = node.arguments() else { return };
+        let owner_path = nesting.join("::");
+        let call_name = cid_str(&node.name());
+        let mut indices = Vec::new();
+        for arg in args.arguments().iter() {
+            let sym = if let Some(s) = arg.as_symbol_node() {
+                Some(bytes_string(s.unescaped()))
+            } else if let Some(s) = arg.as_string_node() {
+                Some(bytes_string(s.unescaped()))
+            } else {
+                None
+            };
+            let Some(sym) = sym else { continue };
+            if call_name == "attr_reader" || call_name == "attr_accessor" {
+                let idx = self.attrs.len();
+                self.attrs.push(AttrInfo {
+                    owner_path: owner_path.clone(),
+                    method_name: sym.clone(),
+                    ivar_name: format!("@{}", sym),
+                    kind: AttrKind::Reader,
+                    visibility: vis,
+                });
+                indices.push(idx);
+            }
+            if call_name == "attr_writer" || call_name == "attr_accessor" {
+                let idx = self.attrs.len();
+                self.attrs.push(AttrInfo {
+                    owner_path: owner_path.clone(),
+                    method_name: format!("{}=", sym),
+                    ivar_name: format!("@{}", sym),
+                    kind: AttrKind::Writer,
+                    visibility: vis,
+                });
+                indices.push(idx);
+            }
+        }
+        self.node_to_attrs
+            .insert(loc_key(file_id, &node.location()), indices);
+    }
+
+    fn register_method(
+        &mut self,
+        file_id: usize,
+        node: DefNode<'a>,
+        nesting: &[String],
+        lexical_nesting: &[String],
+        in_sclass: bool,
+        vis: Visibility,
+        conditional: bool,
+    ) {
+        let recv = node.receiver();
+        let is_singleton = in_sclass || recv.is_some();
+        let exotic_receiver = recv.as_ref().map_or(false, |r| r.as_self_node().is_none());
+        let owner_path = nesting.join("::");
+        let eff_vis = if owner_path.is_empty() && !is_singleton {
+            Visibility::Private
+        } else {
+            vis
+        };
+        let all_locals: Vec<String> = node.locals().iter().map(cid_string).collect();
+        let name = cid_string(node.name());
+        let key = loc_key(file_id, &node.location());
+        let occ_entry = self
+            .per_file_method_occ
+            .entry((file_id, owner_path.clone(), is_singleton, name.clone()))
+            .or_insert(0);
+        let occ = *occ_entry;
+        *occ_entry += 1;
+        let occ_str = occ.to_string();
+        let sym_hash = fnv1a_hex(&[
+            self.files[file_id].rel_path.as_bytes(),
+            owner_path.as_bytes(),
+            if is_singleton { b"1" } else { b"0" },
+            name.as_bytes(),
+            occ_str.as_bytes(),
+        ]);
+
+        let mut info = MethodInfo {
+            c_name: format!("rubun_m_{}", sym_hash),
+            ov_sym: format!("rubun_ov_{}", sym_hash),
+            sym_hash,
+            owner_path: owner_path.clone(),
+            name: name.clone(),
+            is_singleton,
+            in_sclass,
+            visibility: eff_vis,
+            file_id,
+            def_node: node,
+            nesting: lexical_nesting.to_vec(),
+            conditional,
+            arity_kind: ArityKind::Fixed,
+            fixed_arity: 0,
+            fallback_reason: None,
+            uses_super: false,
+            uses_yield: false,
+            uses_keywords: false,
+            has_rescue: false,
+            has_block_param: false,
+            forward_only_block_param: None,
+            anon_forward_block: false,
+            has_non_inlined_block: false,
+            captured_locals: HashSet::new(),
+            inlined_captured_locals: HashSet::new(),
+            all_locals,
+            unboxed_int_fn: false,
+            ambiguous: false,
+            dual_entry: DualEntry::None,
+            dual_ivar_name: None,
+            memo_ivar_name: None,
+            hoist_guard_count: 0,
+            may_clobber_backref: false,
+        };
+
+        analyze_method_body(&mut info, exotic_receiver, self.abi_cost_model);
+
+        let idx = self.methods.len();
+        self.stats.total_methods += 1;
+        match info.arity_kind {
+            ArityKind::Fixed => self.stats.aot_fixed += 1,
+            ArityKind::Vararg => self.stats.aot_vararg += 1,
+            ArityKind::CrubyFrame => self.stats.aot_cruby_frame += 1,
+            ArityKind::MemoIvarReader => {
+                self.stats.aot_memo_ivar += 1;
+                self.stats.aot_dual_entry += 1;
+            }
+            ArityKind::YarvFallback => {
+                self.stats.yarv_fallback += 1;
+                if let Some(ref r) = info.fallback_reason {
+                    *self.stats.fallback_reasons.entry(r.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        if info.unboxed_int_fn {
+            self.stats.unboxed_int_fns += 1;
+        }
+
+        self.methods.push(info);
+        self.node_to_method.insert(key, idx);
+
+        if !exotic_receiver {
+            let reg = if is_singleton {
+                self.singleton_registry.entry(owner_path).or_default()
+            } else {
+                self.instance_registry.entry(owner_path).or_default()
+            };
+            if let Some(&prev_idx) = reg.get(&name) {
+                self.methods[prev_idx].ambiguous = true;
+                self.methods[idx].ambiguous = true;
+            } else {
+                reg.insert(name, idx);
+            }
+        }
+    }
+
+    fn apply_ruby2_keywords_fallback(&mut self) {
+        if self.ruby2_keywords_methods.is_empty() {
+            return;
+        }
+        for m in &mut self.methods {
+            if m.arity_kind == ArityKind::YarvFallback {
+                continue;
+            }
+            let hit = self.ruby2_keywords_methods.contains(&(
+                m.owner_path.clone(),
+                m.is_singleton,
+                m.name.clone(),
+            )) || self.ruby2_keywords_methods.contains(&(
+                m.owner_path.clone(),
+                false,
+                m.name.clone(),
+            ));
+            if !hit {
+                continue;
+            }
+            match m.arity_kind {
+                ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                ArityKind::MemoIvarReader => self.stats.aot_memo_ivar -= 1,
+                ArityKind::YarvFallback => {}
+            }
+            m.arity_kind = ArityKind::YarvFallback;
+            m.dual_entry = DualEntry::None;
+            m.fallback_reason = Some("ruby2_keywords".to_string());
+            self.stats.yarv_fallback += 1;
+            *self
+                .stats
+                .fallback_reasons
+                .entry("ruby2_keywords".to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn compute_inheritance_overrides(&mut self) {
+        for (cls, parent) in &self.class_parents {
+            self.subclasses
+                .entry(parent.clone())
+                .or_default()
+                .insert(cls.clone());
+        }
+    }
+}
+
+fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi_cost_model: bool) {
+    let node = info.def_node.as_node().as_def_node().unwrap();
+    if exotic_receiver {
+        info.arity_kind = ArityKind::YarvFallback;
+        info.fallback_reason = Some("exotic_def_receiver".to_string());
+        return;
+    }
+
+    let params = node.parameters();
+    let has_opt = params.as_ref().map_or(false, |p| !p.optionals().is_empty());
+    let has_rest = params.as_ref().map_or(false, |p| p.rest().is_some());
+    let has_posts = params.as_ref().map_or(false, |p| !p.posts().is_empty());
+    let has_kw = params
+        .as_ref()
+        .map_or(false, |p| !p.keywords().is_empty() || p.keyword_rest().is_some());
+
+    let raw_block_param = params
+        .as_ref()
+        .and_then(|p| p.block())
+        .and_then(|b| b.as_block_parameter_node());
+    let unused_anon_block = match &raw_block_param {
+        Some(bp) => bp.name().is_none() && !uses_anonymous_block_forward(node.body().as_ref()),
+        None => false,
+    };
+    let has_block_param = raw_block_param.is_some() && !unused_anon_block;
+    let req_count = params.as_ref().map_or(0, |p| p.requireds().len());
+
+    if let Some(ref p) = params {
+        if p.requireds()
+            .iter()
+            .any(|r| r.as_required_parameter_node().is_none())
+        {
+            info.arity_kind = ArityKind::YarvFallback;
+            info.fallback_reason = Some("destructured_param".to_string());
+            return;
+        }
+        if let Some(kwr) = p.keyword_rest() {
+            if kwr.as_forwarding_parameter_node().is_some()
+                || kwr.as_no_keywords_parameter_node().is_some()
+            {
+                info.arity_kind = ArityKind::YarvFallback;
+                info.fallback_reason = Some("forwarding_or_no_kw_param".to_string());
+                return;
+            }
+        }
+        if let Some(rest) = p.rest() {
+            if rest.as_implicit_rest_node().is_some() {
+                info.arity_kind = ArityKind::YarvFallback;
+                info.fallback_reason = Some("implicit_rest_param".to_string());
+                return;
+            }
+        }
+        if has_posts {
+            info.arity_kind = ArityKind::YarvFallback;
+            info.fallback_reason = Some("post_params".to_string());
+            return;
+        }
+    }
+
+    info.uses_keywords = has_kw;
+    info.has_block_param = has_block_param;
+
+    if let Some(body) = node.body() {
+        if let Some(fb) = scan_body(info, &body, 0, false, false, false, &HashSet::new()) {
+            if abi_cost_model {
+                if let Some(iv_name) = single_memo_ivar_name(&node) {
+                    info.arity_kind = ArityKind::MemoIvarReader;
+                    info.fixed_arity = 0;
+                    info.memo_ivar_name = Some(iv_name);
+                    info.dual_entry = DualEntry::Method;
+                    return;
+                }
+            }
+            info.arity_kind = ArityKind::YarvFallback;
+            info.fallback_reason = Some(fb);
+            return;
+        }
+    }
+
+    if let Some(ref p) = params {
+        for opt in p.optionals().iter() {
+            if let Some(op) = opt.as_optional_parameter_node() {
+                if let Some(fb) = scan_body(info, &op.value(), 0, false, false, false, &HashSet::new()) {
+                    info.arity_kind = ArityKind::YarvFallback;
+                    info.fallback_reason = Some(fb);
+                    return;
+                }
+            }
+        }
+        for kw in p.keywords().iter() {
+            if let Some(ok) = kw.as_optional_keyword_parameter_node() {
+                if let Some(fb) = scan_body(info, &ok.value(), 0, false, false, false, &HashSet::new()) {
+                    info.arity_kind = ArityKind::YarvFallback;
+                    info.fallback_reason = Some(fb);
+                    return;
+                }
+            }
+        }
+    }
+
+    if has_block_param && !info.has_rescue {
+        if let Some(bp) = raw_block_param {
+            if let Some(bn) = bp.name() {
+                let bname = cid_string(bn);
+                if block_param_forward_only(node.body().as_ref(), &bname, 0) {
+                    info.forward_only_block_param = Some(bname);
+                }
+            } else if anon_block_forward_only(node.body().as_ref(), 0) {
+                info.anon_forward_block = true;
+            }
+        }
+    }
+
+    if info.has_rescue
+        && !info.uses_keywords
+        && !info.uses_super
+        && !info.uses_yield
+        && !info.has_block_param
+        && info.captured_locals.is_empty()
+        && !info.has_non_inlined_block
+    {
+        info.hoist_guard_count = count_hoistable_guards(&node);
+    }
+
+    if abi_cost_model {
+        let abi_fb = if !info.captured_locals.is_empty() {
+            Some("abi_cost:closure_env")
+        } else if info.has_block_param
+            && info.forward_only_block_param.is_none()
+            && !info.anon_forward_block
+        {
+            Some("abi_cost:block_param")
+        } else if info.has_non_inlined_block {
+            Some("abi_cost:block_call")
+        } else if info.has_rescue && info.hoist_guard_count == 0 {
+            Some("abi_cost:rescue_setjmp")
+        } else if info.uses_super || info.uses_yield {
+            Some("abi_cost:super_or_yield")
+        } else {
+            None
+        };
+        if let Some(fb) = abi_fb {
+            if let Some(iv_name) = single_memo_ivar_name(&node) {
+                info.arity_kind = ArityKind::MemoIvarReader;
+                info.fixed_arity = 0;
+                info.memo_ivar_name = Some(iv_name);
+                info.dual_entry = DualEntry::Method;
+                return;
+            }
+            info.arity_kind = ArityKind::YarvFallback;
+            info.fallback_reason = Some(fb.to_string());
+            return;
+        }
+    }
+
+    if info.has_rescue || !info.captured_locals.is_empty() {
+        let drained: Vec<String> = info.inlined_captured_locals.drain().collect();
+        info.captured_locals.extend(drained);
+    }
+
+    let fwd_block = info.forward_only_block_param.is_some() || info.anon_forward_block;
+    if info.uses_keywords || info.uses_super || info.uses_yield || (info.has_block_param && !fwd_block)
+    {
+        info.arity_kind = ArityKind::CrubyFrame;
+    } else if !has_opt && !has_rest && req_count <= 6 {
+        info.arity_kind = ArityKind::Fixed;
+        info.fixed_arity = req_count;
+        if req_count >= 1
+            && req_count <= 3
+            && !info.has_rescue
+            && !info.has_block_param
+            && info.captured_locals.is_empty()
+        {
+            info.unboxed_int_fn = pure_int_method(info);
+        }
+    } else {
+        info.arity_kind = ArityKind::Vararg;
+    }
+}
+
+// Ruby supplies a CFUNC's source line from its caller. A callback inspecting
+// its forwarding frame needs the actual Ruby send site, including across files.
+fn needs_ruby_call_frame(info: &MethodInfo<'_>, call: &CallNode<'_>) -> bool {
+    if matches!(cid_str(&call.name()), "caller" | "caller_locations") {
+        return true;
+    }
+    if !info.uses_keywords {
+        return false;
+    }
+    let Some(rest) = info.def_node.parameters()
+        .and_then(|p| p.keyword_rest())
+        .and_then(|n| n.as_keyword_rest_parameter_node())
+        .and_then(|n| n.name()) else { return false };
+    call.arguments().is_some_and(|args| args.arguments().iter().any(|arg| {
+        arg.as_keyword_hash_node().is_some_and(|kw| kw.elements().iter().any(|element| {
+            element.as_assoc_splat_node().and_then(|s| s.value())
+                .and_then(|v| v.as_local_variable_read_node())
+                .is_some_and(|local| cid_str(&local.name()) == cid_str(&rest))
+        }))
+    }))
+}
+
+fn scan_body<'a>(
+    info: &mut MethodInfo<'a>,
+    node: &Node<'a>,
+    block_depth: usize,
+    in_non_inlined_block: bool,
+    in_lambda: bool,
+    in_any_block: bool,
+    outer_block_locals: &HashSet<String>,
+) -> Option<String> {
+    struct BodyScanner<'m, 'a> {
+        info: &'m mut MethodInfo<'a>,
+        block_depth: usize,
+        in_non_inlined_block: bool,
+        in_lambda: bool,
+        in_any_block: bool,
+        outer_block_locals: &'m HashSet<String>,
+        fallback: Option<String>,
+    }
+
+    impl<'pr, 'm> Visit<'pr> for BodyScanner<'m, 'pr> {
+        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            if self.fallback.is_none() && !is_supported_node(&node) {
+                self.fallback = Some(format!("node:{}", node_type_name(&node)));
+            }
+        }
+        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+            if self.fallback.is_none() && !is_supported_node(&node) {
+                self.fallback = Some(format!("node:{}", node_type_name(&node)));
+            }
+        }
+        // Anonymous rest forwarding reads a hidden VM argument slot. An absent
+        // expression here cannot be emitted as Ruby nil (which splats to []).
+        fn visit_splat_node(&mut self, n: &ruby_prism::SplatNode<'pr>) {
+            if n.expression().is_none() {
+                self.fallback.get_or_insert_with(|| "anonymous_rest_forwarding".to_owned());
+            } else {
+                ruby_prism::visit_splat_node(self, n);
+            }
+        }
+        fn visit_assoc_splat_node(&mut self, n: &ruby_prism::AssocSplatNode<'pr>) {
+            if n.value().is_none() {
+                self.fallback.get_or_insert_with(|| "anonymous_kwrest_forwarding".to_owned());
+            } else {
+                ruby_prism::visit_assoc_splat_node(self, n);
+            }
+        }
+        fn visit_def_node(&mut self, _n: &DefNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_class_node(&mut self, _n: &ruby_prism::ClassNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_module_node(&mut self, _n: &ruby_prism::ModuleNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_singleton_class_node(&mut self, _n: &ruby_prism::SingletonClassNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_retry_node(&mut self, _n: &ruby_prism::RetryNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("retry".to_string());
+            }
+        }
+        fn visit_super_node(&mut self, n: &ruby_prism::SuperNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.block().is_some() {
+                self.fallback = Some("super_with_block".to_string());
+                return;
+            }
+            self.info.uses_super = true;
+            if self.in_any_block {
+                self.fallback = Some("super_in_block".to_string());
+                return;
+            }
+            ruby_prism::visit_super_node(self, n);
+        }
+        fn visit_forwarding_super_node(&mut self, n: &ruby_prism::ForwardingSuperNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.block().is_some() {
+                self.fallback = Some("super_with_block".to_string());
+                return;
+            }
+            self.info.uses_super = true;
+            if self.in_any_block {
+                self.fallback = Some("super_in_block".to_string());
+            }
+        }
+        fn visit_yield_node(&mut self, n: &ruby_prism::YieldNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            self.info.uses_yield = true;
+            if self.in_any_block {
+                self.fallback = Some("yield_in_block".to_string());
+                return;
+            }
+            ruby_prism::visit_yield_node(self, n);
+        }
+        fn visit_begin_node(&mut self, n: &ruby_prism::BeginNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.rescue_clause().is_some() || n.ensure_clause().is_some() {
+                if self.in_any_block {
+                    self.fallback = Some("rescue_in_block".to_string());
+                    return;
+                }
+                self.info.has_rescue = true;
+            }
+            ruby_prism::visit_begin_node(self, n);
+        }
+        fn visit_rescue_modifier_node(&mut self, n: &ruby_prism::RescueModifierNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if self.in_any_block {
+                self.fallback = Some("rescue_in_block".to_string());
+                return;
+            }
+            self.info.has_rescue = true;
+            ruby_prism::visit_rescue_modifier_node(self, n);
+        }
+        fn visit_return_node(&mut self, n: &ruby_prism::ReturnNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if self.in_non_inlined_block && !self.in_lambda {
+                self.fallback = Some("nonlocal_return_in_block".to_string());
+                return;
+            }
+            ruby_prism::visit_return_node(self, n);
+        }
+        fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+        }
+        fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_operator_write_node(
+            &mut self,
+            n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+        ) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_operator_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_or_write_node(&mut self, n: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_or_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_and_write_node(&mut self, n: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_and_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+        }
+        fn visit_defined_node(&mut self, n: &ruby_prism::DefinedNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            let dv = n.value();
+            if dv.as_instance_variable_read_node().is_some()
+                || dv.as_local_variable_read_node().is_some()
+                || dv.as_constant_read_node().is_some()
+            {
+                // safe
+            } else if dv.as_yield_node().is_some() {
+                self.info.uses_yield = true;
+                if self.in_any_block {
+                    self.fallback = Some("yield_in_block".to_string());
+                    return;
+                }
+            } else if let Some(cp) = dv.as_constant_path_node() {
+                if cp.parent().is_some() {
+                    self.fallback = Some("defined_complex".to_string());
+                    return;
+                }
+            } else {
+                self.fallback = Some("defined_complex".to_string());
+                return;
+            }
+            ruby_prism::visit_defined_node(self, n);
+        }
+        fn visit_regular_expression_node(&mut self, n: &ruby_prism::RegularExpressionNode<'pr>) {
+            self.info.may_clobber_backref = true;
+            ruby_prism::visit_regular_expression_node(self, n);
+        }
+        fn visit_interpolated_regular_expression_node(
+            &mut self,
+            n: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+        ) {
+            self.info.may_clobber_backref = true;
+            ruby_prism::visit_interpolated_regular_expression_node(self, n);
+        }
+        fn visit_match_write_node(&mut self, n: &ruby_prism::MatchWriteNode<'pr>) {
+            self.info.may_clobber_backref = true;
+            ruby_prism::visit_match_write_node(self, n);
+        }
+        fn visit_call_node(&mut self, n: &CallNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if needs_ruby_call_frame(self.info, n) {
+                self.fallback = Some("ruby_caller_frame".to_owned());
+                return;
+            }
+            let cname = cid_str(&n.name());
+            if matches!(
+                cname,
+                "=~" | "!~"
+                    | "match"
+                    | "sub"
+                    | "sub!"
+                    | "gsub"
+                    | "gsub!"
+                    | "scan"
+                    | "slice"
+                    | "slice!"
+                    | "partition"
+                    | "rpartition"
+                    | "index"
+                    | "rindex"
+            ) {
+                self.info.may_clobber_backref = true;
+            } else if cname == "[]" {
+                if let Some(args) = n.arguments() {
+                    for arg in args.arguments().iter() {
+                        if arg.as_regular_expression_node().is_some()
+                            || arg.as_interpolated_regular_expression_node().is_some()
+                            || (arg.as_integer_node().is_none()
+                                && arg.as_symbol_node().is_none()
+                                && arg.as_string_node().is_none()
+                                && arg.as_range_node().is_none())
+                        {
+                            self.info.may_clobber_backref = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if n.receiver().is_none() {
+                match cid_str(&n.name()) {
+                    "eval" => {
+                        self.fallback = Some("direct_eval".to_string());
+                        return;
+                    }
+                    "binding" => {
+                        self.fallback = Some("binding".to_string());
+                        return;
+                    }
+                    "local_variables" => {
+                        self.fallback = Some("local_variables".to_string());
+                        return;
+                    }
+                    "block_given?" | "iterator?" => {
+                        self.info.uses_yield = true;
+                    }
+                    "__dir__" | "require_relative" | "caller" | "caller_locations" => {
+                        self.fallback = Some("caller_frame".to_string());
+                        return;
+                    }
+                    "__callee__" | "__method__" => {
+                        self.fallback = Some("callee_reflection".to_string());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(blk) = n.block().and_then(|b| b.as_block_node()) {
+                let inlined = can_inline_block_call(n);
+                if !inlined {
+                    self.info.has_non_inlined_block = true;
+                }
+                let is_lam_call = cid_str(&n.name()) == "lambda"
+                    && n.arguments().is_none()
+                    && match n.receiver() {
+                        None => true,
+                        Some(r) => r
+                            .as_constant_read_node()
+                            .map_or(false, |cr| cid_str(&cr.name()) == "Kernel"),
+                    };
+                if let Some(r) = n.receiver() {
+                    self.visit(&r);
+                    if self.fallback.is_some() {
+                        return;
+                    }
+                }
+                if let Some(a) = n.arguments() {
+                    self.visit(&a.as_node());
+                    if self.fallback.is_some() {
+                        return;
+                    }
+                }
+                self.fallback = scan_block(
+                    self.info,
+                    &blk,
+                    self.block_depth + 1,
+                    self.in_non_inlined_block || !inlined,
+                    is_lam_call,
+                    self.outer_block_locals,
+                );
+                return;
+            }
+            ruby_prism::visit_call_node(self, n);
+        }
+        fn visit_lambda_node(&mut self, n: &LambdaNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            self.info.has_non_inlined_block = true;
+            self.fallback = scan_lambda(
+                self.info,
+                n,
+                self.block_depth + 1,
+                self.outer_block_locals,
+            );
+        }
+        fn visit_multi_target_node(&mut self, n: &ruby_prism::MultiTargetNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+                self.fallback = Some("nested_multi_target".to_string());
+                return;
+            }
+            ruby_prism::visit_multi_target_node(self, n);
+        }
+        fn visit_multi_write_node(&mut self, n: &ruby_prism::MultiWriteNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+                self.fallback = Some("nested_multi_write".to_string());
+                return;
+            }
+            ruby_prism::visit_multi_write_node(self, n);
+        }
+    }
+
+    impl<'m, 'a> BodyScanner<'m, 'a> {
+        fn check_lvar(&mut self, name: &str) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if self.in_any_block && self.outer_block_locals.contains(name) {
+                self.fallback = Some("nested_block_capture".to_string());
+                return;
+            }
+            if self.in_any_block && self.info.all_locals.iter().any(|l| l == name) {
+                if self.in_non_inlined_block {
+                    self.info.captured_locals.insert(name.to_string());
+                } else {
+                    self.info.inlined_captured_locals.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut scanner = BodyScanner {
+        info,
+        block_depth,
+        in_non_inlined_block,
+        in_lambda,
+        in_any_block,
+        outer_block_locals,
+        fallback: None,
+    };
+    scanner.visit(node);
+    scanner.fallback
+}
+
+fn validate_block_params(bp: Option<Node<'_>>) -> Option<String> {
+    let Some(bp) = bp else { return None };
+    if let Some(bparams) = bp.as_block_parameters_node() {
+        if let Some(p) = bparams.parameters() {
+            if !p.posts().is_empty()
+                || !p.keywords().is_empty()
+                || p.keyword_rest().is_some()
+                || p.block().is_some()
+            {
+                return Some("complex_block_params".to_string());
+            }
+            if p.requireds()
+                .iter()
+                .any(|r| r.as_required_parameter_node().is_none() && r.as_multi_target_node().is_none())
+            {
+                return Some("complex_block_params".to_string());
+            }
+        }
+        None
+    } else if bp.as_it_parameters_node().is_some() || bp.as_numbered_parameters_node().is_some() {
+        None
+    } else {
+        Some("numbered_or_it_block_params".to_string())
+    }
+}
+
+fn scan_block<'a>(
+    info: &mut MethodInfo<'a>,
+    bnode: &BlockNode<'a>,
+    block_depth: usize,
+    non_inlined: bool,
+    is_lambda: bool,
+    outer_block_locals: &HashSet<String>,
+) -> Option<String> {
+    if let Some(fb) = validate_block_params(bnode.parameters()) {
+        return Some(fb);
+    }
+    let all_set: HashSet<String> = info.all_locals.iter().cloned().collect();
+    let own_locals = extract_block_own_locals(bnode, &all_set);
+    match bnode.body() {
+        Some(body) => scan_block_body(
+            info,
+            &body,
+            block_depth,
+            non_inlined,
+            is_lambda,
+            outer_block_locals,
+            &own_locals,
+        ),
+        None => None,
+    }
+}
+
+fn scan_lambda<'a>(
+    info: &mut MethodInfo<'a>,
+    lnode: &LambdaNode<'a>,
+    block_depth: usize,
+    outer_block_locals: &HashSet<String>,
+) -> Option<String> {
+    if let Some(fb) = validate_block_params(lnode.parameters()) {
+        return Some(fb);
+    }
+    let all_set: HashSet<String> = info.all_locals.iter().cloned().collect();
+    let own_locals = extract_lambda_own_locals(lnode, &all_set);
+    match lnode.body() {
+        Some(body) => scan_block_body(
+            info,
+            &body,
+            block_depth,
+            true,
+            true,
+            outer_block_locals,
+            &own_locals,
+        ),
+        None => None,
+    }
+}
+
+fn scan_block_body<'a>(
+    info: &mut MethodInfo<'a>,
+    node: &Node<'a>,
+    block_depth: usize,
+    non_inlined: bool,
+    is_lambda: bool,
+    outer_block_locals: &HashSet<String>,
+    cur_block_locals: &HashSet<String>,
+) -> Option<String> {
+    struct BlockScanner<'m, 'a> {
+        info: &'m mut MethodInfo<'a>,
+        block_depth: usize,
+        non_inlined: bool,
+        is_lambda: bool,
+        outer_block_locals: &'m HashSet<String>,
+        cur_block_locals: &'m HashSet<String>,
+        fallback: Option<String>,
+    }
+
+    impl<'m, 'a> BlockScanner<'m, 'a> {
+        fn check_lvar(&mut self, name: &str) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if self.outer_block_locals.contains(name) {
+                self.fallback = Some("nested_block_capture".to_string());
+                return;
+            }
+            if !self.cur_block_locals.contains(name) && self.info.all_locals.iter().any(|l| l == name)
+            {
+                if self.non_inlined {
+                    self.info.captured_locals.insert(name.to_string());
+                } else {
+                    self.info.inlined_captured_locals.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    impl<'pr, 'm> Visit<'pr> for BlockScanner<'m, 'pr> {
+        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            if self.fallback.is_none() && !is_supported_node(&node) {
+                self.fallback = Some(format!("node:{}", node_type_name(&node)));
+            }
+        }
+        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+            if self.fallback.is_none() && !is_supported_node(&node) {
+                self.fallback = Some(format!("node:{}", node_type_name(&node)));
+            }
+        }
+        fn visit_def_node(&mut self, _n: &DefNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_class_node(&mut self, _n: &ruby_prism::ClassNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_module_node(&mut self, _n: &ruby_prism::ModuleNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_singleton_class_node(&mut self, _n: &ruby_prism::SingletonClassNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("nested_def_or_class".to_string());
+            }
+        }
+        fn visit_retry_node(&mut self, _n: &ruby_prism::RetryNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("retry".to_string());
+            }
+        }
+        fn visit_super_node(&mut self, _n: &ruby_prism::SuperNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("super_in_block".to_string());
+            }
+        }
+        fn visit_forwarding_super_node(&mut self, _n: &ruby_prism::ForwardingSuperNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("super_in_block".to_string());
+            }
+        }
+        fn visit_yield_node(&mut self, _n: &ruby_prism::YieldNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("yield_in_block".to_string());
+            }
+        }
+        fn visit_begin_node(&mut self, n: &ruby_prism::BeginNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.rescue_clause().is_some() || n.ensure_clause().is_some() {
+                self.fallback = Some("rescue_in_block".to_string());
+                return;
+            }
+            ruby_prism::visit_begin_node(self, n);
+        }
+        fn visit_rescue_modifier_node(&mut self, _n: &ruby_prism::RescueModifierNode<'pr>) {
+            if self.fallback.is_none() {
+                self.fallback = Some("rescue_in_block".to_string());
+            }
+        }
+        fn visit_return_node(&mut self, n: &ruby_prism::ReturnNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if !self.is_lambda {
+                self.fallback = Some("nonlocal_return_in_block".to_string());
+                return;
+            }
+            ruby_prism::visit_return_node(self, n);
+        }
+        fn visit_defined_node(&mut self, n: &ruby_prism::DefinedNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            let dv = n.value();
+            if dv.as_instance_variable_read_node().is_some()
+                || dv.as_local_variable_read_node().is_some()
+                || dv.as_constant_read_node().is_some()
+            {
+            } else if let Some(cp) = dv.as_constant_path_node() {
+                if cp.parent().is_some() {
+                    self.fallback = Some("defined_complex".to_string());
+                    return;
+                }
+            } else {
+                self.fallback = Some("defined_complex".to_string());
+                return;
+            }
+            ruby_prism::visit_defined_node(self, n);
+        }
+        fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+        }
+        fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_operator_write_node(
+            &mut self,
+            n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+        ) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_operator_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_or_write_node(&mut self, n: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_or_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_and_write_node(&mut self, n: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+            if self.fallback.is_none() {
+                ruby_prism::visit_local_variable_and_write_node(self, n);
+            }
+        }
+        fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.check_lvar(cid_str(&n.name()));
+        }
+        fn visit_regular_expression_node(&mut self, n: &ruby_prism::RegularExpressionNode<'pr>) {
+            self.info.may_clobber_backref = true;
+            ruby_prism::visit_regular_expression_node(self, n);
+        }
+        fn visit_interpolated_regular_expression_node(
+            &mut self,
+            n: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+        ) {
+            self.info.may_clobber_backref = true;
+            ruby_prism::visit_interpolated_regular_expression_node(self, n);
+        }
+        fn visit_match_write_node(&mut self, n: &ruby_prism::MatchWriteNode<'pr>) {
+            self.info.may_clobber_backref = true;
+            ruby_prism::visit_match_write_node(self, n);
+        }
+        fn visit_call_node(&mut self, n: &CallNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if needs_ruby_call_frame(self.info, n) {
+                self.fallback = Some("ruby_caller_frame".to_owned());
+                return;
+            }
+            let cname = cid_str(&n.name());
+            if matches!(
+                cname,
+                "=~" | "!~"
+                    | "match"
+                    | "sub"
+                    | "sub!"
+                    | "gsub"
+                    | "gsub!"
+                    | "scan"
+                    | "slice"
+                    | "slice!"
+                    | "partition"
+                    | "rpartition"
+                    | "index"
+                    | "rindex"
+            ) {
+                self.info.may_clobber_backref = true;
+            } else if cname == "[]" {
+                if let Some(args) = n.arguments() {
+                    for arg in args.arguments().iter() {
+                        if arg.as_regular_expression_node().is_some()
+                            || arg.as_interpolated_regular_expression_node().is_some()
+                            || (arg.as_integer_node().is_none()
+                                && arg.as_symbol_node().is_none()
+                                && arg.as_string_node().is_none()
+                                && arg.as_range_node().is_none())
+                        {
+                            self.info.may_clobber_backref = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(blk) = n.block().and_then(|b| b.as_block_node()) {
+                let inlined = can_inline_block_call(n);
+                let is_lam_call = cid_str(&n.name()) == "lambda"
+                    && n.arguments().is_none()
+                    && match n.receiver() {
+                        None => true,
+                        Some(r) => r
+                            .as_constant_read_node()
+                            .map_or(false, |cr| cid_str(&cr.name()) == "Kernel"),
+                    };
+                if let Some(r) = n.receiver() {
+                    self.visit(&r);
+                    if self.fallback.is_some() {
+                        return;
+                    }
+                }
+                if let Some(a) = n.arguments() {
+                    self.visit(&a.as_node());
+                    if self.fallback.is_some() {
+                        return;
+                    }
+                }
+                let mut combined = self.outer_block_locals.clone();
+                combined.extend(self.cur_block_locals.iter().cloned());
+                self.fallback = scan_block(
+                    self.info,
+                    &blk,
+                    self.block_depth + 1,
+                    self.non_inlined || !inlined,
+                    is_lam_call,
+                    &combined,
+                );
+                return;
+            }
+            if n.receiver().is_none() {
+                match cid_str(&n.name()) {
+                    "eval" => {
+                        self.fallback = Some("direct_eval".to_string());
+                        return;
+                    }
+                    "binding" => {
+                        self.fallback = Some("binding".to_string());
+                        return;
+                    }
+                    "local_variables" => {
+                        self.fallback = Some("local_variables".to_string());
+                        return;
+                    }
+                    "block_given?" | "iterator?" => {
+                        self.info.uses_yield = true;
+                    }
+                    "__dir__" | "require_relative" | "caller" | "caller_locations" => {
+                        self.fallback = Some("caller_frame".to_string());
+                        return;
+                    }
+                    "__callee__" | "__method__" => {
+                        self.fallback = Some("callee_reflection".to_string());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            ruby_prism::visit_call_node(self, n);
+        }
+        fn visit_lambda_node(&mut self, n: &LambdaNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            let mut combined = self.outer_block_locals.clone();
+            combined.extend(self.cur_block_locals.iter().cloned());
+            self.fallback = scan_lambda(self.info, n, self.block_depth + 1, &combined);
+        }
+        fn visit_multi_target_node(&mut self, n: &ruby_prism::MultiTargetNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+                self.fallback = Some("nested_multi_target".to_string());
+                return;
+            }
+            ruby_prism::visit_multi_target_node(self, n);
+        }
+        fn visit_multi_write_node(&mut self, n: &ruby_prism::MultiWriteNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+                self.fallback = Some("nested_multi_write".to_string());
+                return;
+            }
+            ruby_prism::visit_multi_write_node(self, n);
+        }
+    }
+
+    let mut scanner = BlockScanner {
+        info,
+        block_depth,
+        non_inlined,
+        is_lambda,
+        outer_block_locals,
+        cur_block_locals,
+        fallback: None,
+    };
+    scanner.visit(node);
+    scanner.fallback
+}
+
+fn uses_anonymous_block_forward(node: Option<&Node<'_>>) -> bool {
+    let Some(n) = node else { return false };
+    struct V {
+        found: bool,
+    }
+    impl<'pr> Visit<'pr> for V {
+        fn visit_block_argument_node(&mut self, n: &ruby_prism::BlockArgumentNode<'pr>) {
+            if n.expression().is_none() {
+                self.found = true;
+            } else {
+                ruby_prism::visit_block_argument_node(self, n);
+            }
+        }
+    }
+    let mut v = V { found: false };
+    v.visit(n);
+    v.found
+}
+
+fn block_param_forward_only(node: Option<&Node<'_>>, bname: &str, depth: usize) -> bool {
+    let Some(n) = node else { return true };
+    struct V<'b> {
+        bname: &'b str,
+        depth: usize,
+        ok: bool,
+    }
+    impl<'pr, 'b> Visit<'pr> for V<'b> {
+        fn visit_block_argument_node(&mut self, n: &ruby_prism::BlockArgumentNode<'pr>) {
+            if !self.ok {
+                return;
+            }
+            if let Some(expr) = n.expression() {
+                if let Some(lv) = expr.as_local_variable_read_node() {
+                    if cid_str(&lv.name()) == self.bname {
+                        if self.depth != 0 {
+                            self.ok = false;
+                        }
+                        return;
+                    }
+                }
+                self.visit(&expr);
+            }
+        }
+        fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if cid_str(&n.name()) == self.bname {
+                self.ok = false;
+            }
+        }
+        fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.bname {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_write_node(self, n);
+        }
+        fn visit_local_variable_or_write_node(&mut self, n: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.bname {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, n);
+        }
+        fn visit_local_variable_and_write_node(&mut self, n: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.bname {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, n);
+        }
+        fn visit_local_variable_operator_write_node(
+            &mut self,
+            n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+        ) {
+            if cid_str(&n.name()) == self.bname {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, n);
+        }
+        fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            if cid_str(&n.name()) == self.bname {
+                self.ok = false;
+            }
+        }
+        fn visit_block_node(&mut self, n: &BlockNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_block_node(self, n);
+            self.depth -= 1;
+        }
+        fn visit_lambda_node(&mut self, n: &LambdaNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_lambda_node(self, n);
+            self.depth -= 1;
+        }
+    }
+    let mut v = V { bname, depth, ok: true };
+    v.visit(n);
+    v.ok
+}
+
+fn anon_block_forward_only(node: Option<&Node<'_>>, depth: usize) -> bool {
+    let Some(n) = node else { return true };
+    struct V {
+        depth: usize,
+        ok: bool,
+    }
+    impl<'pr> Visit<'pr> for V {
+        fn visit_block_argument_node(&mut self, n: &ruby_prism::BlockArgumentNode<'pr>) {
+            if !self.ok {
+                return;
+            }
+            if n.expression().is_none() {
+                if self.depth != 0 {
+                    self.ok = false;
+                }
+                return;
+            }
+            ruby_prism::visit_block_argument_node(self, n);
+        }
+        fn visit_block_node(&mut self, n: &BlockNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_block_node(self, n);
+            self.depth -= 1;
+        }
+        fn visit_lambda_node(&mut self, n: &LambdaNode<'pr>) {
+            self.depth += 1;
+            ruby_prism::visit_lambda_node(self, n);
+            self.depth -= 1;
+        }
+    }
+    let mut v = V { depth, ok: true };
+    v.visit(n);
+    v.ok
+}
+
+fn single_memo_ivar_name(def_node: &DefNode<'_>) -> Option<String> {
+    if let Some(recv) = def_node.receiver() {
+        if recv.as_self_node().is_none() {
+            return None;
+        }
+    }
+    if let Some(p) = def_node.parameters() {
+        if !p.requireds().is_empty()
+            || !p.optionals().is_empty()
+            || p.rest().is_some()
+            || !p.posts().is_empty()
+            || !p.keywords().is_empty()
+            || p.keyword_rest().is_some()
+            || p.block().is_some()
+        {
+            return None;
+        }
+    }
+    let stmt = single_body_stmt(def_node.body())?;
+    let ivor = stmt.as_instance_variable_or_write_node()?;
+    Some(cid_string(ivor.name()))
+}
+
+fn count_hoistable_guards(def_node: &DefNode<'_>) -> usize {
+    let Some(body) = def_node.body().and_then(|b| b.as_begin_node()) else {
+        return 0;
+    };
+    if body.rescue_clause().is_none() || body.ensure_clause().is_some() {
+        return 0;
+    }
+    let Some(stmts) = body.statements() else {
+        return 0;
+    };
+    let mut param_names = HashSet::new();
+    if let Some(p) = def_node.parameters() {
+        for r in p.requireds().iter() {
+            if let Some(rp) = r.as_required_parameter_node() {
+                param_names.insert(cid_string(rp.name()));
+            }
+        }
+        for o in p.optionals().iter() {
+            if let Some(op) = o.as_optional_parameter_node() {
+                param_names.insert(cid_string(op.name()));
+            }
+        }
+    }
+    let mut count = 0;
+    for st in stmts.body().iter() {
+        if !hoistable_guard_stmt(&st, &param_names) {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn hoistable_guard_stmt(stmt: &Node<'_>, param_names: &HashSet<String>) -> bool {
+    let (pred, stmts) = if let Some(ifn) = stmt.as_if_node() {
+        if ifn.subsequent().is_some() {
+            return false;
+        }
+        (ifn.predicate(), ifn.statements().map(|s| s.as_node()))
+    } else if let Some(un) = stmt.as_unless_node() {
+        if un.else_clause().is_some() {
+            return false;
+        }
+        (un.predicate(), un.statements().map(|s| s.as_node()))
+    } else {
+        return false;
+    };
+
+    let Some(body_st) = single_body_stmt(stmts) else {
+        return false;
+    };
+    let Some(ret) = body_st.as_return_node() else {
+        return false;
+    };
+    if let Some(args) = ret.arguments() {
+        let list = args.arguments();
+        if list.len() != 1 {
+            return false;
+        }
+        let rv = list.first().unwrap();
+        if rv.as_nil_node().is_none()
+            && rv.as_true_node().is_none()
+            && rv.as_false_node().is_none()
+            && rv.as_integer_node().is_none()
+            && rv.as_symbol_node().is_none()
+        {
+            return false;
+        }
+    }
+    hoistable_guard_pred(&pred, param_names)
+}
+
+fn hoistable_guard_pred(node: &Node<'_>, param_names: &HashSet<String>) -> bool {
+    if let Some(p) = node.as_parentheses_node() {
+        if let Some(inner) = single_body_stmt(p.body()) {
+            return hoistable_guard_pred(&inner, param_names);
+        }
+        return false;
+    }
+    if let Some(a) = node.as_and_node() {
+        return hoistable_guard_pred(&a.left(), param_names)
+            && hoistable_guard_pred(&a.right(), param_names);
+    }
+    if let Some(o) = node.as_or_node() {
+        return hoistable_guard_pred(&o.left(), param_names)
+            && hoistable_guard_pred(&o.right(), param_names);
+    }
+    if let Some(c) = node.as_call_node() {
+        if c.block().is_some() || c.is_safe_navigation() {
+            return false;
+        }
+        let Some(recv) = c.receiver() else { return false };
+        let argc = c.arguments().map_or(0, |a| a.arguments().len());
+        let nm = cid_str(&c.name());
+        if nm == "!" && argc == 0 {
+            return hoistable_guard_pred(&recv, param_names);
+        }
+        if matches!(nm, "nil?" | "frozen?" | "empty?") && argc == 0 {
+            return hoistable_guard_val(&recv, param_names);
+        }
+        if matches!(nm, "is_a?" | "kind_of?") && argc == 1 {
+            let a0 = c.arguments().unwrap().arguments().first().unwrap();
+            let cname = if let Some(cr) = a0.as_constant_read_node() {
+                Some(cid_str(&cr.name()))
+            } else if let Some(cp) = a0.as_constant_path_node() {
+                if cp.parent().is_none() {
+                    cp.name().map(|id| cid_str(&id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let is_known_cls = matches!(
+                cname,
+                Some("String" | "Array" | "Hash" | "Integer" | "Symbol" | "Numeric" | "Float")
+            );
+            return hoistable_guard_val(&recv, param_names) && is_known_cls;
+        }
+        if matches!(nm, "<" | "<=" | ">" | ">=" | "==" | "!=") && argc == 1 {
+            let a0 = c.arguments().unwrap().arguments().first().unwrap();
+            return hoistable_guard_int(&recv, param_names) && hoistable_guard_int(&a0, param_names);
+        }
+    }
+    false
+}
+
+fn hoistable_guard_val(node: &Node<'_>, param_names: &HashSet<String>) -> bool {
+    if let Some(lv) = node.as_local_variable_read_node() {
+        param_names.contains(cid_str(&lv.name()))
+    } else {
+        node.as_instance_variable_read_node().is_some()
+    }
+}
+
+fn hoistable_guard_int(node: &Node<'_>, param_names: &HashSet<String>) -> bool {
+    if node.as_integer_node().is_some() {
+        return true;
+    }
+    if let Some(c) = node.as_call_node() {
+        if c.block().is_some() || c.is_safe_navigation() {
+            return false;
+        }
+        if c.arguments().map_or(0, |a| a.arguments().len()) != 0 {
+            return false;
+        }
+        let Some(recv) = c.receiver() else { return false };
+        let nm = cid_str(&c.name());
+        if matches!(nm, "length" | "size" | "bytesize") {
+            return hoistable_guard_val(&recv, param_names);
+        }
+        if matches!(nm, "min" | "max")
+            && (recv.as_constant_read_node().is_some() || recv.as_constant_path_node().is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {
+    if call_node.receiver().is_none() {
+        return false;
+    }
+    let name = cid_str(&call_node.name());
+    if !is_inline_block_method(name) {
+        return false;
+    }
+    let max_req = if matches!(name, "times" | "upto" | "downto") { 1 } else { 2 };
+    let argc = call_node.arguments().map_or(0, |a| a.arguments().len());
+    if matches!(name, "upto" | "downto" | "each_with_object") {
+        if argc != 1 || call_node.arguments().unwrap().arguments().iter().any(|arg| {
+            arg.as_splat_node().is_some() || arg.as_keyword_hash_node().is_some()
+        }) {
+            return false;
+        }
+    } else if argc != 0 {
+        return false;
+    }
+    let Some(bnode) = call_node.block().and_then(|b| b.as_block_node()) else {
+        return false;
+    };
+    if let Some(bp) = bnode.parameters() {
+        if bp.as_it_parameters_node().is_some() {
+            return true;
+        }
+        if let Some(np) = bp.as_numbered_parameters_node() {
+            return usize::from(np.maximum()) <= max_req;
+        }
+        if let Some(bparams) = bp.as_block_parameters_node() {
+            if let Some(p) = bparams.parameters() {
+                if !p.optionals().is_empty()
+                    || p.rest().is_some()
+                    || !p.posts().is_empty()
+                    || !p.keywords().is_empty()
+                    || p.keyword_rest().is_some()
+                    || p.block().is_some()
+                {
+                    return false;
+                }
+                if p.requireds()
+                    .iter()
+                    .any(|r| r.as_required_parameter_node().is_none())
+                {
+                    return false;
+                }
+                if p.requireds().len() > max_req {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+fn pure_int_method(info: &MethodInfo<'_>) -> bool {
+    let Some(body) = info.def_node.body() else {
+        return false;
+    };
+    if info.all_locals.len() != info.fixed_arity {
+        return false;
+    }
+    let Some(params) = info.def_node.parameters() else {
+        return false;
+    };
+    let mut param_names = HashSet::new();
+    for r in params.requireds().iter() {
+        if let Some(rp) = r.as_required_parameter_node() {
+            param_names.insert(cid_string(rp.name()));
+        }
+    }
+    pure_int_expr(&body, &info.name, info.fixed_arity, &param_names)
+}
+
+fn pure_int_expr(
+    node: &Node<'_>,
+    self_name: &str,
+    self_arity: usize,
+    int_vars: &HashSet<String>,
+) -> bool {
+    if let Some(stmts) = node.as_statements_node() {
+        let list = stmts.body();
+        if list.is_empty() {
+            return false;
+        }
+        list.iter()
+            .all(|s| pure_int_expr(&s, self_name, self_arity, int_vars))
+    } else if let Some(intn) = node.as_integer_node() {
+        integer_to_i64(&intn.value())
+            .map_or(false, |v| v >= -(1i64 << 60) && v <= (1i64 << 60))
+    } else if let Some(lv) = node.as_local_variable_read_node() {
+        int_vars.contains(cid_str(&lv.name()))
+    } else if let Some(ret) = node.as_return_node() {
+        ret.arguments().map_or(false, |a| {
+            let list = a.arguments();
+            list.len() == 1 && pure_int_expr(&list.first().unwrap(), self_name, self_arity, int_vars)
+        })
+    } else if let Some(par) = node.as_parentheses_node() {
+        par.body()
+            .map_or(false, |b| pure_int_expr(&b, self_name, self_arity, int_vars))
+    } else if let Some(ifn) = node.as_if_node() {
+        pure_int_cond(&ifn.predicate(), self_name, self_arity, int_vars)
+            && ifn
+                .statements()
+                .map_or(false, |s| pure_int_expr(&s.as_node(), self_name, self_arity, int_vars))
+            && ifn
+                .subsequent()
+                .map_or(false, |sub| pure_int_expr(&sub, self_name, self_arity, int_vars))
+    } else if let Some(en) = node.as_else_node() {
+        en.statements()
+            .map_or(false, |s| pure_int_expr(&s.as_node(), self_name, self_arity, int_vars))
+    } else if let Some(c) = node.as_call_node() {
+        if c.block().is_some() {
+            return false;
+        }
+        let nm = cid_str(&c.name());
+        if c.receiver().is_none() && nm == self_name {
+            let argc = c.arguments().map_or(0, |a| a.arguments().len());
+            if argc != self_arity {
+                return false;
+            }
+            c.arguments().map_or(true, |a| {
+                a.arguments()
+                    .iter()
+                    .all(|arg| pure_int_expr(&arg, self_name, self_arity, int_vars))
+            })
+        } else if let Some(recv) = c.receiver() {
+            if matches!(nm, "+" | "-" | "*") {
+                let Some(args) = c.arguments() else { return false };
+                if args.arguments().len() != 1 {
+                    return false;
+                }
+                pure_int_expr(&recv, self_name, self_arity, int_vars)
+                    && pure_int_expr(
+                        &args.arguments().first().unwrap(),
+                        self_name,
+                        self_arity,
+                        int_vars,
+                    )
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+fn pure_int_cond(
+    node: &Node<'_>,
+    self_name: &str,
+    self_arity: usize,
+    int_vars: &HashSet<String>,
+) -> bool {
+    if let Some(c) = node.as_call_node() {
+        if c.block().is_some() {
+            return false;
+        }
+        if let Some(recv) = c.receiver() {
+            if matches!(cid_str(&c.name()), "<" | "<=" | ">" | ">=" | "==" | "!=") {
+                if let Some(args) = c.arguments() {
+                    if args.arguments().len() == 1 {
+                        return pure_int_expr(&recv, self_name, self_arity, int_vars)
+                            && pure_int_expr(
+                                &args.arguments().first().unwrap(),
+                                self_name,
+                                self_arity,
+                                int_vars,
+                            );
+                    }
+                }
+            }
+        }
+        false
+    } else if let Some(a) = node.as_and_node() {
+        pure_int_cond(&a.left(), self_name, self_arity, int_vars)
+            && pure_int_cond(&a.right(), self_name, self_arity, int_vars)
+    } else if let Some(o) = node.as_or_node() {
+        pure_int_cond(&o.left(), self_name, self_arity, int_vars)
+            && pure_int_cond(&o.right(), self_name, self_arity, int_vars)
+    } else {
+        false
+    }
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="rubun-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181f"/>
+      <stop offset="100%" stop-color="#09090b"/>
+    </linearGradient>
+    <linearGradient id="rubun-gem" x1="12" y1="10" x2="52" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="45%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="rubun-bolt" x1="26" y1="16" x2="40" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#fed7aa"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#rubun-bg)" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+  <polygon points="20,13 44,13 54,25 32,53 10,25" fill="url(#rubun-gem)"/>
+  <polygon points="20,13 44,13 38,25 26,25" fill="rgba(255,255,255,0.18)"/>
+  <polygon points="10,25 26,25 32,53" fill="rgba(0,0,0,0.14)"/>
+  <polygon points="54,25 38,25 32,53" fill="rgba(0,0,0,0.22)"/>
+  <path d="M35.5 16L22.5 34.5H31.5L28.5 48L41.5 29.5H32.5L35.5 16Z" fill="url(#rubun-bolt)"/>
+</svg>
