@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600;1,9..144,600;1,9..144,700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body id="top">
   <div class="page-backdrop" aria-hidden="true"></div>
@@ -177,7 +177,7 @@
             <div class="receipt-terminal">
               <span class="t-line t-dim" data-i18n="termHeader"># bench/ci_rails_app (reproducible local workflow)</span>
               <span class="t-line"><span class="t-prompt">$ </span><span class="t-cmd" data-i18n="termCmd1">bundle exec rubun build</span></span>
-              <span class="t-line t-ok" data-i18n="termOut2">✓ cold -O 3 build in 0.68s → rubun/app_aot.so</span>
+              <span class="t-line t-ok" data-i18n="termOut2">✓ cold -O 3 build in 0.68s → rubun/ci_rails_app_aot.so</span>
               <span class="t-spacer"></span>
               <span class="t-line"><span class="t-prompt">$ </span><span class="t-cmd" data-i18n="termCmd2">touch app/models/column.rb &amp;&amp; bundle exec rubun build</span></span>
               <span class="t-line t-accent" data-i18n="termOut3">▸ cache hit (--cache-dir): 1-file incremental rebuild in 0.03s</span>
@@ -838,6 +838,6 @@ bundle exec rubun status
     </div>
   </footer>
 
-  <script src="./app.js"></script>
+  <script src="./app.js?v=5" defer></script>
 </body>
 </html>
