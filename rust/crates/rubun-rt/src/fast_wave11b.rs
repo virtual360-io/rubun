@@ -91,9 +91,44 @@ static mut WRITE_BY_CLS: Option<FxHashMap<(VALUE, ID), VALUE>> = None;
 static mut READ_ATTR_STOCK_EPOCH: u64 = u64::MAX;
 static mut READ_ATTR_STOCK_MAP: Option<FxHashMap<VALUE, bool>> = None;
 
+#[derive(Clone, Copy)]
+enum PendingDef {
+    Proxy {
+        cls: VALUE,
+        pub_mid: ID,
+        spec: ProxySpec,
+        kind: ProxyKind,
+    },
+    Read {
+        cls: VALUE,
+        pub_mid: ID,
+        attr_str: VALUE,
+    },
+    Write {
+        cls: VALUE,
+        pub_mid: ID,
+        attr_str: VALUE,
+    },
+}
+
+struct PendingBatch {
+    ns_order: Vec<ID>,
+    ns_defs: FxHashMap<ID, Vec<PendingDef>>,
+    seen: HashSet<(ID, ID)>,
+}
+
+static mut CG_NEXT_ID: usize = 1;
+static mut CG_PENDING: Option<FxHashMap<usize, PendingBatch>> = None;
+
 static mut c_ASCodeGenerator: VALUE = QNIL;
 static mut m_ARAttrRead: VALUE = QNIL;
 static mut id_ivar_cg_owner: ID = 0;
+static mut id_ivar_cg_namespaces: ID = 0;
+static mut id_ivar_cg_sources: ID = 0;
+static mut id_ivar_cg_path: ID = 0;
+static mut id_ivar_cg_line: ID = 0;
+static mut id_ivar_rubun_cg_id: ID = 0;
+static mut id_orig_cg_execute: ID = 0;
 static mut id_orig_define_proxy_call: ID = 0;
 static mut id_orig_define_method_attr: ID = 0;
 static mut id_orig_define_method_attr_eq: ID = 0;
@@ -105,9 +140,249 @@ static mut id_caller_m: ID = 0;
 static mut id_instance_method_m: ID = 0;
 static mut id_owner_m: ID = 0;
 static mut id___send___m: ID = 0;
+static mut id_keys_m: ID = 0;
+static mut id_apply_m: ID = 0;
+static mut id_clear_m: ID = 0;
+static mut id_ns_active_record: ID = 0;
+static mut id_ns_active_model: ID = 0;
 static mut sym__read_attribute: VALUE = QNIL;
 static mut sym_as_kw: VALUE = QNIL;
 static mut sym_owner_kw: VALUE = QNIL;
+static mut sym_namespace_kw: VALUE = QNIL;
+
+#[inline(always)]
+unsafe fn str_or_sym_bytes<'a>(v: VALUE) -> Option<&'a [u8]> {
+    let s = if symbol_p(v) {
+        rb_sym2str(v)
+    } else if exact_str_p(v) {
+        v
+    } else {
+        return None;
+    };
+    if !exact_str_p(s) {
+        return None;
+    }
+    let b = std::slice::from_raw_parts(rstring_ptr(s) as *const u8, rstring_len(s) as usize);
+    if b.contains(&0) {
+        return None;
+    }
+    Some(b)
+}
+
+#[inline(always)]
+unsafe fn proxy_namespace_id(ns_val: VALUE, proxy_target: VALUE) -> Option<ID> {
+    let ns_b = str_or_sym_bytes(ns_val)?;
+    let tgt_b = str_or_sym_bytes(proxy_target)?;
+    let mut buf = Vec::with_capacity(ns_b.len() + 1 + tgt_b.len());
+    buf.extend_from_slice(ns_b);
+    buf.push(b'_');
+    buf.extend_from_slice(tgt_b);
+    Some(rb_intern2(buf.as_ptr() as *const c_char, buf.len() as c_long))
+}
+
+unsafe fn sync_pending_namespaces_to_ruby(cg: VALUE) {
+    if special_const_p(cg) || rbasic_class(cg) != c_ASCodeGenerator {
+        return;
+    }
+    let id_val = rb_attr_get(cg, id_ivar_rubun_cg_id);
+    if !fixnum_p(id_val) {
+        return;
+    }
+    let batch_id = fix2long(id_val) as usize;
+    let ns_hash = rb_attr_get(cg, id_ivar_cg_namespaces);
+    if !exact_hash_p(ns_hash) {
+        return;
+    }
+    if let Some(ref map) = CG_PENDING {
+        if let Some(batch) = map.get(&batch_id) {
+            for &ns_id in &batch.ns_order {
+                let _ = rb_hash_aref(ns_hash, id2sym(ns_id));
+            }
+        }
+    }
+}
+
+unsafe fn enqueue_pending_def(cg: VALUE, ns_id: ID, pub_mid: ID, def: PendingDef) {
+    let id_val = rb_attr_get(cg, id_ivar_rubun_cg_id);
+    let batch_id = if fixnum_p(id_val) {
+        fix2long(id_val) as usize
+    } else {
+        let next = CG_NEXT_ID;
+        CG_NEXT_ID = CG_NEXT_ID.wrapping_add(1).max(1);
+        rb_ivar_set(cg, id_ivar_rubun_cg_id, long2fix(next as i64));
+        next
+    };
+    let map = CG_PENDING
+        .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(8, Default::default()));
+    let batch = map.entry(batch_id).or_insert_with(|| PendingBatch {
+        ns_order: Vec::with_capacity(24),
+        ns_defs: FxHashMap::with_capacity_and_hasher(24, Default::default()),
+        seen: HashSet::with_capacity(64),
+    });
+    let is_new_ns = !batch.ns_defs.contains_key(&ns_id);
+    if is_new_ns {
+        batch.ns_order.push(ns_id);
+        let ns_hash = rb_attr_get(cg, id_ivar_cg_namespaces);
+        if exact_hash_p(ns_hash) && rhash_size(ns_hash) > 0 {
+            let _ = rb_hash_aref(ns_hash, id2sym(ns_id));
+        }
+    }
+    if batch.seen.insert((ns_id, pub_mid)) {
+        batch.ns_defs.entry(ns_id).or_default().push(def);
+    }
+}
+
+unsafe fn apply_pending_def(target_mod: VALUE, def: PendingDef) {
+    match def {
+        PendingDef::Proxy {
+            cls,
+            pub_mid,
+            spec,
+            kind,
+        } => {
+            PROXY_BY_CLS
+                .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(128, Default::default()))
+                .insert((cls, pub_mid), spec);
+            let uniq = PROXY_UNIQUE
+                .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(128, Default::default()));
+            match uniq.get(&pub_mid) {
+                None => {
+                    uniq.insert(pub_mid, Some(spec));
+                }
+                Some(Some(prev))
+                    if prev.target_id == spec.target_id && prev.attr_str == spec.attr_str => {}
+                _ => {
+                    uniq.insert(pub_mid, None);
+                }
+            }
+            let (fn_ptr, arity): (*const c_void, c_int) = match kind {
+                ProxyKind::Arity0 => (rubun_am_proxy_0 as *const c_void, 0),
+                ProxyKind::Arity1 => (rubun_am_proxy_1 as *const c_void, 1),
+                ProxyKind::KwOnly => (rubun_am_proxy_kw as *const c_void, -1),
+                ProxyKind::VarArgs => (rubun_am_proxy_var as *const c_void, -1),
+            };
+            rb_define_method(target_mod, rb_id2name(pub_mid), fn_ptr, arity);
+        }
+        PendingDef::Read {
+            cls,
+            pub_mid,
+            attr_str,
+        } => {
+            READ_BY_CLS
+                .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(64, Default::default()))
+                .insert((cls, pub_mid), attr_str);
+            let uniq = READ_UNIQUE
+                .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(64, Default::default()));
+            match uniq.get(&pub_mid) {
+                None => {
+                    uniq.insert(pub_mid, Some(attr_str));
+                }
+                Some(Some(prev)) if *prev == attr_str => {}
+                _ => {
+                    uniq.insert(pub_mid, None);
+                }
+            }
+            rb_define_method(
+                target_mod,
+                rb_id2name(pub_mid),
+                rubun_ar_attr_read as *const c_void,
+                0,
+            );
+        }
+        PendingDef::Write {
+            cls,
+            pub_mid,
+            attr_str,
+        } => {
+            WRITE_BY_CLS
+                .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(64, Default::default()))
+                .insert((cls, pub_mid), attr_str);
+            let uniq = WRITE_UNIQUE
+                .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(64, Default::default()));
+            match uniq.get(&pub_mid) {
+                None => {
+                    uniq.insert(pub_mid, Some(attr_str));
+                }
+                Some(Some(prev)) if *prev == attr_str => {}
+                _ => {
+                    uniq.insert(pub_mid, None);
+                }
+            }
+            rb_define_method(
+                target_mod,
+                rb_id2name(pub_mid),
+                rubun_ar_attr_write as *const c_void,
+                1,
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn rubun_cg_execute(self_val: VALUE) -> VALUE {
+    let id_val = rb_attr_get(self_val, id_ivar_rubun_cg_id);
+    if fixnum_p(id_val) {
+        let batch_id = fix2long(id_val) as usize;
+        rb_ivar_set(self_val, id_ivar_rubun_cg_id, QNIL);
+        if let Some(mut batch) = CG_PENDING.as_mut().and_then(|m| m.remove(&batch_id)) {
+            let target_mod = rb_attr_get(self_val, id_ivar_cg_owner);
+            let ns_hash = rb_attr_get(self_val, id_ivar_cg_namespaces);
+            let has_ruby_ns = exact_hash_p(ns_hash) && rhash_size(ns_hash) > 0;
+            if !has_ruby_ns {
+                for &ns_id in &batch.ns_order {
+                    if let Some(defs) = batch.ns_defs.get(&ns_id) {
+                        for &def in defs {
+                            apply_pending_def(target_mod, def);
+                        }
+                    }
+                }
+                let sources = rb_attr_get(self_val, id_ivar_cg_sources);
+                if exact_ary_p(sources) && rarray_len(sources) == 0 {
+                    return QNIL;
+                }
+                return rb_funcallv(self_val, id_orig_cg_execute, 0, ptr::null());
+            }
+
+            let keys = rb_funcallv(ns_hash, id_keys_m, 0, ptr::null());
+            let path = rb_attr_get(self_val, id_ivar_cg_path);
+            let line_v = rb_attr_get(self_val, id_ivar_cg_line);
+            let line_m1 = if fixnum_p(line_v) {
+                long2fix(fix2long(line_v) - 1)
+            } else {
+                line_v
+            };
+            if exact_ary_p(keys) {
+                let len = rarray_len(keys);
+                for i in 0..len {
+                    let k = rarray_aref(keys, i);
+                    let ms = rb_hash_aref(ns_hash, k);
+                    let args = [target_mod, path, line_m1];
+                    rb_funcallv(ms, id_apply_m, 3, args.as_ptr());
+                    if symbol_p(k) {
+                        if let Some(defs) = batch.ns_defs.remove(&sym2id(k)) {
+                            for def in defs {
+                                apply_pending_def(target_mod, def);
+                            }
+                        }
+                    }
+                }
+            }
+            for &ns_id in &batch.ns_order {
+                if let Some(defs) = batch.ns_defs.remove(&ns_id) {
+                    for def in defs {
+                        apply_pending_def(target_mod, def);
+                    }
+                }
+            }
+            rb_funcallv(ns_hash, id_clear_m, 0, ptr::null());
+            let sources = rb_attr_get(self_val, id_ivar_cg_sources);
+            if exact_ary_p(sources) && rarray_len(sources) == 0 {
+                return QNIL;
+            }
+            return rb_funcallv(self_val, id_orig_cg_execute, 0, ptr::null());
+        }
+    }
+    rb_funcallv(self_val, id_orig_cg_execute, 0, ptr::null())
+}
 
 #[inline(always)]
 unsafe fn str_or_sym_to_id(v: VALUE) -> Option<ID> {
@@ -391,42 +666,39 @@ unsafe extern "C" fn rubun_define_proxy_call(
             let target_mod = rb_attr_get(cg, id_ivar_cg_owner);
             if rb_type_p(target_mod, RUBY_T_MODULE) {
                 let as_raw = rb_hash_lookup2(kw, sym_as_kw, QUNDEF);
+                let ns_raw = rb_hash_lookup2(kw, sym_namespace_kw, QUNDEF);
                 let pub_val = if as_raw != QUNDEF && !nil_p(as_raw) { as_raw } else { name };
-                if let (Some(pub_mid), Some(target_id), Some(kind)) = (
+                if let (Some(pub_mid), Some(target_id), Some(kind), Some(ns_id)) = (
                     str_or_sym_to_id(pub_val),
                     str_or_sym_to_id(proxy_target),
                     classify_proxy_parameters(parameters),
+                    if ns_raw != QUNDEF {
+                        proxy_namespace_id(ns_raw, proxy_target)
+                    } else {
+                        None
+                    },
                 ) {
                     let attr_str = intern_pinned_utf8(arg0);
                     let spec = ProxySpec { target_id, attr_str };
                     rubun_gc_pin_class(self_val);
-                    PROXY_BY_CLS
-                        .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(128, Default::default()))
-                        .insert((self_val, pub_mid), spec);
-                    let uniq = PROXY_UNIQUE
-                        .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(128, Default::default()));
-                    match uniq.get(&pub_mid) {
-                        None => {
-                            uniq.insert(pub_mid, Some(spec));
-                        }
-                        Some(Some(prev))
-                            if prev.target_id == spec.target_id
-                                && prev.attr_str == spec.attr_str => {}
-                        _ => {
-                            uniq.insert(pub_mid, None);
-                        }
-                    }
-                    let (fn_ptr, arity): (*const c_void, c_int) = match kind {
-                        ProxyKind::Arity0 => (rubun_am_proxy_0 as *const c_void, 0),
-                        ProxyKind::Arity1 => (rubun_am_proxy_1 as *const c_void, 1),
-                        ProxyKind::KwOnly => (rubun_am_proxy_kw as *const c_void, -1),
-                        ProxyKind::VarArgs => (rubun_am_proxy_var as *const c_void, -1),
-                    };
-                    rb_define_method(target_mod, rb_id2name(pub_mid), fn_ptr, arity);
+                    enqueue_pending_def(
+                        cg,
+                        ns_id,
+                        pub_mid,
+                        PendingDef::Proxy {
+                            cls: self_val,
+                            pub_mid,
+                            spec,
+                            kind,
+                        },
+                    );
                     return id2sym(pub_mid);
                 }
             }
         }
+    }
+    if argc >= 1 && !nil_p(c_ASCodeGenerator) {
+        sync_pending_namespaces_to_ruby(*argv);
     }
     rb_funcallv_kw(
         self_val,
@@ -465,29 +737,28 @@ unsafe extern "C" fn rubun_define_method_attribute(
                     if let Some(pub_mid) = str_or_sym_to_id(pub_val) {
                         let attr_str = intern_pinned_utf8(canonical_name);
                         rubun_gc_pin_class(self_val);
-                        READ_BY_CLS
-                            .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(64, Default::default()))
-                            .insert((self_val, pub_mid), attr_str);
-                        let uniq = READ_UNIQUE
-                            .get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(64, Default::default()));
-                        match uniq.get(&pub_mid) {
-                            None => {
-                                uniq.insert(pub_mid, Some(attr_str));
-                            }
-                            Some(Some(prev)) if *prev == attr_str => {}
-                            _ => {
-                                uniq.insert(pub_mid, None);
-                            }
-                        }
-                        rb_define_method(
-                            target_mod,
-                            rb_id2name(pub_mid),
-                            rubun_ar_attr_read as *const c_void,
-                            0,
+                        enqueue_pending_def(
+                            cg,
+                            id_ns_active_record,
+                            pub_mid,
+                            PendingDef::Read {
+                                cls: self_val,
+                                pub_mid,
+                                attr_str,
+                            },
                         );
                         return id2sym(pub_mid);
                     }
                 }
+            }
+        }
+    }
+    if argc == 2 && rb_keyword_given_p() != 0 && !nil_p(c_ASCodeGenerator) {
+        let kw = *argv.add(1);
+        if exact_hash_p(kw) {
+            let cg = rb_hash_lookup2(kw, sym_owner_kw, QUNDEF);
+            if cg != QUNDEF {
+                sync_pending_namespaces_to_ruby(cg);
             }
         }
     }
@@ -506,6 +777,7 @@ unsafe fn define_method_attribute_eq_impl(
     argv: *mut VALUE,
     self_val: VALUE,
     orig_id: ID,
+    ns_id: ID,
 ) -> VALUE {
     // Signature: define_method_attribute=(canonical_name, owner:, as: canonical_name)
     if argc == 2
@@ -547,33 +819,29 @@ unsafe fn define_method_attribute_eq_impl(
                             );
                             let attr_str = intern_pinned_utf8(canonical_name);
                             rubun_gc_pin_class(self_val);
-                            WRITE_BY_CLS
-                                .get_or_insert_with(|| {
-                                    FxHashMap::with_capacity_and_hasher(64, Default::default())
-                                })
-                                .insert((self_val, pub_mid), attr_str);
-                            let uniq = WRITE_UNIQUE.get_or_insert_with(|| {
-                                FxHashMap::with_capacity_and_hasher(64, Default::default())
-                            });
-                            match uniq.get(&pub_mid) {
-                                None => {
-                                    uniq.insert(pub_mid, Some(attr_str));
-                                }
-                                Some(Some(prev)) if *prev == attr_str => {}
-                                _ => {
-                                    uniq.insert(pub_mid, None);
-                                }
-                            }
-                            rb_define_method(
-                                target_mod,
-                                rb_id2name(pub_mid),
-                                rubun_ar_attr_write as *const c_void,
-                                1,
+                            enqueue_pending_def(
+                                cg,
+                                ns_id,
+                                pub_mid,
+                                PendingDef::Write {
+                                    cls: self_val,
+                                    pub_mid,
+                                    attr_str,
+                                },
                             );
                             return id2sym(pub_mid);
                         }
                     }
                 }
+            }
+        }
+    }
+    if argc == 2 && rb_keyword_given_p() != 0 && !nil_p(c_ASCodeGenerator) {
+        let kw = *argv.add(1);
+        if exact_hash_p(kw) {
+            let cg = rb_hash_lookup2(kw, sym_owner_kw, QUNDEF);
+            if cg != QUNDEF {
+                sync_pending_namespaces_to_ruby(cg);
             }
         }
     }
@@ -591,7 +859,13 @@ unsafe extern "C" fn rubun_define_method_attribute_eq(
     argv: *mut VALUE,
     self_val: VALUE,
 ) -> VALUE {
-    define_method_attribute_eq_impl(argc, argv, self_val, id_orig_define_method_attr_eq)
+    define_method_attribute_eq_impl(
+        argc,
+        argv,
+        self_val,
+        id_orig_define_method_attr_eq,
+        id_ns_active_record,
+    )
 }
 
 unsafe extern "C" fn rubun_am_define_method_attribute_eq(
@@ -599,10 +873,17 @@ unsafe extern "C" fn rubun_am_define_method_attribute_eq(
     argv: *mut VALUE,
     self_val: VALUE,
 ) -> VALUE {
-    define_method_attribute_eq_impl(argc, argv, self_val, id_orig_am_define_method_attr_eq)
+    define_method_attribute_eq_impl(
+        argc,
+        argv,
+        self_val,
+        id_orig_am_define_method_attr_eq,
+        id_ns_active_model,
+    )
 }
 
 unsafe fn install_fast_am_codegen() {
+    static mut DONE_CG: bool = false;
     static mut DONE_AM: bool = false;
     static mut DONE_AM_WRITE: bool = false;
     static mut DONE_AR_READ: bool = false;
@@ -617,10 +898,17 @@ unsafe fn install_fast_am_codegen() {
             let id_cg = rb_intern(c"CodeGenerator".as_ptr());
             if rb_type_p(m_as, RUBY_T_MODULE) && const_ready(m_as, id_cg) {
                 let c_cg = rb_const_get_at(m_as, id_cg);
-                if rb_type_p(c_cg, RUBY_T_CLASS) {
+                let id_exec = rb_intern(c"execute".as_ptr());
+                if rb_type_p(c_cg, RUBY_T_CLASS) && rb_method_boundp(c_cg, id_exec, 0) != 0 {
                     c_ASCodeGenerator = c_cg;
                     rubun_pin_static(ptr::addr_of_mut!(c_ASCodeGenerator));
                     id_ivar_cg_owner = rb_intern(c"@owner".as_ptr());
+                    id_ivar_cg_namespaces = rb_intern(c"@namespaces".as_ptr());
+                    id_ivar_cg_sources = rb_intern(c"@sources".as_ptr());
+                    id_ivar_cg_path = rb_intern(c"@path".as_ptr());
+                    id_ivar_cg_line = rb_intern(c"@line".as_ptr());
+                    id_ivar_rubun_cg_id = rb_intern(c"@_rubun_cg_id".as_ptr());
+                    id_orig_cg_execute = rb_intern(c"_rubun_orig_cg_execute".as_ptr());
                     id__read_attribute = rb_intern(c"_read_attribute".as_ptr());
                     id__write_attribute = rb_intern(c"_write_attribute".as_ptr());
                     id_missing_attribute = rb_intern(c"missing_attribute".as_ptr());
@@ -628,14 +916,31 @@ unsafe fn install_fast_am_codegen() {
                     id_instance_method_m = rb_intern(c"instance_method".as_ptr());
                     id_owner_m = rb_intern(c"owner".as_ptr());
                     id___send___m = rb_intern(c"__send__".as_ptr());
+                    id_keys_m = rb_intern(c"keys".as_ptr());
+                    id_apply_m = rb_intern(c"apply".as_ptr());
+                    id_clear_m = rb_intern(c"clear".as_ptr());
+                    id_ns_active_record = rb_intern(c"active_record".as_ptr());
+                    id_ns_active_model = rb_intern(c"active_model".as_ptr());
                     sym__read_attribute = id2sym(id__read_attribute);
                     sym_as_kw = id2sym(rb_intern(c"as".as_ptr()));
                     sym_owner_kw = id2sym(rb_intern(c"owner".as_ptr()));
+                    sym_namespace_kw = id2sym(rb_intern(c"namespace".as_ptr()));
+                    let prev = rubun_installing;
+                    rubun_installing = 1;
+                    rubun_alias_once(c_cg, id_orig_cg_execute, id_exec);
+                    rb_define_method(
+                        c_cg,
+                        c"execute".as_ptr(),
+                        rubun_cg_execute as *const c_void,
+                        0,
+                    );
+                    rubun_installing = prev;
+                    DONE_CG = true;
                 }
             }
         }
     }
-    if nil_p(c_ASCodeGenerator) {
+    if nil_p(c_ASCodeGenerator) || !DONE_CG {
         return;
     }
 
