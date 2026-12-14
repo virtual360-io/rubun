@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>rubun — “We can fix everything.” Including Rails performance.</title>
-  <meta name="description" content="DHH keeps saying “We can fix everything.” rubun takes that literally on Rails performance: compiling Ruby methods, gems, and whole ERB views to native Rust (-O 3) on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production." />
-  <meta property="og:title" content="rubun — “We can fix everything.” Including Rails performance." />
-  <meta property="og:description" content="Don't abandon Rails to get native speed. rubun compiles Ruby &amp; Rails ERB to Rust machine code while keeping CRuby 4.0 + YJIT alive. 100% vibecoded — do not use in production." />
+  <title>rubun — we can fix everything (including Rails performance)</title>
+  <meta name="description" content="If we can vibe-code an entire operating system in the age of agents, surely “we can fix everything” includes Rails performance. rubun compiles Ruby methods, gems, and whole ERB views to native Rust (-O 3) on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production." />
+  <meta property="og:title" content="rubun — we can fix everything (including Rails performance)" />
+  <meta property="og:description" content="every slow ERB view, every allocation spike, every middleware paper cut. Experimental Rust+C AOT compiler on top of CRuby 4.0 + YJIT." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -26,7 +26,7 @@
         <span data-i18n="warnBadge">Experiment Only · Not for Prod</span>
       </span>
       <span class="warning-copy" data-i18n-html="warnText">
-        <strong>ZERO</strong> compiler background — <strong>100% vibecoded</strong>, taking DHH’s <em>“We can fix everything.”</em> literally.
+        <strong>ZERO</strong> compiler background — <strong>100% vibecoded</strong>, because <em>“we can fix everything”</em> shouldn’t stop at the OS.
       </span>
       <a class="warning-link" href="#honest-truth" data-i18n="warnLink">Read the confession →</a>
     </div>
@@ -97,16 +97,25 @@
           <div class="hero-copy">
             <div class="eyebrow">
               <span class="eyebrow-spark" aria-hidden="true"></span>
-              <span data-i18n="heroEyebrow">Rails Performance Manifesto · CRuby 4.0 + YJIT + Rust</span>
+              <span data-i18n="heroEyebrow">The Age of Agents · CRuby 4.0 + YJIT + Rust</span>
+            </div>
+
+            <div class="hero-diff" aria-hidden="true">
+              <span class="diff-line diff-ctx">we can fix</span>
+              <del class="diff-line"><span class="diff-word" data-i18n="heroDiffDel">just the OS</span></del>
+              <ins class="diff-line" data-i18n="heroDiffIns">everything</ins>
             </div>
 
             <h1 class="hero-title" data-i18n-html="heroTitle">
-              <span class="hero-quote-line">“We can fix everything.”</span>
-              <span class="hero-punch-line gradient-text">Including Rails performance.</span>
+              <span class="sr-only">We can fix everything. </span><span class="hero-punch-line gradient-text">Including Rails performance.</span>
             </h1>
 
+            <p class="hero-echo" data-i18n="heroEcho">
+              every slow ERB view, every allocation spike, every middleware paper cut.
+            </p>
+
             <p class="hero-subtitle" data-i18n-html="heroSubtitle">
-              DHH’s mantra for Ruby &amp; Rails isn’t a slogan — it’s a dare. You don’t have to ditch Ruby, give up ERB, or rewrite your monolith in Go or Rust just to run fast. <code>rubun</code> is a Bun-inspired AOT compiler that patches <code>-O 3</code> native Rust &amp; SIMD straight onto <strong>CRuby 4.0 + YJIT</strong> — keeping 100% of dynamic Ruby alive.
+              In the age of agents, if you can vibe-code an entire operating system, surely <strong>“we can fix everything”</strong> still leaves room for Rails. <code>rubun</code> is a Bun-inspired AOT compiler that patches <code>-O 3</code> native Rust &amp; SIMD straight onto <strong>CRuby 4.0 + YJIT</strong> — keeping 100% of dynamic Ruby alive.
             </p>
 
             <div class="hero-ctas">
@@ -190,7 +199,7 @@
             Don’t leave Rails for speed. <span class="gradient-text">Fix Rails.</span>
           </h2>
           <p class="section-lead" data-i18n-html="thesisLead">
-            When DHH says <em>“We can fix everything”</em>, it’s a refusal to accept bad tradeoffs as laws of physics. Rails doesn’t need a rewrite in another language — it needs its hottest paths compiled to native metal without breaking Ruby.
+            Turns out the age of agents really does mean <em>“we can fix everything”</em> — not just Linux desktops, window managers, and OS paper cuts. You don’t have to leave Rails or rewrite it in another language to run fast.
           </p>
         </div>
 
@@ -206,19 +215,19 @@
 
           <article class="thesis-card is-featured">
             <div class="thesis-num is-accent">02</div>
-            <div class="thesis-tag is-ruby" data-i18n="th2Tag">DHH’s Conviction</div>
+            <div class="thesis-tag is-ruby" data-i18n="th2Tag">The New Mantra</div>
             <h3 class="thesis-card-title" data-i18n="th2Title">“We can fix everything.”</h3>
-            <p class="thesis-card-desc" data-i18n="th2Desc">
-              Whenever the ecosystem hits a wall, Rails doesn’t surrender — it fixes the wall. Solid Queue, Kamal, Thruster, and YJIT proved we don’t have to give up simplicity to compete on performance.
+            <p class="thesis-card-desc" data-i18n-html="th2Desc">
+              If agents let you vibe-code an entire Linux desktop — fixing every missing app, every incompatibility, every paper cut (<a class="inline-ext-link" href="https://wecanfixeverything.com/" target="_blank" rel="noopener noreferrer">wecanfixeverything.com</a>) — then nothing is off limits anymore. Not even Rails’ oldest bottlenecks.
             </p>
           </article>
 
           <article class="thesis-card">
             <div class="thesis-num is-emerald">03</div>
-            <div class="thesis-tag is-emerald" data-i18n="th3Tag">The rubun Dare</div>
-            <h3 class="thesis-card-title" data-i18n="th3Title">Compile the hot paths to Rust. Keep CRuby alive.</h3>
+            <div class="thesis-tag is-emerald" data-i18n="th3Tag">Back to Rails</div>
+            <h3 class="thesis-card-title" data-i18n="th3Title">Fix the hot paths in Rust. Keep CRuby alive.</h3>
             <p class="thesis-card-desc" data-i18n-html="th3Desc">
-              Instead of throwing away the VM like closed-world compilers, <code>rubun</code> compiles Ruby methods, gems, and whole ERB templates to <code>-O 3</code> Rust + SIMD right over CRuby 4.0 + YJIT — and deoptimizes instantly if Ruby gets dynamic.
+              While the desktop gets its revolution, <code>rubun</code> points that exact same agentic energy at the stack that brought us here: compile Ruby methods, gems, and whole ERB templates to <code>-O 3</code> Rust + SIMD right over CRuby 4.0 + YJIT — and deopt instantly if Ruby gets dynamic.
             </p>
           </article>
         </div>
@@ -777,7 +786,7 @@ bundle exec rubun status
             <div class="honest-card">
               <h3 data-i18n="h1Title">1. “I know NOTHING about compilers.”</h3>
               <p data-i18n-html="h1Body">
-                Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. Just one question: <em>if DHH says we can fix everything, how far can we push Rails performance without deleting CRuby?</em>
+                Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. Just one question: <em>if you can vibe-code an operating system in the age of agents, what happens if you vibe-code a Rails AOT compiler instead?</em>
               </p>
             </div>
 
