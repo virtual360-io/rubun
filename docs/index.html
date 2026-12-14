@@ -3,32 +3,32 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>rubun — Experimental AOT Ruby &amp; Rails ERB Compiler in Rust</title>
-  <meta name="description" content="A Bun-inspired Ahead-of-Time Ruby &amp; Rails ERB compiler built in Rust + C ABI shim on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production." />
-  <meta property="og:title" content="rubun — Experimental AOT Ruby &amp; Rails ERB Compiler" />
-  <meta property="og:description" content="Compiles Ruby &amp; Rails ERB to Rust machine code while keeping CRuby 4.0 + YJIT for dynamic Ruby. 100% vibecoded — do not use in production." />
+  <title>rubun — “We can fix everything.” Including Rails performance.</title>
+  <meta name="description" content="DHH keeps saying “We can fix everything.” rubun takes that literally on Rails performance: compiling Ruby methods, gems, and whole ERB views to native Rust (-O 3) on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production." />
+  <meta property="og:title" content="rubun — “We can fix everything.” Including Rails performance." />
+  <meta property="og:description" content="Don't abandon Rails to get native speed. rubun compiles Ruby &amp; Rails ERB to Rust machine code while keeping CRuby 4.0 + YJIT alive. 100% vibecoded — do not use in production." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600;1,9..144,600;1,9..144,700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
+<body id="top">
   <div class="page-backdrop" aria-hidden="true"></div>
   <div class="page-grid" aria-hidden="true"></div>
 
-  <!-- Top Warning Strip -->
+  <!-- Top Honest Warning Ribbon -->
   <div class="top-warning-strip" role="region" aria-label="Experimental Warning">
     <div class="top-warning-inner">
       <span class="warning-pill">
         <span class="warning-dot" aria-hidden="true"></span>
-        <span data-i18n="warnBadge">Experiment Only · Do Not Use in Production</span>
+        <span data-i18n="warnBadge">Experiment Only · Not for Prod</span>
       </span>
       <span class="warning-copy" data-i18n-html="warnText">
-        I know <strong>NOTHING</strong> about compilers. <code>rubun</code> is <strong>100% vibecoded</strong> and tested only in internal/experimental environments.
+        <strong>ZERO</strong> compiler background — <strong>100% vibecoded</strong>, taking DHH’s <em>“We can fix everything.”</em> literally.
       </span>
-      <a class="warning-link" href="#honest-truth" data-i18n="warnLink">Read the honest truth →</a>
+      <a class="warning-link" href="#honest-truth" data-i18n="warnLink">Read the confession →</a>
     </div>
   </div>
 
@@ -42,18 +42,17 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
-        <a href="#architecture" data-i18n="navArch">Architecture</a>
-        <a href="#features" data-i18n="navFeatures">Features</a>
+        <a href="#thesis" data-i18n="navThesis">The Thesis</a>
+        <a href="#fixes" data-i18n="navFixes">What We Fixed</a>
         <a href="#benchmarks" data-i18n="navBench">Benchmarks</a>
-        <a href="#compare" data-i18n="navCompare">Compare</a>
-        <a href="#quickstart" data-i18n="navStart">Quickstart</a>
-        <a href="#honest-truth" class="nav-honest" data-i18n="navHonest">Don't Use in Prod</a>
+        <a href="#how-it-works" data-i18n="navArch">How It Works</a>
+        <a href="#quickstart" data-i18n="navStart">Try It</a>
+        <a href="#honest-truth" class="nav-honest" data-i18n="navHonest">Not for Prod</a>
       </nav>
 
       <div class="nav-actions">
         <div class="lang-switcher" role="group" aria-label="Language switcher">
           <button type="button" class="lang-btn is-active" data-lang="en" aria-pressed="true" title="English (Default)">
-            <!-- Crisp US Flag SVG -->
             <svg class="flag-svg" viewBox="0 0 24 18" aria-hidden="true">
               <rect width="24" height="18" fill="#b22234" />
               <path d="M0 2.77h24M0 5.54h24M0 8.31h24M0 11.08h24M0 13.85h24M0 16.62h24" stroke="#fff" stroke-width="1.38" />
@@ -70,7 +69,6 @@
             <span>EN</span>
           </button>
           <button type="button" class="lang-btn" data-lang="pt-BR" aria-pressed="false" title="Português (Brasil)">
-            <!-- Crisp Brazil Flag SVG -->
             <svg class="flag-svg" viewBox="0 0 24 18" aria-hidden="true">
               <rect width="24" height="18" fill="#009c3b" />
               <polygon points="12,2.2 21.4,9 12,15.8 2.6,9" fill="#ffdf00" />
@@ -81,7 +79,7 @@
           </button>
         </div>
 
-        <a class="github-nav-btn" href="https://github.com/virtual360-io/rubun" target="_blank" rel="noopener noreferrer">
+        <a class="github-nav-btn" href="https://github.com/virtual360-io/rubun" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.385-1.335-1.755-1.335-1.755-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 21.795 24 17.295 24 12c0-6.63-5.37-12-12-12z" />
           </svg>
@@ -91,29 +89,30 @@
     </div>
   </header>
 
-  <main id="top">
-    <!-- Hero Section -->
+  <main>
+    <!-- Hero: We can fix everything. Including Rails performance. -->
     <section class="hero">
       <div class="container">
         <div class="hero-grid">
-          <div>
+          <div class="hero-copy">
             <div class="eyebrow">
               <span class="eyebrow-spark" aria-hidden="true"></span>
-              <span data-i18n="heroEyebrow">“We Can Fix Anything” · CRuby 4.0 + YJIT · Rust AOT Experiment</span>
+              <span data-i18n="heroEyebrow">Rails Performance Manifesto · CRuby 4.0 + YJIT + Rust</span>
             </div>
 
             <h1 class="hero-title" data-i18n-html="heroTitle">
-              Compile Ruby &amp; Rails ERB to <span class="gradient-text">native Rust</span>. Keep the VM.
+              <span class="hero-quote-line">“We can fix everything.”</span>
+              <span class="hero-punch-line gradient-text">Including Rails performance.</span>
             </h1>
 
             <p class="hero-subtitle" data-i18n-html="heroSubtitle">
-              A Bun-inspired Ahead-of-Time (AOT) Ruby and Rails 8.1 compiler. Compiles eligible methods, bundled gems, and whole ERB templates to <code>-O 3</code> native machine code via <code>ruby-prism</code> — while CRuby + YJIT and native watchpoints handle <code>eval</code>, monkey-patching, and dynamic Ruby.
+              DHH’s mantra for Ruby &amp; Rails isn’t a slogan — it’s a dare. You don’t have to ditch Ruby, give up ERB, or rewrite your monolith in Go or Rust just to run fast. <code>rubun</code> is a Bun-inspired AOT compiler that patches <code>-O 3</code> native Rust &amp; SIMD straight onto <strong>CRuby 4.0 + YJIT</strong> — keeping 100% of dynamic Ruby alive.
             </p>
 
             <div class="hero-ctas">
-              <a class="btn btn-primary" href="#quickstart" data-i18n-html="ctaQuickstart">Quickstart &amp; CLI</a>
+              <a class="btn btn-primary" href="#benchmarks" data-i18n-html="ctaBench">See the Proof ↓</a>
               <a class="btn btn-secondary" href="https://github.com/virtual360-io/rubun" target="_blank" rel="noopener noreferrer" data-i18n="ctaGitHub">View on GitHub →</a>
-              <a class="btn btn-honest" href="#honest-truth" data-i18n="ctaHonest">Read Why Not Prod</a>
+              <a class="btn btn-ghost" href="#quickstart" data-i18n="ctaQuickstart">Try Locally</a>
             </div>
 
             <div class="hero-callout" role="note">
@@ -123,182 +122,135 @@
                 <line x1="12" y1="17" x2="12.01" y2="17" />
               </svg>
               <div data-i18n-html="heroCallout">
-                <strong>Warning:</strong> Built by someone who knows <strong>NOTHING about compilers</strong>, 100% vibecoded with AI coding agents, and tested only in experimental labs. Clone, benchmark, read the generated Rust — <strong>never put production traffic on it.</strong>
+                <strong>Full honesty:</strong> I know <strong>NOTHING about compilers</strong>. This is 100% vibecoded and tested only in labs. Clone it, inspect <code>--keep-rs</code>, run the benchmarks — <strong>never put production traffic on it.</strong>
               </div>
             </div>
           </div>
 
-          <div class="terminal-card" aria-label="Incremental build preview">
-            <div class="terminal-header">
+          <!-- Signature Hero Visual: Rails Fix Receipt -->
+          <div class="receipt-card" aria-label="Measured Rails performance receipt">
+            <div class="receipt-header">
               <div class="terminal-dots" aria-hidden="true">
                 <span></span><span></span><span></span>
               </div>
-              <span class="terminal-title" data-i18n="termTitle">rubun — incremental Rails AOT build</span>
-              <span class="mono" style="font-size:11px;color:#71717a;">-O 3</span>
+              <span class="receipt-title" data-i18n="receiptTitle">rubun // rails 8.1 receipt</span>
+              <span class="receipt-env">RAILS_ENV=production</span>
             </div>
-            <div class="terminal-body">
+
+            <div class="receipt-banner">
+              <span class="receipt-banner-label" data-i18n="receiptDataset">aboard · 36 routes · +YJIT A/B</span>
+              <span class="receipt-parity" data-i18n="receiptParity">36/36 parity OK</span>
+            </div>
+
+            <div class="receipt-metrics">
+              <div class="receipt-stat">
+                <div class="receipt-stat-val emerald tabular">-29.9%</div>
+                <div class="receipt-stat-label" data-i18n="rStat1Label">Median CPU time</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">-33.2% retired instructions</div>
+              </div>
+              <div class="receipt-stat">
+                <div class="receipt-stat-val emerald tabular">-35.4%</div>
+                <div class="receipt-stat-label" data-i18n="rStat2Label">ERB views CPU</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">Up to -55.2% best route</div>
+              </div>
+              <div class="receipt-stat">
+                <div class="receipt-stat-val brand tabular">-28.8%</div>
+                <div class="receipt-stat-label" data-i18n="rStat3Label">Cold boot time</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat3Sub">5.25s → 3.73s (+YJIT)</div>
+              </div>
+              <div class="receipt-stat">
+                <div class="receipt-stat-val amber tabular">-9.6%</div>
+                <div class="receipt-stat-label" data-i18n="rStat4Label">Peak RSS memory</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat4Sub">439.7 → 397.5 MB (-42.2 MB)</div>
+              </div>
+            </div>
+
+            <div class="receipt-terminal">
+              <span class="t-line t-dim" data-i18n="termHeader"># bench/ci_rails_app (reproducible local workflow)</span>
               <span class="t-line"><span class="t-prompt">$ </span><span class="t-cmd" data-i18n="termCmd1">bundle exec rubun build</span></span>
-              <span class="t-line t-dim" data-i18n="termOut1">▸ prism scan: 142 .rb + 38 .html.erb + 29 gems</span>
-              <span class="t-line t-ok" data-i18n="termOut2">✓ cold -O 3 build ready in 0.68s (rubun/app_aot.so)</span>
+              <span class="t-line t-ok" data-i18n="termOut2">✓ cold -O 3 build in 0.68s → rubun/app_aot.so</span>
               <span class="t-spacer"></span>
-              <span class="t-line"><span class="t-prompt">$ </span><span class="t-cmd" data-i18n="termCmd2">touch app/views/boards/show.html.erb &amp;&amp; rubun build</span></span>
-              <span class="t-line t-accent" data-i18n="termOut3">▸ --cache-dir hit: 31/32 .rlib parts reused</span>
-              <span class="t-line t-ok" data-i18n="termOut4">✓ 1-file incremental rebuild finished in 0.03s</span>
+              <span class="t-line"><span class="t-prompt">$ </span><span class="t-cmd" data-i18n="termCmd2">touch app/models/column.rb &amp;&amp; bundle exec rubun build</span></span>
+              <span class="t-line t-accent" data-i18n="termOut3">▸ cache hit (--cache-dir): 1-file incremental rebuild in 0.03s</span>
               <span class="t-spacer"></span>
               <span class="t-line"><span class="t-prompt">$ </span><span class="t-cmd" data-i18n="termCmd3">RUBUN_DISABLE=1 bin/rails server</span></span>
-              <span class="t-line t-warn" data-i18n="termOut5">▸ instant kill switch active — running pure CRuby + YJIT</span>
+              <span class="t-line t-warn" data-i18n="termOut5">▸ instant kill switch — back to pure CRuby + YJIT</span>
             </div>
           </div>
         </div>
-
-        <div class="kpi-strip">
-          <div class="kpi-card">
-            <div class="kpi-value emerald tabular" data-i18n="kpi1Val">+48.9%</div>
-            <div class="kpi-label" data-i18n="kpi1Label">Dashboard ERB throughput</div>
-            <div class="kpi-sub tabular" data-i18n="kpi1Sub">601.2 vs 403.8 req/s (1.49× vs YJIT)</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-value brand tabular" data-i18n="kpi2Val">0.03s</div>
-            <div class="kpi-label" data-i18n="kpi2Label">1-file incremental rebuild</div>
-            <div class="kpi-sub" data-i18n="kpi2Sub">Content-addressed .rlib --cache-dir</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-value emerald tabular" data-i18n="kpi3Val">-14.3%</div>
-            <div class="kpi-label" data-i18n="kpi3Label">Minitest suite runtime</div>
-            <div class="kpi-sub tabular" data-i18n="kpi3Sub">0.91s → 0.78s (YJIT=off)</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-value amber tabular" data-i18n="kpi4Val">0%</div>
-            <div class="kpi-label" data-i18n="kpi4Label">Production readiness</div>
-            <div class="kpi-sub" data-i18n="kpi4Sub">100% vibecoded · Do not use in prod</div>
-          </div>
-        </div>
       </div>
     </section>
 
-    <!-- We Can Fix Anything Manifesto -->
-    <section id="we-can-fix-anything" class="manifesto-section section-border">
-      <div class="container">
-        <div class="manifesto-card">
-          <div class="manifesto-top">
-            <span class="manifesto-kicker" data-i18n="manifestoKicker">DHH's Thesis · Taken Literally</span>
-            <span class="manifesto-pill" data-i18n="manifestoPill">Inspired by DHH · Ruby on Rails</span>
-          </div>
-          <blockquote class="manifesto-quote" data-i18n-html="manifestoQuote">
-            “We Can Fix Anything.” <span class="gradient-text">So we can fix Rails performance too.</span>
-          </blockquote>
-          <p class="manifesto-body" data-i18n-html="manifestoBody">
-            DHH keeps reminding us that <strong>“We Can Fix Anything”</strong> — we don't have to give up Ruby's joy or rewrite our Rails apps in another language just to get native speed. <code>rubun</code> takes that literally: keep Rails, keep CRuby + YJIT, and fix the performance bottlenecks by compiling hot Ruby methods and whole ERB views straight to native Rust machine code.
-          </p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Architecture / Why Not Drop the VM -->
-    <section id="architecture" class="section-border">
+    <!-- The Thesis: Stop Rewriting Rails. Fix Rails. -->
+    <section id="thesis" class="section-border">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker" data-i18n="archKicker">Why Not Drop the VM?</span>
-          <h2 class="section-title" data-i18n="archTitle">Hybrid AOT + CRuby + YJIT. Zero closed-world compromises.</h2>
-          <p class="section-lead" data-i18n-html="archLead">
-            Closed-world Ruby AOT compilers (like Spinel) strip the VM and reject <code>eval</code>, dynamic <code>define_method</code>, and C-extension gems. <code>rubun</code> takes the opposite bet: patch native Rust machine code straight onto CRuby 4.0 + YJIT, and deoptimize instantly whenever Ruby gets dynamic.
+          <span class="section-kicker" data-i18n="thesisKicker">The Manifesto</span>
+          <h2 class="section-title" data-i18n-html="thesisTitle">
+            Don’t leave Rails for speed. <span class="gradient-text">Fix Rails.</span>
+          </h2>
+          <p class="section-lead" data-i18n-html="thesisLead">
+            When DHH says <em>“We can fix everything”</em>, it’s a refusal to accept bad tradeoffs as laws of physics. Rails doesn’t need a rewrite in another language — it needs its hottest paths compiled to native metal without breaking Ruby.
           </p>
         </div>
 
-        <div class="arch-wrapper">
-          <div class="arch-controls">
-            <span class="arch-mode-label" data-i18n="archModeLabel">Interactive execution path:</span>
-            <div class="segmented-control" role="group" aria-label="Execution path simulator">
-              <button type="button" id="arch-btn-normal" class="seg-btn is-active" data-i18n="archBtnNormal">Normal AOT Path (Native)</button>
-              <button type="button" id="arch-btn-deopt" class="seg-btn is-deopt" data-i18n="archBtnDeopt">Monkey-Patch Detected (Deopt!)</button>
-            </div>
-          </div>
+        <div class="thesis-grid">
+          <article class="thesis-card">
+            <div class="thesis-num">01</div>
+            <div class="thesis-tag is-muted" data-i18n="th1Tag">The Old Excuse</div>
+            <h3 class="thesis-card-title" data-i18n="th1Title">“Rails is great until it gets slow — then rewrite it.”</h3>
+            <p class="thesis-card-desc" data-i18n="th1Desc">
+              For twenty years, teams were told slow ERB rendering, object churn, and middleware overhead were the permanent tax you paid for Ruby’s developer happiness.
+            </p>
+          </article>
 
-          <div class="pipeline-grid">
-            <div class="pipe-node">
-              <div class="pipe-step" data-i18n="pipe1Step">01 · Source</div>
-              <h3 class="pipe-title" data-i18n="pipe1Title">Ruby, ERB &amp; Gems</h3>
-              <p class="pipe-desc" data-i18n-html="pipe1Desc">
-                Reads app <code>.rb</code> files, <code>.html.erb</code> / <code>.turbo_stream.erb</code> views, and Bundler gems (or skips unsupported/unprofitable ones automatically).
-              </p>
-              <div class="pipe-tags">
-                <span class="mini-tag">.rb</span>
-                <span class="mini-tag">.html.erb</span>
-                <span class="mini-tag">Bundler</span>
-              </div>
-            </div>
+          <article class="thesis-card is-featured">
+            <div class="thesis-num is-accent">02</div>
+            <div class="thesis-tag is-ruby" data-i18n="th2Tag">DHH’s Conviction</div>
+            <h3 class="thesis-card-title" data-i18n="th2Title">“We can fix everything.”</h3>
+            <p class="thesis-card-desc" data-i18n="th2Desc">
+              Whenever the ecosystem hits a wall, Rails doesn’t surrender — it fixes the wall. Solid Queue, Kamal, Thruster, and YJIT proved we don’t have to give up simplicity to compete on performance.
+            </p>
+          </article>
 
-            <div class="pipe-node">
-              <div class="pipe-step" data-i18n="pipe2Step">02 · Front-End</div>
-              <h3 class="pipe-title" data-i18n="pipe2Title">ruby-prism AST + Sema</h3>
-              <p class="pipe-desc" data-i18n-html="pipe2Desc">
-                Parses via <code>ruby-prism</code>, fuses static HTML tags across whole ERB files, and tags dynamic frames or <code>eval</code> sites for transparent CRuby fallback.
-              </p>
-              <div class="pipe-tags">
-                <span class="mini-tag">ruby-prism</span>
-                <span class="mini-tag" data-i18n="tagHtmlFusion">HTML Fusion</span>
-              </div>
-            </div>
-
-            <div class="pipe-node">
-              <div class="pipe-step" data-i18n="pipe3Step">03 · Native Codegen</div>
-              <h3 class="pipe-title" data-i18n="pipe3Title">Split Rust + SIMD (-O 3)</h3>
-              <p class="pipe-desc" data-i18n-html="pipe3Desc">
-                Emits content-hashed <code>.rlib</code> crates with NEON/SSE2 HTML &amp; JSON kernels plus a build-time C <code>&lt;ruby.h&gt;</code> ABI struct-offset probe.
-              </p>
-              <div class="pipe-tags">
-                <span class="mini-tag" data-i18n="tagRlibCache">.rlib cache</span>
-                <span class="mini-tag">NEON / SSE2</span>
-                <span class="mini-tag" data-i18n="tagCShim">C ABI shim</span>
-              </div>
-            </div>
-
-            <div id="pipe-node-4" class="pipe-node is-native-active">
-              <div class="pipe-step" data-i18n="pipe4Step">04 · Runtime</div>
-              <h3 class="pipe-title" data-i18n="pipe4Title">CRuby 4.0 + YJIT + Watchpoints</h3>
-              <p class="pipe-desc" data-i18n-html="pipe4Desc">
-                Runs dual-mode patched methods alongside YJIT, guarded by <code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, and <code>RequireWatchpoint</code>.
-              </p>
-              <div class="pipe-tags">
-                <span class="mini-tag">rubun_yjit_dual</span>
-                <span class="mini-tag">Watchpoints</span>
-              </div>
-            </div>
-          </div>
-
-          <div id="arch-status-banner" class="arch-status-banner">
-            <span id="arch-status-badge" class="arch-status-pill" data-i18n="archStatusNormalBadge">NATIVE FAST PATH</span>
-            <span id="arch-status-text" data-i18n-html="archStatusNormalText">
-              Eligible methods &amp; whole ERB templates run in <code>-O 3</code> Rust machine code with SIMD NEON/SSE2 buffers while YJIT continues inlining hot YARV callers.
-            </span>
-          </div>
+          <article class="thesis-card">
+            <div class="thesis-num is-emerald">03</div>
+            <div class="thesis-tag is-emerald" data-i18n="th3Tag">The rubun Dare</div>
+            <h3 class="thesis-card-title" data-i18n="th3Title">Compile the hot paths to Rust. Keep CRuby alive.</h3>
+            <p class="thesis-card-desc" data-i18n-html="th3Desc">
+              Instead of throwing away the VM like closed-world compilers, <code>rubun</code> compiles Ruby methods, gems, and whole ERB templates to <code>-O 3</code> Rust + SIMD right over CRuby 4.0 + YJIT — and deoptimizes instantly if Ruby gets dynamic.
+            </p>
+          </article>
         </div>
       </div>
     </section>
 
-    <!-- Core Capabilities Bento Grid -->
-    <section id="features" class="section-border">
+    <!-- What We Fixed: 6 Rails Bottlenecks We Refused to Accept (Balanced 2x3 Grid) -->
+    <section id="fixes" class="section-border">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker" data-i18n="featKicker">Core Capabilities</span>
-          <h2 class="section-title" data-i18n="featTitle">Built like Bun. Wired directly into CRuby 4.0.</h2>
-          <p class="section-lead" data-i18n="featLead">
-            Six focused native pieces engineered in Rust and a tiny portable C ABI shim — aimed straight at real Rails bottlenecks.
+          <span class="section-kicker" data-i18n="fixesKicker">What We Fixed</span>
+          <h2 class="section-title" data-i18n="fixesTitle">Six Rails bottlenecks we refused to call “just how Ruby works.”</h2>
+          <p class="section-lead" data-i18n="fixesLead">
+            Every layer of rubun attacks a concrete, profiled Rails CPU or allocation tax — in portable Rust, a tiny C ABI shim, and NEON/SSE2 SIMD.
           </p>
         </div>
 
         <div class="bento-grid">
-          <article class="bento-card span-6">
+          <article class="bento-card">
             <div>
-              <div class="bento-icon" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <polyline points="16 18 22 12 16 6" />
-                  <polyline points="8 6 2 12 8 18" />
-                </svg>
+              <div class="fix-header">
+                <div class="bento-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="16 18 22 12 16 6" />
+                    <polyline points="8 6 2 12 8 18" />
+                  </svg>
+                </div>
+                <span class="fix-pill" data-i18n="f1FixPill">Fixed: ERB String &amp; Escape Churn</span>
               </div>
               <h3 class="bento-title" data-i18n="f1Title">Whole-File AOT ERB Compiler</h3>
               <p class="bento-desc" data-i18n-html="f1Desc">
-                Parses <code>.html.erb</code> and <code>.turbo_stream.erb</code> via <code>ruby-prism</code>, fusing static HTML chunks and ARM64 NEON / x86_64 SSE2 HTML escaping directly into native Rust output buffers.
+                Parses <code>.html.erb</code> and <code>.turbo_stream.erb</code> via <code>ruby-prism</code>, fusing static HTML chunks and ARM64 NEON / x86_64 SSE2 HTML escaping straight into native Rust output buffers.
               </p>
             </div>
             <div class="bento-meta">
@@ -309,16 +261,19 @@
             </div>
           </article>
 
-          <article class="bento-card span-6">
+          <article class="bento-card">
             <div>
-              <div class="bento-icon orange" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-                </svg>
+              <div class="fix-header">
+                <div class="bento-icon orange" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                  </svg>
+                </div>
+                <span class="fix-pill" data-i18n="f2FixPill">Fixed: AOT Fighting YJIT</span>
               </div>
               <h3 class="bento-title" data-i18n="f2Title">YJIT-Aware Dual-Mode Patching</h3>
               <p class="bento-desc" data-i18n-html="f2Desc">
-                Via <code>rubun_yjit_dual</code>, YJIT keeps compiling and inlining hot YARV loops while AOT ERB views, native kernels, and SIMD accelerators run at compiled machine-code speed.
+                Via <code>rubun_yjit_dual</code>, YJIT keeps compiling and inlining hot YARV callers while AOT ERB views, native kernels, and SIMD accelerators run at compiled machine-code speed.
               </p>
             </div>
             <div class="bento-meta">
@@ -330,14 +285,17 @@
 
           <article class="bento-card">
             <div>
-              <div class="bento-icon emerald" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                </svg>
+              <div class="fix-header">
+                <div class="bento-icon emerald" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  </svg>
+                </div>
+                <span class="fix-pill" data-i18n="f3FixPill">Fixed: “AOT Breaks Dynamic Ruby”</span>
               </div>
               <h3 class="bento-title" data-i18n="f3Title">Instant Monkey-Patch Watchpoints</h3>
               <p class="bento-desc" data-i18n-html="f3Desc">
-                Native CFUNC watchpoints (<code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, <code>RequireWatchpoint</code>) automatically deoptimize affected caches if code reopens classes or patches methods at runtime.
+                Native CFUNC watchpoints (<code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, <code>RequireWatchpoint</code>) automatically deoptimize affected caches the moment any gem reopens a class or calls <code>define_method</code>.
               </p>
             </div>
             <div class="bento-meta">
@@ -349,11 +307,14 @@
 
           <article class="bento-card">
             <div>
-              <div class="bento-icon orange" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="4" y="4" width="16" height="16" rx="2" />
-                  <rect x="9" y="9" width="6" height="6" />
-                </svg>
+              <div class="fix-header">
+                <div class="bento-icon orange" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="4" y="4" width="16" height="16" rx="2" />
+                    <rect x="9" y="9" width="6" height="6" />
+                  </svg>
+                </div>
+                <span class="fix-pill" data-i18n="f4FixPill">Fixed: Middleware, JSON &amp; DB Tax</span>
               </div>
               <h3 class="bento-title" data-i18n="f4Title">SIMD &amp; OS-Native Rails Accelerators</h3>
               <p class="bento-desc" data-i18n-html="f4Desc">
@@ -370,14 +331,17 @@
 
           <article class="bento-card">
             <div>
-              <div class="bento-icon" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-                </svg>
+              <div class="fix-header">
+                <div class="bento-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+                  </svg>
+                </div>
+                <span class="fix-pill" data-i18n="f5FixPill">Fixed: Slow Rust Rebuild Loops</span>
               </div>
-              <h3 class="bento-title" data-i18n="f5Title">Content-Addressed .rlib Incremental Cache</h3>
+              <h3 class="bento-title" data-i18n="f5Title">Content-Addressed .rlib Cache</h3>
               <p class="bento-desc" data-i18n-html="f5Desc">
-                <code>--cache-dir</code> splits your application and bundled gems into content-hashed <code>.rlib</code> parts so changing 1 file rebuilds in <code>0.03s</code> with exact <code>-O 3</code> parity.
+                <code>--cache-dir</code> splits your application and bundled gems into content-hashed <code>.rlib</code> parts so editing 1 file rebuilds in <code>0.03s</code> with full <code>-O 3</code> optimization parity.
               </p>
             </div>
             <div class="bento-meta">
@@ -387,49 +351,49 @@
             </div>
           </article>
 
-          <article class="bento-card span-6">
+          <article class="bento-card">
             <div>
-              <div class="bento-icon emerald" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 2L2 7l10 5 10-5-10-5z" />
-                  <path d="M2 17l10 5 10-5" />
-                  <path d="M2 12l10 5 10-5" />
-                </svg>
+              <div class="fix-header">
+                <div class="bento-icon emerald" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                    <path d="M2 17l10 5 10-5" />
+                    <path d="M2 12l10 5 10-5" />
+                  </svg>
+                </div>
+                <span class="fix-pill" data-i18n="f6FixPill">Fixed: All-or-Nothing Adoption Risk</span>
               </div>
-              <h3 class="bento-title" data-i18n="f6Title">Drop-In Rails Gem &amp; Inspector</h3>
+              <h3 class="bento-title" data-i18n="f6Title">Drop-In Rails Gem &amp; Instant Kill Switch</h3>
               <p class="bento-desc" data-i18n-html="f6Desc">
-                One <code>Gemfile</code> entry, safe defaults (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>), <code>rubun analyze</code> gem eligibility JSON reports, and the instant <code>RUBUN_DISABLE=1</code> kill switch.
+                One <code>Gemfile</code> entry, safe defaults (<code>tests = true</code>, <code>server = false</code>, <code>yjit_in_tests = false</code>), <code>rubun analyze</code> JSON reports, and <code>RUBUN_DISABLE=1</code> to bail out instantly.
               </p>
             </div>
             <div class="bento-meta">
-              <span class="mini-tag">Gemfile</span>
+              <span class="mini-tag">Rubun::Railtie</span>
               <span class="mini-tag">rubun analyze</span>
               <span class="mini-tag">RUBUN_DISABLE=1</span>
-              <span class="mini-tag">tests = true</span>
-              <span class="mini-tag">server = false</span>
             </div>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- Interactive Benchmarks -->
+    <!-- Verified Benchmarks: Proof, Not Vibes -->
     <section id="benchmarks" class="section-border">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker" data-i18n="benchKicker">Verified Benchmarks</span>
-          <h2 class="section-title" data-i18n="benchTitle">Two benchmark datasets: real-world scale &amp; reproducible CI.</h2>
+          <span class="section-kicker" data-i18n="benchKicker">Proof, Not Vibes</span>
+          <h2 class="section-title" data-i18n="benchTitle">Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.</h2>
           <p class="section-lead" data-i18n-html="benchLead">
-            Compare <code>rubun +YJIT</code> against baseline <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (the repo's reproducible synthetic Rails 8.1 + SQLite app).
+            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (this repo’s reproducible synthetic Rails 8.1 + SQLite app).
           </p>
         </div>
 
-        <!-- Top-level Dataset Switcher (shows key scale + CI numbers immediately) -->
         <div class="dataset-switcher" role="tablist" aria-label="Benchmark datasets">
-          <button type="button" class="dataset-card is-active" data-bench-dataset="aboard" role="tab" aria-selected="true">
+          <button type="button" id="tab-ds-aboard" class="dataset-card is-active" data-bench-dataset="aboard" role="tab" aria-selected="true" aria-controls="panel-ds-aboard">
             <div class="dataset-card-top">
-              <span class="dataset-pill" data-i18n="dsAboardPill">Internal App · 36 Routes</span>
-              <span class="dataset-indicator" data-i18n="dsAboardState">● Viewing</span>
+              <span class="dataset-pill" data-i18n="dsAboardPill">Internal App · 36 Routes · 36/36 Parity</span>
+              <span class="dataset-indicator">● Viewing</span>
             </div>
             <div class="dataset-title-row">
               <span class="dataset-name">aboard</span>
@@ -441,14 +405,13 @@
               <span class="dataset-chip tabular" data-i18n="dsAboardC2">-35.4% ERB CPU</span>
               <span class="dataset-chip tabular" data-i18n="dsAboardC3">-28.8% boot</span>
               <span class="dataset-chip tabular" data-i18n="dsAboardC4">-42.2 MB RSS</span>
-              <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">36/36 parity OK</span>
             </div>
           </button>
 
-          <button type="button" class="dataset-card" data-bench-dataset="ci" role="tab" aria-selected="false">
+          <button type="button" id="tab-ds-ci" class="dataset-card" data-bench-dataset="ci" role="tab" aria-selected="false" aria-controls="panel-ds-ci">
             <div class="dataset-card-top">
               <span class="dataset-pill" data-i18n="dsCiPill">Reproducible CI App · 9 Routes</span>
-              <span class="dataset-indicator" data-i18n="dsCiState">Click to inspect →</span>
+              <span class="dataset-indicator">Click to inspect →</span>
             </div>
             <div class="dataset-title-row">
               <span class="dataset-name">bench/ci_rails_app</span>
@@ -465,16 +428,16 @@
         </div>
 
         <div class="bench-panel">
-          <!-- Dataset 1: aboard (36 routes, internal Rails 8.1 application) -->
-          <div class="bench-view is-active" data-bench-view="aboard">
+          <!-- Dataset 1: aboard -->
+          <div id="panel-ds-aboard" class="bench-view is-active" data-bench-view="aboard" role="tabpanel" aria-labelledby="tab-ds-aboard">
             <div class="bench-topbar">
               <div class="bench-route-wrap">
-                <span class="bench-route" style="font-size:15px;">aboard</span>
+                <span class="bench-route bench-route-lg">aboard</span>
                 <span class="bench-route-desc" data-i18n="aboardTopDesc">An internal Rails 8.1 application · 36 routes · CRuby 4.0.10 +YJIT vs rubun +YJIT</span>
               </div>
               <div class="bench-legend">
                 <span class="legend-item">
-                  <span class="legend-swatch" style="background:#10b981;"></span>
+                  <span class="legend-swatch swatch-cpu"></span>
                   <span data-i18n="aboardLegendCpu">Median CPU time reduction</span>
                 </span>
                 <span class="legend-item">
@@ -488,7 +451,7 @@
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK1Kicker">Median CPU (36 Routes)</div>
                 <div class="aboard-kpi-val tabular" data-i18n="abK1Val">-29.9%</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">-33.2% instructions · -29.1% CPU cycles</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">-33.2% instructions · up to -55.2% best route</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK2Kicker">Boot Time (+YJIT)</div>
@@ -514,13 +477,13 @@
             </p>
           </div>
 
-          <!-- Dataset 2: bench/ci_rails_app (9 routes reproducible synthetic app) -->
-          <div class="bench-view" data-bench-view="ci">
+          <!-- Dataset 2: bench/ci_rails_app -->
+          <div id="panel-ds-ci" class="bench-view" data-bench-view="ci" role="tabpanel" aria-labelledby="tab-ds-ci">
             <div class="bench-topbar">
-              <div class="segmented-control" role="tablist" aria-label="Route categories">
-                <button type="button" class="seg-btn is-active" data-bench-filter="all" data-i18n="tabAll">All 9 Routes</button>
-                <button type="button" class="seg-btn" data-bench-filter="erb" data-i18n="tabErb">ERB Heavy (4)</button>
-                <button type="button" class="seg-btn" data-bench-filter="api" data-i18n="tabApi">JSON API &amp; System (5)</button>
+              <div class="segmented-control" role="group" aria-label="Route categories">
+                <button type="button" class="seg-btn is-active" data-bench-filter="all" aria-pressed="true" data-i18n="tabAll">All 9 Routes</button>
+                <button type="button" class="seg-btn" data-bench-filter="erb" aria-pressed="false" data-i18n="tabErb">ERB Heavy (4)</button>
+                <button type="button" class="seg-btn" data-bench-filter="api" aria-pressed="false" data-i18n="tabApi">JSON API &amp; System (5)</button>
               </div>
 
               <div class="bench-legend">
@@ -568,66 +531,144 @@
       </div>
     </section>
 
-    <!-- 3-Column Comparison Table -->
-    <section id="compare" class="section-border">
+    <!-- How It Works + Comparison -->
+    <section id="how-it-works" class="section-border">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker" data-i18n="compKicker">Architectural Tradeoffs</span>
-          <h2 class="section-title" data-i18n="compTitle">How rubun compares to pure CRuby + YJIT and Closed-World AOT.</h2>
-          <p class="section-lead" data-i18n="compLead">
-            Instead of throwing away CRuby's ecosystem to gain native compilation, rubun treats CRuby 4.0 + YJIT as the dynamic safety net.
+          <span class="section-kicker" data-i18n="archKicker">How It Fixes It Without Breaking Ruby</span>
+          <h2 class="section-title" data-i18n="archTitle">Hybrid AOT + CRuby + YJIT. Zero closed-world compromises.</h2>
+          <p class="section-lead" data-i18n-html="archLead">
+            Closed-world Ruby AOT compilers (like Spinel) delete the VM and reject <code>eval</code>, dynamic <code>define_method</code>, and C-extension gems. <code>rubun</code> keeps CRuby 4.0 + YJIT as the dynamic safety net and deoptimizes in microseconds whenever Ruby gets weird.
           </p>
         </div>
 
-        <div class="table-wrap">
-          <table class="compare-table">
-            <thead>
-              <tr>
-                <th data-i18n="thMetric">Dimension</th>
-                <th data-i18n="thCruby">CRuby 4.0 + YJIT</th>
-                <th data-i18n="thSpinel">Closed-World AOT (Spinel)</th>
-                <th class="col-rubun" data-i18n="thRubun">rubun (Hybrid AOT + YJIT)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td data-i18n="cRow1Label">Execution Engine</td>
-                <td data-i18n-html="cRow1Cruby"><span class="cell-pill pill-muted">VM + JIT</span><br />YARV bytecode + YJIT lazy basic-block versioning</td>
-                <td data-i18n-html="cRow1Spinel"><span class="cell-pill pill-muted">Standalone</span><br />VM stripped; pure AOT binary</td>
-                <td class="col-rubun" data-i18n-html="cRow1Rubun"><span class="cell-pill pill-green">Hybrid Native + VM</span><br />Rust <code>-O 3</code> AOT + embedded CRuby 4.0 + YJIT</td>
-              </tr>
-              <tr>
-                <td data-i18n="cRow2Label">Dynamic Ruby (eval, define_method)</td>
-                <td data-i18n-html="cRow2Cruby"><span class="cell-pill pill-green">100% Supported</span><br />Native language semantics</td>
-                <td data-i18n-html="cRow2Spinel"><span class="cell-pill pill-red">Rejected</span><br />Disallowed by closed-world model</td>
-                <td class="col-rubun" data-i18n-html="cRow2Rubun"><span class="cell-pill pill-green">100% Supported</span><br />Transparent CRuby/YJIT fallback (optional Bun-style opt-out flag)</td>
-              </tr>
-              <tr>
-                <td data-i18n="cRow3Label">C-Extension Gems</td>
-                <td data-i18n-html="cRow3Cruby"><span class="cell-pill pill-green">Full Compatibility</span><br />Works out of the box</td>
-                <td data-i18n-html="cRow3Spinel"><span class="cell-pill pill-red">Limited / Broken</span><br />Requires custom shims or rewrites</td>
-                <td class="col-rubun" data-i18n-html="cRow3Rubun"><span class="cell-pill pill-green">Full Compatibility</span><br />Standard RubyGems + Bundler ABI</td>
-              </tr>
-              <tr>
-                <td data-i18n="cRow4Label">Whole-File ERB &amp; SIMD</td>
-                <td data-i18n-html="cRow4Cruby"><span class="cell-pill pill-muted">Ruby / String Buffers</span><br />Dynamic template dispatch</td>
-                <td data-i18n-html="cRow4Spinel"><span class="cell-pill pill-muted">Limited</span><br />No Rails ERB runtime integration</td>
-                <td class="col-rubun" data-i18n-html="cRow4Rubun"><span class="cell-pill pill-green">Fused AOT + NEON/SSE2</span><br />Whole ERB buffers + single-pass JSON/HTML SIMD</td>
-              </tr>
-              <tr>
-                <td data-i18n="cRow5Label">Monkey-Patch Safety</td>
-                <td data-i18n-html="cRow5Cruby"><span class="cell-pill pill-green">Native</span><br />Method invalidation in YJIT</td>
-                <td data-i18n-html="cRow5Spinel"><span class="cell-pill pill-red">Unsupported</span><br />Closed class hierarchy at compile time</td>
-                <td class="col-rubun" data-i18n-html="cRow5Rubun"><span class="cell-pill pill-green">Watchpoint Deopt</span><br />Instant fallback via CFUNC watchpoints</td>
-              </tr>
-              <tr>
-                <td data-i18n="cRow6Label">Production Readiness</td>
-                <td data-i18n-html="cRow6Cruby"><span class="cell-pill pill-green">Battle-Tested</span><br />Powers production Rails worldwide</td>
-                <td data-i18n-html="cRow6Spinel"><span class="cell-pill pill-amber">Experimental</span><br />Research / constrained targets</td>
-                <td class="col-rubun" data-i18n-html="cRow6Rubun"><span class="cell-pill pill-red">DO NOT USE IN PROD</span><br />100% vibecoded lab experiment only</td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="arch-wrapper">
+          <div class="arch-controls">
+            <span class="arch-mode-label" data-i18n="archModeLabel">Interactive execution path:</span>
+            <div class="segmented-control" role="group" aria-label="Execution path simulator">
+              <button type="button" id="arch-btn-normal" class="seg-btn is-active" aria-pressed="true" data-i18n="archBtnNormal">Normal AOT Path (Native)</button>
+              <button type="button" id="arch-btn-deopt" class="seg-btn is-deopt" aria-pressed="false" data-i18n="archBtnDeopt">Monkey-Patch Detected (Deopt!)</button>
+            </div>
+          </div>
+
+          <div class="pipeline-grid">
+            <div class="pipe-node">
+              <div class="pipe-step" data-i18n="pipe1Step">01 · Source</div>
+              <h3 class="pipe-title" data-i18n="pipe1Title">Ruby, ERB &amp; Gems</h3>
+              <p class="pipe-desc" data-i18n-html="pipe1Desc">
+                Reads app <code>.rb</code> files, <code>.html.erb</code> / <code>.turbo_stream.erb</code> views, and Bundler gems (skipping unsupported or unprofitable ones automatically).
+              </p>
+              <div class="pipe-tags">
+                <span class="mini-tag">.rb</span>
+                <span class="mini-tag">.html.erb</span>
+                <span class="mini-tag">Bundler</span>
+              </div>
+            </div>
+
+            <div class="pipe-node">
+              <div class="pipe-step" data-i18n="pipe2Step">02 · Front-End</div>
+              <h3 class="pipe-title" data-i18n="pipe2Title">ruby-prism AST + Sema</h3>
+              <p class="pipe-desc" data-i18n-html="pipe2Desc">
+                Parses via <code>ruby-prism</code>, fuses static HTML tags across whole ERB files, and tags dynamic frames or <code>eval</code> sites for transparent CRuby fallback.
+              </p>
+              <div class="pipe-tags">
+                <span class="mini-tag">ruby-prism</span>
+                <span class="mini-tag" data-i18n="tagHtmlFusion">HTML Fusion</span>
+              </div>
+            </div>
+
+            <div class="pipe-node">
+              <div class="pipe-step" data-i18n="pipe3Step">03 · Native Codegen</div>
+              <h3 class="pipe-title" data-i18n="pipe3Title">Split Rust + SIMD (-O 3)</h3>
+              <p class="pipe-desc" data-i18n-html="pipe3Desc">
+                Emits content-hashed <code>.rlib</code> crates with NEON/SSE2 HTML &amp; JSON kernels plus a build-time C <code>&lt;ruby.h&gt;</code> ABI struct-offset probe.
+              </p>
+              <div class="pipe-tags">
+                <span class="mini-tag" data-i18n="tagRlibCache">.rlib cache</span>
+                <span class="mini-tag">NEON / SSE2</span>
+                <span class="mini-tag" data-i18n="tagCShim">C ABI shim</span>
+              </div>
+            </div>
+
+            <div id="pipe-node-4" class="pipe-node is-native-active">
+              <div class="pipe-step" data-i18n="pipe4Step">04 · Runtime</div>
+              <h3 class="pipe-title" data-i18n="pipe4Title">CRuby 4.0 + YJIT + Watchpoints</h3>
+              <p class="pipe-desc" data-i18n-html="pipe4Desc">
+                Runs dual-mode patched methods alongside YJIT, guarded by <code>ModuleWatchpoint</code>, <code>SingletonWatchpoint</code>, and <code>RequireWatchpoint</code>.
+              </p>
+              <div class="pipe-tags">
+                <span class="mini-tag">rubun_yjit_dual</span>
+                <span class="mini-tag">Watchpoints</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="arch-status-banner" class="arch-status-banner" aria-live="polite">
+            <span id="arch-status-badge" class="arch-status-pill" data-i18n="archStatusNormalBadge">NATIVE FAST PATH</span>
+            <span id="arch-status-text" data-i18n-html="archStatusNormalText">
+              Eligible methods &amp; whole ERB templates run in <code>-O 3</code> Rust machine code with SIMD NEON/SSE2 buffers while YJIT continues inlining hot YARV callers.
+            </span>
+          </div>
+        </div>
+
+        <div class="compare-block">
+          <div class="compare-block-head">
+            <h3 class="compare-block-title" data-i18n="compTitle">Pure CRuby + YJIT vs. Closed-World AOT vs. rubun</h3>
+            <p class="compare-block-lead" data-i18n="compLead">
+              We don’t throw away CRuby’s ecosystem to get native compilation — we treat CRuby 4.0 + YJIT as the dynamic safety net.
+            </p>
+          </div>
+
+          <div class="table-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th data-i18n="thMetric">Dimension</th>
+                  <th data-i18n="thCruby">CRuby 4.0 + YJIT</th>
+                  <th data-i18n="thSpinel">Closed-World AOT (Spinel)</th>
+                  <th class="col-rubun" data-i18n="thRubun">rubun (Hybrid AOT + YJIT)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td data-i18n="cRow1Label">Execution Engine</td>
+                  <td data-i18n-html="cRow1Cruby"><span class="cell-pill pill-muted">VM + JIT</span><br />YARV bytecode + YJIT lazy basic-block versioning</td>
+                  <td data-i18n-html="cRow1Spinel"><span class="cell-pill pill-muted">Standalone</span><br />VM stripped; pure AOT binary</td>
+                  <td class="col-rubun" data-i18n-html="cRow1Rubun"><span class="cell-pill pill-green">Hybrid Native + VM</span><br />Rust <code>-O 3</code> AOT + embedded CRuby 4.0 + YJIT</td>
+                </tr>
+                <tr>
+                  <td data-i18n="cRow2Label">Dynamic Ruby (eval, define_method)</td>
+                  <td data-i18n-html="cRow2Cruby"><span class="cell-pill pill-green">100% Supported</span><br />Native language semantics</td>
+                  <td data-i18n-html="cRow2Spinel"><span class="cell-pill pill-red">Rejected</span><br />Disallowed by closed-world model</td>
+                  <td class="col-rubun" data-i18n-html="cRow2Rubun"><span class="cell-pill pill-green">100% Supported</span><br />Transparent CRuby/YJIT fallback (optional Bun-style opt-out flag)</td>
+                </tr>
+                <tr>
+                  <td data-i18n="cRow3Label">C-Extension Gems</td>
+                  <td data-i18n-html="cRow3Cruby"><span class="cell-pill pill-green">Full Compatibility</span><br />Works out of the box</td>
+                  <td data-i18n-html="cRow3Spinel"><span class="cell-pill pill-red">Limited / Broken</span><br />Requires custom shims or rewrites</td>
+                  <td class="col-rubun" data-i18n-html="cRow3Rubun"><span class="cell-pill pill-green">Full Compatibility</span><br />Standard RubyGems + Bundler ABI</td>
+                </tr>
+                <tr>
+                  <td data-i18n="cRow4Label">Whole-File ERB &amp; SIMD</td>
+                  <td data-i18n-html="cRow4Cruby"><span class="cell-pill pill-muted">Ruby / String Buffers</span><br />Dynamic template dispatch</td>
+                  <td data-i18n-html="cRow4Spinel"><span class="cell-pill pill-muted">Limited</span><br />No Rails ERB runtime integration</td>
+                  <td class="col-rubun" data-i18n-html="cRow4Rubun"><span class="cell-pill pill-green">Fused AOT + NEON/SSE2</span><br />Whole ERB buffers + single-pass JSON/HTML SIMD</td>
+                </tr>
+                <tr>
+                  <td data-i18n="cRow5Label">Monkey-Patch Safety</td>
+                  <td data-i18n-html="cRow5Cruby"><span class="cell-pill pill-green">Native</span><br />Method invalidation in YJIT</td>
+                  <td data-i18n-html="cRow5Spinel"><span class="cell-pill pill-red">Unsupported</span><br />Closed class hierarchy at compile time</td>
+                  <td class="col-rubun" data-i18n-html="cRow5Rubun"><span class="cell-pill pill-green">Watchpoint Deopt</span><br />Instant fallback via CFUNC watchpoints</td>
+                </tr>
+                <tr>
+                  <td data-i18n="cRow6Label">Production Readiness</td>
+                  <td data-i18n-html="cRow6Cruby"><span class="cell-pill pill-green">Battle-Tested</span><br />Powers production Rails worldwide</td>
+                  <td data-i18n-html="cRow6Spinel"><span class="cell-pill pill-amber">Experimental</span><br />Research / constrained targets</td>
+                  <td class="col-rubun" data-i18n-html="cRow6Rubun"><span class="cell-pill pill-red">DO NOT USE IN PROD</span><br />100% vibecoded lab experiment only</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -638,17 +679,17 @@
         <div class="section-header">
           <span class="section-kicker" data-i18n="qsKicker">Try It Locally (Lab / Test Only)</span>
           <h2 class="section-title" data-i18n="qsTitle">One Gemfile line or a standalone CLI.</h2>
-          <p class="section-lead" data-i18n="qsLead">
-            Inspect your gem eligibility, test an incremental build, or compile a standalone Ruby script to native Rust machine code.
+          <p class="section-lead" data-i18n-html="qsLead">
+            Inspect gem eligibility, benchmark an incremental build, or pass <code>--keep-rs ./out_rs</code> to read the generated Rust on your own machine.
           </p>
         </div>
 
         <div class="code-window">
           <div class="code-window-bar">
             <div class="code-tabs" role="tablist" aria-label="Quickstart examples">
-              <button type="button" class="code-tab is-active" data-code-tab="gem" data-i18n="qsTabGem">Rails Gem</button>
-              <button type="button" class="code-tab" data-code-tab="cli" data-i18n="qsTabCli">Standalone CLI</button>
-              <button type="button" class="code-tab" data-code-tab="tests" data-i18n="qsTabTest">Run Tests</button>
+              <button type="button" id="tab-code-gem" class="code-tab is-active" data-code-tab="gem" role="tab" aria-selected="true" aria-controls="pane-code-gem" data-i18n="qsTabGem">Rails Gem</button>
+              <button type="button" id="tab-code-cli" class="code-tab" data-code-tab="cli" role="tab" aria-selected="false" aria-controls="pane-code-cli" data-i18n="qsTabCli">Standalone CLI</button>
+              <button type="button" id="tab-code-tests" class="code-tab" data-code-tab="tests" role="tab" aria-selected="false" aria-controls="pane-code-tests" data-i18n="qsTabTest">Run Tests</button>
             </div>
 
             <button type="button" class="copy-btn" aria-label="Copy code snippet">
@@ -660,9 +701,9 @@
             </button>
           </div>
 
-          <div class="code-pane is-active" data-code-pane="gem">
+          <div id="pane-code-gem" class="code-pane is-active" data-code-pane="gem" role="tabpanel" aria-labelledby="tab-code-gem">
 <pre><code><span class="c-comment" data-i18n="qsGemC1"># Gemfile</span>
-<span class="c-key">gem</span> <span class="c-str">"rubun"</span>, github: <span class="c-str">"virtual360-io/rubun"</span>
+<span class="c-key">gem</span> <span class="c-str">"rubun"</span>, git: <span class="c-str">"https://github.com/virtual360-io/rubun.git"</span>
 
 <span class="c-comment" data-i18n="qsGemC2"># 1. Inspect gem eligibility &amp; fallback reasons as JSON</span>
 bundle exec rubun analyze
@@ -681,7 +722,7 @@ Rubun.configure <span class="c-key">do</span> |config|
             </div>
           </div>
 
-          <div class="code-pane" data-code-pane="cli">
+          <div id="pane-code-cli" class="code-pane" data-code-pane="cli" role="tabpanel" aria-labelledby="tab-code-cli">
 <pre><code><span class="c-comment" data-i18n="qsCliC1"># Build rubun-rs against CRuby 4.0 on your PATH</span>
 cargo build --release --manifest-path rust/Cargo.toml
 
@@ -689,20 +730,18 @@ cargo build --release --manifest-path rust/Cargo.toml
 ./rust/target/release/rubun-rs compile app.rb <span class="c-flag">-o</span> ./app
 
 <span class="c-comment" data-i18n="qsCliC3"># Disallow runtime string eval (Bun-style) + portable Docker target</span>
-./rust/target/release/rubun-rs compile \
-  <span class="c-flag">--disallow-code-generation-from-strings</span> \
-  <span class="c-flag">--target-cpu</span> generic app.rb <span class="c-flag">-o</span> ./app
+./rust/target/release/rubun-rs compile <span class="c-flag">--disallow-code-generation-from-strings</span> <span class="c-flag">--target-cpu</span> generic app.rb <span class="c-flag">-o</span> ./app
 
 <span class="c-comment" data-i18n="qsCliC4"># Compile a Rails app + ERB views with incremental .rlib cache</span>
 ./rust/target/release/rubun-rs compile \
   <span class="c-flag">--rails-server</span> ./my_rails_app app/models/user.rb \
   <span class="c-flag">-o</span> ./rails-server <span class="c-flag">--cache-dir</span> .rubun/cache <span class="c-flag">-O</span> 3</code></pre>
             <div class="code-caption" data-i18n-html="qsCliCaption">
-              Build <code>rubun-rs</code> with Cargo, compile standalone Ruby scripts, or emit a cached Rails server binary. Use <code>--keep-rs</code> to inspect every line of generated Rust.
+              Build <code>rubun-rs</code> with Cargo, compile standalone Ruby scripts, or emit a cached Rails server binary. Pass <code>--keep-rs ./out_rs</code> to inspect every line of generated Rust.
             </div>
           </div>
 
-          <div class="code-pane" data-code-pane="tests">
+          <div id="pane-code-tests" class="code-pane" data-code-pane="tests" role="tabpanel" aria-labelledby="tab-code-tests">
 <pre><code><span class="c-comment" data-i18n="qsTestC1"># Run Minitest suite via rubun (respects config.yjit_in_tests)</span>
 bundle exec rubun test
 
@@ -722,21 +761,23 @@ bundle exec rubun status
       </div>
     </section>
 
-    <!-- The Honest Truth Section -->
+    <!-- The Brutally Honest Confession -->
     <section id="honest-truth" class="section-border">
       <div class="container">
         <div class="honest-box">
-          <div class="honest-badge" data-i18n="honestBadge">⚠ Brutally Honest Disclaimer</div>
-          <h2 class="honest-title" data-i18n="honestTitle">Why This Exists — And Why You Should NOT Use It in Production</h2>
+          <div class="honest-badge" data-i18n="honestBadge">⚠ Brutally Honest Confession</div>
+          <h2 class="honest-title" data-i18n-html="honestTitle">
+            “We can fix everything.” — <span class="honest-accent">just don’t run this experiment in prod.</span>
+          </h2>
           <p class="honest-intro" data-i18n-html="honestIntro">
-            Let's skip the hype and be 100% transparent before you even run <code>git clone</code>:
+            Full transparency before you run <code>git clone</code>: this is a proof-of-possibility built out of stubborn Rails love, not a production runtime:
           </p>
 
           <div class="honest-grid">
             <div class="honest-card">
               <h3 data-i18n="h1Title">1. “I know NOTHING about compilers.”</h3>
               <p data-i18n-html="h1Body">
-                Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. This started purely from curiosity: <em>what happens if you bring Bun-style native ergonomics to Ruby and Rails without deleting CRuby?</em>
+                Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. Just one question: <em>if DHH says we can fix everything, how far can we push Rails performance without deleting CRuby?</em>
               </p>
             </div>
 
@@ -748,23 +789,23 @@ bundle exec rubun status
             </div>
 
             <div class="honest-card">
-              <h3 data-i18n="h3Title">3. Tested Only in Experimental Environments</h3>
+              <h3 data-i18n="h3Title">3. Tested Only in Experimental Labs</h3>
               <p data-i18n-html="h3Body">
-                Verified against an automated test suite and our isolated synthetic Rails 8.1 benchmark app (<code>bench/ci_rails_app</code>). It has never been battle-hardened under chaotic real-world production traffic, memory pressure, or adversarial inputs.
+                Verified on <code>aboard</code> (36/36 payload parity), our automated regression suites, and the synthetic Rails 8.1 benchmark app <code>bench/ci_rails_app</code>. Never battle-hardened under chaotic real-world production traffic or adversarial inputs.
               </p>
             </div>
 
             <div class="honest-card">
               <h3 data-i18n="h4Title">4. Seriously: DO NOT USE IN PRODUCTION</h3>
               <p data-i18n-html="h4Body">
-                Clone it, benchmark it, pass <code>--keep-rs</code> to read the generated Rust, inspect the ABI shim, laugh at edge cases, and open weird PRs. Just please don't put your production users on it!
+                Clone it, benchmark it, pass <code>--keep-rs</code> to inspect the generated Rust, laugh at edge cases, and open wild PRs. Just please don’t bet your production users on it!
               </p>
             </div>
           </div>
 
           <div class="honest-actions">
             <a class="btn btn-primary" href="https://github.com/virtual360-io/rubun" target="_blank" rel="noopener noreferrer" data-i18n-html="honestCta">Clone &amp; Explore on GitHub →</a>
-            <span class="mit-note" data-i18n-html="honestMit">MIT Licensed · Built for curiosity &amp; learning</span>
+            <span class="mit-note" data-i18n-html="honestMit">MIT Licensed · Built for curiosity &amp; the love of Rails</span>
           </div>
         </div>
       </div>
@@ -774,11 +815,11 @@ bundle exec rubun status
   <footer>
     <div class="container footer-inner">
       <div class="footer-left">
-        <a class="brand" href="#top" style="font-size:16px;">
-          <img src="./favicon.svg" alt="rubun emblem" width="22" height="22" style="width:22px;height:22px;" />
+        <a class="brand brand-footer" href="#top">
+          <img src="./favicon.svg" alt="rubun emblem" width="22" height="22" />
           <span>rubun</span>
         </a>
-        <span data-i18n-html="footerTagline">100% vibecoded · Experimental Ruby &amp; Rails AOT compiler · Not for production.</span>
+        <span data-i18n-html="footerTagline">“We can fix everything.” · 100% vibecoded experimental Rails AOT compiler · Not for production.</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/virtual360-io/rubun" target="_blank" rel="noopener noreferrer">github.com/virtual360-io/rubun</a>
