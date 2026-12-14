@@ -47,6 +47,8 @@ use crate::patch_rt::rubun_lookup_const_path;
 use crate::rails_rt::{rubun_ies_aset, rubun_ies_delete, rubun_ies_lookup_raw, rubun_mIES};
 use crate::ruby_ffi::*;
 use libc::{c_char, c_int, c_long, c_void};
+use std::cell::Cell;
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1883,49 +1885,380 @@ unsafe fn install_fast_allow_browser() {
 }
 
 /* ============================================================================
- * 4. String#squish & String#squish! Single-Pass ASCII Fastpath
+ * 4. String#squish, String#squish! & String#truncate — Full UTF-8 + SIMD Fastpaths
  * ============================================================================ */
 
 static mut id_orig_str_squish: ID = 0;
 static mut id_orig_str_squish_bang: ID = 0;
+static mut id_orig_str_truncate: ID = 0;
+static mut sym_trunc_omission: VALUE = QNIL;
+static mut sym_trunc_separator: VALUE = QNIL;
+static mut sq_utf8_idx: c_int = -1;
+static mut sq_usascii_idx: c_int = -1;
+static mut sq_bin_idx: c_int = -1;
+static mut sq_utf8_enc: *mut c_void = ptr::null_mut();
+static mut sq_usascii_enc: *mut c_void = ptr::null_mut();
+static mut sq_bin_enc: *mut c_void = ptr::null_mut();
+
+#[inline(always)]
+unsafe fn sq_enc_ptr(enc_idx: c_int) -> *mut c_void {
+    if enc_idx == sq_utf8_idx {
+        sq_utf8_enc
+    } else if enc_idx == sq_usascii_idx {
+        sq_usascii_enc
+    } else if enc_idx == sq_bin_idx {
+        sq_bin_enc
+    } else {
+        rb_enc_from_index(enc_idx)
+    }
+}
+
+thread_local! {
+    static SQUISH_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SquishMode {
+    Ascii,           // Confirmed 7-bit ASCII (UTF-8 or US-ASCII)
+    UsAsciiValidate, // US-ASCII with unknown coderange: any byte >= 0x80 fails
+    Binary,          // ASCII-8BIT: bytes >= 0x80 are valid non-whitespace
+    Utf8Valid,       // Confirmed valid UTF-8: all 25 Ruby /[[:space:]]/ codepoints
+    Utf8Validate,    // UTF-8 with unknown coderange: validates RFC-3629 UTF-8 inline
+}
 
 #[inline(always)]
 fn is_ascii_ws(b: u8) -> bool {
     b == b' ' || (b >= 0x09 && b <= 0x0d)
 }
 
-/// In UTF-8, ALL non-ASCII Unicode whitespace starts with 0xC2 (NEL U+0085, NBSP U+00A0)
-/// or >= 0xE0 (Ogham, General Punctuation U+2000..U+2029/202F/205F, Ideographic Space U+3000).
-/// Bytes 0xC3..=0xDF (all Latin-1 accented letters áéíóúãõçâêô etc.) and continuation bytes
-/// 0x80..=0xBF are NEVER Unicode whitespace — safe to pass straight through!
+/// Exact Ruby 4.0 UTF-8 `/[[:space:]]/` match at `src[i..]`.
+/// Returns byte length (1, 2, or 3) if whitespace, or 0 otherwise.
+/// Covers all 25 Unicode codepoints matching Ruby UTF-8 `[[:space:]]`:
+///   U+0009..U+000D, U+0020 (1B)
+///   U+0085 (C2 85), U+00A0 (C2 A0) (2B)
+///   U+1680 (E1 9A 80), U+2000..U+200A (E2 80 80..8A),
+///   U+2028 (E2 80 A8), U+2029 (E2 80 A9), U+202F (E2 80 AF),
+///   U+205F (E2 81 9F), U+3000 (E3 80 80) (3B)
 #[inline(always)]
-fn may_be_unicode_ws_lead(b: u8) -> bool {
-    b == 0xC2 || b >= 0xE0
+unsafe fn utf8_ws_len(src: &[u8], i: usize) -> usize {
+    let b0 = *src.get_unchecked(i);
+    if is_ascii_ws(b0) {
+        return 1;
+    }
+    if b0 == 0xC2 {
+        if i + 1 < src.len() {
+            let b1 = *src.get_unchecked(i + 1);
+            if b1 == 0x85 || b1 == 0xA0 {
+                return 2;
+            }
+        }
+        return 0;
+    }
+    if b0 == 0xE2 {
+        if i + 2 < src.len() {
+            let b1 = *src.get_unchecked(i + 1);
+            let b2 = *src.get_unchecked(i + 2);
+            if b1 == 0x80 {
+                if (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF {
+                    return 3;
+                }
+            } else if b1 == 0x81 && b2 == 0x9F {
+                return 3;
+            }
+        }
+        return 0;
+    }
+    if b0 == 0xE1 {
+        if i + 2 < src.len()
+            && *src.get_unchecked(i + 1) == 0x9A
+            && *src.get_unchecked(i + 2) == 0x80
+        {
+            return 3;
+        }
+        return 0;
+    }
+    if b0 == 0xE3 {
+        if i + 2 < src.len()
+            && *src.get_unchecked(i + 1) == 0x80
+            && *src.get_unchecked(i + 2) == 0x80
+        {
+            return 3;
+        }
+        return 0;
+    }
+    0
 }
 
-unsafe fn squish_fast_into(src: &[u8], dst: *mut u8, allow_utf8_latin: bool) -> Option<usize> {
-    let mut i = 0usize;
+/// Validates a single non-ASCII UTF-8 character (`b0 >= 0x80`) per RFC 3629.
+#[inline(always)]
+unsafe fn validate_utf8_char(src: &[u8], i: usize) -> Option<usize> {
     let n = src.len();
+    let b0 = *src.get_unchecked(i);
+    if (0xC2..=0xDF).contains(&b0) {
+        if i + 1 < n && (*src.get_unchecked(i + 1) & 0xC0) == 0x80 {
+            return Some(2);
+        }
+        None
+    } else if (0xE0..=0xEF).contains(&b0) {
+        if i + 2 < n {
+            let b1 = *src.get_unchecked(i + 1);
+            let b2 = *src.get_unchecked(i + 2);
+            if (b2 & 0xC0) == 0x80 {
+                let b1_ok = match b0 {
+                    0xE0 => (0xA0..=0xBF).contains(&b1),
+                    0xED => (0x80..=0x9F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if b1_ok {
+                    return Some(3);
+                }
+            }
+        }
+        None
+    } else if (0xF0..=0xF4).contains(&b0) {
+        if i + 3 < n {
+            let b1 = *src.get_unchecked(i + 1);
+            let b2 = *src.get_unchecked(i + 2);
+            let b3 = *src.get_unchecked(i + 3);
+            if (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+                let b1_ok = match b0 {
+                    0xF0 => (0x90..=0xBF).contains(&b1),
+                    0xF4 => (0x80..=0x8F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if b1_ok {
+                    return Some(4);
+                }
+            }
+        }
+        None
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn utf8_lead_len(b0: u8) -> usize {
+    if b0 < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b0) {
+        2
+    } else if (0xE0..=0xEF).contains(&b0) {
+        3
+    } else if (0xF0..=0xF4).contains(&b0) {
+        4
+    } else {
+        0
+    }
+}
+
+/// Single-pass SIMD-accelerated `squish!` kernel.
+/// Returns `Some((out_len, saw_non_ascii))` on success, or `None` if input has invalid bytes
+/// for its encoding (so caller falls back to Ruby to raise `ArgumentError`).
+/// Exact parity with ActiveSupport `gsub!(/[[:space:]]+/, " "); strip!; self` including
+/// all 25 Unicode `[[:space:]]` codepoints and Ruby's leading/trailing `\0` stripping.
+unsafe fn squish_fast_into(src: &[u8], dst: *mut u8, mode: SquishMode) -> Option<(usize, bool)> {
+    let n = src.len();
+    let mut i = 0usize;
+
+    // 1. Skip leading [[:space:]] and NUL (\0), validating UTF-8 / US-ASCII if needed.
     while i < n {
         let b = *src.get_unchecked(i);
-        if b >= 0x80 && (!allow_utf8_latin || may_be_unicode_ws_lead(b)) {
-            return None;
+        if b == 0 || is_ascii_ws(b) {
+            i += 1;
+            continue;
         }
-        if !is_ascii_ws(b) {
+        if b < 0x80 {
             break;
         }
-        i += 1;
+        match mode {
+            SquishMode::Binary | SquishMode::Ascii => break,
+            SquishMode::UsAsciiValidate => return None,
+            SquishMode::Utf8Valid => {
+                let w = utf8_ws_len(src, i);
+                if w > 0 {
+                    i += w;
+                    continue;
+                }
+                break;
+            }
+            SquishMode::Utf8Validate => {
+                let _clen = validate_utf8_char(src, i)?;
+                let w = utf8_ws_len(src, i);
+                if w > 0 {
+                    i += w;
+                    continue;
+                }
+                break;
+            }
+        }
     }
+
     let mut o = 0usize;
     let mut pending_space = false;
-    while i < n {
-        let b = *src.get_unchecked(i);
-        if b >= 0x80 && (!allow_utf8_latin || may_be_unicode_ws_lead(b)) {
-            return None;
+    let mut saw_non_ascii = false;
+
+    // 2. Main loop: 16-byte SIMD fastpath (NEON / SSE2) + scalar handler for special chunks.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let v_20 = vdupq_n_u8(0x20);
+        let v_zero = vdupq_n_u8(0);
+        let v_80 = vdupq_n_u8(0x80);
+        let v_c2 = vdupq_n_u8(0xC2);
+        let v_e1 = vdupq_n_u8(0xE1);
+        let v_e2 = vdupq_n_u8(0xE2);
+        let v_e3 = vdupq_n_u8(0xE3);
+        let mut v_hi = vdupq_n_u8(0);
+
+        while i + 16 <= n {
+            let v = vld1q_u8(src.as_ptr().add(i));
+            let ctrl = vcltq_u8(v, v_20);
+            let sp = vceqq_u8(v, v_20);
+            let sp_prev = vextq_u8(v_zero, sp, 15);
+            let adj_sp = vandq_u8(sp, sp_prev);
+            let mut bad = vorrq_u8(ctrl, adj_sp);
+            match mode {
+                SquishMode::Ascii | SquishMode::Binary => {}
+                SquishMode::UsAsciiValidate | SquishMode::Utf8Validate => {
+                    bad = vorrq_u8(bad, vcgeq_u8(v, v_80));
+                }
+                SquishMode::Utf8Valid => {
+                    let uws = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v, v_c2), vceqq_u8(v, v_e1)),
+                        vorrq_u8(vceqq_u8(v, v_e2), vceqq_u8(v, v_e3)),
+                    );
+                    bad = vorrq_u8(bad, uws);
+                }
+            }
+            if vmaxvq_u8(bad) == 0 && !(pending_space && *src.get_unchecked(i) == b' ') {
+                if pending_space {
+                    *dst.add(o) = b' ';
+                    o += 1;
+                    pending_space = false;
+                }
+                vst1q_u8(dst.add(o), v);
+                v_hi = vorrq_u8(v_hi, v);
+                if *src.get_unchecked(i + 15) == b' ' {
+                    o += 15;
+                    pending_space = true;
+                } else {
+                    o += 16;
+                }
+                i += 16;
+                continue;
+            }
+            let chunk_end = i + 16;
+            squish_scalar_until(src, dst, mode, &mut i, chunk_end, &mut o, &mut pending_space, &mut saw_non_ascii)?;
         }
+        if (vmaxvq_u8(v_hi) & 0x80) != 0 {
+            saw_non_ascii = true;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let v_20 = _mm_set1_epi8(0x20);
+        let v_e0 = _mm_set1_epi8(0xE0u8 as i8);
+        let v_zero = _mm_setzero_si128();
+        let v_c2 = _mm_set1_epi8(0xC2u8 as i8);
+        let v_e1 = _mm_set1_epi8(0xE1u8 as i8);
+        let v_e2 = _mm_set1_epi8(0xE2u8 as i8);
+        let v_e3 = _mm_set1_epi8(0xE3u8 as i8);
+        let mut v_hi = _mm_setzero_si128();
+
+        while i + 16 <= n {
+            let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            let sp = _mm_cmpeq_epi8(v, v_20);
+            let sp_mask = _mm_movemask_epi8(sp) as u32;
+            let has_adj_sp = (sp_mask & (sp_mask >> 1)) != 0;
+            let special_mask = match mode {
+                SquishMode::Ascii | SquishMode::Binary => {
+                    // Unsigned b < 0x20 iff (b & 0xE0) == 0
+                    let ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, v_e0), v_zero);
+                    _mm_movemask_epi8(ctrl) as u32
+                }
+                SquishMode::UsAsciiValidate | SquishMode::Utf8Validate => {
+                    // Signed i8 < 0x20 catches BOTH 0x00..=0x1F AND 0x80..=0xFF in 1 instruction!
+                    let bad = _mm_cmplt_epi8(v, v_20);
+                    _mm_movemask_epi8(bad) as u32
+                }
+                SquishMode::Utf8Valid => {
+                    let ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, v_e0), v_zero);
+                    let uws = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(v, v_c2), _mm_cmpeq_epi8(v, v_e1)),
+                        _mm_or_si128(_mm_cmpeq_epi8(v, v_e2), _mm_cmpeq_epi8(v, v_e3)),
+                    );
+                    _mm_movemask_epi8(_mm_or_si128(ctrl, uws)) as u32
+                }
+            };
+            if special_mask == 0 && !has_adj_sp && !(pending_space && (sp_mask & 1) != 0) {
+                if pending_space {
+                    *dst.add(o) = b' ';
+                    o += 1;
+                    pending_space = false;
+                }
+                _mm_storeu_si128(dst.add(o) as *mut __m128i, v);
+                v_hi = _mm_or_si128(v_hi, v);
+                if (sp_mask & 0x8000) != 0 {
+                    o += 15;
+                    pending_space = true;
+                } else {
+                    o += 16;
+                }
+                i += 16;
+                continue;
+            }
+            let chunk_end = i + 16;
+            squish_scalar_until(src, dst, mode, &mut i, chunk_end, &mut o, &mut pending_space, &mut saw_non_ascii)?;
+        }
+        if _mm_movemask_epi8(v_hi) != 0 {
+            saw_non_ascii = true;
+        }
+    }
+
+    // 3. Tail (or full scalar on non-NEON/SSE2 targets)
+    if i < n {
+        squish_scalar_until(src, dst, mode, &mut i, n, &mut o, &mut pending_space, &mut saw_non_ascii)?;
+    }
+
+    // 4. Trim trailing ' ' and '\0' (exact Ruby String#strip! behavior)
+    while o > 0 {
+        let last = *dst.add(o - 1);
+        if last == b' ' || last == 0 {
+            o -= 1;
+        } else {
+            break;
+        }
+    }
+
+    Some((o, saw_non_ascii))
+}
+
+#[inline(always)]
+unsafe fn squish_scalar_until(
+    src: &[u8],
+    dst: *mut u8,
+    mode: SquishMode,
+    i_ref: &mut usize,
+    limit: usize,
+    o_ref: &mut usize,
+    pending_ref: &mut bool,
+    non_ascii_ref: &mut bool,
+) -> Option<()> {
+    let n = src.len();
+    let mut i = *i_ref;
+    let mut o = *o_ref;
+    let mut pending_space = *pending_ref;
+    let mut saw_non_ascii = *non_ascii_ref;
+
+    while i < limit {
+        let b = *src.get_unchecked(i);
         if is_ascii_ws(b) {
             pending_space = true;
-        } else {
+            i += 1;
+        } else if b < 0x80 {
             if pending_space {
                 *dst.add(o) = b' ';
                 o += 1;
@@ -1933,27 +2266,146 @@ unsafe fn squish_fast_into(src: &[u8], dst: *mut u8, allow_utf8_latin: bool) -> 
             }
             *dst.add(o) = b;
             o += 1;
+            i += 1;
+        } else {
+            match mode {
+                SquishMode::Binary => {
+                    saw_non_ascii = true;
+                    if pending_space {
+                        *dst.add(o) = b' ';
+                        o += 1;
+                        pending_space = false;
+                    }
+                    *dst.add(o) = b;
+                    o += 1;
+                    i += 1;
+                }
+                SquishMode::Ascii | SquishMode::UsAsciiValidate => {
+                    return None;
+                }
+                SquishMode::Utf8Valid => {
+                    let w = utf8_ws_len(src, i);
+                    if w > 0 {
+                        pending_space = true;
+                        i += w;
+                    } else {
+                        let clen = utf8_lead_len(b);
+                        if clen == 0 || i + clen > n {
+                            return None;
+                        }
+                        saw_non_ascii = true;
+                        if pending_space {
+                            *dst.add(o) = b' ';
+                            o += 1;
+                            pending_space = false;
+                        }
+                        ptr::copy_nonoverlapping(src.as_ptr().add(i), dst.add(o), clen);
+                        o += clen;
+                        i += clen;
+                    }
+                }
+                SquishMode::Utf8Validate => {
+                    let clen = validate_utf8_char(src, i)?;
+                    let w = utf8_ws_len(src, i);
+                    if w > 0 {
+                        pending_space = true;
+                        i += w;
+                    } else {
+                        saw_non_ascii = true;
+                        if pending_space {
+                            *dst.add(o) = b' ';
+                            o += 1;
+                            pending_space = false;
+                        }
+                        ptr::copy_nonoverlapping(src.as_ptr().add(i), dst.add(o), clen);
+                        o += clen;
+                        i += clen;
+                    }
+                }
+            }
         }
-        i += 1;
     }
-    Some(o)
+
+    *i_ref = i;
+    *o_ref = o;
+    *pending_ref = pending_space;
+    *non_ascii_ref = saw_non_ascii;
+    Some(())
+}
+
+#[inline(always)]
+unsafe fn classify_squish_mode(self_val: VALUE) -> Option<(c_int, SquishMode)> {
+    let enc_idx = string_encoding_index(self_val);
+    let cr = rb_enc_coderange(self_val);
+    if cr == RUBY_ENC_CODERANGE_BROKEN {
+        return None;
+    }
+    if enc_idx == sq_utf8_idx {
+        let mode = match cr {
+            RUBY_ENC_CODERANGE_7BIT => SquishMode::Ascii,
+            RUBY_ENC_CODERANGE_VALID => SquishMode::Utf8Valid,
+            _ => SquishMode::Utf8Validate,
+        };
+        Some((enc_idx, mode))
+    } else if enc_idx == sq_usascii_idx {
+        let mode = if cr == RUBY_ENC_CODERANGE_7BIT {
+            SquishMode::Ascii
+        } else {
+            SquishMode::UsAsciiValidate
+        };
+        Some((enc_idx, mode))
+    } else if enc_idx == sq_bin_idx {
+        Some((enc_idx, SquishMode::Binary))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+unsafe fn set_squish_out_coderange(out: VALUE, enc_idx: c_int, saw_non_ascii: bool) {
+    if !saw_non_ascii {
+        rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+    } else if enc_idx == sq_utf8_idx {
+        rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_VALID);
+    }
 }
 
 unsafe extern "C" fn rubun_str_squish(self_val: VALUE) -> VALUE {
     if exact_str_p(self_val) {
-        let enc_idx = string_encoding_index(self_val);
-        let is_utf8 = enc_idx == rb_utf8_encindex();
-        if is_utf8 || enc_idx == rb_usascii_encindex() || enc_idx == rb_ascii8bit_encindex() {
+        if let Some((enc_idx, mode)) = classify_squish_mode(self_val) {
             let len = rstring_len(self_val) as usize;
             if len == 0 {
-                return rb_enc_str_new(c"".as_ptr(), 0, rb_enc_from_index(enc_idx));
+                let out = rb_enc_str_new(c"".as_ptr(), 0, sq_enc_ptr(enc_idx));
+                rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+                return out;
             }
             let src = std::slice::from_raw_parts(rstring_ptr(self_val), len);
-            let allow_utf8_latin = is_utf8 && rb_enc_coderange(self_val) != RUBY_ENC_CODERANGE_BROKEN;
-            if len <= 4096 {
-                let mut buf = [0u8; 4096];
-                if let Some(olen) = squish_fast_into(src, buf.as_mut_ptr(), allow_utf8_latin) {
-                    return rb_enc_str_new(buf.as_ptr() as *const c_char, olen as c_long, rb_enc_from_index(enc_idx));
+            if len <= 8192 {
+                let mut buf = MaybeUninit::<[u8; 8192]>::uninit();
+                let dptr = buf.as_mut_ptr() as *mut u8;
+                if let Some((olen, saw_non_ascii)) = squish_fast_into(src, dptr, mode) {
+                    let out = rb_enc_str_new(dptr as *const c_char, olen as c_long, sq_enc_ptr(enc_idx));
+                    set_squish_out_coderange(out, enc_idx, saw_non_ascii);
+                    return out;
+                }
+            } else {
+                // Re-entrancy-safe TLS scratch buffer (Cell::take prevents borrow conflicts across GC)
+                let mut buf = SQUISH_SCRATCH.with(|c| c.take());
+                if buf.capacity() < len {
+                    buf.reserve(len - buf.len());
+                }
+                let dptr = buf.as_mut_ptr();
+                let res = squish_fast_into(src, dptr, mode);
+                if let Some((olen, saw_non_ascii)) = res {
+                    let out = rb_enc_str_new(dptr as *const c_char, olen as c_long, sq_enc_ptr(enc_idx));
+                    set_squish_out_coderange(out, enc_idx, saw_non_ascii);
+                    if buf.capacity() <= 4 * 1024 * 1024 {
+                        SQUISH_SCRATCH.with(|c| c.set(buf));
+                    }
+                    return out;
+                }
+                if buf.capacity() <= 4 * 1024 * 1024 {
+                    SQUISH_SCRATCH.with(|c| c.set(buf));
                 }
             }
         }
@@ -1963,22 +2415,47 @@ unsafe extern "C" fn rubun_str_squish(self_val: VALUE) -> VALUE {
 
 unsafe extern "C" fn rubun_str_squish_bang(self_val: VALUE) -> VALUE {
     if exact_str_p(self_val) && !obj_frozen(self_val) {
-        let enc_idx = string_encoding_index(self_val);
-        let is_utf8 = enc_idx == rb_utf8_encindex();
-        if is_utf8 || enc_idx == rb_usascii_encindex() || enc_idx == rb_ascii8bit_encindex() {
+        if let Some((enc_idx, mode)) = classify_squish_mode(self_val) {
             let len = rstring_len(self_val) as usize;
-            if len <= 4096 {
-                let src = std::slice::from_raw_parts(rstring_ptr(self_val), len);
-                let allow_utf8_latin = is_utf8 && rb_enc_coderange(self_val) != RUBY_ENC_CODERANGE_BROKEN;
-                let mut buf = [0u8; 4096];
-                if let Some(olen) = squish_fast_into(src, buf.as_mut_ptr(), allow_utf8_latin) {
+            if len == 0 {
+                return self_val;
+            }
+            let src = std::slice::from_raw_parts(rstring_ptr(self_val), len);
+            if len <= 8192 {
+                let mut buf = MaybeUninit::<[u8; 8192]>::uninit();
+                let dptr = buf.as_mut_ptr() as *mut u8;
+                if let Some((olen, saw_non_ascii)) = squish_fast_into(src, dptr, mode) {
                     rb_str_modify(self_val);
                     let dst = rstring_ptr(self_val) as *mut u8;
                     if olen > 0 {
-                        ptr::copy_nonoverlapping(buf.as_ptr(), dst, olen);
+                        ptr::copy_nonoverlapping(dptr, dst, olen);
                     }
                     rb_str_set_len(self_val, olen as c_long);
+                    set_squish_out_coderange(self_val, enc_idx, saw_non_ascii);
                     return self_val;
+                }
+            } else {
+                let mut buf = SQUISH_SCRATCH.with(|c| c.take());
+                if buf.capacity() < len {
+                    buf.reserve(len - buf.len());
+                }
+                let dptr = buf.as_mut_ptr();
+                let res = squish_fast_into(src, dptr, mode);
+                if let Some((olen, saw_non_ascii)) = res {
+                    rb_str_modify(self_val);
+                    let dst = rstring_ptr(self_val) as *mut u8;
+                    if olen > 0 {
+                        ptr::copy_nonoverlapping(dptr, dst, olen);
+                    }
+                    rb_str_set_len(self_val, olen as c_long);
+                    set_squish_out_coderange(self_val, enc_idx, saw_non_ascii);
+                    if buf.capacity() <= 4 * 1024 * 1024 {
+                        SQUISH_SCRATCH.with(|c| c.set(buf));
+                    }
+                    return self_val;
+                }
+                if buf.capacity() <= 4 * 1024 * 1024 {
+                    SQUISH_SCRATCH.with(|c| c.set(buf));
                 }
             }
         }
@@ -1986,27 +2463,330 @@ unsafe extern "C" fn rubun_str_squish_bang(self_val: VALUE) -> VALUE {
     rb_funcallv(self_val, id_orig_str_squish_bang, 0, ptr::null())
 }
 
-unsafe fn install_fast_squish() {
-    static mut DONE: bool = false;
-    if DONE || fast_skipped("squish") {
-        return;
-    }
-    let id_sq = rb_intern(c"squish".as_ptr());
-    let id_sqb = rb_intern(c"squish!".as_ptr());
-    if !stock_method(rb_cString, id_sq, b"/active_support/core_ext/string/filters.rb")
-        || !stock_method(rb_cString, id_sqb, b"/active_support/core_ext/string/filters.rb")
+/* --- String#truncate pure-Rust SIMD early-exit fastpath --- */
+
+/// Counts UTF-8 lead bytes (`(b as i8) >= -64`) in a 16-byte chunk, returning `(lead_count, saw_non_ascii)`.
+#[inline(always)]
+unsafe fn utf8_count_16(p: *const u8) -> (isize, bool) {
+    #[cfg(target_arch = "aarch64")]
     {
-        return;
+        use std::arch::aarch64::*;
+        let v = vld1q_s8(p as *const i8);
+        let is_lead = vcgeq_s8(v, vdupq_n_s8(-64)); // 0xFF (-1) for lead, 0 for continuation
+        let ones = vnegq_s8(vreinterpretq_s8_u8(is_lead)); // 1 for lead, 0 for continuation
+        let cnt = vaddvq_u8(vreinterpretq_u8_s8(ones)) as isize;
+        let non_ascii = (vmaxvq_u8(vreinterpretq_u8_s8(v)) & 0x80) != 0;
+        (cnt, non_ascii)
     }
-    DONE = true;
-    id_orig_str_squish = rb_intern(c"__rubun_orig_str_squish".as_ptr());
-    id_orig_str_squish_bang = rb_intern(c"__rubun_orig_str_squish_bang".as_ptr());
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let v = _mm_loadu_si128(p as *const __m128i);
+        let is_lead = _mm_cmpgt_epi8(v, _mm_set1_epi8(-65));
+        let cnt = (_mm_movemask_epi8(is_lead) as u32).count_ones() as isize;
+        let non_ascii = _mm_movemask_epi8(v) != 0;
+        (cnt, non_ascii)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut cnt = 0isize;
+        let mut non_ascii = false;
+        for k in 0..16 {
+            let b = *p.add(k);
+            if (b & 0xC0) != 0x80 {
+                cnt += 1;
+            }
+            if b >= 0x80 {
+                non_ascii = true;
+            }
+        }
+        (cnt, non_ascii)
+    }
+}
+
+unsafe extern "C" fn rubun_str_truncate(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if exact_str_p(self_val) && (argc == 1 || argc == 2) && fixnum_p(*argv) {
+        let truncate_to = fix2long(*argv) as isize;
+        let utf8_idx = sq_utf8_idx;
+        let usascii_idx = sq_usascii_idx;
+        let bin_idx = sq_bin_idx;
+
+        // Parse optional options hash (omission / separator)
+        let mut om_val: VALUE = QNIL; // QNIL => default "..."
+        let mut om_enc_idx: c_int = utf8_idx;
+        let mut om_is_7bit: bool = true;
+        let mut om_byte_len: usize = 3;
+        let mut om_char_len: isize = 3;
+        let mut opts_ok = true;
+
+        if argc == 2 {
+            let opts = *argv.add(1);
+            if exact_hash_p(opts) {
+                if !rhash_empty_p(opts) {
+                    let sep = rb_hash_lookup2(opts, sym_trunc_separator, QUNDEF);
+                    if sep != QUNDEF && rtest(sep) {
+                        opts_ok = false;
+                    } else {
+                        let om = rb_hash_lookup2(opts, sym_trunc_omission, QUNDEF);
+                        if om != QUNDEF && rtest(om) {
+                            if exact_str_p(om) {
+                                let oenc = string_encoding_index(om);
+                                let ocr = rb_enc_coderange(om);
+                                if (oenc == utf8_idx || oenc == usascii_idx) && ocr != RUBY_ENC_CODERANGE_BROKEN {
+                                    let obytes = std::slice::from_raw_parts(rstring_ptr(om), rstring_len(om) as usize);
+                                    let valid = if ocr == RUBY_ENC_CODERANGE_7BIT {
+                                        om_is_7bit = true;
+                                        om_char_len = obytes.len() as isize;
+                                        true
+                                    } else if oenc == utf8_idx {
+                                        if ocr == RUBY_ENC_CODERANGE_VALID || std::str::from_utf8(obytes).is_ok() {
+                                            let mut c = 0isize;
+                                            let mut non7 = false;
+                                            for &b in obytes {
+                                                if (b & 0xC0) != 0x80 {
+                                                    c += 1;
+                                                }
+                                                if b >= 0x80 {
+                                                    non7 = true;
+                                                }
+                                            }
+                                            om_is_7bit = !non7;
+                                            om_char_len = c;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else if obytes.iter().all(|&b| b < 0x80) {
+                                        om_is_7bit = true;
+                                        om_char_len = obytes.len() as isize;
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if valid {
+                                        om_val = om;
+                                        om_enc_idx = oenc;
+                                        om_byte_len = obytes.len();
+                                    } else {
+                                        opts_ok = false;
+                                    }
+                                } else {
+                                    opts_ok = false;
+                                }
+                            } else {
+                                opts_ok = false;
+                            }
+                        }
+                    }
+                }
+            } else {
+                opts_ok = false;
+            }
+        }
+
+        if opts_ok {
+            let enc_idx = string_encoding_index(self_val);
+            let cr = rb_enc_coderange(self_val);
+            if cr != RUBY_ENC_CODERANGE_BROKEN
+                && (enc_idx == utf8_idx || enc_idx == usascii_idx || enc_idx == bin_idx)
+            {
+                let len = rstring_len(self_val) as usize;
+                let src = std::slice::from_raw_parts(rstring_ptr(self_val), len);
+
+                // Validate UNKNOWN coderange for US-ASCII / UTF-8
+                let mut enc_ok = true;
+                let is_single_byte = enc_idx == bin_idx || enc_idx == usascii_idx || cr == RUBY_ENC_CODERANGE_7BIT;
+                if enc_idx == usascii_idx && cr == RUBY_ENC_CODERANGE_UNKNOWN {
+                    if src.iter().any(|&b| b >= 0x80) {
+                        enc_ok = false;
+                    }
+                } else if enc_idx == utf8_idx && cr == RUBY_ENC_CODERANGE_UNKNOWN {
+                    if std::str::from_utf8(src).is_err() {
+                        enc_ok = false;
+                    }
+                }
+
+                // Determine target output encoding if truncated (must match Ruby interpolation semantics)
+                let out_enc_opt: Option<c_int> = if enc_idx == utf8_idx {
+                    Some(utf8_idx)
+                } else if enc_idx == usascii_idx {
+                    Some(if om_enc_idx == utf8_idx { utf8_idx } else { usascii_idx })
+                } else if enc_idx == bin_idx && om_is_7bit {
+                    Some(bin_idx)
+                } else {
+                    None
+                };
+
+                if enc_ok {
+                    // Fast O(1) non-truncating check:
+                    // For single-byte OR UTF-8 (char_len <= byte_len), if byte_len <= truncate_to, return dup!
+                    if truncate_to >= 0 && (len as isize) <= truncate_to {
+                        let out = rb_enc_str_new(src.as_ptr() as *const c_char, len as c_long, sq_enc_ptr(enc_idx));
+                        if cr == RUBY_ENC_CODERANGE_7BIT || (enc_idx == utf8_idx && cr == RUBY_ENC_CODERANGE_VALID) {
+                            rb_enc_coderange_set(out, cr);
+                        }
+                        return out;
+                    }
+
+                    let room = truncate_to - om_char_len;
+                    let mut truncated = false;
+                    let mut stop_byte = 0usize;
+                    let mut prefix_non_ascii = false;
+                    let mut any_non_ascii = cr != RUBY_ENC_CODERANGE_7BIT && enc_idx != usascii_idx && enc_idx != bin_idx;
+
+                    if truncate_to < 0 {
+                        truncated = true;
+                    } else if is_single_byte {
+                        truncated = true;
+                        if room > 0 {
+                            stop_byte = room as usize;
+                            if enc_idx == bin_idx {
+                                prefix_non_ascii = src[..stop_byte].iter().any(|&b| b >= 0x80);
+                            }
+                        }
+                    } else {
+                        // Valid UTF-8 SIMD-accelerated early-exit scan:
+                        // Phase A: jump 16 bytes at a time while guaranteed strictly before `room`
+                        any_non_ascii = false;
+                        let mut chars = 0isize;
+                        let mut i = 0usize;
+                        if room > 16 {
+                            while i + 16 <= len && chars + 16 < room {
+                                let (c16, na16) = utf8_count_16(src.as_ptr().add(i));
+                                chars += c16;
+                                if na16 {
+                                    any_non_ascii = true;
+                                    prefix_non_ascii = true;
+                                }
+                                i += 16;
+                            }
+                        }
+                        // Phase B: finish up to `stop_byte` (char == room) and detect `chars > truncate_to`
+                        while i < len {
+                            let b = *src.get_unchecked(i);
+                            if (b & 0xC0) != 0x80 {
+                                if b >= 0x80 {
+                                    any_non_ascii = true;
+                                    if chars < room {
+                                        prefix_non_ascii = true;
+                                    }
+                                }
+                                if chars == room {
+                                    stop_byte = i;
+                                }
+                                chars += 1;
+                                if chars > truncate_to {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+
+                    if !truncated {
+                        let out = rb_enc_str_new(src.as_ptr() as *const c_char, len as c_long, sq_enc_ptr(enc_idx));
+                        if enc_idx == utf8_idx {
+                            rb_enc_coderange_set(out, if any_non_ascii { RUBY_ENC_CODERANGE_VALID } else { RUBY_ENC_CODERANGE_7BIT });
+                        } else if cr == RUBY_ENC_CODERANGE_7BIT {
+                            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+                        }
+                        return out;
+                    }
+
+                    if room <= 0 {
+                        let (optr, olen) = if nil_p(om_val) {
+                            (b"...".as_ptr(), 3usize)
+                        } else {
+                            (rstring_ptr(om_val), om_byte_len)
+                        };
+                        let out = rb_enc_str_new(optr as *const c_char, olen as c_long, sq_enc_ptr(om_enc_idx));
+                        if om_is_7bit {
+                            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+                        } else if om_enc_idx == utf8_idx {
+                            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_VALID);
+                        }
+                        return out;
+                    }
+
+                    if let Some(out_enc_idx) = out_enc_opt {
+                        let total_len = stop_byte + om_byte_len;
+                        let out = if total_len <= 4096 {
+                            let mut sbuf = MaybeUninit::<[u8; 4096]>::uninit();
+                            let dptr = sbuf.as_mut_ptr() as *mut u8;
+                            ptr::copy_nonoverlapping(src.as_ptr(), dptr, stop_byte);
+                            let optr = if nil_p(om_val) { b"...".as_ptr() } else { rstring_ptr(om_val) };
+                            if om_byte_len > 0 {
+                                ptr::copy_nonoverlapping(optr, dptr.add(stop_byte), om_byte_len);
+                            }
+                            rb_enc_str_new(dptr as *const c_char, total_len as c_long, sq_enc_ptr(out_enc_idx))
+                        } else {
+                            let out = rb_enc_str_new(ptr::null(), total_len as c_long, sq_enc_ptr(out_enc_idx));
+                            let dst = rstring_ptr(out) as *mut u8;
+                            ptr::copy_nonoverlapping(rstring_ptr(self_val), dst, stop_byte);
+                            let optr = if nil_p(om_val) { b"...".as_ptr() } else { rstring_ptr(om_val) };
+                            if om_byte_len > 0 {
+                                ptr::copy_nonoverlapping(optr, dst.add(stop_byte), om_byte_len);
+                            }
+                            out
+                        };
+                        let out_is_7bit = !prefix_non_ascii && om_is_7bit;
+                        if out_is_7bit {
+                            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+                        } else if out_enc_idx == utf8_idx {
+                            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_VALID);
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    rb_funcallv_kw(self_val, id_orig_str_truncate, argc, argv, rb_keyword_given_p())
+}
+
+unsafe fn install_fast_squish() {
+    static mut DONE_SQUISH: bool = false;
+    static mut DONE_TRUNCATE: bool = false;
+    if sq_utf8_idx < 0 {
+        sq_utf8_idx = rb_utf8_encindex();
+        sq_usascii_idx = rb_usascii_encindex();
+        sq_bin_idx = rb_ascii8bit_encindex();
+        sq_utf8_enc = rb_enc_from_index(sq_utf8_idx);
+        sq_usascii_enc = rb_enc_from_index(sq_usascii_idx);
+        sq_bin_enc = rb_enc_from_index(sq_bin_idx);
+    }
     let prev = rubun_installing;
     rubun_installing = 1;
-    rubun_alias_once(rb_cString, id_orig_str_squish, id_sq);
-    rubun_alias_once(rb_cString, id_orig_str_squish_bang, id_sqb);
-    rubun_define_rt_method(rb_cString, c"squish".as_ptr(), rubun_str_squish as *const c_void, 0, rubun_str_squish as *mut c_void, 0, 0, 0);
-    rubun_define_rt_method(rb_cString, c"squish!".as_ptr(), rubun_str_squish_bang as *const c_void, 0, rubun_str_squish_bang as *mut c_void, 0, 0, 0);
+
+    if !DONE_SQUISH && !fast_skipped("squish") {
+        let id_sq = rb_intern(c"squish".as_ptr());
+        let id_sqb = rb_intern(c"squish!".as_ptr());
+        if stock_method(rb_cString, id_sq, b"/active_support/core_ext/string/filters.rb")
+            && stock_method(rb_cString, id_sqb, b"/active_support/core_ext/string/filters.rb")
+        {
+            DONE_SQUISH = true;
+            id_orig_str_squish = rb_intern(c"__rubun_orig_str_squish".as_ptr());
+            id_orig_str_squish_bang = rb_intern(c"__rubun_orig_str_squish_bang".as_ptr());
+            rubun_alias_once(rb_cString, id_orig_str_squish, id_sq);
+            rubun_alias_once(rb_cString, id_orig_str_squish_bang, id_sqb);
+            rubun_define_rt_method(rb_cString, c"squish".as_ptr(), rubun_str_squish as *const c_void, 0, rubun_str_squish as *mut c_void, 0, 0, 0);
+            rubun_define_rt_method(rb_cString, c"squish!".as_ptr(), rubun_str_squish_bang as *const c_void, 0, rubun_str_squish_bang as *mut c_void, 0, 0, 0);
+        }
+    }
+
+    if !DONE_TRUNCATE && !fast_skipped("truncate") {
+        let id_tr = rb_intern(c"truncate".as_ptr());
+        if stock_method(rb_cString, id_tr, b"/active_support/core_ext/string/filters.rb") {
+            DONE_TRUNCATE = true;
+            id_orig_str_truncate = rb_intern(c"__rubun_orig_str_truncate".as_ptr());
+            sym_trunc_omission = id2sym(rb_intern(c"omission".as_ptr()));
+            sym_trunc_separator = id2sym(rb_intern(c"separator".as_ptr()));
+            rubun_alias_once(rb_cString, id_orig_str_truncate, id_tr);
+            rb_define_method(rb_cString, c"truncate".as_ptr(), rubun_str_truncate as *const c_void, -1);
+        }
+    }
+
     rubun_installing = prev;
 }
 

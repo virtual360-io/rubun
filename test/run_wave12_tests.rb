@@ -105,8 +105,72 @@ squish_cases = [
   "  revisão   ação   café\t\n ",
   "  café \u00A0 world  ",
   "a\u2028b",
+  # All 25 Unicode /[[:space:]]/ codepoints
+  "\u0009\u000A\u000B\u000C\u000D\u0020\u0085\u00A0foo\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000bar\u00A0\u3000",
+  # Rich UTF-8 punctuation & emojis (0xC2, 0xE2, 0xF0 lead bytes) across SIMD boundaries
+  "  «card #1234» — análise → resultado · com   espaços\n\t“aspas” ✅ ⚠️ …  ",
+  ("x" * 15) + "  " + ("y" * 16) + " ",
+  ("x" * 16) + " \u00A0 " + ("z" * 17) + "\t",
+  # NUL byte edge cases (Ruby strip! strips leading/trailing \0, keeps internal \0)
+  "\0",
+  "\0foo",
+  "foo\0",
+  "foo\0 ",
+  "foo \0",
+  " \0foo\0 ",
+  "foo \0 bar",
+  "foo\0\0\0",
+  "\u00A0\0\u00A0foo\u00A0\0\u00A0",
+  "foo\u0000\u0009bar",
+  "\u0000\u0001foo",
+  # >4096 and >8192 byte strings (stack & TLS scratch buffer paths)
+  ("Texto «card» — análise → validação · ✅ com   espaços\n\t extras. " * 90),
+  ("plain ascii words with occasional   double  spaces\tand\nnewlines " * 200),
+  # Non-UTF-8 encodings
+  "  foo\xC2bar\x00 ".b,
+  "  foo   bar  ".encode("US-ASCII"),
+  "  hello   world  ".encode("ISO-8859-1"),
 ]
-squish_baselines = squish_cases.map(&:squish)
+squish_baselines = squish_cases.map { |s| [s.squish, s.squish.encoding, s.squish.ascii_only?] }
+
+truncate_cases = [
+  ["abcdef", 6],
+  ["abcdef", 5],
+  ["abcdef", 3],
+  ["abcdef", 2],
+  ["abcdef", 0],
+  ["abcdef", -1],
+  ["", 0],
+  ["", -1],
+  ["abcdef".freeze, 10],
+  ["abcdef".freeze, 5],
+  ["abcdef".b, 10],
+  ["abcdef".b, 5],
+  ["abcdef".b, 2],
+  ["abcdef".encode("US-ASCII"), 10],
+  ["abcdef".encode("US-ASCII"), 5],
+  ["abcdef".encode("US-ASCII"), 2],
+  ["ação — teste → fim", 10],
+  ["ação — teste → fim", 18],
+  ["ação — teste → fim", 3],
+  ["hello world — café", 10],
+  ["✅🔥🚀🎉👍", 4],
+  ["✅🔥🚀🎉👍", 5],
+  [("long UTF-8 string «#1» — texto → " * 200), 300],
+  [("long ascii string " * 300), 4200],
+  ["abcdef", 5, { omission: "…" }],
+  ["abcdef", 5, { omission: "" }],
+  ["abcdef", 5, { omission: nil }],
+  ["abcdef", 5, { omission: false }],
+  ["abcdef", 2, { omission: "…" }],
+  ["Once upon a time in a world far far away", 17, { separator: " " }],
+  ["Once upon a time in a world far far away", 17, { separator: /\s/ }],
+  ["abcdef\xFF\xFE".dup.force_encoding("UTF-8"), 5],
+]
+truncate_baselines = truncate_cases.map do |args|
+  r = args.size == 3 ? args[0].truncate(args[1], args[2]) : args[0].truncate(args[1])
+  [r, r.encoding, r.ascii_only?, r.frozen?]
+end
 
 # ── Activate Rubun Wave 12 ───────────────────────────────────────────────────
 require dummy_rb
@@ -162,14 +226,54 @@ I18n.with_locale(:"pt-BR") do
 end
 assert_eq("num:locale_back_en", "12.35", ActiveSupport::NumberHelper.number_to_rounded(12.346, precision: 2))
 
-# 3. String#squish & #squish!
+# 3. String#squish, #squish! & #truncate (Full UTF-8 + SIMD + Arbitrary Length)
+assert_eq("squish:source_location_nil", nil, String.instance_method(:squish).source_location)
+assert_eq("squish!:source_location_nil", nil, String.instance_method(:squish!).source_location)
+assert_eq("truncate:source_location_nil", nil, String.instance_method(:truncate).source_location)
+
 squish_cases.each_with_index do |s, idx|
-  assert_eq("squish:#{idx}", squish_baselines[idx], s.squish)
+  exp_val, exp_enc, exp_ascii = squish_baselines[idx]
+  got = s.squish
+  assert_eq("squish:#{idx}", exp_val, got)
+  assert_eq("squish_enc:#{idx}", exp_enc, got.encoding)
+  assert_eq("squish_ascii:#{idx}", exp_ascii, got.ascii_only?)
+  assert_eq("squish_unfrozen:#{idx}", false, got.frozen?)
   mut = s.dup
   ret = mut.squish!
   assert_true("squish!_returns_self:#{idx}", ret.equal?(mut))
-  assert_eq("squish!_val:#{idx}", squish_baselines[idx], mut)
+  assert_eq("squish!_val:#{idx}", exp_val, mut)
+  assert_eq("squish!_enc:#{idx}", exp_enc, mut.encoding)
+  assert_eq("squish!_ascii:#{idx}", exp_ascii, mut.ascii_only?)
 end
+
+# Invalid UTF-8 / US-ASCII must still raise ArgumentError
+[
+  "\xFFfoo".dup.force_encoding("UTF-8"),
+  "foo\xC3\x28bar".dup.force_encoding("UTF-8"),
+  "\xED\xA0\x80foo".dup.force_encoding("UTF-8"),
+  "\xE0\x80\xAFfoo".dup.force_encoding("UTF-8"),
+  "\xF0\x80\x80\xAFfoo".dup.force_encoding("UTF-8"),
+  "foo\xF4\x90\x80\x80".dup.force_encoding("UTF-8"),
+  "foo\xE2\x80".dup.force_encoding("UTF-8"),
+  "foo\x80bar".dup.force_encoding("US-ASCII"),
+].each_with_index do |bad_s, idx|
+  err = false
+  begin
+    bad_s.squish
+  rescue ArgumentError
+    err = true
+  end
+  assert_true("squish:invalid_raises:#{idx}", err)
+end
+
+utf16_err = false
+begin
+  "  hello  ".encode("UTF-16LE").squish
+rescue Encoding::CompatibilityError
+  utf16_err = true
+end
+assert_true("squish:utf16_compat_error", utf16_err)
+
 frozen_err = false
 begin
   "  abc  ".freeze.squish!
@@ -177,6 +281,40 @@ rescue FrozenError
   frozen_err = true
 end
 assert_true("squish!_frozen_raises", frozen_err)
+
+# String subclass falls back cleanly
+class W12StrSub < String; end
+sub_sq = W12StrSub.new("  a   b  ").squish
+assert_eq("squish:subclass_val", W12StrSub.new("a b"), sub_sq)
+assert_eq("squish:subclass_cls", W12StrSub, sub_sq.class)
+assert_eq("truncate:subclass", "ab...", W12StrSub.new("abcdef").truncate(5))
+
+# String#truncate exhaustive parity (incl. encoding, ascii_only?, frozen?, kwargs)
+truncate_cases.each_with_index do |args, idx|
+  exp_val, exp_enc, exp_ascii, exp_frozen = truncate_baselines[idx]
+  got = args.size == 3 ? args[0].truncate(args[1], **args[2]) : args[0].truncate(args[1])
+  assert_eq("truncate:#{idx}", exp_val, got)
+  assert_eq("truncate_enc:#{idx}", exp_enc, got.encoding)
+  assert_eq("truncate_ascii:#{idx}", exp_ascii, got.ascii_only?)
+  assert_eq("truncate_frozen:#{idx}", exp_frozen, got.frozen?)
+end
+
+# Multithreaded stress on >10KB UTF-8 squish + truncate
+sq_mt_errors = []
+sq_threads = 3.times.map do |ti|
+  Thread.new do
+    big = ("«t#{ti}» — análise → resultado · ✅   com\tespaços\n" * 250).freeze
+    expected = big.gsub(/[[:space:]]+/, " ").strip
+    30.times do
+      got = big.squish
+      sq_mt_errors << "squish_mismatch:#{ti}" unless got == expected
+      tr = got.truncate(300)
+      sq_mt_errors << "trunc_len:#{ti}:#{tr.length}" unless tr.length == 300 && tr.end_with?("...")
+    end
+  end
+end
+sq_threads.each(&:join)
+assert_eq("squish_truncate:multithreaded_3t", [], sq_mt_errors)
 
 # 4. ActionController::AllowBrowser::BrowserBlocker#blocked?
 require "useragent"
