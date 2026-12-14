@@ -344,7 +344,7 @@ f_mut = ActionText::Fragment.from_html("<p>Old</p>").update { |s| s.at_css("p").
 assert_eq("at:mut_frag_plain", "New", f_mut.to_plain_text)
 
 # ----------------------------------------------------------------------------
-# 7. File.exist? kernel-watched zero-syscall cache + instant invalidation
+# 7. File.exist? direct synchronous stat() fastpath (zero-stale, zero-sleep)
 # ----------------------------------------------------------------------------
 watch_dir = File.join(TMP_DIR, "fsw_test")
 FileUtils.mkdir_p(watch_dir)
@@ -355,15 +355,31 @@ assert_eq("fsw:miss_str", false, File.exist?(f_path))
 assert_eq("fsw:hit_str_false", false, File.exist?(f_path))
 assert_eq("fsw:hit_pn_false", false, File.exist?(f_pn))
 
+# Immediate visibility without sleep after create/move/delete
 File.write(f_path, "ok")
-sleep 0.02 # give kernel kqueue/inotify watcher thread time to wake
 assert_eq("fsw:created_str", true, File.exist?(f_path))
 assert_eq("fsw:created_pn", true, File.exist?(f_pn))
 
+moved_path = File.join(watch_dir, "moved.txt")
+FileUtils.mv(f_path, moved_path)
+assert_eq("fsw:moved_src_false", false, File.exist?(f_path))
+assert_eq("fsw:moved_dst_true", true, File.exist?(moved_path))
+File.delete(moved_path)
+assert_eq("fsw:deleted_str", false, File.exist?(moved_path))
+assert_eq("fsw:deleted_pn", false, File.exist?(Pathname.new(moved_path)))
+
+# Repeated rapid mutations (> 12) in the same directory must never fall back to stale cache
+15.times do |i|
+  p = File.join(watch_dir, "churn_#{i}.tmp")
+  File.write(p, "x")
+  assert_eq("fsw:churn_create_#{i}", true, File.exist?(p))
+  File.delete(p)
+  assert_eq("fsw:churn_delete_#{i}", false, File.exist?(p))
+end
+File.write(f_path, "after_churn")
+assert_eq("fsw:after_churn_true", true, File.exist?(f_path))
 File.delete(f_path)
-sleep 0.02
-assert_eq("fsw:deleted_str", false, File.exist?(f_path))
-assert_eq("fsw:deleted_pn", false, File.exist?(f_pn))
+assert_eq("fsw:after_churn_false", false, File.exist?(f_path))
 
 # Symlink target deletion in ANOTHER directory must never return stale true!
 other_dir = File.join(TMP_DIR, "fsw_other")
@@ -375,6 +391,42 @@ File.symlink(target_file, link_file)
 assert_eq("fsw:sym_true", true, File.exist?(link_file))
 File.delete(target_file)
 assert_eq("fsw:sym_broken_false", false, File.exist?(link_file))
+
+# ----------------------------------------------------------------------------
+# 7b. ActiveModel/ActiveRecord am_codegen batch semantics: column colliding
+#     with Dirty proxy method name (e.g. :wip + :wip_change) must resolve to
+#     the column reader/writer in CodeGenerator namespace order, not Dirty proxy!
+# ----------------------------------------------------------------------------
+ActiveRecord::Schema.define do
+  self.verbose = false
+  create_table :w14_wip_models do |t|
+    t.integer :wip
+    t.json :wip_change
+  end
+  create_table :w14_wip_rev_models do |t|
+    t.json :wip_change
+    t.integer :wip
+  end
+end
+
+class W14WipModel < ActiveRecord::Base
+  self.table_name = "w14_wip_models"
+end
+
+class W14WipRevModel < ActiveRecord::Base
+  self.table_name = "w14_wip_rev_models"
+end
+
+wm = W14WipModel.create!(wip: 10, wip_change: { "applied" => 10, "was" => 8 })
+wm_reloaded = W14WipModel.find(wm.id)
+assert_eq("am_codegen:wip_change_col_reader", { "applied" => 10, "was" => 8 }, wm_reloaded.wip_change)
+wm_reloaded.wip = 15
+assert_eq("am_codegen:wip_dirty_still_works", true, wm_reloaded.will_save_change_to_wip?)
+assert_eq("am_codegen:wip_was_still_works", 10, wm_reloaded.wip_was)
+assert_eq("am_codegen:wip_change_stays_col", { "applied" => 10, "was" => 8 }, wm_reloaded.wip_change)
+
+wmr = W14WipRevModel.create!(wip: 20, wip_change: { "applied" => 15 })
+assert_eq("am_codegen:wip_change_rev_col_reader", { "applied" => 15 }, W14WipRevModel.find(wmr.id).wip_change)
 
 # ----------------------------------------------------------------------------
 # 8. GC compaction safety!
