@@ -33,9 +33,9 @@ Unlike closed-world Ruby AOT compilers (such as Spinel) that drop the VM and rej
 
 ## Benchmarks
 
-### 1. Real-World Internal Rails 8.1 App (`aboard`, 36 routes)
+### 1. Real-World Internal Rails 8.1 App (36 routes)
 
-Measured on **`aboard`** (an internal Rails 8.1 application — ~950 Ruby files, ~570 ERB views, ~5 GB SQLite database) comparing **CRuby 4.0.10 `+YJIT`** vs **`rubun +YJIT`** in `RAILS_ENV=production` across 36 routes (**36/36 payload parity OK**):
+Measured on an **internal Rails 8.1 application** (~950 Ruby files, ~570 ERB views, ~5 GB SQLite database) comparing **CRuby 4.0.10 `+YJIT`** vs **`rubun +YJIT`** in `RAILS_ENV=production` across 36 routes (**36/36 payload parity OK**):
 
 | Category | Routes | Median Instructions Δ | Median CPU Time Δ | Best Route CPU Δ |
 | :--- | ---: | ---: | ---: | ---: |

@@ -986,21 +986,21 @@ section {
   display: block;
 }
 
-.aboard-kpis {
+.internal-kpis {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 22px;
 }
 
-.aboard-kpi {
+.internal-kpi {
   padding: 16px 18px;
   border-radius: var(--radius-md);
   background: rgba(10, 10, 14, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
-.aboard-kpi-kicker {
+.internal-kpi-kicker {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-subtle);
@@ -1009,7 +1009,7 @@ section {
   margin-bottom: 6px;
 }
 
-.aboard-kpi-val {
+.internal-kpi-val {
   font-family: var(--font-display);
   font-size: 22px;
   font-weight: 700;
@@ -1017,11 +1017,11 @@ section {
   margin-bottom: 4px;
 }
 
-.aboard-kpi-val.is-white {
+.internal-kpi-val.is-white {
   color: #fafafa;
 }
 
-.aboard-kpi-note {
+.internal-kpi-note {
   font-size: 12.5px;
   color: var(--text-muted);
   line-height: 1.45;
@@ -1587,7 +1587,7 @@ footer {
 
   .kpi-strip,
   .tradeoff-grid,
-  .aboard-kpis {
+  .internal-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1640,7 +1640,7 @@ footer {
   .honest-grid,
   .kpi-strip,
   .tradeoff-grid,
-  .aboard-kpis {
+  .internal-kpis {
     grid-template-columns: 1fr;
   }
 

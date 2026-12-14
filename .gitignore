@@ -26,4 +26,4 @@ bench/ci_rails_app/vendor/bundle/
 bench/ci_rails_app/.bundle/
 
 # Local rubun build output
-rubun/
+/rubun/

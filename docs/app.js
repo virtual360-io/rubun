@@ -1,5 +1,5 @@
 (() => {
-  const ABOARD_CATEGORIES = [
+  const INTERNAL_APP_CATEGORIES = [
     {
       id: "html_erb",
       routes: 20,
@@ -303,18 +303,19 @@
       benchKicker: "Verified Benchmarks",
       benchTitle: "Two benchmark datasets: real-world scale & reproducible CI.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> against baseline <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (the repo's reproducible synthetic Rails 8.1 + SQLite app).",
-      dsAboardPill: "Internal App · 36 Routes",
-      dsAboardState: "● Viewing",
+        "Compare <code>rubun +YJIT</code> against baseline <code>CRuby 4.0.10 +YJIT</code> across two datasets: an <strong>internal Rails 8.1 application</strong> (36 routes) and <strong><code>bench/ci_rails_app</code></strong> (the repo's reproducible synthetic Rails 8.1 + SQLite app).",
+      dsInternalPill: "Internal App · 36 Routes",
+      dsInternalState: "● Viewing",
+      dsInternalName: "Internal Rails 8.1 App",
       dsViewing: "● Viewing",
       dsInspect: "Click to inspect →",
-      dsAboardSub: "An internal Rails 8.1 application",
-      dsAboardScope: "~950 Ruby files · ~570 ERB views · ~5 GB SQLite DB · RAILS_ENV=production",
-      dsAboardC1: "-29.9% median CPU",
-      dsAboardC2: "-35.4% ERB CPU",
-      dsAboardC3: "-28.8% boot",
-      dsAboardC4: "-42.2 MB RSS",
-      dsAboardC5: "36/36 parity OK",
+      dsInternalSub: "Real-world production-scale workload",
+      dsInternalScope: "~950 Ruby files · ~570 ERB views · ~5 GB SQLite DB · RAILS_ENV=production",
+      dsInternalC1: "-29.9% median CPU",
+      dsInternalC2: "-35.4% ERB CPU",
+      dsInternalC3: "-28.8% boot",
+      dsInternalC4: "-42.2 MB RSS",
+      dsInternalC5: "36/36 parity OK",
       dsCiPill: "Reproducible CI App · 9 Routes",
       dsCiState: "Click to inspect →",
       dsCiSub: "Isolated synthetic Rails 8.1 + SQLite app",
@@ -323,9 +324,9 @@
       dsCiC2: "0.03s rebuild",
       dsCiC3: "-14.3% Minitest",
       dsCiC4: "9/9 routes RPS",
-      aboardTopDesc: "An internal Rails 8.1 application · 36 routes · CRuby 4.0.10 +YJIT vs rubun +YJIT",
-      aboardLegendCpu: "Median CPU time reduction",
-      aboardLegendInstr: "Median retired instructions reduction",
+      internalTopDesc: "36 routes · CRuby 4.0.10 +YJIT vs rubun +YJIT",
+      internalLegendCpu: "Median CPU time reduction",
+      internalLegendInstr: "Median retired instructions reduction",
       abK1Kicker: "Median CPU (36 Routes)",
       abK1Val: "-29.9%",
       abK1Note: "-33.2% instructions · -29.1% CPU cycles",
@@ -344,8 +345,8 @@
       abBarInstr: "Instructions",
       abUpTo: "up to",
       abCpuSuffix: "CPU",
-      aboardFootnote:
-        "Dataset note: aboard is an internal Rails 8.1 application (~950 Ruby files, ~570 ERB views, ~5 GB SQLite DB) benchmarked in RAILS_ENV=production comparing CRuby 4.0.10 +YJIT vs rubun +YJIT across all 36 routes (36/36 payload parity OK, 0 diffs).",
+      internalFootnote:
+        "Dataset note: measured on an internal Rails 8.1 application (~950 Ruby files, ~570 ERB views, ~5 GB SQLite DB) in RAILS_ENV=production comparing CRuby 4.0.10 +YJIT vs rubun +YJIT across all 36 routes (36/36 payload parity OK, 0 diffs).",
       tabAll: "All 9 Routes",
       tabErb: "ERB Heavy (4)",
       tabApi: "JSON API & System (5)",
@@ -606,18 +607,19 @@
       benchKicker: "Benchmarks Verificados",
       benchTitle: "Dois benchmarks: escala interna real e suíte de CI reproduzível.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> em dois conjuntos: <strong><code>aboard</code></strong> (uma aplicação Rails 8.1 interna em 36 rotas) e <strong><code>bench/ci_rails_app</code></strong> (o app Rails 8.1 + SQLite sintético reproduzível do repositório).",
-      dsAboardPill: "App Interno · 36 Rotas",
-      dsAboardState: "● Visualizando",
+        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> em dois conjuntos: uma <strong>aplicação Rails 8.1 interna</strong> (36 rotas) e <strong><code>bench/ci_rails_app</code></strong> (o app Rails 8.1 + SQLite sintético reproduzível do repositório).",
+      dsInternalPill: "App Interno · 36 Rotas",
+      dsInternalState: "● Visualizando",
+      dsInternalName: "App Rails 8.1 Interno",
       dsViewing: "● Visualizando",
       dsInspect: "Clique para ver →",
-      dsAboardSub: "Uma aplicação Rails 8.1 interna",
-      dsAboardScope: "~950 arquivos Ruby · ~570 views ERB · ~5 GB banco SQLite · RAILS_ENV=production",
-      dsAboardC1: "-29.9% CPU mediano",
-      dsAboardC2: "-35.4% CPU em ERB",
-      dsAboardC3: "-28.8% boot",
-      dsAboardC4: "-42.2 MB RSS",
-      dsAboardC5: "Paridade 36/36 OK",
+      dsInternalSub: "Carga real em escala de produção",
+      dsInternalScope: "~950 arquivos Ruby · ~570 views ERB · ~5 GB banco SQLite · RAILS_ENV=production",
+      dsInternalC1: "-29.9% CPU mediano",
+      dsInternalC2: "-35.4% CPU em ERB",
+      dsInternalC3: "-28.8% boot",
+      dsInternalC4: "-42.2 MB RSS",
+      dsInternalC5: "Paridade 36/36 OK",
       dsCiPill: "App CI Reproduzível · 9 Rotas",
       dsCiState: "Clique para ver →",
       dsCiSub: "App Rails 8.1 + SQLite sintético isolado",
@@ -626,9 +628,9 @@
       dsCiC2: "rebuild 0.03s",
       dsCiC3: "-14.3% Minitest",
       dsCiC4: "9/9 rotas RPS",
-      aboardTopDesc: "Uma aplicação Rails 8.1 interna · 36 rotas · CRuby 4.0.10 +YJIT vs rubun +YJIT",
-      aboardLegendCpu: "Redução mediana de tempo de CPU",
-      aboardLegendInstr: "Redução mediana de instruções executadas",
+      internalTopDesc: "36 rotas · CRuby 4.0.10 +YJIT vs rubun +YJIT",
+      internalLegendCpu: "Redução mediana de tempo de CPU",
+      internalLegendInstr: "Redução mediana de instruções executadas",
       abK1Kicker: "CPU Mediano (36 Rotas)",
       abK1Val: "-29.9%",
       abK1Note: "-33.2% instruções · -29.1% ciclos de CPU",
@@ -647,8 +649,8 @@
       abBarInstr: "Instruções",
       abUpTo: "até",
       abCpuSuffix: "CPU",
-      aboardFootnote:
-        "Nota do conjunto: aboard é uma aplicação Rails 8.1 interna (~950 arquivos Ruby, ~570 views ERB, ~5 GB de banco SQLite) medida em RAILS_ENV=production comparando CRuby 4.0.10 +YJIT vs rubun +YJIT nas 36 rotas (paridade 36/36 OK, 0 diffs).",
+      internalFootnote:
+        "Nota do conjunto: medido em uma aplicação Rails 8.1 interna (~950 arquivos Ruby, ~570 views ERB, ~5 GB de banco SQLite) em RAILS_ENV=production comparando CRuby 4.0.10 +YJIT vs rubun +YJIT nas 36 rotas (paridade 36/36 OK, 0 diffs).",
       tabAll: "Todas as 9 Rotas",
       tabErb: "ERB Pesado (4)",
       tabApi: "API JSON & Sistema (5)",
@@ -786,7 +788,7 @@
   };
 
   let currentLang = "en";
-  let currentDataset = "aboard";
+  let currentDataset = "internal";
   let currentBenchFilter = "all";
   let currentArchMode = "normal";
   let currentTab = "gem";
@@ -835,7 +837,7 @@
 
     renderArchStatus();
     renderDatasetSwitcher();
-    renderAboardBenchmarks();
+    renderInternalBenchmarks();
     renderBenchmarks();
   }
 
@@ -857,12 +859,12 @@
     });
   }
 
-  function renderAboardBenchmarks() {
-    const container = document.getElementById("aboard-rows");
+  function renderInternalBenchmarks() {
+    const container = document.getElementById("internal-rows");
     if (!container) return;
 
     const maxScale = 50; // scales 20%..42% cleanly across bar width
-    const html = ABOARD_CATEGORIES.map((cat) => {
+    const html = INTERNAL_APP_CATEGORIES.map((cat) => {
       const catName = cat.name[currentLang] || cat.name.en;
       const routeWord = cat.routes === 1 ? t("abRouteSingular") : t("abRoutePlural");
       const cpuWidth = Math.min(98, (cat.cpuPct / maxScale) * 96);

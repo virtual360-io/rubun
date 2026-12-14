@@ -1166,7 +1166,7 @@ SCRIPT = <<~'RUBY'
   end
   Wave9Current.reset
   Wave9Current.tenant_id = 101
-  Wave9Current.actor = "victor"
+  Wave9Current.actor = "alice"
   i_first = Wave9Current.instance
   i_second = Wave9Current.instance
   nested_tid = nil
@@ -1187,7 +1187,7 @@ SCRIPT = <<~'RUBY'
   Wave9Current.set(tenant_id: 303) { set_inner = Wave9Current.tenant_id }
   check.call("wave9_current_attributes_instance_fastpath",
     i_first.equal?(i_second) && nested_tid.nil? && nested_after == 202 &&
-    restored_tid == 101 && set_inner == 303 && Wave9Current.tenant_id == 101 && Wave9Current.actor == "victor",
+    restored_tid == 101 && set_inner == 303 && Wave9Current.tenant_id == 101 && Wave9Current.actor == "alice",
     "same=#{i_first.equal?(i_second)} nested=#{nested_tid.inspect}/#{nested_after.inspect} restored=#{restored_tid.inspect} set=#{set_inner.inspect}")
 
   # 41. Wave 9: ConnectionHandler#retrieve_connection_pool + PoolConfig#pool fast path

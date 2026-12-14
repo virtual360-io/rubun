@@ -402,28 +402,28 @@
           <span class="section-kicker" data-i18n="benchKicker">Verified Benchmarks</span>
           <h2 class="section-title" data-i18n="benchTitle">Two benchmark datasets: real-world scale &amp; reproducible CI.</h2>
           <p class="section-lead" data-i18n-html="benchLead">
-            Compare <code>rubun +YJIT</code> against baseline <code>CRuby 4.0.10 +YJIT</code> across two datasets: <strong><code>aboard</code></strong> (an internal Rails 8.1 application across 36 routes) and <strong><code>bench/ci_rails_app</code></strong> (the repo's reproducible synthetic Rails 8.1 + SQLite app).
+            Compare <code>rubun +YJIT</code> against baseline <code>CRuby 4.0.10 +YJIT</code> across two datasets: an <strong>internal Rails 8.1 application</strong> (36 routes) and <strong><code>bench/ci_rails_app</code></strong> (the repo's reproducible synthetic Rails 8.1 + SQLite app).
           </p>
         </div>
 
         <!-- Top-level Dataset Switcher (shows key scale + CI numbers immediately) -->
         <div class="dataset-switcher" role="tablist" aria-label="Benchmark datasets">
-          <button type="button" class="dataset-card is-active" data-bench-dataset="aboard" role="tab" aria-selected="true">
+          <button type="button" class="dataset-card is-active" data-bench-dataset="internal" role="tab" aria-selected="true">
             <div class="dataset-card-top">
-              <span class="dataset-pill" data-i18n="dsAboardPill">Internal App · 36 Routes</span>
-              <span class="dataset-indicator" data-i18n="dsAboardState">● Viewing</span>
+              <span class="dataset-pill" data-i18n="dsInternalPill">Internal App · 36 Routes</span>
+              <span class="dataset-indicator" data-i18n="dsInternalState">● Viewing</span>
             </div>
             <div class="dataset-title-row">
-              <span class="dataset-name">aboard</span>
-              <span class="dataset-subtitle" data-i18n="dsAboardSub">An internal Rails 8.1 application</span>
+              <span class="dataset-name" data-i18n="dsInternalName">Internal Rails 8.1 App</span>
+              <span class="dataset-subtitle" data-i18n="dsInternalSub">Real-world production-scale workload</span>
             </div>
-            <div class="dataset-scope" data-i18n="dsAboardScope">~950 Ruby files · ~570 ERB views · ~5 GB SQLite DB · RAILS_ENV=production</div>
+            <div class="dataset-scope" data-i18n="dsInternalScope">~950 Ruby files · ~570 ERB views · ~5 GB SQLite DB · RAILS_ENV=production</div>
             <div class="dataset-metrics">
-              <span class="dataset-chip tabular" data-i18n="dsAboardC1">-29.9% median CPU</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC2">-35.4% ERB CPU</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC3">-28.8% boot</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC4">-42.2 MB RSS</span>
-              <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">36/36 parity OK</span>
+              <span class="dataset-chip tabular" data-i18n="dsInternalC1">-29.9% median CPU</span>
+              <span class="dataset-chip tabular" data-i18n="dsInternalC2">-35.4% ERB CPU</span>
+              <span class="dataset-chip tabular" data-i18n="dsInternalC3">-28.8% boot</span>
+              <span class="dataset-chip tabular" data-i18n="dsInternalC4">-42.2 MB RSS</span>
+              <span class="dataset-chip neutral tabular" data-i18n="dsInternalC5">36/36 parity OK</span>
             </div>
           </button>
 
@@ -447,52 +447,52 @@
         </div>
 
         <div class="bench-panel">
-          <!-- Dataset 1: aboard (36 routes, internal Rails 8.1 application) -->
-          <div class="bench-view is-active" data-bench-view="aboard">
+          <!-- Dataset 1: internal Rails 8.1 app (36 routes) -->
+          <div class="bench-view is-active" data-bench-view="internal">
             <div class="bench-topbar">
               <div class="bench-route-wrap">
-                <span class="bench-route" style="font-size:15px;">aboard</span>
-                <span class="bench-route-desc" data-i18n="aboardTopDesc">An internal Rails 8.1 application · 36 routes · CRuby 4.0.10 +YJIT vs rubun +YJIT</span>
+                <span class="bench-route" style="font-size:15px;" data-i18n="dsInternalName">Internal Rails 8.1 App</span>
+                <span class="bench-route-desc" data-i18n="internalTopDesc">36 routes · CRuby 4.0.10 +YJIT vs rubun +YJIT</span>
               </div>
               <div class="bench-legend">
                 <span class="legend-item">
                   <span class="legend-swatch" style="background:#10b981;"></span>
-                  <span data-i18n="aboardLegendCpu">Median CPU time reduction</span>
+                  <span data-i18n="internalLegendCpu">Median CPU time reduction</span>
                 </span>
                 <span class="legend-item">
                   <span class="legend-swatch swatch-rubun"></span>
-                  <span data-i18n="aboardLegendInstr">Median retired instructions reduction</span>
+                  <span data-i18n="internalLegendInstr">Median retired instructions reduction</span>
                 </span>
               </div>
             </div>
 
-            <div class="aboard-kpis">
-              <div class="aboard-kpi">
-                <div class="aboard-kpi-kicker" data-i18n="abK1Kicker">Median CPU (36 Routes)</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK1Val">-29.9%</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">-33.2% instructions · -29.1% CPU cycles</div>
+            <div class="internal-kpis">
+              <div class="internal-kpi">
+                <div class="internal-kpi-kicker" data-i18n="abK1Kicker">Median CPU (36 Routes)</div>
+                <div class="internal-kpi-val tabular" data-i18n="abK1Val">-29.9%</div>
+                <div class="internal-kpi-note tabular" data-i18n="abK1Note">-33.2% instructions · -29.1% CPU cycles</div>
               </div>
-              <div class="aboard-kpi">
-                <div class="aboard-kpi-kicker" data-i18n="abK2Kicker">Boot Time (+YJIT)</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK2Val">5.25s → 3.73s</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK2Note">-28.8% faster cold app boot</div>
+              <div class="internal-kpi">
+                <div class="internal-kpi-kicker" data-i18n="abK2Kicker">Boot Time (+YJIT)</div>
+                <div class="internal-kpi-val tabular" data-i18n="abK2Val">5.25s → 3.73s</div>
+                <div class="internal-kpi-note tabular" data-i18n="abK2Note">-28.8% faster cold app boot</div>
               </div>
-              <div class="aboard-kpi">
-                <div class="aboard-kpi-kicker" data-i18n="abK3Kicker">Peak RSS (+YJIT)</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK3Val">439.7 → 397.5 MB</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK3Note">-42.2 MB (-9.6% lower peak memory)</div>
+              <div class="internal-kpi">
+                <div class="internal-kpi-kicker" data-i18n="abK3Kicker">Peak RSS (+YJIT)</div>
+                <div class="internal-kpi-val tabular" data-i18n="abK3Val">439.7 → 397.5 MB</div>
+                <div class="internal-kpi-note tabular" data-i18n="abK3Note">-42.2 MB (-9.6% lower peak memory)</div>
               </div>
-              <div class="aboard-kpi">
-                <div class="aboard-kpi-kicker" data-i18n="abK4Kicker">Payload Parity</div>
-                <div class="aboard-kpi-val is-white tabular" data-i18n="abK4Val">36 / 36 OK</div>
-                <div class="aboard-kpi-note" data-i18n="abK4Note">0 response diffs across all 36 routes</div>
+              <div class="internal-kpi">
+                <div class="internal-kpi-kicker" data-i18n="abK4Kicker">Payload Parity</div>
+                <div class="internal-kpi-val is-white tabular" data-i18n="abK4Val">36 / 36 OK</div>
+                <div class="internal-kpi-note" data-i18n="abK4Note">0 response diffs across all 36 routes</div>
               </div>
             </div>
 
-            <div id="aboard-rows" class="bench-rows" aria-live="polite"></div>
+            <div id="internal-rows" class="bench-rows" aria-live="polite"></div>
 
-            <p class="bench-footnote" data-i18n="aboardFootnote">
-              Dataset note: aboard is an internal Rails 8.1 application (~950 Ruby files, ~570 ERB views, ~5 GB SQLite DB) benchmarked in RAILS_ENV=production comparing CRuby 4.0.10 +YJIT vs rubun +YJIT across all 36 routes (36/36 payload parity OK, 0 diffs).
+            <p class="bench-footnote" data-i18n="internalFootnote">
+              Dataset note: measured on an internal Rails 8.1 application (~950 Ruby files, ~570 ERB views, ~5 GB SQLite DB) in RAILS_ENV=production comparing CRuby 4.0.10 +YJIT vs rubun +YJIT across all 36 routes (36/36 payload parity OK, 0 diffs).
             </p>
           </div>
 
