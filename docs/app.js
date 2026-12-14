@@ -179,14 +179,14 @@
 
   const I18N = {
     en: {
-      pageTitle: "rubun — “We can fix everything.” Including Rails performance.",
+      pageTitle: "rubun — we can fix everything (including Rails performance)",
       metaDesc:
-        "DHH keeps saying “We can fix everything.” rubun takes that literally on Rails performance: compiling Ruby methods, gems, and whole ERB views to native Rust (-O 3) on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production.",
+        "If we can vibe-code an entire operating system in the age of agents, surely “we can fix everything” includes Rails performance. rubun compiles Ruby methods, gems, and whole ERB views to native Rust (-O 3) on top of CRuby 4.0 + YJIT. 100% vibecoded experiment — do not use in production.",
 
       // Top Warning Strip
       warnBadge: "Experiment Only · Not for Prod",
       warnText:
-        "<strong>ZERO</strong> compiler background — <strong>100% vibecoded</strong>, taking DHH’s <em>“We can fix everything.”</em> literally.",
+        "<strong>ZERO</strong> compiler background — <strong>100% vibecoded</strong>, because <em>“we can fix everything”</em> shouldn’t stop at the OS.",
       warnLink: "Read the confession →",
 
       // Navbar
@@ -200,11 +200,15 @@
       navGitHub: "GitHub",
 
       // Hero
-      heroEyebrow: "Rails Performance Manifesto · CRuby 4.0 + YJIT + Rust",
+      heroEyebrow: "The Age of Agents · CRuby 4.0 + YJIT + Rust",
+      heroDiffDel: "just the OS",
+      heroDiffIns: "everything",
       heroTitle:
-        '<span class="hero-quote-line">“We can fix everything.”</span><span class="hero-punch-line gradient-text">Including Rails performance.</span>',
+        '<span class="sr-only">We can fix everything. </span><span class="hero-punch-line gradient-text">Including Rails performance.</span>',
+      heroEcho:
+        "every slow ERB view, every allocation spike, every middleware paper cut.",
       heroSubtitle:
-        "DHH’s mantra for Ruby &amp; Rails isn’t a slogan — it’s a dare. You don’t have to ditch Ruby, give up ERB, or rewrite your monolith in Go or Rust just to run fast. <code>rubun</code> is a Bun-inspired AOT compiler that patches <code>-O 3</code> native Rust &amp; SIMD straight onto <strong>CRuby 4.0 + YJIT</strong> — keeping 100% of dynamic Ruby alive.",
+        "In the age of agents, if you can vibe-code an entire operating system, surely <strong>“we can fix everything”</strong> still leaves room for Rails. <code>rubun</code> is a Bun-inspired AOT compiler that patches <code>-O 3</code> native Rust &amp; SIMD straight onto <strong>CRuby 4.0 + YJIT</strong> — keeping 100% of dynamic Ruby alive.",
       ctaBench: "See the Proof ↓",
       ctaGitHub: "View on GitHub →",
       ctaQuickstart: "Try Locally",
@@ -236,19 +240,19 @@
       thesisTitle:
         'Don’t leave Rails for speed. <span class="gradient-text">Fix Rails.</span>',
       thesisLead:
-        "When DHH says <em>“We can fix everything”</em>, it’s a refusal to accept bad tradeoffs as laws of physics. Rails doesn’t need a rewrite in another language — it needs its hottest paths compiled to native metal without breaking Ruby.",
+        "Turns out the age of agents really does mean <em>“we can fix everything”</em> — not just Linux desktops, window managers, and OS paper cuts. You don’t have to leave Rails or rewrite it in another language to run fast.",
       th1Tag: "The Old Excuse",
       th1Title: "“Rails is great until it gets slow — then rewrite it.”",
       th1Desc:
         "For twenty years, teams were told slow ERB rendering, object churn, and middleware overhead were the permanent tax you paid for Ruby’s developer happiness.",
-      th2Tag: "DHH’s Conviction",
+      th2Tag: "The New Mantra",
       th2Title: "“We can fix everything.”",
       th2Desc:
-        "Whenever the ecosystem hits a wall, Rails doesn’t surrender — it fixes the wall. Solid Queue, Kamal, Thruster, and YJIT proved we don’t have to give up simplicity to compete on performance.",
-      th3Tag: "The rubun Dare",
-      th3Title: "Compile the hot paths to Rust. Keep CRuby alive.",
+        'If agents let you vibe-code an entire Linux desktop — fixing every missing app, every incompatibility, every paper cut (<a class="inline-ext-link" href="https://wecanfixeverything.com/" target="_blank" rel="noopener noreferrer">wecanfixeverything.com</a>) — then nothing is off limits anymore. Not even Rails’ oldest bottlenecks.',
+      th3Tag: "Back to Rails",
+      th3Title: "Fix the hot paths in Rust. Keep CRuby alive.",
       th3Desc:
-        "Instead of throwing away the VM like closed-world compilers, <code>rubun</code> compiles Ruby methods, gems, and whole ERB templates to <code>-O 3</code> Rust + SIMD right over CRuby 4.0 + YJIT — and deoptimizes instantly if Ruby gets dynamic.",
+        "While the desktop gets its revolution, <code>rubun</code> points that exact same agentic energy at the stack that brought us here: compile Ruby methods, gems, and whole ERB templates to <code>-O 3</code> Rust + SIMD right over CRuby 4.0 + YJIT — and deopt instantly if Ruby gets dynamic.",
 
       // What We Fixed
       fixesKicker: "What We Fixed",
@@ -457,7 +461,7 @@
         "Full transparency before you run <code>git clone</code>: this is a proof-of-possibility built out of stubborn Rails love, not a production runtime:",
       h1Title: "1. “I know NOTHING about compilers.”",
       h1Body:
-        "Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. Just one question: <em>if DHH says we can fix everything, how far can we push Rails performance without deleting CRuby?</em>",
+        "Zero formal compiler background. No register-allocation wizardry, no LLVM IR course, no academic rigor. Just one question: <em>if you can vibe-code an operating system in the age of agents, what happens if you vibe-code a Rails AOT compiler instead?</em>",
       h2Title: "2. 100% Vibecoded End-to-End",
       h2Body:
         "Every layer — the <code>ruby-prism</code> AST walker, Rust crate splitter, C <code>&lt;ruby.h&gt;</code> struct-offset probe, NEON/SSE2 escaping kernels, and CFUNC watchpoints — was built by steering AI coding agents.",
@@ -477,14 +481,14 @@
     },
 
     "pt-BR": {
-      pageTitle: "rubun — “We can fix everything.” Inclusive a performance do Rails.",
+      pageTitle: "rubun — we can fix everything (inclusive a performance do Rails)",
       metaDesc:
-        "O DHH vive dizendo “We can fix everything.” O rubun leva isso ao pé da letra na performance do Rails: compila métodos Ruby, gems e views ERB inteiras para Rust nativo (-O 3) sobre CRuby 4.0 + YJIT. Experimento 100% vibecodado — não use em produção.",
+        "Se na era dos agentes dá para vibecodar um sistema operacional inteiro, certamente “we can fix everything” inclui a performance do Rails. O rubun compila métodos Ruby, gems e views ERB inteiras para Rust nativo (-O 3) sobre CRuby 4.0 + YJIT. Experimento 100% vibecodado — não use em produção.",
 
       // Top Warning Strip
       warnBadge: "Experimento · Não Use em Prod",
       warnText:
-        "<strong>ZERO</strong> base em compiladores — <strong>100% vibecodado</strong>, levando o <em>“We can fix everything.”</em> do DHH ao pé da letra.",
+        "<strong>ZERO</strong> base em compiladores — <strong>100% vibecodado</strong>, porque <em>“we can fix everything”</em> não precisa parar no SO.",
       warnLink: "Leia a confissão →",
 
       // Navbar
@@ -498,11 +502,15 @@
       navGitHub: "GitHub",
 
       // Hero
-      heroEyebrow: "Manifesto de Performance Rails · CRuby 4.0 + YJIT + Rust",
+      heroEyebrow: "A Era dos Agentes · CRuby 4.0 + YJIT + Rust",
+      heroDiffDel: "just the OS",
+      heroDiffIns: "everything",
       heroTitle:
-        '<span class="hero-quote-line">“We can fix everything.”</span><span class="hero-punch-line gradient-text">Inclusive a performance do Rails.</span>',
+        '<span class="sr-only">We can fix everything. </span><span class="hero-punch-line gradient-text">Inclusive a performance do Rails.</span>',
+      heroEcho:
+        "cada view ERB lenta, cada pico de alocação, cada gargalo de middleware.",
       heroSubtitle:
-        "O mantra do DHH para Ruby &amp; Rails não é um slogan — é um desafio. Você não precisa abandonar o Ruby, largar o ERB nem reescrever seu monólito em Go ou Rust só para rodar rápido. O <code>rubun</code> é um compilador AOT inspirado no Bun que aplica Rust nativo <code>-O 3</code> e SIMD direto sobre o <strong>CRuby 4.0 + YJIT</strong> — mantendo 100% do Ruby dinâmico vivo.",
+        "Na era dos agentes, se dá para vibecodar um sistema operacional inteiro, certamente <strong>“we can fix everything”</strong> ainda deixa espaço para o Rails. O <code>rubun</code> é um compilador AOT inspirado no Bun que aplica Rust nativo <code>-O 3</code> e SIMD direto sobre o <strong>CRuby 4.0 + YJIT</strong> — mantendo 100% do Ruby dinâmico vivo.",
       ctaBench: "Ver os Números ↓",
       ctaGitHub: "Ver no GitHub →",
       ctaQuickstart: "Testar Localmente",
@@ -534,19 +542,19 @@
       thesisTitle:
         'Não abandone o Rails por velocidade. <span class="gradient-text">Corrija o Rails.</span>',
       thesisLead:
-        "Quando o DHH diz <em>“We can fix everything”</em>, é uma recusa em aceitar limitações como leis da física. O Rails não precisa ser reescrito em outra linguagem — só precisa compilar seus caminhos quentes para código nativo sem quebrar o Ruby.",
+        "Pelo visto a era dos agentes significa mesmo que <em>“we can fix everything”</em> — não só desktops Linux, window managers e ajustes de SO. Não precisa abandonar o Rails nem reescrever tudo em outra linguagem para rodar rápido.",
       th1Tag: "A Desculpa Antiga",
       th1Title: "“Rails é ótimo até ficar lento — aí você reescreve.”",
       th1Desc:
         "Por vinte anos, disseram que ERB lento, excesso de alocações e peso de middlewares eram o imposto permanente pela produtividade e alegria de programar em Ruby.",
-      th2Tag: "A Convicção do DHH",
+      th2Tag: "O Novo Mantra",
       th2Title: "“We can fix everything.”",
       th2Desc:
-        "Sempre que o ecossistema bate numa parede, o Rails não desiste — ele derruba a parede. Solid Queue, Kamal, Thruster e YJIT provaram que dá para manter simplicidade e competir em performance.",
-      th3Tag: "A Aposta do rubun",
-      th3Title: "Compile os caminhos quentes para Rust. Mantenha o CRuby vivo.",
+        'Se agentes permitem vibecodar um desktop Linux inteiro — corrigindo cada app que falta, cada incompatibilidade e cada detalhe (<a class="inline-ext-link" href="https://wecanfixeverything.com/" target="_blank" rel="noopener noreferrer">wecanfixeverything.com</a>) — então nada mais é intocável. Nem os gargalos mais antigos do Rails.',
+      th3Tag: "De Volta ao Rails",
+      th3Title: "Corrija os caminhos quentes em Rust. Mantenha o CRuby vivo.",
       th3Desc:
-        "Em vez de descartar a VM como compiladores de mundo fechado, o <code>rubun</code> compila métodos Ruby, gems e templates ERB inteiros para Rust <code>-O 3</code> + SIMD sobre o CRuby 4.0 + YJIT — e faz deopt instantâneo se o Ruby ficar dinâmico.",
+        "Enquanto o desktop ganha sua revolução, o <code>rubun</code> aponta exatamente essa mesma energia agêntica para a stack que nos trouxe até aqui: compilar métodos Ruby, gems e views ERB inteiras para Rust <code>-O 3</code> + SIMD direto sobre o CRuby 4.0 + YJIT — fazendo deopt instantâneo se o Ruby ficar dinâmico.",
 
       // What We Fixed
       fixesKicker: "O Que Corrigimos",
@@ -755,7 +763,7 @@
         "Transparência total antes mesmo de rodar <code>git clone</code>: isto é uma prova de possibilidade movida a teimosia e amor pelo Rails, não um runtime de produção:",
       h1Title: "1. “Eu não entendo NADA de compiladores.”",
       h1Body:
-        "Zero formação formal em compiladores. Nenhuma magia de alocação de registradores, zero curso de LLVM IR, zero rigor acadêmico. Só uma pergunta: <em>se o DHH diz que podemos corrigir tudo, quão longe dá para levar a performance do Rails sem jogar o CRuby fora?</em>",
+        "Zero formação formal em compiladores. Nenhuma magia de alocação de registradores, zero curso de LLVM IR, zero rigor acadêmico. Só uma pergunta: <em>se na era dos agentes dá para vibecodar um sistema operacional, o que acontece se você vibecodar um compilador AOT para Rails?</em>",
       h2Title: "2. 100% Vibecodado de Ponta a Ponta",
       h2Body:
         "Cada camada — o walker de AST <code>ruby-prism</code>, divisor de crates Rust, probe C de offsets de struct do <code>&lt;ruby.h&gt;</code>, kernels de escape em NEON/SSE2 e watchpoints CFUNC — foi construída guiando agentes de IA.",
