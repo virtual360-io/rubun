@@ -14,6 +14,8 @@ pub static mut rubun_installing: c_int = 0;
 pub static mut rubun_disallow_eval: c_int = 0;
 pub static mut rubun_sealed_builtins: c_int = 1;
 pub static mut rubun_as_blank_sealed: c_int = 0;
+pub static mut rubun_caller_loc_clean: c_int = 1;
+pub static mut rubun_str_ops_clean: c_int = 1;
 pub static mut rubun_yjit_active: bool = false;
 
 pub static mut rubun_cHWIA: VALUE = QNIL;
@@ -2070,6 +2072,47 @@ static mut rubun_mModMethodCbWp: VALUE = QNIL;
 static mut id_wp_method_added: ID = 0;
 static mut id_wp_method_removed: ID = 0;
 static mut id_wp_method_undefined: ID = 0;
+static mut id_wp_caller_locations: ID = 0;
+static mut id_wp_each_caller_location: ID = 0;
+static mut id_wp_each_line: ID = 0;
+static mut id_wp_collect: ID = 0;
+static mut id_wp_find: ID = 0;
+static mut id_wp_detect: ID = 0;
+static mut id_wp_filter: ID = 0;
+static mut id_wp_uniq: ID = 0;
+static mut rubun_mEnumerable_wp: VALUE = QNIL;
+
+#[inline]
+unsafe fn rubun_wp_check_stage2_inval(owner: VALUE, id: ID) {
+    if (id == id_wp_caller_locations || id == id_wp_each_caller_location) && id != 0 {
+        rubun_caller_loc_clean = 0;
+    }
+    if rubun_str_ops_clean != 0
+        && (owner == rb_cString
+            || owner == rb_cArray
+            || owner == rb_cEnumerator
+            || (!nil_p(rubun_mEnumerable_wp) && owner == rubun_mEnumerable_wp))
+    {
+        if id == rubun_id_strip
+            || id == rubun_id_downcase
+            || id == rubun_id_upcase
+            || id == rubun_id_split
+            || id == rubun_id_sub
+            || id == rubun_id_to_s
+            || id == rubun_id_map
+            || id == rubun_id_select
+            || id == rubun_id_reject
+            || id == id_wp_each_line
+            || id == id_wp_collect
+            || id == id_wp_find
+            || id == id_wp_detect
+            || id == id_wp_filter
+            || id == id_wp_uniq
+        {
+            rubun_str_ops_clean = 0;
+        }
+    }
+}
 
 unsafe extern "C" fn rubun_wp_mod_method(self_val: VALUE, sym: VALUE) -> VALUE {
     if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
@@ -2083,6 +2126,7 @@ unsafe extern "C" fn rubun_wp_mod_method(self_val: VALUE, sym: VALUE) -> VALUE {
         if id == rubun_id_blank_p || id == rubun_id_present_p {
             rubun_as_blank_sealed = 0;
         }
+        rubun_wp_check_stage2_inval(self_val, id);
         if rubun_aot_id_has(id) {
             rubun_mt_invalidate(self_val, id);
             rubun_bump_epoch_for_class_id(self_val, id);
@@ -2103,6 +2147,7 @@ unsafe fn rubun_wp_invalidate_method(owner: VALUE, name: VALUE) {
     if id == rubun_id_blank_p || id == rubun_id_present_p {
         rubun_as_blank_sealed = 0;
     }
+    rubun_wp_check_stage2_inval(owner, id);
     if rubun_aot_id_has(id) {
         rubun_mt_invalidate(owner, id);
         rubun_bump_epoch_for_class_id(owner, id);
@@ -2145,6 +2190,16 @@ unsafe extern "C" fn rubun_wp_mod_prepend(argc: c_int, argv: *mut VALUE, self_va
         rubun_mt_invalidate_prepended(self_val, argc, argv as *const VALUE);
         rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
         rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+        if self_val == rb_cString
+            || self_val == rb_cArray
+            || self_val == rb_cEnumerator
+            || (!nil_p(rubun_mEnumerable_wp) && self_val == rubun_mEnumerable_wp)
+        {
+            rubun_str_ops_clean = 0;
+        }
+        if self_val == rb_mKernel || self_val == rb_cObject {
+            rubun_caller_loc_clean = 0;
+        }
     }
     r
 }
@@ -2157,9 +2212,7 @@ unsafe extern "C" fn rubun_wp_mod_const(argc: c_int, argv: *mut VALUE, self_val:
 }
 
 unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> VALUE {
-    if rubun_installing == 0
-        && (rb_type_p(self_val, RUBY_T_CLASS) || rb_type_p(self_val, RUBY_T_MODULE))
-    {
+    if rubun_installing == 0 {
         let id = if symbol_p(sym) {
             sym2id(sym)
         } else if nil_p(sym) {
@@ -2167,24 +2220,29 @@ unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> V
         } else {
             rb_to_id(sym)
         };
-        let scls = rb_singleton_class(self_val);
-        if id == rubun_id_blank_p || id == rubun_id_present_p {
-            rubun_as_blank_sealed = 0;
+        if (id == id_wp_caller_locations || id == id_wp_each_caller_location) && id != 0 {
+            rubun_caller_loc_clean = 0;
         }
-        if rubun_aot_id_has(id) {
-            rubun_mt_invalidate(scls, id);
-            rubun_bump_epoch_for_class_id(scls, id);
-            crate::patch_rt::rubun_srcloc_clear(scls, id);
-        }
-        // If a class/module defines custom `def self.method_added` (without calling `super`),
-        // prepend our lightweight callback watchpoint onto its singleton class so subsequent
-        // method definitions on that class still invalidate AOT caches cleanly.
-        if !nil_p(rubun_mModMethodCbWp)
-            && (id == id_wp_method_added || id == id_wp_method_removed || id == id_wp_method_undefined)
-        {
-            rubun_installing = 1;
-            rb_prepend_module(scls, rubun_mModMethodCbWp);
-            rubun_installing = 0;
+        if rb_type_p(self_val, RUBY_T_CLASS) || rb_type_p(self_val, RUBY_T_MODULE) {
+            let scls = rb_singleton_class(self_val);
+            if id == rubun_id_blank_p || id == rubun_id_present_p {
+                rubun_as_blank_sealed = 0;
+            }
+            if rubun_aot_id_has(id) {
+                rubun_mt_invalidate(scls, id);
+                rubun_bump_epoch_for_class_id(scls, id);
+                crate::patch_rt::rubun_srcloc_clear(scls, id);
+            }
+            // If a class/module defines custom `def self.method_added` (without calling `super`),
+            // prepend our lightweight callback watchpoint onto its singleton class so subsequent
+            // method definitions on that class still invalidate AOT caches cleanly.
+            if !nil_p(rubun_mModMethodCbWp)
+                && (id == id_wp_method_added || id == id_wp_method_removed || id == id_wp_method_undefined)
+            {
+                rubun_installing = 1;
+                rb_prepend_module(scls, rubun_mModMethodCbWp);
+                rubun_installing = 0;
+            }
         }
     }
     rb_call_super(1, &sym)
@@ -2225,6 +2283,19 @@ pub unsafe fn rubun_install_watchpoints() {
         id_wp_method_added = rb_intern(c"method_added".as_ptr());
         id_wp_method_removed = rb_intern(c"method_removed".as_ptr());
         id_wp_method_undefined = rb_intern(c"method_undefined".as_ptr());
+        id_wp_caller_locations = rb_intern(c"caller_locations".as_ptr());
+        id_wp_each_caller_location = rb_intern(c"each_caller_location".as_ptr());
+        id_wp_each_line = rb_intern(c"each_line".as_ptr());
+        id_wp_collect = rb_intern(c"collect".as_ptr());
+        id_wp_find = rb_intern(c"find".as_ptr());
+        id_wp_detect = rb_intern(c"detect".as_ptr());
+        id_wp_filter = rb_intern(c"filter".as_ptr());
+        id_wp_uniq = rb_intern(c"uniq".as_ptr());
+        let m_enum = crate::patch_rt::rubun_lookup_const_path(c"Enumerable".as_ptr());
+        if rb_type_p(m_enum, RUBY_T_MODULE) {
+            rubun_mEnumerable_wp = m_enum;
+            rubun_gc_pin(m_enum);
+        }
 
         let m_mod_wp = rb_define_module_under(m_rubun, c"ModuleWatchpoint".as_ptr());
         rb_define_method(m_mod_wp, c"include".as_ptr(), rubun_wp_mod_mixin as *const c_void, -1);
@@ -3713,7 +3784,7 @@ pub unsafe fn rubun_str_freeze(v: VALUE) -> VALUE {
 
 #[inline]
 pub unsafe fn rubun_str_downcase(v: VALUE) -> VALUE {
-    if exact_str_p(v) {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) {
         let len = rstring_len(v);
         if len >= 0 && len <= 128 {
             let p = rstring_ptr(v);
@@ -3747,9 +3818,412 @@ pub unsafe fn rubun_str_downcase(v: VALUE) -> VALUE {
     rb_funcallv(v, rubun_id_downcase, 0, ptr::null())
 }
 
+#[inline(always)]
+fn is_ruby_strip_ws(b: u8) -> bool {
+    matches!(b, 0 | 9..=13 | 32)
+}
+
+#[inline(always)]
+unsafe fn is_ascii_compat_enc(v: VALUE) -> bool {
+    let enc = string_encoding_index(v);
+    enc == rb_utf8_encindex() || enc == rb_usascii_encindex() || enc == rb_ascii8bit_encindex()
+}
+
 #[inline]
 pub unsafe fn rubun_str_strip(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) && is_ascii_compat_enc(v) {
+        let len = rstring_len(v) as usize;
+        let p = rstring_ptr(v);
+        let bytes = std::slice::from_raw_parts(p, len);
+        let mut s = 0usize;
+        let mut e = len;
+        while s < e && is_ruby_strip_ws(bytes[s]) {
+            s += 1;
+        }
+        while e > s && is_ruby_strip_ws(bytes[e - 1]) {
+            e -= 1;
+        }
+        let out = rb_str_new(p.add(s) as *const c_char, (e - s) as c_long);
+        rb_enc_copy(out, v);
+        return out;
+    }
     rb_funcallv(v, rubun_id_strip, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_strip_downcase(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) && is_ascii_compat_enc(v) {
+        let len = rstring_len(v) as usize;
+        let p = rstring_ptr(v);
+        let bytes = std::slice::from_raw_parts(p, len);
+        let mut s = 0usize;
+        let mut e = len;
+        while s < e && is_ruby_strip_ws(bytes[s]) {
+            s += 1;
+        }
+        while e > s && is_ruby_strip_ws(bytes[e - 1]) {
+            e -= 1;
+        }
+        let n = e - s;
+        let slice = &bytes[s..e];
+        let mut has_upper = false;
+        let mut non_ascii = false;
+        for &c in slice {
+            if c >= 0x80 {
+                non_ascii = true;
+                break;
+            }
+            if c >= b'A' && c <= b'Z' {
+                has_upper = true;
+            }
+        }
+        if !non_ascii {
+            if !has_upper {
+                let out = rb_str_new(p.add(s) as *const c_char, n as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            }
+            if n <= 128 {
+                let mut buf = [0u8; 128];
+                for i in 0..n {
+                    let c = slice[i];
+                    buf[i] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+                }
+                let out = rb_str_new(buf.as_ptr() as *const c_char, n as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            } else {
+                let mut buf = vec![0u8; n];
+                for i in 0..n {
+                    let c = slice[i];
+                    buf[i] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+                }
+                let out = rb_str_new(buf.as_ptr() as *const c_char, n as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            }
+        }
+    }
+    let stripped = rb_funcallv(v, rubun_id_strip, 0, ptr::null());
+    rb_funcallv(stripped, rubun_id_downcase, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_strip_upcase(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) && is_ascii_compat_enc(v) {
+        let len = rstring_len(v) as usize;
+        let p = rstring_ptr(v);
+        let bytes = std::slice::from_raw_parts(p, len);
+        let mut s = 0usize;
+        let mut e = len;
+        while s < e && is_ruby_strip_ws(bytes[s]) {
+            s += 1;
+        }
+        while e > s && is_ruby_strip_ws(bytes[e - 1]) {
+            e -= 1;
+        }
+        let n = e - s;
+        let slice = &bytes[s..e];
+        let mut has_lower = false;
+        let mut non_ascii = false;
+        for &c in slice {
+            if c >= 0x80 {
+                non_ascii = true;
+                break;
+            }
+            if c >= b'a' && c <= b'z' {
+                has_lower = true;
+            }
+        }
+        if !non_ascii {
+            if !has_lower {
+                let out = rb_str_new(p.add(s) as *const c_char, n as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            }
+            if n <= 128 {
+                let mut buf = [0u8; 128];
+                for i in 0..n {
+                    let c = slice[i];
+                    buf[i] = if c >= b'a' && c <= b'z' { c - 32 } else { c };
+                }
+                let out = rb_str_new(buf.as_ptr() as *const c_char, n as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            } else {
+                let mut buf = vec![0u8; n];
+                for i in 0..n {
+                    let c = slice[i];
+                    buf[i] = if c >= b'a' && c <= b'z' { c - 32 } else { c };
+                }
+                let out = rb_str_new(buf.as_ptr() as *const c_char, n as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            }
+        }
+    }
+    let stripped = rb_funcallv(v, rubun_id_strip, 0, ptr::null());
+    rb_funcallv(stripped, rubun_id_upcase, 0, ptr::null())
+}
+
+/// Zero-alloc scanner for `str.each_line.map(&:strip).find(&:present?)` (strip_out=true)
+/// and `str.each_line.find { |l| l.strip.present? }` (strip_out=false).
+/// Returns QUNDEF when any watchpoint, encoding, `$/`, or ambiguous Unicode whitespace check fails.
+#[inline]
+pub unsafe fn rubun_str_first_present_line(v: VALUE, strip_out: bool) -> VALUE {
+    if rubun_str_ops_clean == 0 || rubun_as_blank_sealed == 0 || !exact_str_p(v) {
+        return QUNDEF;
+    }
+    let rs = rb_gv_get(c"$/".as_ptr());
+    if !exact_str_p(rs) || rstring_len(rs) != 1 || *rstring_ptr(rs) != b'\n' {
+        return QUNDEF;
+    }
+    let len = rstring_len(v) as usize;
+    if len == 0 {
+        return QNIL;
+    }
+    let mut range = rb_enc_coderange(v);
+    if range == RUBY_ENC_CODERANGE_UNKNOWN {
+        range = rb_enc_str_coderange(v) as usize;
+    }
+    let enc = string_encoding_index(v);
+    let ok_enc = range == RUBY_ENC_CODERANGE_7BIT
+        || (range == RUBY_ENC_CODERANGE_VALID
+            && (enc == rb_utf8_encindex() || enc == rb_usascii_encindex() || enc == rb_ascii8bit_encindex()));
+    if !ok_enc {
+        return QUNDEF;
+    }
+
+    let p = rstring_ptr(v);
+    let bytes = std::slice::from_raw_parts(p, len);
+    let mut pos = 0usize;
+    while pos < len {
+        let nl_ptr = libc::memchr(p.add(pos) as *const c_void, b'\n' as c_int, len - pos);
+        let line_end = if nl_ptr.is_null() {
+            len
+        } else {
+            (nl_ptr as usize) - (p as usize) + 1
+        };
+        let mut ts = pos;
+        let mut te = line_end;
+        while ts < te && is_ruby_strip_ws(bytes[ts]) {
+            ts += 1;
+        }
+        while te > ts && is_ruby_strip_ws(bytes[te - 1]) {
+            te -= 1;
+        }
+        if ts < te {
+            let mut guaranteed_present = false;
+            for &b in &bytes[ts..te] {
+                if (b >= 0x21 && b <= 0x7f)
+                    || (b >= 0xC3 && b != 0xE1 && b != 0xE2 && b != 0xE3 && b != 0xEF)
+                {
+                    guaranteed_present = true;
+                    break;
+                }
+            }
+            if !guaranteed_present {
+                return QUNDEF;
+            }
+            let (out_s, out_e) = if strip_out { (ts, te) } else { (pos, line_end) };
+            let out = rb_str_new(p.add(out_s) as *const c_char, (out_e - out_s) as c_long);
+            rb_enc_copy(out, v);
+            return out;
+        }
+        pos = line_end;
+    }
+    QNIL
+}
+
+/// Zero-regex prefix strip for `str.sub(/\A<ch>+\s*/, "")` when `$~` is dead.
+#[inline]
+pub unsafe fn rubun_str_sub_prefix_char_ws(v: VALUE, ch: u8) -> VALUE {
+    if rubun_str_ops_clean == 0 || !exact_str_p(v) || !is_ascii_compat_enc(v) {
+        return QUNDEF;
+    }
+    let mut range = rb_enc_coderange(v);
+    if range == RUBY_ENC_CODERANGE_UNKNOWN {
+        range = rb_enc_str_coderange(v) as usize;
+    }
+    if range != RUBY_ENC_CODERANGE_7BIT && range != RUBY_ENC_CODERANGE_VALID {
+        return QUNDEF;
+    }
+    let len = rstring_len(v) as usize;
+    let p = rstring_ptr(v);
+    if len == 0 || *p != ch {
+        return rb_str_dup(v);
+    }
+    let bytes = std::slice::from_raw_parts(p, len);
+    let mut i = 1usize;
+    while i < len && bytes[i] == ch {
+        i += 1;
+    }
+    while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let out = rb_str_new(p.add(i) as *const c_char, (len - i) as c_long);
+    rb_enc_copy(out, v);
+    out
+}
+
+/// Fast single-byte ASCII split for `str.split("<ch>")` (where ch != b' ' and no limit).
+#[inline]
+pub unsafe fn rubun_str_split_byte(v: VALUE, sep: u8) -> VALUE {
+    if rubun_str_ops_clean == 0 || !exact_str_p(v) || !is_ascii_compat_enc(v) {
+        return QUNDEF;
+    }
+    let len = rstring_len(v) as usize;
+    if len == 0 {
+        return rb_ary_new();
+    }
+    let mut range = rb_enc_coderange(v);
+    if range == RUBY_ENC_CODERANGE_UNKNOWN {
+        range = rb_enc_str_coderange(v) as usize;
+    }
+    if range != RUBY_ENC_CODERANGE_7BIT && range != RUBY_ENC_CODERANGE_VALID {
+        return QUNDEF;
+    }
+    let p = rstring_ptr(v);
+    let mut spans: [(usize, usize); 16] = [(0, 0); 16];
+    let mut n = 0usize;
+    let mut extra: Option<Vec<(usize, usize)>> = None;
+    let mut pos = 0usize;
+    loop {
+        let hit = libc::memchr(p.add(pos) as *const c_void, sep as c_int, len - pos);
+        let end = if hit.is_null() {
+            len
+        } else {
+            (hit as usize) - (p as usize)
+        };
+        if let Some(ref mut vec) = extra {
+            vec.push((pos, end));
+        } else if n < 16 {
+            spans[n] = (pos, end);
+            n += 1;
+        } else {
+            let mut vec = Vec::with_capacity(32);
+            vec.extend_from_slice(&spans);
+            vec.push((pos, end));
+            extra = Some(vec);
+        }
+        if hit.is_null() {
+            break;
+        }
+        pos = end + 1;
+    }
+    if let Some(mut vec) = extra {
+        while let Some(&(s, e)) = vec.last() {
+            if s == e { vec.pop(); } else { break; }
+        }
+        let ary = rb_ary_new_capa(vec.len() as c_long);
+        for (s, e) in vec {
+            let sub = rb_str_new(p.add(s) as *const c_char, (e - s) as c_long);
+            rb_enc_copy(sub, v);
+            rb_ary_push(ary, sub);
+        }
+        ary
+    } else {
+        while n > 0 && spans[n - 1].0 == spans[n - 1].1 {
+            n -= 1;
+        }
+        let ary = rb_ary_new_capa(n as c_long);
+        for i in 0..n {
+            let (s, e) = spans[i];
+            let sub = rb_str_new(p.add(s) as *const c_char, (e - s) as c_long);
+            rb_enc_copy(sub, v);
+            rb_ary_push(ary, sub);
+        }
+        ary
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_ary_reject_blank(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && rubun_as_blank_sealed != 0 && exact_ary_p(v) {
+        let len = rarray_len(v);
+        if len == 0 {
+            return rb_ary_new();
+        }
+        let out = rb_ary_new_capa(len as c_long);
+        for i in 0..len {
+            let el = rarray_aref(v, i);
+            if !rtest(rubun_blank_p(el)) {
+                rb_ary_push(out, el);
+            }
+        }
+        return out;
+    }
+    QUNDEF
+}
+
+#[inline]
+pub unsafe fn rubun_ary_select_present(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && rubun_as_blank_sealed != 0 && exact_ary_p(v) {
+        let len = rarray_len(v);
+        if len == 0 {
+            return rb_ary_new();
+        }
+        let out = rb_ary_new_capa(len as c_long);
+        for i in 0..len {
+            let el = rarray_aref(v, i);
+            if rtest(rubun_present_p(el)) {
+                rb_ary_push(out, el);
+            }
+        }
+        return out;
+    }
+    QUNDEF
+}
+
+#[inline]
+pub unsafe fn rubun_ary_map_strip(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_ary_p(v) {
+        let len = rarray_len(v);
+        if len == 0 {
+            return rb_ary_new();
+        }
+        let out = rb_ary_new_capa(len as c_long);
+        for i in 0..len {
+            let el = rarray_aref(v, i);
+            rb_ary_push(out, rubun_str_strip(el));
+        }
+        return out;
+    }
+    QUNDEF
+}
+
+#[inline]
+pub unsafe fn rubun_ary_map_to_s(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_ary_p(v) {
+        let len = rarray_len(v);
+        if len == 0 {
+            return rb_ary_new();
+        }
+        let out = rb_ary_new_capa(len as c_long);
+        for i in 0..len {
+            let el = rarray_aref(v, i);
+            rb_ary_push(out, rubun_to_s(el));
+        }
+        return out;
+    }
+    QUNDEF
+}
+
+#[inline]
+pub unsafe fn rubun_ary_uniq0(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_ary_p(v) {
+        let len = rarray_len(v);
+        if len == 0 {
+            return rb_ary_new();
+        }
+        if len == 1 {
+            let el = rarray_aref(v, 0);
+            let out = rb_ary_new_capa(1);
+            rb_ary_push(out, el);
+            return out;
+        }
+    }
+    rb_funcallv(v, id_wp_uniq, 0, ptr::null())
 }
 
 #[inline]
@@ -3797,6 +4271,28 @@ pub unsafe fn rubun_str_start_with_cstr<const FROZEN: bool>(recv: VALUE, lit: *c
 }
 
 #[inline]
+pub unsafe fn rubun_str_start_with_val(recv: VALUE, arg: VALUE) -> VALUE {
+    if exact_str_p(recv) && exact_str_p(arg) && rb_method_basic_definition_p(rb_cString, rubun_id_start_with_p) != 0 {
+        if rb_enc_get_index(recv) == rb_enc_get_index(arg) {
+            let rlen = rstring_len(recv);
+            let alen = rstring_len(arg);
+            if rlen >= alen
+                && (alen == 0
+                    || libc::memcmp(
+                        rstring_ptr(recv) as *const c_void,
+                        rstring_ptr(arg) as *const c_void,
+                        alen as usize,
+                    ) == 0)
+            {
+                return QTRUE;
+            }
+            return QFALSE;
+        }
+    }
+    rb_funcallv(recv, rubun_id_start_with_p, 1, &arg)
+}
+
+#[inline]
 pub unsafe fn rubun_str_end_with_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, len: isize, lit_val: VALUE) -> VALUE {
     if exact_str_p(recv) {
         let rlen = rstring_len(recv);
@@ -3807,6 +4303,28 @@ pub unsafe fn rubun_str_end_with_cstr<const FROZEN: bool>(recv: VALUE, lit: *con
     }
     let argument = string_literal_arg::<FROZEN>(lit_val);
     rb_funcallv(recv, rubun_id_end_with_p, 1, &argument)
+}
+
+#[inline]
+pub unsafe fn rubun_str_end_with_val(recv: VALUE, arg: VALUE) -> VALUE {
+    if exact_str_p(recv) && exact_str_p(arg) && rb_method_basic_definition_p(rb_cString, rubun_id_end_with_p) != 0 {
+        if rb_enc_get_index(recv) == rb_enc_get_index(arg) {
+            let rlen = rstring_len(recv);
+            let alen = rstring_len(arg);
+            if rlen >= alen
+                && (alen == 0
+                    || libc::memcmp(
+                        rstring_ptr(recv).offset(rlen - alen) as *const c_void,
+                        rstring_ptr(arg) as *const c_void,
+                        alen as usize,
+                    ) == 0)
+            {
+                return QTRUE;
+            }
+            return QFALSE;
+        }
+    }
+    rb_funcallv(recv, rubun_id_end_with_p, 1, &arg)
 }
 
 #[inline]

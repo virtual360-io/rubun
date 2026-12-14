@@ -486,22 +486,17 @@ static mut id_arb_defer_touch: ID = 0;
 const AR_MODEL_CAP: usize = 64;
 
 #[derive(Copy, Clone)]
-struct ArModelMeta {
-    klass: VALUE,
+struct ArModelSlot {
     epoch: u64,
     eligible: bool,
-    attr_types: VALUE,
-    default_attrs: VALUE,
-    inh_col: VALUE,
 }
 
-static mut AR_MODEL_CACHE: [ArModelMeta; AR_MODEL_CAP] = [ArModelMeta {
-    klass: QNIL,
+// GC-pinned Ruby Array storing 4 VALUEs per slot: [klass, attr_types, default_attrs, inh_col]
+// Reading VALUEs back from this Ruby Array ensures GC marking AND GC.compact pointer updates!
+static mut AR_MODEL_ROOTS: VALUE = QNIL;
+static mut AR_MODEL_CACHE: [ArModelSlot; AR_MODEL_CAP] = [ArModelSlot {
     epoch: u64::MAX,
     eligible: false,
-    attr_types: QNIL,
-    default_attrs: QNIL,
-    inh_col: QNIL,
 }; AR_MODEL_CAP];
 static mut AR_MODEL_LEN: usize = 0;
 
@@ -558,13 +553,16 @@ unsafe fn ar_instantiation_no_listeners() -> bool {
     e == QUNDEF || nil_p(e) || (exact_ary_p(e) && rarray_len(e) == 0)
 }
 
-unsafe fn ar_lookup_or_verify_model(klass: VALUE) -> Option<ArModelMeta> {
+unsafe fn ar_lookup_or_verify_model(klass: VALUE) -> Option<usize> {
+    if nil_p(AR_MODEL_ROOTS) {
+        AR_MODEL_ROOTS = rb_ary_new_capa((AR_MODEL_CAP * 4) as c_long);
+        rubun_gc_pin(AR_MODEL_ROOTS);
+    }
     let cur_ep = ar_model_global_epoch();
     let n = AR_MODEL_LEN;
     for i in 0..n {
-        if AR_MODEL_CACHE[i].klass == klass && AR_MODEL_CACHE[i].epoch == cur_ep {
-            let m = AR_MODEL_CACHE[i];
-            return if m.eligible { Some(m) } else { None };
+        if rarray_aref(AR_MODEL_ROOTS, (i * 4) as isize) == klass && AR_MODEL_CACHE[i].epoch == cur_ep {
+            return if AR_MODEL_CACHE[i].eligible { Some(i) } else { None };
         }
     }
 
@@ -605,30 +603,33 @@ unsafe fn ar_lookup_or_verify_model(klass: VALUE) -> Option<ArModelMeta> {
         }
     }
 
-    let meta = ArModelMeta {
-        klass,
+    let slot_meta = ArModelSlot {
         epoch: cur_ep,
         eligible,
-        attr_types,
-        default_attrs,
-        inh_col,
     };
 
+    let mut target_slot = None;
     for i in 0..n {
-        if AR_MODEL_CACHE[i].klass == klass {
-            AR_MODEL_CACHE[i] = meta;
-            return if eligible { Some(meta) } else { None };
+        if rarray_aref(AR_MODEL_ROOTS, (i * 4) as isize) == klass {
+            target_slot = Some(i);
+            break;
         }
     }
-    if n < AR_MODEL_CAP {
-        AR_MODEL_CACHE[n] = meta;
+    let idx = if let Some(i) = target_slot {
+        i
+    } else if n < AR_MODEL_CAP {
         AR_MODEL_LEN = n + 1;
+        n
     } else {
-        // Simple round-robin overwrite at slot 0..cap
-        let slot = ((klass as usize) >> 4) & (AR_MODEL_CAP - 1);
-        AR_MODEL_CACHE[slot] = meta;
-    }
-    if eligible { Some(meta) } else { None }
+        ((klass as usize) >> 4) & (AR_MODEL_CAP - 1)
+    };
+    AR_MODEL_CACHE[idx] = slot_meta;
+    let base = (idx * 4) as c_long;
+    rb_ary_store(AR_MODEL_ROOTS, base, klass);
+    rb_ary_store(AR_MODEL_ROOTS, base + 1, attr_types);
+    rb_ary_store(AR_MODEL_ROOTS, base + 2, default_attrs);
+    rb_ary_store(AR_MODEL_ROOTS, base + 3, inh_col);
+    if eligible { Some(idx) } else { None }
 }
 
 #[inline(always)]
@@ -661,8 +662,8 @@ unsafe fn ar_model_callbacks_empty(klass: VALUE) -> bool {
 }
 
 unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) -> VALUE {
-    if rb_block_given_p() == 0
-        && !special_const_p(result_set)
+    let has_blk = rb_block_given_p() != 0;
+    if !special_const_p(result_set)
         && rbasic_class(result_set) == c_ARResult
         && rb_type_p(self_val, RUBY_T_CLASS)
     {
@@ -673,27 +674,30 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
                 return rb_ary_new();
             }
             if ar_instantiation_no_listeners() {
-                if let Some(meta) = ar_lookup_or_verify_model(self_val) {
+                if let Some(meta_slot) = ar_lookup_or_verify_model(self_val) {
                     if ar_model_callbacks_empty(self_val) {
                         let mut col_idx = rb_attr_get(result_set, id_ar_column_indexes);
                         if !exact_hash_p(col_idx) {
                             col_idx = rb_funcallv(result_set, id_m_column_indexes, 0, ptr::null());
                         }
                         if exact_hash_p(col_idx) {
+                            let meta_base = (meta_slot * 4) as isize;
+                            let inh_col = rarray_aref(AR_MODEL_ROOTS, meta_base + 3);
                             // STI check: if inheritance_column is in result_set, fall back to Ruby STI instantiate
-                            let has_sti = !nil_p(meta.inh_col)
-                                && rb_hash_lookup2(col_idx, meta.inh_col, QUNDEF) != QUNDEF;
+                            let has_sti = !nil_p(inh_col)
+                                && rb_hash_lookup2(col_idx, inh_col, QUNDEF) != QUNDEF;
                             if !has_sti {
                                 let cols = rb_attr_get(result_set, id_ar_columns);
                                 if exact_ary_p(cols) {
                                     // Compute additional_types: EMPTY_FROZEN_HASH when all result cols are in attr_types!
+                                    let attr_types_init = rarray_aref(AR_MODEL_ROOTS, meta_base + 1);
                                     let ncols = rarray_len(cols);
                                     let mut add_types = EMPTY_FROZEN_HASH;
                                     let mut res_ct: VALUE = QUNDEF;
                                     let cptr = rarray_const_ptr(cols);
                                     for ci in 0..ncols {
                                         let col = *cptr.offset(ci);
-                                        if rb_hash_lookup2(meta.attr_types, col, QUNDEF) == QUNDEF {
+                                        if rb_hash_lookup2(attr_types_init, col, QUNDEF) == QUNDEF {
                                             if res_ct == QUNDEF {
                                                 res_ct = rb_attr_get(result_set, id_ar_types_hash);
                                                 if !exact_hash_p(res_ct) {
@@ -719,6 +723,8 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
                                     let out = rb_ary_new_capa(nrows as c_long);
                                     for i in 0..nrows {
                                         let row = rarray_aref(rows, i);
+                                        let cur_attr_types = rarray_aref(AR_MODEL_ROOTS, meta_base + 1);
+                                        let cur_default_attrs = rarray_aref(AR_MODEL_ROOTS, meta_base + 2);
 
                                         // 1. ActiveRecord::Result::IndexedRow (exact 2-ivar shape)
                                         let idx_row = rb_obj_alloc(c_ARResultIndexedRow);
@@ -729,9 +735,9 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
                                         let las = rb_obj_alloc(c_LazyAttrSet);
                                         rb_ivar_set(las, id_las_attributes, rb_hash_new());
                                         rb_ivar_set(las, id_las_values, idx_row);
-                                        rb_ivar_set(las, id_las_types, meta.attr_types);
+                                        rb_ivar_set(las, id_las_types, cur_attr_types);
                                         rb_ivar_set(las, id_las_additional_types, add_types);
-                                        rb_ivar_set(las, id_las_default_attributes, meta.default_attrs);
+                                        rb_ivar_set(las, id_las_default_attributes, cur_default_attrs);
                                         rb_ivar_set(las, id_las_casted_values, rb_hash_new());
                                         rb_ivar_set(las, id_las_materialized, QFALSE);
 
@@ -762,6 +768,9 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
                                         rb_ivar_set(rec, id_arb_new_before_commit, QNIL);
                                         rb_ivar_set(rec, id_arb_defer_touch, QNIL);
 
+                                        if has_blk {
+                                            rb_yield(rec);
+                                        }
                                         rb_ary_push(out, rec);
                                     }
                                     return out;
@@ -813,10 +822,9 @@ static mut sym_utc_tz: VALUE = QNIL;
 static mut sym_time_zone_key: VALUE = QNIL;
 
 // Tiny 2-entry GC-rooted cache for ActiveSupport::TimeZone UTC/non-UTC classification
+// Single-slot cache for current Time.zone (stored ONLY in GC-pinned Ruby Array TZ_FAST_ROOTS = [tz, period])
 static mut TZ_FAST_ROOTS: VALUE = QNIL;
-static mut TZ_FAST_LAST: VALUE = QNIL;
 static mut TZ_FAST_IS_UTC: bool = false;
-static mut TZ_FAST_PERIOD: VALUE = QNIL;
 static mut TZ_FAST_OK: bool = false;
 
 #[inline(always)]
@@ -996,33 +1004,30 @@ unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
     if special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone {
         return QUNDEF;
     }
-    if tz != TZ_FAST_LAST {
-        if nil_p(TZ_FAST_ROOTS) {
-            TZ_FAST_ROOTS = rb_ary_new_capa(2);
-            rubun_gc_pin(TZ_FAST_ROOTS);
-        }
+    if nil_p(TZ_FAST_ROOTS) {
+        TZ_FAST_ROOTS = rb_ary_new_capa(2);
+        rubun_gc_pin(TZ_FAST_ROOTS);
+        rb_ary_store(TZ_FAST_ROOTS, 0, QNIL);
+        rb_ary_store(TZ_FAST_ROOTS, 1, QNIL);
+    }
+    if tz != rarray_aref(TZ_FAST_ROOTS, 0) {
         let nm = rb_attr_get(tz, id_ivar_tz_name);
         if exact_str_p(nm) {
             let nb = std::slice::from_raw_parts(rstring_ptr(nm), rstring_len(nm) as usize);
             if nb == b"UTC" || nb == b"UCT" {
                 let per = rb_funcallv(tz, id_m_period_for_utc, 1, &utc_t);
-                TZ_FAST_LAST = tz;
                 TZ_FAST_IS_UTC = true;
-                TZ_FAST_PERIOD = per;
                 TZ_FAST_OK = true;
                 rb_ary_store(TZ_FAST_ROOTS, 0, tz);
                 rb_ary_store(TZ_FAST_ROOTS, 1, per);
             } else {
                 let off = rb_funcallv(tz, id_m_utc_offset, 0, ptr::null());
                 if fixnum_p(off) && fix2long(off) != 0 {
-                    TZ_FAST_LAST = tz;
                     TZ_FAST_IS_UTC = false;
-                    TZ_FAST_PERIOD = QNIL;
                     TZ_FAST_OK = true;
                     rb_ary_store(TZ_FAST_ROOTS, 0, tz);
                     rb_ary_store(TZ_FAST_ROOTS, 1, QNIL);
                 } else {
-                    TZ_FAST_LAST = tz;
                     TZ_FAST_OK = false;
                     rb_ary_store(TZ_FAST_ROOTS, 0, tz);
                     rb_ary_store(TZ_FAST_ROOTS, 1, QNIL);
@@ -1035,12 +1040,13 @@ unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
     if !TZ_FAST_OK {
         return QUNDEF;
     }
+    let cur_period = rarray_aref(TZ_FAST_ROOTS, 1);
     // Exact 5-ivar Ruby 4.0 shape order for ActiveSupport::TimeWithZone!
     let twz = rb_obj_alloc(c_ASTimeWithZone);
     rb_ivar_set(twz, id_ivar_twz_time_zone, tz);
     rb_ivar_set(twz, id_ivar_twz_time, QNIL);
     rb_ivar_set(twz, id_ivar_twz_utc, utc_t);
-    rb_ivar_set(twz, id_ivar_twz_period, TZ_FAST_PERIOD);
+    rb_ivar_set(twz, id_ivar_twz_period, cur_period);
     rb_ivar_set(twz, id_ivar_twz_is_utc, if TZ_FAST_IS_UTC { QTRUE } else { QFALSE });
     twz
 }
@@ -1515,16 +1521,14 @@ const PARTIAL_CACHE_SIZE: usize = 512;
 struct PartialCacheEntry {
     hash: u64,
     epoch: u64,
-    view_paths: VALUE,
-    details_key: VALUE,
     prefix_key: Vec<u8>,
     partial_name: Vec<u8>,
-    tmpl: VALUE,
     aot_idx: c_int,
     valid: bool,
 }
 
 static mut PARTIAL_CACHE: Option<Vec<PartialCacheEntry>> = None;
+// GC-pinned Ruby Array storing 3 VALUEs per slot: [view_paths, details_key, tmpl]
 static mut PARTIAL_TMPL_ROOTS: VALUE = QNIL;
 
 static mut m_AVRenderingHelper: VALUE = QNIL;
@@ -1718,16 +1722,19 @@ unsafe fn rubun_av_render_try(
                                 let mut aot_idx: c_int = -2;
                                 if let Some(ref cache) = PARTIAL_CACHE {
                                     let e = &cache[slot];
+                                    let rbase = (slot * 3) as isize;
                                     if e.valid
                                         && e.hash == h
                                         && e.epoch == ep
-                                        && e.view_paths == vp
-                                        && e.details_key == dk
+                                        && exact_ary_p(PARTIAL_TMPL_ROOTS)
+                                        && rarray_len(PARTIAL_TMPL_ROOTS) > rbase + 2
+                                        && rarray_aref(PARTIAL_TMPL_ROOTS, rbase) == vp
+                                        && rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 1) == dk
                                         && e.partial_name.len() == plen
                                         && e.partial_name.as_slice() == pbytes
                                         && e.prefix_key.as_slice() == pfx_slice
                                     {
-                                        tmpl = e.tmpl;
+                                        tmpl = rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 2);
                                         aot_idx = e.aot_idx;
                                     }
                                 }
@@ -1752,17 +1759,17 @@ unsafe fn rubun_av_render_try(
                                             let e = &mut cache[slot];
                                             e.hash = h;
                                             e.epoch = ep;
-                                            e.view_paths = vp;
-                                            e.details_key = dk;
                                             e.prefix_key.clear();
                                             e.prefix_key.extend_from_slice(pfx_slice);
                                             e.partial_name.clear();
                                             e.partial_name.extend_from_slice(std::slice::from_raw_parts(rstring_ptr(partial), plen));
-                                            e.tmpl = QNIL;
                                             e.aot_idx = -1;
                                             e.valid = true;
                                             if exact_ary_p(PARTIAL_TMPL_ROOTS) {
-                                                rb_ary_store(PARTIAL_TMPL_ROOTS, slot as c_long, QNIL);
+                                                let rb = (slot * 3) as c_long;
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, QNIL);
                                             }
                                         }
                                     } else if !special_const_p(found) {
@@ -1779,17 +1786,17 @@ unsafe fn rubun_av_render_try(
                                             let e = &mut cache[slot];
                                             e.hash = h;
                                             e.epoch = ep;
-                                            e.view_paths = vp;
-                                            e.details_key = dk;
                                             e.prefix_key.clear();
                                             e.prefix_key.extend_from_slice(pfx_slice);
                                             e.partial_name.clear();
                                             e.partial_name.extend_from_slice(std::slice::from_raw_parts(rstring_ptr(partial), plen));
-                                            e.tmpl = found;
                                             e.aot_idx = usable_idx;
                                             e.valid = true;
                                             if exact_ary_p(PARTIAL_TMPL_ROOTS) {
-                                                rb_ary_store(PARTIAL_TMPL_ROOTS, slot as c_long, found);
+                                                let rb = (slot * 3) as c_long;
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, found);
                                             }
                                         }
                                     }
@@ -2306,17 +2313,14 @@ pub unsafe fn install() {
                 v.push(PartialCacheEntry {
                     hash: 0,
                     epoch: 0,
-                    view_paths: QNIL,
-                    details_key: QNIL,
                     prefix_key: Vec::new(),
                     partial_name: Vec::new(),
-                    tmpl: QNIL,
                     aot_idx: -1,
                     valid: false,
                 });
             }
             PARTIAL_CACHE = Some(v);
-            PARTIAL_TMPL_ROOTS = rb_ary_new_capa(PARTIAL_CACHE_SIZE as c_long);
+            PARTIAL_TMPL_ROOTS = rb_ary_new_capa((PARTIAL_CACHE_SIZE * 3) as c_long);
             rubun_gc_pin(PARTIAL_TMPL_ROOTS);
             id_orig_av_render = rb_intern(c"__rubun_orig_av_render".as_ptr());
             rubun_aot_id_add(id_m_render);

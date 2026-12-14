@@ -4,7 +4,10 @@ use crate::ast_util::{
 };
 use crate::codegen::{Codegen, Ctx, LoopEntry};
 use crate::erb::{extract_safe_append_literal, fusable_tag_call};
-use crate::sema::{can_inline_block_call, ArityKind};
+use crate::sema::{
+    can_inline_block_call, match_chunked_caller_locations_find, match_fused_string_kernel,
+    ArityKind, AryBlockPassKind, FusedStringKernel,
+};
 use ruby_prism::{
     ArrayNode, BeginNode, BlockNode, CallNode, CaseNode, IfNode, LambdaNode, MultiWriteNode, Node,
     NodeList, RescueModifierNode, RescueNode, UnlessNode,
@@ -39,6 +42,8 @@ fn builtin_1arg_fn(name: &str) -> Option<&'static str> {
         "key?" | "has_key?" => "rubun_key_p",
         "delete" => "rubun_hash_delete",
         "include?" => "rubun_include_p",
+        "start_with?" => "rubun_str_start_with_val",
+        "end_with?" => "rubun_str_end_with_val",
         "is_a?" => "rubun_is_a",
         "kind_of?" => "rubun_kind_of",
         _ => return None,
@@ -2111,6 +2116,16 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        if let Some((cl_call, bnode)) = match_chunked_caller_locations_find(node) {
+            return self.emit_chunked_caller_locations_find(ctx, node, &cl_call, &bnode);
+        }
+        if self.sealed_builtins {
+            if let Some(fk) = match_fused_string_kernel(node) {
+                if let Some(res) = self.try_emit_fused_string_kernel(ctx, node, fk) {
+                    return res;
+                }
+            }
+        }
         if can_inline_block_call(node) {
             return self.emit_inlined_block_call(ctx, node);
         }
@@ -2259,6 +2274,7 @@ impl<'a> Codegen<'a> {
                     "last" => format!("rubun_ary_last({})", recv),
                     "pop" => format!("rubun_ary_pop0({})", recv),
                     "shift" => format!("rubun_ary_shift0({})", recv),
+                    "uniq" => format!("rubun_ary_uniq0({})", recv),
                     "clear" => format!("rubun_clear0({})", recv),
                     "current" => format!("rubun_thread_current({})", recv),
                     "-@" => format!("rubun_uminus({})", recv),
@@ -2642,6 +2658,302 @@ impl<'a> Codegen<'a> {
     }
 
     // ── Inlined Block Loops ─────────────────────────────────────────────────
+
+    fn try_emit_fused_string_kernel(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        fk: FusedStringKernel<'a>,
+    ) -> Option<String> {
+        match fk {
+            FusedStringKernel::FirstPresentLine { recv, strip_out } => {
+                let rv = self.emit_expr(ctx, &recv);
+                let rtmp = self.bind_tmp(ctx, &rv);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let mut {res}: VALUE = rubun_str_first_present_line({rtmp}, {strip_out});"
+                );
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                let id_el = self.intern_id("each_line");
+                let _ = writeln!(
+                    ctx.out,
+                    "        let _el = rb_funcallv({rtmp}, {id_el}, 0, core::ptr::null());"
+                );
+                if strip_out {
+                    let id_map = self.intern_id("map");
+                    let id_find = self.intern_id("find");
+                    let id_strip = self.intern_id("strip");
+                    let id_present = self.intern_id("present?");
+                    let id_to_proc = self.intern_id("to_proc");
+                    let _ = writeln!(
+                        ctx.out,
+                        "        let _p_strip = rb_funcallv(id2sym({id_strip}), {id_to_proc}, 0, core::ptr::null());"
+                    );
+                    let _ = writeln!(
+                        ctx.out,
+                        "        let _mapped = rb_funcall_with_block_kw(_el, {id_map}, 0, core::ptr::null(), _p_strip, RB_NO_KEYWORDS);"
+                    );
+                    let _ = writeln!(
+                        ctx.out,
+                        "        let _p_pres = rb_funcallv(id2sym({id_present}), {id_to_proc}, 0, core::ptr::null());"
+                    );
+                    let _ = writeln!(
+                        ctx.out,
+                        "        {res} = rb_funcall_with_block_kw(_mapped, {id_find}, 0, core::ptr::null(), _p_pres, RB_NO_KEYWORDS);"
+                    );
+                } else {
+                    let fb = self.emit_inlined_fallback(ctx, node, "_el", None);
+                    let _ = writeln!(ctx.out, "        {res} = {fb};");
+                }
+                ctx.out.push_str("    }\n");
+                Some(res)
+            }
+            FusedStringKernel::StripDowncase(recv) => {
+                let rv = self.emit_expr(ctx, &recv);
+                Some(self.bind_tmp(ctx, &format!("rubun_str_strip_downcase({rv})")))
+            }
+            FusedStringKernel::StripUpcase(recv) => {
+                let rv = self.emit_expr(ctx, &recv);
+                Some(self.bind_tmp(ctx, &format!("rubun_str_strip_upcase({rv})")))
+            }
+            FusedStringKernel::SubPrefixCharWs { recv, ch } => {
+                if self.method_info(ctx).map_or(true, |mi| mi.reads_backref) {
+                    return None;
+                }
+                let rv = self.emit_expr(ctx, &recv);
+                let rtmp = self.bind_tmp(ctx, &rv);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let mut {res}: VALUE = rubun_str_sub_prefix_char_ws({rtmp}, {}u8);",
+                    ch
+                );
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                let fb = self.emit_call_with_recv(ctx, node, &rtmp);
+                let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+                Some(res)
+            }
+            FusedStringKernel::SplitSingleByte { recv, sep } => {
+                let rv = self.emit_expr(ctx, &recv);
+                let rtmp = self.bind_tmp(ctx, &rv);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let mut {res}: VALUE = rubun_str_split_byte({rtmp}, {}u8);",
+                    sep
+                );
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                let fb = self.emit_call_with_recv(ctx, node, &rtmp);
+                let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+                Some(res)
+            }
+            FusedStringKernel::AryBlockPass { recv, kind, .. } => {
+                let rv = self.emit_expr(ctx, &recv);
+                let rtmp = self.bind_tmp(ctx, &rv);
+                let helper = match kind {
+                    AryBlockPassKind::RejectBlank => "rubun_ary_reject_blank",
+                    AryBlockPassKind::SelectPresent => "rubun_ary_select_present",
+                    AryBlockPassKind::MapStrip => "rubun_ary_map_strip",
+                    AryBlockPassKind::MapToS => "rubun_ary_map_to_s",
+                };
+                let res = self.next_tmp();
+                let _ = writeln!(ctx.out, "    let mut {res}: VALUE = {helper}({rtmp});");
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                let fb = self.emit_block_pass_call_with_recv(ctx, node, &rtmp);
+                let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+                Some(res)
+            }
+        }
+    }
+
+    fn emit_chunked_caller_locations_find(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        cl_call: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+    ) -> String {
+        let (p0_name, mut b_locals) = match bnode.parameters() {
+            Some(bp) if bp.as_it_parameters_node().is_some() => {
+                let mut s = HashSet::new();
+                s.insert("__rubun_it".to_string());
+                (Some("__rubun_it".to_string()), s)
+            }
+            Some(bp) if bp.as_numbered_parameters_node().is_some() => {
+                let mut s = HashSet::new();
+                s.insert("_1".to_string());
+                (Some("_1".to_string()), s)
+            }
+            Some(bp) if bp.as_block_parameters_node().is_some() => {
+                let mut req0 = None;
+                let mut s = HashSet::new();
+                let bparams = bp.as_block_parameters_node().unwrap();
+                if let Some(ps) = bparams.parameters() {
+                    if let Some(rp) = ps.requireds().first().and_then(|r| r.as_required_parameter_node()) {
+                        let nm = cid_string(rp.name());
+                        s.insert(nm.clone());
+                        req0 = Some(nm);
+                    }
+                }
+                for bl in bparams.locals().iter() {
+                    if let Some(blv) = bl.as_block_local_variable_node() {
+                        s.insert(cid_string(blv.name()));
+                    }
+                }
+                (req0, s)
+            }
+            _ => (None, HashSet::new()),
+        };
+        for lv in bnode.locals().iter() {
+            let lvs = cid_string(lv);
+            if !ctx.local_vars.contains(&lvs) && !ctx.block_locals.contains(&lvs) {
+                b_locals.insert(lvs);
+            }
+        }
+        b_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+
+        let start_val = if let Some(args) = cl_call.arguments() {
+            if let Some(a0) = args.arguments().first() {
+                let ev = self.emit_expr(ctx, &a0);
+                Some(self.bind_tmp(ctx, &ev))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let id_cl = self.intern_id("caller_locations");
+        let id_ecl = self.intern_id("each_caller_location");
+        let id_find = self.intern_id(cid_str(&node.name()));
+        let id_each = self.intern_id("each");
+        let res = self.next_tmp();
+        let se = ctx.self_expr.clone();
+
+        // Collect outer locals referenced by the block so we can pass them in a tiny GC-safe env
+        // to `Thread.each_caller_location` (O(depth) single-pass walk, zero intermediate Array allocs).
+        let lazy_vars: Vec<String> = if ctx.env_var.is_none() {
+            self.method_info(ctx)
+                .map(|mi| {
+                    let mut v: Vec<String> = mi.inlined_captured_locals.iter().cloned().collect();
+                    v.sort();
+                    v
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Emit the C callback for `Thread.each_caller_location`
+        let cb_name = self.next_helper();
+        let mut bctx = ctx.clone();
+        bctx.self_expr = "b_self".to_string();
+        bctx.has_frame = false;
+        bctx.in_rescue_cb = false;
+        bctx.in_c_block = true;
+        bctx.in_lambda = false;
+        bctx.loop_stack.clear();
+        bctx.out = String::new();
+
+        // Slot 0 = self, Slot 1 = remaining skip count, Slot 2 = outer_env (if ctx.env_var) OR lazy_vars[0..]
+        let has_outer_env = ctx.env_var.is_some();
+        if has_outer_env {
+            bctx.env_var = Some("b_outer_env".to_string());
+        } else if !lazy_vars.is_empty() {
+            let mut lazy_map = HashMap::new();
+            for (i, lv) in lazy_vars.iter().enumerate() {
+                lazy_map.insert(lv.clone(), (0usize, i + 2));
+            }
+            bctx.env_var = Some("data".to_string());
+            bctx.env_depth = 0;
+            bctx.captured_map = lazy_map;
+        } else {
+            bctx.env_var = None;
+        }
+        bctx.block_locals.extend(b_locals.iter().cloned());
+        bctx.block_locals.retain(|lv| !bctx.captured_map.contains_key(lv));
+
+        bctx.out.push_str("    let b_self: VALUE = rubun_env_get(data, 0);\n");
+        bctx.out.push_str("    let _skip: i64 = fix2long(rubun_env_get(data, 1));\n");
+        bctx.out.push_str("    if _skip > 0 { rubun_env_set(data, 1, long2fix(_skip - 1)); return QNIL; }\n");
+        if has_outer_env {
+            bctx.out.push_str("    let b_outer_env: VALUE = rubun_env_get(data, 2);\n");
+        }
+        for lv in &bl_sorted {
+            if !bctx.captured_map.contains_key(*lv) {
+                let _ = writeln!(bctx.out, "    let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+            }
+        }
+        let saved_ienv = self.push_inlined_iter_env(&mut bctx, bnode);
+        if let Some(ref p0) = p0_name {
+            let _ = writeln!(bctx.out, "    {};", self.emit_inlined_param_write(&bctx, p0, "_yielded_arg"));
+        }
+        let er = self.next_tmp();
+        let body_val = match bnode.body() {
+            Some(b) => self.emit_expr(&mut bctx, &b),
+            None => "QNIL".to_string(),
+        };
+        Self::pop_inlined_iter_env(&mut bctx, saved_ienv);
+        let _ = writeln!(bctx.out, "    let {er}: VALUE = {body_val};");
+        let _ = writeln!(bctx.out, "    if rtest({er}) {{ rb_iter_break_value(_yielded_arg); }}");
+        bctx.out.push_str("    QNIL\n");
+
+        let mut h = String::with_capacity(bctx.out.len() + 128);
+        let _ = writeln!(
+            h,
+            "\nunsafe extern \"C\" fn {cb_name}(_yielded_arg: VALUE, data: VALUE, _argc: c_int, _argv: *const VALUE, _blockarg: VALUE) -> VALUE {{"
+        );
+        h.push_str(&bctx.out);
+        h.push_str("}\n");
+        self.part_defs[ctx.part].push_str(&h);
+
+        let _ = writeln!(ctx.out, "    let mut {res}: VALUE = QNIL;");
+        let mut cond = format!(
+            "rubun_caller_loc_clean != 0 && rb_method_basic_definition_p(rb_cArray, {id_find}) != 0 && rb_method_basic_definition_p(rb_cArray, {id_each}) != 0"
+        );
+        if let Some(ref sv) = start_val {
+            cond.push_str(&format!(" && fixnum_p({sv}) && fix2long({sv}) >= 1"));
+        }
+        let _ = writeln!(ctx.out, "    if {cond} {{");
+        let skip_expr = match &start_val {
+            Some(sv) => format!("fix2long({sv}) - 1"),
+            None => "0i64".to_string(),
+        };
+        let env_slots = if has_outer_env { 3 } else { lazy_vars.len() + 2 };
+        let lenv = self.next_tmp();
+        let _ = writeln!(ctx.out, "        let {lenv}: VALUE = rubun_env_new({env_slots}, {se});");
+        let _ = writeln!(ctx.out, "        rubun_env_set({lenv}, 1, long2fix({skip_expr}));");
+        if let Some(ref oenv) = ctx.env_var {
+            let _ = writeln!(ctx.out, "        rubun_env_set({lenv}, 2, {oenv});");
+        } else {
+            for (i, lv) in lazy_vars.iter().enumerate() {
+                let _ = writeln!(ctx.out, "        rubun_env_set({lenv}, {}, {});", i + 2, self.lvar_lvalue(ctx, lv));
+            }
+        }
+        let _ = writeln!(
+            ctx.out,
+            "        {res} = rb_block_call_kw(rb_cThread, {id_ecl}, 0, core::ptr::null(), {cb_name}, {lenv}, RB_NO_KEYWORDS);"
+        );
+        if !has_outer_env {
+            for (i, lv) in lazy_vars.iter().enumerate() {
+                let w = self.emit_lvar_write(ctx, lv, &format!("rubun_env_get({lenv}, {})", i + 2));
+                let _ = writeln!(ctx.out, "        {w};");
+            }
+        }
+        let _ = writeln!(ctx.out, "    }} else {{");
+        if let Some(ref sv) = start_val {
+            let _ = writeln!(ctx.out, "        let _cl_all: VALUE = rb_funcallv({se}, {id_cl}, 1, &{sv});");
+        } else {
+            let _ = writeln!(ctx.out, "        let _cl_all: VALUE = rb_funcallv({se}, {id_cl}, 0, core::ptr::null());");
+        }
+        let fb = self.emit_inlined_fallback(ctx, node, "_cl_all", None);
+        let _ = writeln!(ctx.out, "        {res} = {fb};");
+        let _ = writeln!(ctx.out, "    }}");
+        res
+    }
 
     fn emit_inlined_block_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> String {
         let m = cid_string(node.name());
