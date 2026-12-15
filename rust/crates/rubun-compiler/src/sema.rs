@@ -73,6 +73,8 @@ pub struct MethodInfo<'a> {
     pub may_clobber_backref: bool,
     pub reads_backref: bool,
     pub has_native_kernel: bool,
+    pub has_small_str_kernel: bool,
+    pub has_byte_loop_kernel: bool,
     pub needs_cfunc_frame: bool,
 }
 
@@ -187,7 +189,9 @@ fn is_builtin_fast_name(name: &str) -> bool {
         name,
         "!" | "nil?" | "zero?" | "empty?" | "blank?" | "present?" | "presence" | "class" | "name"
             | "keys" | "values" | "length" | "size" | "bytesize" | "to_s" | "to_i" | "to_sym"
-            | "dup" | "freeze" | "frozen?" | "downcase" | "strip" | "first" | "last" | "pop"
+            | "dup" | "freeze" | "frozen?" | "downcase" | "upcase" | "strip" | "b"
+            | "ascii_only?" | "getbyte" | "setbyte" | "casecmp" | "casecmp?"
+            | "first" | "last" | "pop"
             | "shift" | "clear" | "-@" | "+@" | "current" | "+" | "-" | "*" | "/" | "%" | "<"
             | "<=" | ">" | ">=" | "==" | "!=" | "===" | "<<" | ">>" | "&" | "|" | "^" | "[]"
             | "[]=" | "push" | "concat" | "unshift" | "join" | "key?" | "has_key?" | "delete"
@@ -297,6 +301,19 @@ impl<'a> Sema<'a> {
                 continue;
             }
             let (native_ops, ext_calls, has_loop) = self.score_aot_roi(&self.methods[idx]);
+            // Wave 17: Promote compact StripDowncase/StripUpcase methods and tight
+            // pure-Ruby byte/string loops without dragging giant closure-heavy methods
+            // out of YJIT dual-mode.
+            if !self.methods[idx].has_non_inlined_block && ext_calls <= 2 {
+                if self.methods[idx].has_byte_loop_kernel && has_loop {
+                    self.methods[idx].has_native_kernel = true;
+                    continue;
+                }
+                if self.methods[idx].has_small_str_kernel && !has_loop && native_ops <= 40 {
+                    self.methods[idx].has_native_kernel = true;
+                    continue;
+                }
+            }
             let keyword_glue = self.methods[idx].uses_keywords && !has_loop && native_ops < 16;
             let profitable = if keyword_glue {
                 false
@@ -879,6 +896,8 @@ impl<'a> Sema<'a> {
             may_clobber_backref: false,
             reads_backref: false,
             has_native_kernel: false,
+            has_small_str_kernel: false,
+            has_byte_loop_kernel: false,
             needs_cfunc_frame: false,
         };
 
@@ -1423,9 +1442,18 @@ fn scan_body<'a>(
                 return;
             }
             if let Some(fk) = match_fused_string_kernel(n) {
-                if fk.promotes_native_kernel() {
-                    self.info.has_native_kernel = true;
+                match fk {
+                    FusedStringKernel::StripDowncase(_) | FusedStringKernel::StripUpcase(_) => {
+                        self.info.has_small_str_kernel = true;
+                    }
+                    _ if fk.promotes_native_kernel() => {
+                        self.info.has_native_kernel = true;
+                    }
+                    _ => {}
                 }
+            }
+            if matches!(cid_str(&n.name()), "getbyte" | "setbyte" | "casecmp" | "casecmp?") {
+                self.info.has_byte_loop_kernel = true;
             }
             if needs_ruby_call_frame(self.info, n) {
                 self.fallback = Some("ruby_caller_frame".to_owned());
@@ -1892,9 +1920,18 @@ fn scan_block_body<'a>(
                 return;
             }
             if let Some(fk) = match_fused_string_kernel(n) {
-                if fk.promotes_native_kernel() {
-                    self.info.has_native_kernel = true;
+                match fk {
+                    FusedStringKernel::StripDowncase(_) | FusedStringKernel::StripUpcase(_) => {
+                        self.info.has_small_str_kernel = true;
+                    }
+                    _ if fk.promotes_native_kernel() => {
+                        self.info.has_native_kernel = true;
+                    }
+                    _ => {}
                 }
+            }
+            if matches!(cid_str(&n.name()), "getbyte" | "setbyte" | "casecmp" | "casecmp?") {
+                self.info.has_byte_loop_kernel = true;
             }
             if needs_ruby_call_frame(self.info, n) {
                 self.fallback = Some("ruby_caller_frame".to_owned());

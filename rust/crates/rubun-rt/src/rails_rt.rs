@@ -849,6 +849,7 @@ unsafe extern "C" fn rubun_fast_rm_rf(argc: c_int, argv: *mut VALUE, self_val: V
                 rstring_len(path_str) as usize,
             );
             let pcstr = rstring_ptr(path_str) as *const c_char;
+            crate::fast_sqlite::drain_pool_for_prefix(pbytes);
             if rubun_try_async_rm_rf_dir(pbytes, pcstr) || rubun_posix_rm_rf_path(pcstr) == 0 {
                 return rb_ary_new_from_values(1, &arg);
             }

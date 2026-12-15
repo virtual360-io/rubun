@@ -2125,6 +2125,13 @@ impl<'a> Codegen<'a> {
                     return res;
                 }
             }
+            // Wave 17: Zero-alloc `s[i, k] == "lit"` / `s[i, k].to_s == "lit"` (and `!=`)
+            // and fused `out << format("%02x", byte)` hex-append.
+            if node.block().is_none() && !node.is_safe_navigation() {
+                if let Some(res) = self.try_emit_wave17_pattern(ctx, node) {
+                    return res;
+                }
+            }
         }
         if can_inline_block_call(node) {
             return self.emit_inlined_block_call(ctx, node);
@@ -2231,6 +2238,96 @@ impl<'a> Codegen<'a> {
         self.emit_ic_call(ctx, recv, &name, &args, has_splat, has_kw, return_rhs)
     }
 
+    fn try_emit_wave17_pattern(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        let name = cid_str(&node.name());
+        let args: Vec<Node<'a>> = node.arguments()?.arguments().iter().collect();
+        if args.len() != 1 {
+            return None;
+        }
+        // Pattern 1: `s[i, k] == "lit"` / `s[i, k].to_s == "lit"` (and `!=`)
+        if matches!(name, "==" | "!=") {
+            if let Some(sn) = args[0].as_string_node() {
+                if let Some(recv_node) = node.receiver() {
+                    let (slice_call, has_to_s) = if let Some(rc) = recv_node.as_call_node() {
+                        let rnm = cid_str(&rc.name());
+                        if rnm == "to_s" && rc.arguments().is_none() && rc.block().is_none() && !rc.is_safe_navigation() {
+                            if let Some(inner) = rc.receiver().and_then(|x| x.as_call_node()) {
+                                (inner, true)
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            (rc, false)
+                        }
+                    } else {
+                        return None;
+                    };
+                    if cid_str(&slice_call.name()) == "[]"
+                        && slice_call.block().is_none()
+                        && !slice_call.is_safe_navigation()
+                    {
+                        if let (Some(str_recv), Some(sargs)) = (slice_call.receiver(), slice_call.arguments()) {
+                            let sv: Vec<Node<'a>> = sargs.arguments().iter().collect();
+                            if sv.len() == 2
+                                && !sv.iter().any(|x| x.as_splat_node().is_some() || x.as_keyword_hash_node().is_some())
+                            {
+                                let s_v = self.emit_expr(ctx, &str_recv);
+                                let i_v = self.emit_expr(ctx, &sv[0]);
+                                let n_v = self.emit_expr(ctx, &sv[1]);
+                                let lit = sn.unescaped();
+                                let fvar = self.intern_fstr(lit);
+                                let neq = name == "!=";
+                                let expr = format!(
+                                    "rubun_str_slice_eq_cstr::<{}, {}, {}>({}, {}, {}, {}.as_ptr(), {} as isize, {})",
+                                    has_to_s,
+                                    neq,
+                                    ctx.frozen_string_literal,
+                                    s_v,
+                                    i_v,
+                                    n_v,
+                                    Self::rs_bytes(lit),
+                                    lit.len(),
+                                    fvar
+                                );
+                                return Some(self.bind_tmp(ctx, &expr));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pattern 2: `out << format("%02x", val)` / `out << sprintf("%02X", val)`
+        if name == "<<" {
+            if let (Some(recv_node), Some(fc)) = (node.receiver(), args[0].as_call_node()) {
+                if fc.receiver().is_none()
+                    && fc.block().is_none()
+                    && matches!(cid_str(&fc.name()), "format" | "sprintf")
+                {
+                    if let Some(fargs) = fc.arguments() {
+                        let fv: Vec<Node<'a>> = fargs.arguments().iter().collect();
+                        if fv.len() == 2 {
+                            if let Some(fsn) = fv[0].as_string_node() {
+                                let fb = fsn.unescaped();
+                                if fb == b"%02x" || fb == b"%02X" {
+                                    let out_v = self.emit_expr(ctx, &recv_node);
+                                    let byte_v = self.emit_expr(ctx, &fv[1]);
+                                    let fvar = self.intern_fstr(fb);
+                                    let upper = fb == b"%02X";
+                                    let expr = format!(
+                                        "rubun_str_lshift_hex2::<{}>({}, {}, {}, {})",
+                                        upper, out_v, byte_v, ctx.self_expr, fvar
+                                    );
+                                    return Some(self.bind_tmp(ctx, &expr));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn bind_tmp(&mut self, ctx: &mut Ctx, expr: &str) -> String {
         let t = self.next_tmp();
         let _ = writeln!(ctx.out, "    let {}: VALUE = {};", t, expr);
@@ -2269,6 +2366,9 @@ impl<'a> Codegen<'a> {
                     "freeze" => format!("rubun_str_freeze({})", recv),
                     "frozen?" => format!("rubun_frozen_p({})", recv),
                     "downcase" => format!("rubun_str_downcase({})", recv),
+                    "upcase" => format!("rubun_str_upcase({})", recv),
+                    "b" => format!("rubun_str_b({})", recv),
+                    "ascii_only?" => format!("rubun_str_ascii_only_p({})", recv),
                     "strip" => format!("rubun_str_strip({})", recv),
                     "first" => format!("rubun_ary_first({})", recv),
                     "last" => format!("rubun_ary_last({})", recv),
@@ -2327,6 +2427,18 @@ impl<'a> Codegen<'a> {
                     let a0 = self.emit_expr(ctx, a0_node);
                     return Some(self.bind_tmp(ctx, &format!("{}({}, {})", fn_nm, recv, a0)));
                 }
+                if name == "getbyte" {
+                    let a0 = self.emit_expr(ctx, a0_node);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_str_getbyte({}, {})", recv, a0)));
+                }
+                if name == "casecmp" {
+                    let a0 = self.emit_expr(ctx, a0_node);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_str_casecmp({}, {})", recv, a0)));
+                }
+                if name == "casecmp?" {
+                    let a0 = self.emit_expr(ctx, a0_node);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_str_casecmp_p({}, {})", recv, a0)));
+                }
                 if name == "equal?" {
                     let a0 = self.emit_expr(ctx, a0_node);
                     return Some(self.bind_tmp(ctx, &format!("(if {} == {} {{ QTRUE }} else {{ QFALSE }})", recv, a0)));
@@ -2349,6 +2461,11 @@ impl<'a> Codegen<'a> {
                     let k = self.emit_expr(ctx, &args[0]);
                     let v = self.emit_expr(ctx, &args[1]);
                     return Some(self.bind_tmp(ctx, &format!("rubun_aset1({}, {}, {})", recv, k, v)));
+                }
+                if name == "setbyte" {
+                    let a0 = self.emit_expr(ctx, &args[0]);
+                    let a1 = self.emit_expr(ctx, &args[1]);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_str_setbyte({}, {}, {})", recv, a0, a1)));
                 }
                 if name == "fetch" {
                     let k = self.emit_expr(ctx, &args[0]);
