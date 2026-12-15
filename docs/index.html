@@ -394,7 +394,7 @@
           <span class="section-kicker" data-i18n="benchKicker">Proof, Not Vibes</span>
           <h2 class="section-title" data-i18n="benchTitle">Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.</h2>
           <p class="section-lead" data-i18n-html="benchLead">
-            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (36 routes, 6.6 GB SQLite), <strong><code>roundhouse + rubun</code></strong> (10 routes, 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).
+            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (956 Ruby files, 489 ERB views, 6.6 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 69 Ruby files, 12 ERB views, 70 routes, 906 tests — 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).
           </p>
         </div>
 
@@ -425,9 +425,9 @@
             </div>
             <div class="dataset-title-row">
               <span class="dataset-name">roundhouse + rubun</span>
-              <span class="dataset-subtitle" data-i18n="dsComboSub">Internal Rails 8.1 app · 10 routes</span>
+              <span class="dataset-subtitle" data-i18n="dsComboSub">An internal Rails 8.1 application · 10 routes</span>
             </div>
-            <div class="dataset-scope" data-i18n="dsComboScope">GCP n2-standard-8 (1w×3t) · Rails vs rubun vs roundhouse vs combo · 3 cycles</div>
+            <div class="dataset-scope" data-i18n="dsComboScope">69 Ruby files (~7.6k LOC) · 12 ERB views · 70 routes · 906 tests · 133 gems</div>
             <div class="dataset-metrics">
               <span class="dataset-chip tabular" data-i18n="dsComboC1">4.58× combo vs Rails</span>
               <span class="dataset-chip tabular" data-i18n="dsComboC2">1.26× combo vs RH</span>
@@ -582,7 +582,7 @@
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="cbT1Kicker">Rails + rubun Boot</div>
                 <div class="tradeoff-val tabular">2.17s → 2.32s</div>
-                <div class="tradeoff-note tabular" data-i18n="cbT1Note">473 Ruby + 98 ERB (auto-gems, 9.3 MB .so)</div>
+                <div class="tradeoff-note tabular" data-i18n="cbT1Note">473 Ruby + 98 ERB (app + auto-gems, 9.3 MB .so)</div>
               </div>
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="cbT2Kicker">roundhouse + rubun Boot</div>
@@ -602,7 +602,7 @@
             </div>
 
             <p class="bench-footnote" data-i18n="comboFootnote">
-              Official isolated GCP dataset: internal Rails 8.1 + SQLite application benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles. On the two static hosted page routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 8 dynamic routes are strict body-for-body comparisons (0 errors, 100% plain + gzip parity).
+              Official isolated GCP dataset: an internal Rails 8.1 + SQLite application (69 Ruby files / ~7.6k LOC across 19 controllers, 25 services, and 3 models; 12 ERB views / ~1.3k LOC; 70 route declarations; 133 Bundler gems; 906 passing Minitest tests) benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles. On the two static file routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 8 dynamic routes are strict body-for-body comparisons (0 errors, 100% plain + gzip parity).
             </p>
           </div>
 
@@ -958,6 +958,6 @@ bundle exec rubun status
     </div>
   </footer>
 
-  <script src="./app.js?v=8" defer></script>
+  <script src="./app.js?v=9" defer></script>
 </body>
 </html>
