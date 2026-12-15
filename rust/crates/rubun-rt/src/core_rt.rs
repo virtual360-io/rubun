@@ -85,6 +85,13 @@ pub static mut rubun_id_split: ID = 0;
 pub static mut rubun_id_strip: ID = 0;
 pub static mut rubun_id_downcase: ID = 0;
 pub static mut rubun_id_upcase: ID = 0;
+pub static mut rubun_id_getbyte: ID = 0;
+pub static mut rubun_id_setbyte: ID = 0;
+pub static mut rubun_id_b: ID = 0;
+pub static mut rubun_id_ascii_only_p: ID = 0;
+pub static mut rubun_id_casecmp: ID = 0;
+pub static mut rubun_id_casecmp_p: ID = 0;
+pub static mut rubun_id_format_fn: ID = 0;
 pub static mut rubun_id_dup: ID = 0;
 pub static mut rubun_id_freeze: ID = 0;
 pub static mut rubun_id_push: ID = 0;
@@ -2096,6 +2103,14 @@ unsafe fn rubun_wp_check_stage2_inval(owner: VALUE, id: ID) {
         if id == rubun_id_strip
             || id == rubun_id_downcase
             || id == rubun_id_upcase
+            || id == rubun_id_getbyte
+            || id == rubun_id_setbyte
+            || id == rubun_id_b
+            || id == rubun_id_ascii_only_p
+            || id == rubun_id_casecmp
+            || id == rubun_id_casecmp_p
+            || id == rubun_id_aref
+            || id == rubun_id_lshift
             || id == rubun_id_split
             || id == rubun_id_sub
             || id == rubun_id_to_s
@@ -2466,6 +2481,13 @@ unsafe fn rubun_init_common(disallow_eval: c_int, sealed_builtins: c_int) {
     rubun_id_strip = rb_intern(c"strip".as_ptr());
     rubun_id_downcase = rb_intern(c"downcase".as_ptr());
     rubun_id_upcase = rb_intern(c"upcase".as_ptr());
+    rubun_id_getbyte = rb_intern(c"getbyte".as_ptr());
+    rubun_id_setbyte = rb_intern(c"setbyte".as_ptr());
+    rubun_id_b = rb_intern(c"b".as_ptr());
+    rubun_id_ascii_only_p = rb_intern(c"ascii_only?".as_ptr());
+    rubun_id_casecmp = rb_intern(c"casecmp".as_ptr());
+    rubun_id_casecmp_p = rb_intern(c"casecmp?".as_ptr());
+    rubun_id_format_fn = rb_intern(c"format".as_ptr());
     rubun_id_dup = rb_intern(c"dup".as_ptr());
     rubun_id_freeze = rb_intern(c"freeze".as_ptr());
     rubun_id_push = rb_intern(c"push".as_ptr());
@@ -4369,4 +4391,271 @@ pub unsafe fn rubun_respond_to_id(recv: VALUE, mid: ID, sym: VALUE) -> VALUE {
         return if rb_respond_to(recv, mid) != 0 { QTRUE } else { QFALSE };
     }
     rb_funcallv(recv, rubun_id_respond_to_p, 1, &sym)
+}
+
+/* ── Wave 17: Sealed Byte / String / ASCII Loop Intrinsics ───────────────── */
+
+#[inline]
+unsafe fn is_bytes_all_ascii(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i + 8 <= n {
+        let w = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if (w & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < n {
+        if bytes[i] >= 0x80 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+pub unsafe fn rubun_str_getbyte(v: VALUE, idx: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) && fixnum_p(idx) {
+        let len = rstring_len(v) as i64;
+        let mut i = fix2long(idx);
+        if i < 0 {
+            i += len;
+        }
+        if i >= 0 && i < len {
+            return long2fix(*rstring_ptr(v).add(i as usize) as i64);
+        }
+        return QNIL;
+    }
+    rb_funcallv(v, rubun_id_getbyte, 1, &idx)
+}
+
+#[inline]
+pub unsafe fn rubun_str_setbyte(v: VALUE, idx: VALUE, byte: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) && fixnum_p(idx) && fixnum_p(byte) && !obj_frozen(v) {
+        let len = rstring_len(v) as i64;
+        let mut i = fix2long(idx);
+        if i < 0 {
+            i += len;
+        }
+        if i >= 0 && i < len {
+            let b = (fix2long(byte) & 0xff) as u8;
+            rb_str_modify(v);
+            *rstring_ptr_mut(v).add(i as usize) = b;
+            if b >= 0x80 || rb_enc_coderange(v) != RUBY_ENC_CODERANGE_7BIT {
+                rb_enc_coderange_set(v, RUBY_ENC_CODERANGE_UNKNOWN);
+            }
+            return byte;
+        }
+    }
+    let args = [idx, byte];
+    rb_funcallv(v, rubun_id_setbyte, 2, args.as_ptr())
+}
+
+#[inline]
+pub unsafe fn rubun_str_b(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) {
+        let len = rstring_len(v);
+        return rb_str_new(rstring_ptr(v) as *const c_char, len as c_long);
+    }
+    rb_funcallv(v, rubun_id_b, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_ascii_only_p(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) && is_ascii_compat_enc(v) {
+        let cr = rb_enc_coderange(v);
+        if cr == RUBY_ENC_CODERANGE_7BIT {
+            return QTRUE;
+        }
+        if cr == RUBY_ENC_CODERANGE_VALID || cr == RUBY_ENC_CODERANGE_BROKEN {
+            return QFALSE;
+        }
+        let bytes = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+        if is_bytes_all_ascii(bytes) {
+            rb_enc_coderange_set(v, RUBY_ENC_CODERANGE_7BIT);
+            return QTRUE;
+        }
+        return QFALSE;
+    }
+    rb_funcallv(v, rubun_id_ascii_only_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_upcase(v: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(v) {
+        let len = rstring_len(v);
+        if len >= 0 && len <= 128 {
+            let p = rstring_ptr(v);
+            let mut has_lower = false;
+            let mut non_ascii = false;
+            for i in 0..(len as usize) {
+                let c = *p.add(i);
+                if c >= 0x80 {
+                    non_ascii = true;
+                    break;
+                }
+                if c >= b'a' && c <= b'z' {
+                    has_lower = true;
+                }
+            }
+            if !non_ascii {
+                if !has_lower {
+                    return rb_str_dup(v);
+                }
+                let mut buf = [0u8; 128];
+                for i in 0..(len as usize) {
+                    let c = *p.add(i);
+                    buf[i] = if c >= b'a' && c <= b'z' { c - 32 } else { c };
+                }
+                let out = rb_str_new(buf.as_ptr() as *const c_char, len as c_long);
+                rb_enc_copy(out, v);
+                return out;
+            }
+        }
+    }
+    rb_funcallv(v, rubun_id_upcase, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_str_casecmp(a: VALUE, b: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(a) && exact_str_p(b)
+        && is_ascii_compat_enc(a) && is_ascii_compat_enc(b)
+    {
+        let sa = std::slice::from_raw_parts(rstring_ptr(a), rstring_len(a) as usize);
+        let sb = std::slice::from_raw_parts(rstring_ptr(b), rstring_len(b) as usize);
+        let same_enc = string_encoding_index(a) == string_encoding_index(b);
+        let ok = same_enc
+            || rb_enc_coderange(a) == RUBY_ENC_CODERANGE_7BIT
+            || rb_enc_coderange(b) == RUBY_ENC_CODERANGE_7BIT
+            || is_bytes_all_ascii(sa)
+            || is_bytes_all_ascii(sb);
+        if ok {
+            let min_len = sa.len().min(sb.len());
+            for i in 0..min_len {
+                let ca = sa[i].to_ascii_lowercase();
+                let cb = sb[i].to_ascii_lowercase();
+                if ca != cb {
+                    return long2fix(if ca < cb { -1 } else { 1 });
+                }
+            }
+            return long2fix(if sa.len() == sb.len() {
+                0
+            } else if sa.len() < sb.len() {
+                -1
+            } else {
+                1
+            });
+        }
+    }
+    rb_funcallv(a, rubun_id_casecmp, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_str_casecmp_p(a: VALUE, b: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(a) && exact_str_p(b)
+        && is_ascii_compat_enc(a) && is_ascii_compat_enc(b)
+    {
+        let sa = std::slice::from_raw_parts(rstring_ptr(a), rstring_len(a) as usize);
+        let sb = std::slice::from_raw_parts(rstring_ptr(b), rstring_len(b) as usize);
+        let a7 = rb_enc_coderange(a) == RUBY_ENC_CODERANGE_7BIT || is_bytes_all_ascii(sa);
+        let b7 = rb_enc_coderange(b) == RUBY_ENC_CODERANGE_7BIT || is_bytes_all_ascii(sb);
+        if a7 && b7 {
+            if sa.len() != sb.len() {
+                return QFALSE;
+            }
+            for i in 0..sa.len() {
+                if sa[i].to_ascii_lowercase() != sb[i].to_ascii_lowercase() {
+                    return QFALSE;
+                }
+            }
+            return QTRUE;
+        }
+    }
+    rb_funcallv(a, rubun_id_casecmp_p, 1, &b)
+}
+
+#[inline]
+pub unsafe fn rubun_str_slice_eq_cstr<const TO_S: bool, const NEQ: bool, const FROZEN: bool>(
+    s: VALUE,
+    idx: VALUE,
+    slen: VALUE,
+    lit: *const u8,
+    lit_len: isize,
+    lit_val: VALUE,
+) -> VALUE {
+    if rubun_str_ops_clean != 0 && exact_str_p(s) && fixnum_p(idx) && fixnum_p(slen) && is_ascii_compat_enc(s) {
+        let len = rstring_len(s) as i64;
+        let p = rstring_ptr(s);
+        let bytes = std::slice::from_raw_parts(p, len as usize);
+        let is_single_byte = rb_enc_coderange(s) == RUBY_ENC_CODERANGE_7BIT
+            || string_encoding_index(s) == rb_ascii8bit_encindex()
+            || is_bytes_all_ascii(bytes);
+        if is_single_byte {
+            let mut i = fix2long(idx);
+            let n = fix2long(slen);
+            let eq = if n < 0 {
+                TO_S && lit_len == 0
+            } else {
+                if i < 0 {
+                    i += len;
+                }
+                if i < 0 || i > len {
+                    TO_S && lit_len == 0
+                } else {
+                    let avail = (len - i).min(n) as usize;
+                    avail == (lit_len as usize)
+                        && (avail == 0
+                            || libc::memcmp(
+                                p.add(i as usize) as *const c_void,
+                                lit as *const c_void,
+                                avail,
+                            ) == 0)
+                }
+            };
+            let res = if NEQ { !eq } else { eq };
+            return if res { QTRUE } else { QFALSE };
+        }
+    }
+    let mut sub = rubun_aref2(s, idx, slen);
+    if TO_S {
+        sub = rubun_to_s(sub);
+    }
+    if NEQ {
+        rubun_str_neq_cstr::<FROZEN>(sub, lit, lit_len, lit_val)
+    } else {
+        rubun_str_eq_cstr::<FROZEN>(sub, lit, lit_len, lit_val)
+    }
+}
+
+#[inline]
+pub unsafe fn rubun_str_lshift_hex2<const UPPER: bool>(out: VALUE, val: VALUE, self_val: VALUE, fmt_val: VALUE) -> VALUE {
+    if rubun_str_ops_clean != 0
+        && exact_str_p(out)
+        && !obj_frozen(out)
+        && fixnum_p(val)
+        && rb_method_basic_definition_p(rb_class_of(self_val), rubun_id_format_fn) != 0
+    {
+        let v = fix2long(val);
+        if v >= 0 && v <= 255 {
+            const HEX_LO: &[u8; 16] = b"0123456789abcdef";
+            const HEX_HI: &[u8; 16] = b"0123456789ABCDEF";
+            let tbl = if UPPER { HEX_HI } else { HEX_LO };
+            let buf = [tbl[((v >> 4) & 0xf) as usize], tbl[(v & 0xf) as usize]];
+            return rb_str_buf_cat(out, buf.as_ptr() as *const c_char, 2);
+        }
+    }
+    let args = [fmt_val, val];
+    let formatted = rb_funcallv(self_val, rubun_id_format_fn, 2, args.as_ptr());
+    rubun_lshift(out, formatted)
 }
