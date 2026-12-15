@@ -73,23 +73,23 @@ Measured on **`aboard`** (an internal Rails 8.1 application — 956 Ruby files, 
 
 ### 2. Stacking `roundhouse --target ruby` + `rubun` vs Standalone `roundhouse` vs Stock Rails (10 routes — Official GCP `n2-standard-8`)
 
-Measured on an internal Rails 8.1 + SQLite application on an isolated GCP **`n2-standard-8`** (`Intel Xeon @ 2.80GHz`, Linux `x86_64`, Ruby `4.0.10 +YJIT +jemalloc`, Puma `1w/3t` pinned to CPUs `0–3`, `wrk -t4 -c32` pinned to CPUs `4–7`) across **3 rotated Latin-square cycles** (**0 errors**, **100% plain + gzip HTTP byte-for-byte parity**), comparing stock **Rails 8.1 + YJIT (`1.00×`)**, **Rails 8.1 + `rubun v0.4.4`** (`compile_gems = :auto`), standalone **`roundhouse --target ruby`**, and **`roundhouse --target ruby` + `rubun v0.4.4`**:
+Measured on an internal Rails 8.1 + SQLite application (**69 Ruby files / ~7.6k LOC** across 19 controllers, 25 services, and 3 models; **12 ERB views / ~1.3k LOC**; **70 route declarations**; **133 Bundler gems**; **906 passing Minitest tests**) on an isolated GCP **`n2-standard-8`** (`Intel Xeon @ 2.80GHz`, Linux `x86_64`, Ruby `4.0.10 +YJIT +jemalloc`, Puma `1w/3t` pinned to CPUs `0–3`, `wrk -t4 -c32` pinned to CPUs `4–7`) across **3 rotated Latin-square cycles** (**0 errors**, **100% plain + gzip HTTP byte-for-byte parity**), comparing stock **Rails 8.1 + YJIT (`1.00×`)**, **Rails 8.1 + `rubun v0.4.4`** (`compile_gems = :auto`), standalone **`roundhouse --target ruby`**, and **`roundhouse --target ruby` + `rubun v0.4.4`**:
 
 | Route Category | `Rails + rubun` vs `Rails` | `roundhouse (c=0)` vs `Rails` | **`roundhouse (c=0) + rubun`** vs `Rails` | **`combo / RH (c=0)`** | `roundhouse (c=1)` vs `Rails` | **`roundhouse (c=1) + rubun`** vs `Rails` | **`combo / RH (c=1)`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Read-Only SQLite Query API** (`200`) | **1.82×** *(2.03× less CPU)* | 2.06× | **4.05×** | **1.97×** | 2.03× | **4.11×** | **2.02×** |
 | **Landing HTML / ERB** (`200`) | **1.60×** | 4.43× | **5.55×** | **1.25×** | 4.40× | **5.57×** | **1.26×** |
-| **Dynamic Editor HTML** (`200`) | **1.36×** | 3.23× | **4.54×** | **1.40×** | 3.26× | **4.62×** | **1.42×** |
+| **Dynamic HTML View** (`200`) | **1.36×** | 3.23× | **4.54×** | **1.40×** | 3.26× | **4.62×** | **1.42×** |
 | **JSON-RPC Endpoint** (`200`) | **1.44×** | 3.29× | **3.99×** | **1.21×** | 3.31× | **4.06×** | **1.23×** |
-| **Hosted Static Page A** (`200`) * | **1.28×** | 1.88× | **2.59×** | **1.38×** | 10.71× | **11.58×** | **1.08×** |
-| **Hosted Static Page B** (`200`) * | **1.29×** | 1.84× | **2.50×** | **1.36×** | 10.74× | **11.50×** | **1.07×** |
+| **Static File Route A** (`200`) * | **1.28×** | 1.88× | **2.59×** | **1.38×** | 10.71× | **11.58×** | **1.08×** |
+| **Static File Route B** (`200`) * | **1.29×** | 1.84× | **2.50×** | **1.36×** | 10.74× | **11.50×** | **1.07×** |
 | **Healthcheck** (`200`) | **1.48×** | 2.97× | **3.17×** | **1.07×** | 2.93× | **3.10×** | **1.06×** |
-| **Script Download** (`200`) | **1.19×** | 2.38× | **2.54×** | **1.07×** | 2.35× | **2.54×** | **1.08×** |
+| **Text / Script Endpoint** (`200`) | **1.19×** | 2.38× | **2.54×** | **1.07×** | 2.35× | **2.54×** | **1.08×** |
 | **Route Miss A** (`404`) | **1.71×** | 2.93× | **3.08×** | **1.05×** | 2.90× | **2.96×** | **1.02×** |
 | **Route Miss B** (`404`) | **1.64×** | 3.02× | **3.15×** | **1.04×** | 3.03× | **3.02×** | **1.00×** |
 | **10-Route Geometric Mean** | **1.47× (10/10)** | **2.70×** | **3.40×** | **1.26× (10/10)** | **3.83×** | **4.58×** | **1.20× (9/10 + 1 tie)** |
 
-*\* On the two hosted static page routes, stock Rails returns `X-Sendfile` (`0 B` body) without a reverse proxy while `roundhouse` reads and serves the full HTML body. Boot & idle RSS (`1w/3t`): Rails `2.17s / 128.5 MB` → Rails + `rubun` `2.32s / 138.9 MB`; `roundhouse` `0.96s / 75.1 MB` → `roundhouse + rubun` `1.03s / 88.5 MB`.*
+*\* On the two static file routes, stock Rails returns `X-Sendfile` (`0 B` body) without a reverse proxy while `roundhouse` reads and serves the full HTML body. Boot & idle RSS (`1w/3t`): Rails `2.17s / 128.5 MB` → Rails + `rubun` `2.32s / 138.9 MB` (473 Ruby + 98 ERB incl. auto-gems, 9.3 MB `.so`); `roundhouse` `0.96s / 75.1 MB` → `roundhouse + rubun` `1.03s / 88.5 MB` (4,332 AOT methods, 12 MB `.so`).*
 
 ### 3. Reproducible Synthetic Rails 8.1 App (`bench/ci_rails_app`, 9 routes)
 

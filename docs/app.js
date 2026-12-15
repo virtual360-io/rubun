@@ -153,7 +153,7 @@
       rhC1VsRails: 3.26,
       comboC1VsRails: 4.62,
       comboC1VsRh: 1.42,
-      name: { en: "Dynamic Editor HTML", "pt-BR": "Editor Dinâmico HTML" }
+      name: { en: "Dynamic HTML View", "pt-BR": "View HTML Dinâmica" }
     },
     {
       id: "json_rpc",
@@ -178,7 +178,7 @@
       rhC1VsRails: 10.71,
       comboC1VsRails: 11.58,
       comboC1VsRh: 1.08,
-      name: { en: "Hosted Static Page A", "pt-BR": "Página Estática Hospedada A" }
+      name: { en: "Static File Route A", "pt-BR": "Rota de Arquivo Estático A" }
     },
     {
       id: "hosted_b",
@@ -191,7 +191,7 @@
       rhC1VsRails: 10.74,
       comboC1VsRails: 11.50,
       comboC1VsRh: 1.07,
-      name: { en: "Hosted Static Page B", "pt-BR": "Página Estática Hospedada B" }
+      name: { en: "Static File Route B", "pt-BR": "Rota de Arquivo Estático B" }
     },
     {
       id: "health",
@@ -215,7 +215,7 @@
       rhC1VsRails: 2.35,
       comboC1VsRails: 2.54,
       comboC1VsRh: 1.08,
-      name: { en: "Script Download", "pt-BR": "Download de Script" }
+      name: { en: "Text / Script Endpoint", "pt-BR": "Endpoint Texto / Script" }
     },
     {
       id: "miss_a",
@@ -474,7 +474,7 @@
       benchKicker: "Proof, Not Vibes",
       benchTitle: "Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (36 routes, 6.6 GB SQLite), <strong><code>roundhouse + rubun</code></strong> (10 routes, 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).",
+        "Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (956 Ruby files, 489 ERB views, 6.6 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 69 Ruby files, 12 ERB views, 70 routes, 906 tests — 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).",
       dsAboardPill: "Official GCP · 3w×3t · 36/36 Parity",
       dsViewing: "● Viewing",
       dsInspect: "Click to inspect →",
@@ -486,8 +486,8 @@
       dsAboardC4: "1.45× ERB Views",
       dsAboardC5: "Up to 5.35× API",
       dsComboPill: "Official GCP · 4-Way · 10/10 Parity",
-      dsComboSub: "Internal Rails 8.1 app · 10 routes",
-      dsComboScope: "GCP n2-standard-8 (1w×3t) · Rails vs rubun vs roundhouse vs combo · 3 cycles",
+      dsComboSub: "An internal Rails 8.1 application · 10 routes",
+      dsComboScope: "69 Ruby files (~7.6k LOC) · 12 ERB views · 70 routes · 906 tests · 133 gems",
       dsComboC1: "4.58× combo vs Rails",
       dsComboC2: "1.26× combo vs RH",
       dsComboC3: "1.47× rubun vs Rails",
@@ -515,7 +515,7 @@
       comboNote:
         "<strong>Stacking AOT layers (zero app edits):</strong> <code>rubun v0.4.4</code> accelerates stock <strong>Rails 8.1 + YJIT</strong> by <strong>1.47×</strong> geomean (10/10 faster, up to <strong>1.82×</strong> RPS / <strong>2.03×</strong> less CPU on SQLite reads). Combining <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong> beats standalone <code>roundhouse --target ruby</code> by <strong>1.26×</strong> uncached (10/10 faster) and <strong>1.20×</strong> with response cache on (up to <strong>2.02×</strong> on SQL API), reaching <strong>4.58×</strong> geomean (up to <strong>11.58×</strong>) over stock Rails 8.1 + YJIT.",
       cbT1Kicker: "Rails + rubun Boot",
-      cbT1Note: "473 Ruby + 98 ERB (auto-gems, 9.3 MB .so)",
+      cbT1Note: "473 Ruby + 98 ERB (app + auto-gems, 9.3 MB .so)",
       cbT2Kicker: "roundhouse + rubun Boot",
       cbT2Note: "+0.07s loading 4,332 AOT methods (12 MB .so)",
       cbT3Kicker: "Idle RSS (1w×3t)",
@@ -523,7 +523,7 @@
       cbT4Kicker: "HTTP Parity & Errors",
       cbT4Note: "100% plain + gzip parity · 0 errors across 180 runs",
       comboFootnote:
-        "Official isolated GCP dataset: internal Rails 8.1 + SQLite application benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles. On the two static hosted page routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 8 dynamic routes are strict body-for-body comparisons (0 errors, 100% plain + gzip parity).",
+        "Official isolated GCP dataset: an internal Rails 8.1 + SQLite application (69 Ruby files / ~7.6k LOC across 19 controllers, 25 services, and 3 models; 12 ERB views / ~1.3k LOC; 70 route declarations; 133 Bundler gems; 906 passing Minitest tests) benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles. On the two static file routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 8 dynamic routes are strict body-for-body comparisons (0 errors, 100% plain + gzip parity).",
       dsCiPill: "Reproducible CI App · 9 Routes",
       dsCiSub: "Isolated synthetic Rails 8.1 + SQLite app",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Median of 3 A/B rounds",
@@ -843,7 +843,7 @@
       benchKicker: "Provas, Não Achismo",
       benchTitle: "Medido contra CRuby 4.0.10 + YJIT — em escala real e CI reproduzível.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> puro — e combinado com <code>roundhouse --target ruby</code> — em três conjuntos: <strong><code>aboard</code></strong> (36 rotas, SQLite 6.6 GB), <strong><code>roundhouse + rubun</code></strong> (10 rotas, comparativo 4-way) e <strong><code>bench/ci_rails_app</code></strong> (app sintético reproduzível do CI).",
+        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> puro — e combinado com <code>roundhouse --target ruby</code> — em três conjuntos: <strong><code>aboard</code></strong> (956 arquivos Ruby, 489 views ERB, SQLite 6.6 GB, 36 rotas), <strong><code>roundhouse + rubun</code></strong> (app Rails 8.1 interno: 69 arquivos Ruby, 12 views ERB, 70 rotas, 906 testes — comparativo 4-way) e <strong><code>bench/ci_rails_app</code></strong> (app sintético reproduzível do CI).",
       dsAboardPill: "GCP Oficial · 3w×3t · Paridade 36/36",
       dsViewing: "● Visualizando",
       dsInspect: "Clique para ver →",
@@ -855,8 +855,8 @@
       dsAboardC4: "1.45× Views ERB",
       dsAboardC5: "Até 5.35× API",
       dsComboPill: "GCP Oficial · 4-Way · Paridade 10/10",
-      dsComboSub: "App Rails 8.1 interno · 10 rotas",
-      dsComboScope: "GCP n2-standard-8 (1w×3t) · Rails vs rubun vs roundhouse vs combo · 3 ciclos",
+      dsComboSub: "Uma aplicação Rails 8.1 interna · 10 rotas",
+      dsComboScope: "69 arquivos Ruby (~7.6k LOC) · 12 views ERB · 70 rotas · 906 testes · 133 gems",
       dsComboC1: "4.58× combo vs Rails",
       dsComboC2: "1.26× combo vs RH",
       dsComboC3: "1.47× rubun vs Rails",
@@ -884,7 +884,7 @@
       comboNote:
         "<strong>Somando camadas AOT (zero alteração no app):</strong> o <code>rubun v0.4.4</code> acelera o <strong>Rails 8.1 + YJIT</strong> puro em <strong>1.47×</strong> na média geométrica (10/10 mais rápidas, até <strong>1.82×</strong> RPS / <strong>2.03×</strong> menos CPU em leituras SQLite). Somando <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong>, o combo vence o <code>roundhouse --target ruby</code> sozinho em <strong>1.26×</strong> sem cache (10/10 mais rápidas) e <strong>1.20×</strong> com cache ativo (até <strong>2.02×</strong> na API SQL), atingindo <strong>4.58×</strong> na média geométrica (até <strong>11.58×</strong>) sobre o Rails 8.1 + YJIT puro.",
       cbT1Kicker: "Boot Rails + rubun",
-      cbT1Note: "473 Ruby + 98 ERB (auto-gems, .so de 9.3 MB)",
+      cbT1Note: "473 Ruby + 98 ERB (app + auto-gems, .so de 9.3 MB)",
       cbT2Kicker: "Boot roundhouse + rubun",
       cbT2Note: "+0.07s carregando 4.332 métodos AOT (.so de 12 MB)",
       cbT3Kicker: "RSS Ocioso (1w×3t)",
@@ -892,7 +892,7 @@
       cbT4Kicker: "Paridade HTTP & Erros",
       cbT4Note: "100% paridade plain + gzip · 0 erros em 180 rodadas",
       comboFootnote:
-        "Conjunto oficial isolado em GCP: aplicação Rails 8.1 + SQLite interna medida em n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t fixado nas CPUs 0–3, wrk -t4 -c32 fixado nas CPUs 4–7) em 3 ciclos quadrado latino rotacionados. Nas 2 rotas estáticas hospedadas, o Rails sem proxy devolve X-Sendfile (0 B de corpo) enquanto o roundhouse entrega o HTML completo; nas 8 rotas dinâmicas a comparação é estritamente corpo-a-corpo (0 erros, 100% paridade plain + gzip).",
+        "Conjunto oficial isolado em GCP: uma aplicação Rails 8.1 + SQLite interna (69 arquivos Ruby / ~7.6k LOC em 19 controllers, 25 services e 3 models; 12 views ERB / ~1.3k LOC; 70 declarações de rotas; 133 gems no Bundler; 906 testes Minitest passando) medida em n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t fixado nas CPUs 0–3, wrk -t4 -c32 fixado nas CPUs 4–7) em 3 ciclos quadrado latino rotacionados. Nas 2 rotas de arquivos estáticos, o Rails sem proxy devolve X-Sendfile (0 B de corpo) enquanto o roundhouse entrega o HTML completo; nas 8 rotas dinâmicas a comparação é estritamente corpo-a-corpo (0 erros, 100% paridade plain + gzip).",
       dsCiPill: "App CI Reproduzível · 9 Rotas",
       dsCiSub: "App Rails 8.1 + SQLite sintético isolado",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Mediana de 3 rodadas A/B",
