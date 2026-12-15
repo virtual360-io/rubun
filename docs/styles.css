@@ -1001,7 +1001,7 @@ section {
 /* Benchmarks */
 .dataset-switcher {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
   margin-bottom: 18px;
 }
@@ -1169,6 +1169,8 @@ section {
 .swatch-cruby { background: #52525b; }
 .swatch-rubun { background: var(--gradient-brand); }
 .swatch-cpu { background: #10b981; }
+.swatch-rh { background: linear-gradient(90deg, #0ea5e9 0%, #38bdf8 100%); }
+.swatch-combo { background: linear-gradient(90deg, #10b981 0%, #34d399 100%); }
 
 .aboard-kpis {
   display: grid;
@@ -1538,6 +1540,18 @@ section {
 .bar-fill.instr-saved {
   background: linear-gradient(90deg, #fb7185 0%, #f97316 100%);
 }
+.bar-fill.rh {
+  background: linear-gradient(90deg, #0ea5e9 0%, #38bdf8 100%);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.28);
+}
+.bar-fill.combo {
+  background: linear-gradient(90deg, #10b981 0%, #34d399 100%);
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.36);
+}
+.bar-val.is-rh { color: #7dd3fc; font-weight: 600; }
+.bar-val.is-combo { color: #34d399; font-weight: 700; }
+.bar-label.is-rh { color: #7dd3fc; }
+.bar-label.is-combo { color: #34d399; font-weight: 700; }
 
 .bar-val {
   font-family: var(--font-mono);
