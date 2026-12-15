@@ -1661,9 +1661,9 @@ static mut CP_STOCK_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
 static mut CP_STOCK_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
 static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
-// 256-slot direct-mapped GC-pinned cache for RubunIC ActiveRecord column reader resolution
+// 128-slot direct-mapped GC-pinned cache for RubunIC ActiveRecord column reader resolution
 // (enables zero-rb_funcallv AR column reads from AOT ERB & AOT methods even under +YJIT!)
-const AR_IC_CACHE_CAP: usize = 256;
+const AR_IC_CACHE_CAP: usize = 128;
 static mut AR_IC_READ_READY: bool = false;
 static mut AR_IC_READ_EPOCH: u64 = 0;
 static mut c_ARBase14: VALUE = QNIL;
@@ -1701,6 +1701,9 @@ unsafe extern "C" fn ar_ic_probe_cb(arg: VALUE) -> VALUE {
     let a = &*(arg as *const ArIcProbeArg);
     let rk = a.rk;
     let id = a.id;
+    if rb_method_boundp(rk, id, 0) == 0 {
+        return QFALSE;
+    }
     let sym = id2sym(id);
 
     // Must be a public method so private column overrides still raise NoMethodError on external calls.
@@ -1806,6 +1809,9 @@ pub(crate) unsafe fn rubun_resolve_ar_attr_reader(rk: VALUE, recv: VALUE, id: ID
         || !rubun_is_permanent_class(rk)
     {
         return QUNDEF;
+    }
+    if nil_p(AR_IC_CACHE_ROOTS) {
+        AR_IC_CACHE_ROOTS = new_pinned_nil_ary(AR_IC_CACHE_CAP * 2);
     }
     let ra_ep = rubun_epoch_for_id(id_m_read_attr_internal);
     let ep = rubun_const_epoch
@@ -3042,7 +3048,6 @@ pub unsafe fn install() {
                     id_m_public_method_defined14 = rb_intern(c"public_method_defined?".as_ptr());
                     id_m_id14 = rb_intern(c"id".as_ptr());
                     sym__read_attribute14 = id2sym(id_m_read_attr_internal);
-                    AR_IC_CACHE_ROOTS = new_pinned_nil_ary(AR_IC_CACHE_CAP * 2);
                     AR_IC_READ_EPOCH = rubun_epoch_for_id(id_m_read_attr_internal);
                     AR_IC_READ_READY = true;
                 }
