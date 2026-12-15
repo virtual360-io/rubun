@@ -31,7 +31,7 @@
 use crate::core_rt::*;
 use crate::fast_rails::{fast_skipped, rails_version_814, stock_method};
 use crate::fast_wave13::rubun_lazy_attr_fetch_value_fast;
-use crate::patch_rt::rubun_lookup_const_path;
+use crate::patch_rt::{rubun_lookup_const_path, rubun_raw_source_location};
 use crate::ruby_ffi::*;
 use libc::{c_char, c_int, c_long, c_void};
 use std::ptr;
@@ -1661,11 +1661,212 @@ static mut CP_STOCK_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
 static mut CP_STOCK_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
 static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
+// 256-slot direct-mapped GC-pinned cache for RubunIC ActiveRecord column reader resolution
+// (enables zero-rb_funcallv AR column reads from AOT ERB & AOT methods even under +YJIT!)
+const AR_IC_CACHE_CAP: usize = 256;
+static mut AR_IC_READ_READY: bool = false;
+static mut AR_IC_READ_EPOCH: u64 = 0;
+static mut c_ARBase14: VALUE = QNIL;
+static mut m_ARPrimaryKey14: VALUE = QNIL;
+static mut id_m_primary_key14: ID = 0;
+static mut id_ivar_primary_key14: ID = 0;
+static mut id_m_attribute_names14: ID = 0;
+static mut id_m_arity14: ID = 0;
+static mut id_m_public_method_defined14: ID = 0;
+static mut id_m_id14: ID = 0;
+static mut sym__read_attribute14: VALUE = QNIL;
+static mut AR_IC_CACHE_EPOCHS: [u64; AR_IC_CACHE_CAP] = [u64::MAX; AR_IC_CACHE_CAP];
+static mut AR_IC_CACHE_IDS: [ID; AR_IC_CACHE_CAP] = [0; AR_IC_CACHE_CAP];
+static mut AR_IC_CACHE_ROOTS: VALUE = QNIL; // 2 VALUEs per slot: [cls, col_str or QFALSE]
+
+#[inline(always)]
+unsafe fn ar_read_attr_direct_ivc(ivc: *mut RubunIvarCache, record: VALUE, attr_name: VALUE) -> VALUE {
+    let las = rubun_ivar_get_ic(ivc, record, id_ivar_ar_attributes);
+    rubun_lazy_attr_fetch_value_fast(las, attr_name)
+}
+
 #[inline(always)]
 unsafe fn ar_read_attr_direct(record: VALUE, attr_name: VALUE) -> VALUE {
     static mut ivc_attrs: RubunIvarCache = RubunIvarCache::new();
-    let las = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_attrs), record, id_ivar_ar_attributes);
-    rubun_lazy_attr_fetch_value_fast(las, attr_name)
+    ar_read_attr_direct_ivc(ptr::addr_of_mut!(ivc_attrs), record, attr_name)
+}
+
+#[repr(C)]
+struct ArIcProbeArg {
+    rk: VALUE,
+    id: ID,
+}
+
+unsafe extern "C" fn ar_ic_probe_cb(arg: VALUE) -> VALUE {
+    let a = &*(arg as *const ArIcProbeArg);
+    let rk = a.rk;
+    let id = a.id;
+    let sym = id2sym(id);
+
+    // Must be a public method so private column overrides still raise NoMethodError on external calls.
+    if !rtest(rb_funcallv(rk, id_m_public_method_defined14, 1, &sym)) {
+        return QFALSE;
+    }
+    // Verify stock ActiveRecord::AttributeMethods::Read#_read_attribute on rk.
+    let um_ra = rb_funcallv(rk, id_m_instance_method, 1, &sym__read_attribute14);
+    if rb_funcallv(um_ra, id_m_owner, 0, ptr::null()) != m_ARRead {
+        return QFALSE;
+    }
+
+    let um = rb_funcallv(rk, id_m_instance_method, 1, &sym);
+    let arity = rb_funcallv(um, id_m_arity14, 0, ptr::null());
+    if !fixnum_p(arity) || fix2long(arity) != 0 {
+        return QFALSE;
+    }
+    let owner = rb_funcallv(um, id_m_owner, 0, ptr::null());
+
+    // Case 1: ActiveRecord::AttributeMethods::PrimaryKey#id (plain string primary_key only).
+    if id == id_m_id14 && owner == m_ARPrimaryKey14 {
+        let pk = rb_funcallv(rk, id_m_primary_key14, 0, ptr::null());
+        if exact_str_p(pk) && rstring_len(pk) > 0 {
+            let iv_pk = rb_attr_get(rk, id_ivar_primary_key14);
+            if iv_pk == pk {
+                rubun_gc_pin(pk);
+                return pk;
+            }
+        }
+        return QFALSE;
+    }
+
+    // Case 2: GeneratedActiveModel / ActiveRecord stock attribute reader in GeneratedAttributeMethods.
+    if !rb_type_p(owner, RUBY_T_MODULE) {
+        return QFALSE;
+    }
+    let loc = rubun_raw_source_location(um);
+    if !exact_ary_p(loc) || rarray_len(loc) < 1 {
+        return QFALSE;
+    }
+    let loc_file = rarray_aref(loc, 0);
+    if !exact_str_p(loc_file) {
+        return QFALSE;
+    }
+    let fbytes = std::slice::from_raw_parts(rstring_ptr(loc_file), rstring_len(loc_file) as usize);
+    let is_stock_gen = fbytes.ends_with(b"/active_model/attribute_methods.rb")
+        || fbytes.ends_with(b"/active_record/attribute_methods/read.rb");
+    if !is_stock_gen {
+        return QFALSE;
+    }
+
+    let name = rb_sym2str(sym);
+    if !exact_str_p(name) {
+        return QFALSE;
+    }
+    let aa = ar_aliases_hash(rk);
+    let resolved = if exact_hash_p(aa) && rhash_size(aa) > 0 {
+        let aliased = rb_hash_lookup2(aa, name, QUNDEF);
+        if aliased != QUNDEF && exact_str_p(aliased) {
+            aliased
+        } else {
+            name
+        }
+    } else {
+        name
+    };
+
+    // Confirm `resolved` is an actual model column in `attribute_names` (excludes predicates/suffixes).
+    let anames = rb_funcallv(rk, id_m_attribute_names14, 0, ptr::null());
+    if !exact_ary_p(anames) {
+        return QFALSE;
+    }
+    let rptr = rstring_ptr(resolved);
+    let rlen = rstring_len(resolved) as usize;
+    let rslice = std::slice::from_raw_parts(rptr, rlen);
+    let n = rarray_len(anames);
+    let mut matched = false;
+    for i in 0..n {
+        let elem = rarray_aref(anames, i);
+        if exact_str_p(elem) && (rstring_len(elem) as usize) == rlen {
+            let eslice = std::slice::from_raw_parts(rstring_ptr(elem), rlen);
+            if eslice == rslice {
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched {
+        return QFALSE;
+    }
+    let frozen = rb_enc_interned_str(rptr as *const c_char, rlen as c_long, rb_utf8_encoding());
+    frozen
+}
+
+/// Cold resolver called from `rubun_ic_call0_slow` to check whether `(rk, id)` is a stock
+/// ActiveRecord generated column reader (or `#id` primary key). Returns a pinned frozen column
+/// `String` `VALUE` if safe to inline-read from `@attributes`, or `QUNDEF` otherwise.
+#[inline(never)]
+pub(crate) unsafe fn rubun_resolve_ar_attr_reader(rk: VALUE, recv: VALUE, id: ID) -> VALUE {
+    if !AR_IC_READ_READY
+        || special_const_p(recv)
+        || rbasic_class(recv) != rb_obj_class(recv)
+        || !rubun_is_permanent_class(rk)
+    {
+        return QUNDEF;
+    }
+    let ra_ep = rubun_epoch_for_id(id_m_read_attr_internal);
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(id))
+        .wrapping_add(ra_ep);
+    let slot = (mix64((rk as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (id as u64)) as usize)
+        & (AR_IC_CACHE_CAP - 1);
+    if AR_IC_CACHE_EPOCHS[slot] == ep
+        && AR_IC_CACHE_IDS[slot] == id
+        && rarray_aref(AR_IC_CACHE_ROOTS, (slot * 2) as isize) == rk
+    {
+        let cached = rarray_aref(AR_IC_CACHE_ROOTS, (slot * 2 + 1) as isize);
+        if cached == QFALSE {
+            return QUNDEF;
+        }
+        AR_IC_READ_EPOCH = ra_ep;
+        return cached;
+    }
+
+    let mut res = QFALSE;
+    if rb_class_inherited_p(rk, c_ARBase14) == QTRUE {
+        let pa = ArIcProbeArg { rk, id };
+        let mut state: c_int = 0;
+        let out = rb_protect(ar_ic_probe_cb, &pa as *const ArIcProbeArg as VALUE, &mut state);
+        if state != 0 {
+            rb_set_errinfo(QNIL);
+            res = QFALSE;
+        } else if exact_str_p(out) {
+            res = out;
+        }
+    }
+
+    rb_ary_store(AR_IC_CACHE_ROOTS, (slot * 2) as c_long, rk);
+    rb_ary_store(AR_IC_CACHE_ROOTS, (slot * 2 + 1) as c_long, res);
+    AR_IC_CACHE_IDS[slot] = id;
+    AR_IC_CACHE_EPOCHS[slot] = ep;
+    if res == QFALSE {
+        QUNDEF
+    } else {
+        AR_IC_READ_EPOCH = ra_ep;
+        res
+    }
+}
+
+#[inline(never)]
+pub(crate) unsafe fn rubun_ic_ar_read_fast(
+    ivc: *mut RubunIvarCache,
+    recv: VALUE,
+    col_str: VALUE,
+    id: ID,
+) -> VALUE {
+    if rubun_epoch_for_id(id_m_read_attr_internal) == AR_IC_READ_EPOCH {
+        if id != id_m_id14 || rb_attr_get(rbasic_class(recv), id_ivar_primary_key14) == col_str {
+            let v = ar_read_attr_direct_ivc(ivc, recv, col_str);
+            if v != QUNDEF {
+                return v;
+            }
+        }
+    }
+    rb_funcallv(recv, id, 0, ptr::null())
 }
 
 unsafe extern "C" fn rubun_ar_read_attribute_priv(self_val: VALUE, attr_name: VALUE) -> VALUE {
@@ -2821,9 +3022,31 @@ pub unsafe fn install() {
             AA_HASH_ROOTS = new_pinned_nil_ary(CLS_CACHE_CAP * 2);
             rubun_aot_id_add(id_m_attribute_aliases);
             rubun_aot_id_add(id_m_class_attr_aliases14);
+            rubun_aot_id_add(id_m_read_attr_internal);
             id_orig_ar_read_attr_pub = rb_intern(c"__rubun_orig_ar_read_attr_pub".as_ptr());
             rubun_alias_once(m_read, id_orig_ar_read_attr_pub, id_pub);
             rb_define_method(m_read, c"read_attribute".as_ptr(), rubun_ar_read_attribute_pub as *const c_void, 1);
+
+            if !AR_IC_READ_READY && !fast_skipped("ar_ic_read") {
+                let c_arb = rubun_lookup_const_path(c"ActiveRecord::Base".as_ptr());
+                let m_pk = rubun_lookup_const_path(c"ActiveRecord::AttributeMethods::PrimaryKey".as_ptr());
+                if rb_type_p(c_arb, RUBY_T_CLASS) && rb_type_p(m_pk, RUBY_T_MODULE) {
+                    c_ARBase14 = c_arb;
+                    m_ARPrimaryKey14 = m_pk;
+                    rubun_gc_pin(c_arb);
+                    rubun_gc_pin(m_pk);
+                    id_m_primary_key14 = rb_intern(c"primary_key".as_ptr());
+                    id_ivar_primary_key14 = rb_intern(c"@primary_key".as_ptr());
+                    id_m_attribute_names14 = rb_intern(c"attribute_names".as_ptr());
+                    id_m_arity14 = rb_intern(c"arity".as_ptr());
+                    id_m_public_method_defined14 = rb_intern(c"public_method_defined?".as_ptr());
+                    id_m_id14 = rb_intern(c"id".as_ptr());
+                    sym__read_attribute14 = id2sym(id_m_read_attr_internal);
+                    AR_IC_CACHE_ROOTS = new_pinned_nil_ary(AR_IC_CACHE_CAP * 2);
+                    AR_IC_READ_EPOCH = rubun_epoch_for_id(id_m_read_attr_internal);
+                    AR_IC_READ_READY = true;
+                }
+            }
         }
     }
 

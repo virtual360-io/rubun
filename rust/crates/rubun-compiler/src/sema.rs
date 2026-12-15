@@ -4,6 +4,7 @@ use crate::ast_util::{
     single_body_stmt, NodeKey,
 };
 use crate::loader::ParsedFile;
+use crate::type_hints::{TypeHints, TypeRef};
 use ruby_prism::{BlockNode, CallNode, DefNode, LambdaNode, Node, Visit};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -203,11 +204,13 @@ fn is_builtin_fast_name(name: &str) -> bool {
 pub struct Sema<'a> {
     pub files: &'a [ParsedFile<'a>],
     pub abi_cost_model: bool,
+    pub type_hints: Option<&'a TypeHints>,
     pub methods: Vec<MethodInfo<'a>>,
     pub attrs: Vec<AttrInfo>,
     pub aot_method_names: HashSet<String>,
     pub yarv_method_names: HashSet<String>,
     pub pure_aot_method_names: HashSet<String>,
+    pub typed_aot_methods: HashSet<(String, bool, String)>,
     pub ruby2_keywords_methods: HashSet<(String, bool, String)>,
     pub node_to_method: HashMap<NodeKey, usize>,
     pub node_to_attrs: HashMap<NodeKey, Vec<usize>>,
@@ -221,14 +224,24 @@ pub struct Sema<'a> {
 
 impl<'a> Sema<'a> {
     pub fn new(files: &'a [ParsedFile<'a>], abi_cost_model: bool) -> Self {
+        Self::new_with_hints(files, abi_cost_model, None)
+    }
+
+    pub fn new_with_hints(
+        files: &'a [ParsedFile<'a>],
+        abi_cost_model: bool,
+        type_hints: Option<&'a TypeHints>,
+    ) -> Self {
         Self {
             files,
             abi_cost_model,
+            type_hints,
             methods: Vec::new(),
             attrs: Vec::new(),
             aot_method_names: HashSet::new(),
             yarv_method_names: HashSet::new(),
             pure_aot_method_names: HashSet::new(),
+            typed_aot_methods: HashSet::new(),
             ruby2_keywords_methods: HashSet::new(),
             node_to_method: HashMap::new(),
             node_to_attrs: HashMap::new(),
@@ -268,15 +281,24 @@ impl<'a> Sema<'a> {
         for &n in POLY_YARV_NAMES {
             self.yarv_method_names.insert(n.to_string());
         }
+        self.typed_aot_methods.clear();
         for m in &self.methods {
             if m.arity_kind == ArityKind::YarvFallback {
                 self.yarv_method_names.insert(m.name.clone());
             } else {
                 self.aot_method_names.insert(m.name.clone());
+                if !m.owner_path.is_empty() {
+                    self.typed_aot_methods
+                        .insert((m.owner_path.clone(), m.is_singleton, m.name.clone()));
+                }
             }
         }
         for a in &self.attrs {
             self.aot_method_names.insert(a.method_name.clone());
+            if !a.owner_path.is_empty() {
+                self.typed_aot_methods
+                    .insert((a.owner_path.clone(), false, a.method_name.clone()));
+            }
         }
         self.pure_aot_method_names.clear();
         for n in &self.aot_method_names {
@@ -423,9 +445,62 @@ impl<'a> Sema<'a> {
         };
         struct V<'s> {
             pure_aot: &'s HashSet<String>,
+            typed_aot: &'s HashSet<(String, bool, String)>,
+            hints: Option<&'s TypeHints>,
+            owner_path: &'s str,
+            is_singleton: bool,
+            var_types: HashMap<String, TypeRef>,
             native_ops: usize,
             ext_calls: usize,
             has_loop: bool,
+        }
+        impl<'s> V<'s> {
+            fn infer_recv_class(&self, node: &Node<'_>) -> Option<String> {
+                let hints = self.hints?;
+                if node.as_self_node().is_some() {
+                    if !self.owner_path.is_empty() && !self.is_singleton {
+                        return Some(self.owner_path.to_string());
+                    }
+                    return None;
+                }
+                if let Some(lv) = node.as_local_variable_read_node() {
+                    return self
+                        .var_types
+                        .get(cid_str(&lv.name()))
+                        .and_then(|t| t.concrete_class())
+                        .map(|s| s.to_string());
+                }
+                if let Some(iv) = node.as_instance_variable_read_node() {
+                    return hints
+                        .lookup_ivar(self.owner_path, cid_str(&iv.name()))
+                        .and_then(|t| t.concrete_class())
+                        .map(|s| s.to_string());
+                }
+                if let Some(cn) = node.as_call_node() {
+                    let nm = cid_str(&cn.name());
+                    let argc = cn.arguments().map(|a| a.arguments().len()).unwrap_or(0);
+                    if let Some(rn) = cn.receiver() {
+                        if let Some(cp) = crate::ast_util::resolve_const_path_str(&[], &rn) {
+                            if nm == "new" {
+                                return Some(cp);
+                            }
+                            return hints
+                                .resolve_call_return(&cp, true, nm, argc)
+                                .and_then(|t| t.concrete_class().map(|s| s.to_string()));
+                        }
+                        if let Some(rcls) = self.infer_recv_class(&rn) {
+                            return hints
+                                .resolve_call_return(&rcls, false, nm, argc)
+                                .and_then(|t| t.concrete_class().map(|s| s.to_string()));
+                        }
+                    } else if !self.owner_path.is_empty() {
+                        return hints
+                            .resolve_call_return(self.owner_path, self.is_singleton, nm, argc)
+                            .and_then(|t| t.concrete_class().map(|s| s.to_string()));
+                    }
+                }
+                None
+            }
         }
         impl<'pr, 's> Visit<'pr> for V<'s> {
             fn visit_while_node(&mut self, n: &ruby_prism::WhileNode<'pr>) {
@@ -490,6 +565,15 @@ impl<'a> Sema<'a> {
                 self.native_ops += 2;
                 ruby_prism::visit_instance_variable_operator_write_node(self, n);
             }
+            fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+                if let Some(cls) = self.infer_recv_class(&n.value()) {
+                    self.var_types
+                        .insert(cid_str(&n.name()).to_string(), TypeRef::Class(cls));
+                } else {
+                    self.var_types.remove(cid_str(&n.name()));
+                }
+                ruby_prism::visit_local_variable_write_node(self, n);
+            }
             fn visit_call_node(&mut self, n: &CallNode<'pr>) {
                 if n.block().and_then(|b| b.as_block_node()).is_some() && can_inline_block_call(n) {
                     self.native_ops += 16;
@@ -505,6 +589,36 @@ impl<'a> Sema<'a> {
                         }
                     }
                     let nm = cid_str(&n.name());
+                    let argc = n.arguments().map(|a| a.arguments().len()).unwrap_or(0);
+                    let typed_native = if !has_splat_or_kw && n.block().is_none() {
+                        if let Some(hints) = self.hints {
+                            if let Some(rn) = n.receiver() {
+                                if let Some(cp) = crate::ast_util::resolve_const_path_str(&[], &rn) {
+                                    self.typed_aot.contains(&(cp.clone(), true, nm.to_string()))
+                                        || (argc == 1
+                                            && ((cp == "ERB::Escape" && nm == "html_escape")
+                                                || (cp == "CGI" && nm == "escapeHTML")))
+                                } else if let Some(rcls) = self.infer_recv_class(&rn) {
+                                    self.typed_aot.contains(&(rcls.clone(), false, nm.to_string()))
+                                        || (argc == 0 && hints.lookup_ar_column(&rcls, nm).is_some())
+                                } else {
+                                    false
+                                }
+                            } else if !self.owner_path.is_empty() {
+                                self.typed_aot
+                                    .contains(&(self.owner_path.to_string(), self.is_singleton, nm.to_string()))
+                                    || (!self.is_singleton
+                                        && argc == 0
+                                        && hints.lookup_ar_column(self.owner_path, nm).is_some())
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     if n.block().and_then(|b| b.as_block_argument_node()).is_some() {
                         self.ext_calls += 2;
                     } else if matches!(nm, "send" | "public_send" | "__send__") {
@@ -513,7 +627,7 @@ impl<'a> Sema<'a> {
                         self.ext_calls += 3;
                     } else if n.receiver().is_some() && is_builtin_fast_name(nm) {
                         self.native_ops += 3;
-                    } else if self.pure_aot.contains(nm) {
+                    } else if typed_native || self.pure_aot.contains(nm) {
                         self.native_ops += 2;
                     } else {
                         self.ext_calls += 1;
@@ -522,8 +636,23 @@ impl<'a> Sema<'a> {
                 ruby_prism::visit_call_node(self, n);
             }
         }
+        let mut var_types: HashMap<String, TypeRef> = HashMap::new();
+        if let Some(hints) = self.type_hints {
+            if let Some(mh) = hints.lookup_method(&m.owner_path, m.is_singleton, &m.name) {
+                for p in &mh.params {
+                    if p.param_type != TypeRef::Untyped {
+                        var_types.insert(p.name.clone(), p.param_type.clone());
+                    }
+                }
+            }
+        }
         let mut v = V {
             pure_aot: &self.pure_aot_method_names,
+            typed_aot: &self.typed_aot_methods,
+            hints: self.type_hints,
+            owner_path: &m.owner_path,
+            is_singleton: m.is_singleton,
+            var_types,
             native_ops: 0,
             ext_calls: 0,
             has_loop: false,

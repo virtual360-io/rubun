@@ -2,6 +2,7 @@ use crate::codegen::{BuildMode, Codegen, CodegenOptions};
 use crate::erb;
 use crate::loader;
 use crate::sema::{ArityKind, Sema, SemaStats};
+use crate::type_hints::TypeHints;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -27,6 +28,7 @@ pub struct BuildConfig {
     pub rails_app_dir: Option<String>,
     pub erb_dirs: Vec<String>,
     pub all_engine_views: bool,
+    pub type_hints_path: Option<String>,
     pub gem_dirs: BTreeMap<String, String>,
     pub gem_files: BTreeMap<String, String>,
     pub excluded_roots: Vec<PathBuf>,
@@ -592,6 +594,14 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
     };
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
+    let type_hints: Option<TypeHints> = match &cfg.type_hints_path {
+        Some(p) => {
+            let (hints, _raw) = TypeHints::load_file(Path::new(p))?;
+            if hints.is_empty() { None } else { Some(hints) }
+        }
+        None => None,
+    };
+
     let result = (|| -> Result<BuildStats, String> {
         let mut st = SemaStats::default();
         let mut parts = Vec::new();
@@ -617,7 +627,8 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
                 cfg.mode,
                 BuildMode::PatchBundle | BuildMode::RailsTest | BuildMode::RailsServer
             );
-            let sema = Sema::new(&files, patch).analyze();
+            let app_hints = if key.is_none() { type_hints.as_ref() } else { None };
+            let sema = Sema::new_with_hints(&files, patch, app_hints).analyze();
             let codegen_start = Instant::now();
             let prefix =
                 key.map(|key| format!("gem_{}", crate::ast_util::fnv1a_hex(&[key.as_bytes()])));
@@ -637,6 +648,7 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
                     bundle_name: cfg.bundle_name.clone(),
                     rails_app_dir: cfg.rails_app_dir.clone(),
                     entry_file_id: 0,
+                    type_hints: app_hints,
                 },
             );
             let group_parts = cg.generate_parts(&work_dir, prefix.as_deref())?;

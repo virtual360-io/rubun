@@ -31,8 +31,9 @@
 
 use crate::core_rt::*;
 use crate::erb_rt::{
-    rubun_erb_lookup_index_by_identifier, rubun_erb_render_partial_direct,
-    rubun_erb_render_partial_into, rubun_erb_uses_yield_idx, rubun_notif_has_no_subscribers,
+    RubunErbStackLocals, rubun_erb_lookup_index_by_identifier, rubun_erb_render_partial_direct,
+    rubun_erb_render_partial_into, rubun_erb_render_partial_into_stack, rubun_erb_uses_yield_idx,
+    rubun_notif_has_no_subscribers,
 };
 use crate::fast_rails::{fast_skipped, rails_version_814, stock_method};
 use crate::patch_rt::rubun_lookup_const_path;
@@ -1583,11 +1584,19 @@ struct FindTmplArg {
     partial: VALUE,
     prefixes: VALUE,
     locals: VALUE,
+    stack_keys: *const ID,
+    stack_len: usize,
 }
 
 unsafe extern "C" fn find_tmpl_cb(arg: VALUE) -> VALUE {
     let a = &*(arg as *const FindTmplArg);
-    let keys = if a.locals == EMPTY_FROZEN_HASH || (exact_hash_p(a.locals) && rhash_size(a.locals) == 0) {
+    let keys = if !a.stack_keys.is_null() {
+        let ary = rb_ary_new_capa(a.stack_len as c_long);
+        for i in 0..a.stack_len {
+            rb_ary_push(ary, id2sym(*a.stack_keys.add(i)));
+        }
+        ary
+    } else if a.locals == EMPTY_FROZEN_HASH || (exact_hash_p(a.locals) && rhash_size(a.locals) == 0) {
         rb_ary_new()
     } else {
         rb_funcallv(a.locals, id_m_keys, 0, ptr::null())
@@ -1597,6 +1606,7 @@ unsafe extern "C" fn find_tmpl_cb(arg: VALUE) -> VALUE {
 }
 
 static mut id_m_render: ID = 0;
+static mut ERB_STACK_LOCALS_ENABLED: bool = true;
 
 const AV_RENDER_CLS_CAP: usize = 16;
 static mut AV_RENDER_CLS_CACHE: [(VALUE, u64, bool); AV_RENDER_CLS_CAP] = [(QNIL, u64::MAX, false); AV_RENDER_CLS_CAP];
@@ -1750,6 +1760,8 @@ unsafe fn rubun_av_render_try(
                                         partial,
                                         prefixes: prefixes_val,
                                         locals,
+                                        stack_keys: ptr::null(),
+                                        stack_len: 0,
                                     };
                                     let mut state: c_int = 0;
                                     let found = rb_protect(find_tmpl_cb, &fta as *const FindTmplArg as VALUE, &mut state);
@@ -1846,6 +1858,205 @@ pub unsafe fn rubun_erb_render_into_or_call(
     rb_funcallv_kw(view, id_m_render, argc, argv, kw_flag)
 }
 
+/// Zero-Hash AOT ERB partial render entry for `render "partial", k1: v1, ...` and
+/// `render partial: "partial", locals: { k1: v1, ... }`.
+/// Passes `(keys, vals)` directly on the stack into the AOT partial (zero Ruby Hash allocation
+/// on the fast path!), materializing a Ruby Hash only on cold fallback.
+pub unsafe fn rubun_erb_render_static_locals_or_call(
+    view: VALUE,
+    dst_ob: VALUE,
+    dst_raw: VALUE,
+    partial: VALUE,
+    n_locals: c_int,
+    keys: *const ID,
+    vals: *const VALUE,
+    explicit_partial_hash: c_int,
+) -> VALUE {
+    if !nil_p(dst_raw)
+        && exact_str_p(partial)
+        && ERB_STACK_LOCALS_ENABLED
+        && av_render_unoverridden(view)
+        && rubun_notif_has_no_subscribers(fstr_render_partial_event) != 0
+    {
+        static mut ivc_lc_s: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_lc_cache_s: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_lc_dk_s: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_lc_vp_s: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_lc_pfx_s: RubunIvarCache = RubunIvarCache::new();
+
+        let lc = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_lc_s), view, id_ivar_lookup_context);
+        if !special_const_p(lc) && rbasic_class(lc) == c_AVLookupContext {
+            if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_lc_cache_s), lc, id_ivar_lc_cache) == QTRUE {
+                let mut dk = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_lc_dk_s), lc, id_ivar_lc_details_key);
+                if nil_p(dk) {
+                    dk = rb_funcallv(lc, id_m_details_key, 0, ptr::null());
+                }
+                let vp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_lc_vp_s), lc, id_ivar_lc_view_paths);
+                if !nil_p(dk) && !nil_p(vp) {
+                    let plen = rstring_len(partial) as usize;
+                    if plen > 0 && plen <= 192 {
+                        let pbytes = std::slice::from_raw_parts(rstring_ptr(partial), plen);
+                        let has_slash = pbytes.contains(&b'/');
+                        let mut pfx_buf = [0u8; 256];
+                        let pfx_len_opt = if has_slash {
+                            Some(0usize)
+                        } else {
+                            encode_prefixes(
+                                rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_lc_pfx_s), lc, id_ivar_lc_prefixes),
+                                &mut pfx_buf,
+                            )
+                        };
+                        if let Some(pfx_len) = pfx_len_opt {
+                            let pfx_slice = &pfx_buf[..pfx_len];
+                            let ep = rubun_const_epoch;
+                            let mut h = fnv1a_bytes(0xcbf29ce484222325, pbytes);
+                            h = fnv1a_bytes(h, pfx_slice);
+                            h = fnv1a_u64(h, vp as u64);
+                            h = fnv1a_u64(h, dk as u64);
+                            let slot = (h as usize) & (PARTIAL_CACHE_SIZE - 1);
+
+                            let mut tmpl = QUNDEF;
+                            let mut aot_idx: c_int = -2;
+                            if let Some(ref cache) = PARTIAL_CACHE {
+                                let e = &cache[slot];
+                                let rbase = (slot * 3) as isize;
+                                if e.valid
+                                    && e.hash == h
+                                    && e.epoch == ep
+                                    && exact_ary_p(PARTIAL_TMPL_ROOTS)
+                                    && rarray_len(PARTIAL_TMPL_ROOTS) > rbase + 2
+                                    && rarray_aref(PARTIAL_TMPL_ROOTS, rbase) == vp
+                                    && rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 1) == dk
+                                    && e.partial_name.len() == plen
+                                    && e.partial_name.as_slice() == pbytes
+                                    && e.prefix_key.as_slice() == pfx_slice
+                                {
+                                    tmpl = rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 2);
+                                    aot_idx = e.aot_idx;
+                                }
+                            }
+
+                            if aot_idx == -2 {
+                                let prefixes_val = if has_slash {
+                                    rb_ary_new()
+                                } else {
+                                    rb_attr_get(lc, id_ivar_lc_prefixes)
+                                };
+                                let fta = FindTmplArg {
+                                    lc,
+                                    partial,
+                                    prefixes: prefixes_val,
+                                    locals: EMPTY_FROZEN_HASH,
+                                    stack_keys: keys,
+                                    stack_len: n_locals as usize,
+                                };
+                                let mut state: c_int = 0;
+                                let found = rb_protect(find_tmpl_cb, &fta as *const FindTmplArg as VALUE, &mut state);
+                                if state != 0 {
+                                    rb_set_errinfo(QNIL);
+                                    if let Some(ref mut cache) = PARTIAL_CACHE {
+                                        let e = &mut cache[slot];
+                                        e.hash = h;
+                                        e.epoch = ep;
+                                        e.prefix_key.clear();
+                                        e.prefix_key.extend_from_slice(pfx_slice);
+                                        e.partial_name.clear();
+                                        e.partial_name.extend_from_slice(std::slice::from_raw_parts(rstring_ptr(partial), plen));
+                                        e.aot_idx = -1;
+                                        e.valid = true;
+                                        if exact_ary_p(PARTIAL_TMPL_ROOTS) {
+                                            let rb = (slot * 3) as c_long;
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, QNIL);
+                                        }
+                                    }
+                                } else if !special_const_p(found) {
+                                    let ident = rb_funcallv(found, id_m_identifier, 0, ptr::null());
+                                    let idx = rubun_erb_lookup_index_by_identifier(ident);
+                                    let usable_idx = if idx >= 0 && !rubun_erb_uses_yield_idx(idx) {
+                                        idx
+                                    } else {
+                                        -1
+                                    };
+                                    tmpl = found;
+                                    aot_idx = usable_idx;
+                                    if let Some(ref mut cache) = PARTIAL_CACHE {
+                                        let e = &mut cache[slot];
+                                        e.hash = h;
+                                        e.epoch = ep;
+                                        e.prefix_key.clear();
+                                        e.prefix_key.extend_from_slice(pfx_slice);
+                                        e.partial_name.clear();
+                                        e.partial_name.extend_from_slice(std::slice::from_raw_parts(rstring_ptr(partial), plen));
+                                        e.aot_idx = usable_idx;
+                                        e.valid = true;
+                                        if exact_ary_p(PARTIAL_TMPL_ROOTS) {
+                                            let rb = (slot * 3) as c_long;
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, found);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if aot_idx >= 0 && tmpl != QUNDEF {
+                                let sl = RubunErbStackLocals {
+                                    keys,
+                                    vals,
+                                    len: n_locals as usize,
+                                };
+                                let res = rubun_erb_render_partial_into_stack(
+                                    aot_idx,
+                                    view,
+                                    tmpl,
+                                    &sl as *const RubunErbStackLocals,
+                                    dst_ob,
+                                    dst_raw,
+                                );
+                                if res != QUNDEF {
+                                    return res;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cold fallback (or when erb_stack_locals is disabled for A/B): materialize the Ruby Hash
+    // and route through `rubun_erb_render_into_or_call` (or direct Ruby render if fallback from stack).
+    if id_m_render == 0 {
+        id_m_render = rb_intern(c"render".as_ptr());
+    }
+    let locals_h = rb_hash_new_capa(n_locals as c_long);
+    for i in 0..(n_locals as usize) {
+        rb_hash_aset(locals_h, id2sym(*keys.add(i)), *vals.add(i));
+    }
+    if !ERB_STACK_LOCALS_ENABLED {
+        if explicit_partial_hash != 0 {
+            let outer = rb_hash_new_capa(2);
+            rb_hash_aset(outer, sym_partial, partial);
+            rb_hash_aset(outer, sym_locals, locals_h);
+            return rubun_erb_render_into_or_call(view, dst_ob, dst_raw, 1, &outer, RB_PASS_KEYWORDS);
+        } else {
+            let args = [partial, locals_h];
+            return rubun_erb_render_into_or_call(view, dst_ob, dst_raw, 2, args.as_ptr(), RB_PASS_KEYWORDS);
+        }
+    }
+    if explicit_partial_hash != 0 {
+        let outer = rb_hash_new_capa(2);
+        rb_hash_aset(outer, sym_partial, partial);
+        rb_hash_aset(outer, sym_locals, locals_h);
+        rb_funcallv_kw(view, id_m_render, 1, &outer, RB_PASS_KEYWORDS)
+    } else {
+        let args = [partial, locals_h];
+        rb_funcallv_kw(view, id_m_render, 2, args.as_ptr(), RB_PASS_KEYWORDS)
+    }
+}
+
 unsafe extern "C" fn rubun_av_render(
     argc: c_int,
     argv: *mut VALUE,
@@ -1885,6 +2096,7 @@ pub unsafe fn install() {
 
     if !INIT_COMMON {
         INIT_COMMON = true;
+        ERB_STACK_LOCALS_ENABLED = !fast_skipped("erb_stack_locals");
         EMPTY_FROZEN_HASH = rb_obj_freeze(rb_hash_new());
         rubun_gc_pin(EMPTY_FROZEN_HASH);
 

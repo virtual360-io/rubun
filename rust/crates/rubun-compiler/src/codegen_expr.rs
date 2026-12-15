@@ -6,8 +6,9 @@ use crate::codegen::{Codegen, Ctx, LoopEntry};
 use crate::erb::{extract_safe_append_literal, fusable_tag_call};
 use crate::sema::{
     can_inline_block_call, match_chunked_caller_locations_find, match_fused_string_kernel,
-    ArityKind, AryBlockPassKind, FusedStringKernel,
+    ArityKind, AryBlockPassKind, FusedStringKernel, Visibility,
 };
+use crate::type_hints::TypeRef;
 use ruby_prism::{
     ArrayNode, BeginNode, BlockNode, CallNode, CaseNode, IfNode, LambdaNode, MultiWriteNode, Node,
     NodeList, RescueModifierNode, RescueNode, UnlessNode,
@@ -261,14 +262,32 @@ impl<'a> Codegen<'a> {
             return value;
         }
         if let Some(lvw) = node.as_local_variable_write_node() {
+            let nm = cid_str(&lvw.name()).to_string();
+            let inferred_ty = if self.type_hints.is_some() {
+                self.infer_expr_type(ctx, &lvw.value())
+            } else {
+                None
+            };
             let val = self.emit_expr(ctx, &lvw.value());
             let t = self.next_tmp();
-            let w = self.emit_lvar_write(ctx, cid_str(&lvw.name()), &t);
+            let w = self.emit_lvar_write(ctx, &nm, &t);
             let _ = writeln!(ctx.out, "    let {}: VALUE = {}; {};", t, val, w);
+            if self.type_hints.is_some() {
+                if let Some(ty) = inferred_ty {
+                    ctx.var_types.insert(nm, ty);
+                } else {
+                    ctx.var_types.remove(&nm);
+                }
+            }
             return t;
         }
         if let Some(lvo) = node.as_local_variable_or_write_node() {
             let nm = cid_string(lvo.name());
+            let rhs_ty = if self.type_hints.is_some() && !ctx.var_types.contains_key(&nm) {
+                self.infer_expr_type(ctx, &lvo.value())
+            } else {
+                None
+            };
             let t = self.next_tmp();
             let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};", t, self.lvar_lvalue(ctx, &nm));
             let _ = writeln!(ctx.out, "    if !rtest({}) {{", t);
@@ -276,10 +295,16 @@ impl<'a> Codegen<'a> {
             let w = self.emit_lvar_write(ctx, &nm, &t);
             let _ = writeln!(ctx.out, "        {} = {}; {};", t, val, w);
             ctx.out.push_str("    }\n");
+            if let Some(ty) = rhs_ty {
+                ctx.var_types.insert(nm, ty);
+            }
             return t;
         }
         if let Some(lva) = node.as_local_variable_and_write_node() {
             let nm = cid_string(lva.name());
+            if self.type_hints.is_some() {
+                ctx.var_types.remove(&nm);
+            }
             let t = self.next_tmp();
             let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};", t, self.lvar_lvalue(ctx, &nm));
             let _ = writeln!(ctx.out, "    if rtest({}) {{", t);
@@ -291,6 +316,9 @@ impl<'a> Codegen<'a> {
         }
         if let Some(lvop) = node.as_local_variable_operator_write_node() {
             let nm = cid_string(lvop.name());
+            if self.type_hints.is_some() {
+                ctx.var_types.remove(&nm);
+            }
             let cur = self.next_tmp();
             let _ = writeln!(ctx.out, "    let {}: VALUE = {};", cur, self.lvar_lvalue(ctx, &nm));
             let rhs = self.emit_expr(ctx, &lvop.value());
@@ -2034,6 +2062,55 @@ impl<'a> Codegen<'a> {
                                                 .unwrap_or_default();
                                             let has_splat = rargs.iter().any(|a| a.as_splat_node().is_some());
                                             if (rargs.len() == 1 || rargs.len() == 2) && !has_splat {
+                                                // Fast path: static partial name + 1..=8 distinct symbol locals ->
+                                                // zero Ruby Hash allocation via stack-passed (keys, vals)!
+                                                if let Some((lit_bytes, pairs, explicit_hash)) =
+                                                    extract_static_partial_render(&rargs)
+                                                {
+                                                    let lit_fstr = self.intern_fstr(&lit_bytes);
+                                                    let mut key_ids: Vec<String> = Vec::with_capacity(pairs.len());
+                                                    let mut val_vars: Vec<String> = Vec::with_capacity(pairs.len());
+                                                    for (kname, vnode) in &pairs {
+                                                        key_ids.push(self.intern_id(kname));
+                                                        val_vars.push(self.emit_expr(ctx, vnode));
+                                                    }
+                                                    let kv = self.next_tmp();
+                                                    let vv = self.next_tmp();
+                                                    let rv = self.next_tmp();
+                                                    let se = ctx.self_expr.clone();
+                                                    let _ = writeln!(
+                                                        ctx.out,
+                                                        "    let {}: [ID; {}] = [{}];",
+                                                        kv,
+                                                        key_ids.len(),
+                                                        key_ids.join(", ")
+                                                    );
+                                                    let _ = writeln!(
+                                                        ctx.out,
+                                                        "    let {}: [VALUE; {}] = [{}];",
+                                                        vv,
+                                                        val_vars.len(),
+                                                        val_vars.join(", ")
+                                                    );
+                                                    let _ = writeln!(
+                                                        ctx.out,
+                                                        "    let {}: VALUE = rubun_erb_render_static_locals_or_call({}, erb_ob, erb_raw_buf, {}, {}, {}.as_ptr(), {}.as_ptr(), {});",
+                                                        rv,
+                                                        se,
+                                                        lit_fstr,
+                                                        pairs.len(),
+                                                        kv,
+                                                        vv,
+                                                        if explicit_hash { 1 } else { 0 }
+                                                    );
+                                                    let _ = writeln!(
+                                                        ctx.out,
+                                                        "    rubun_erb_append_expr(erb_ob, erb_raw_buf, {});",
+                                                        rv
+                                                    );
+                                                    return "erb_ob".to_string();
+                                                }
+
                                                 let has_kw = rargs.iter().any(|a| a.as_keyword_hash_node().is_some());
                                                 let kw_flag = if has_kw { "RB_PASS_KEYWORDS" } else { "RB_NO_KEYWORDS" };
                                                 let vals: Vec<String> = rargs.iter().map(|a| self.emit_expr(ctx, a)).collect();
@@ -2067,6 +2144,24 @@ impl<'a> Codegen<'a> {
                                         }
                                     }
                                     let v = self.emit_expr(ctx, &arg0);
+                                    if let Some(ty) = self.infer_expr_type(ctx, &arg0) {
+                                        if ty.is_int_or_nil() {
+                                            let _ = writeln!(
+                                                ctx.out,
+                                                "    if fixnum_p({v}) && !nil_p(erb_raw_buf) {{ rubun_erb_cat_fixnum(erb_raw_buf, fix2long({v}) as c_long); }} else if !nil_p({v}) {{ rubun_erb_append_expr(erb_ob, erb_raw_buf, {v}); }}"
+                                            );
+                                            return "erb_ob".to_string();
+                                        } else if ty.is_str_or_nil() {
+                                            // Safe: exact_str_p rejects ActiveSupport::SafeBuffer subclasses
+                                            // so SafeBuffer falls back to rubun_erb_append_expr (no double-escape),
+                                            // while plain String always goes through SIMD HTML escaping (no XSS).
+                                            let _ = writeln!(
+                                                ctx.out,
+                                                "    if exact_str_p({v}) && !nil_p(erb_raw_buf) {{ if rubun_erb_html_escape_into(erb_raw_buf, {v}) == 0 {{ rubun_erb_append_expr(erb_ob, erb_raw_buf, {v}); }} }} else if !nil_p({v}) {{ rubun_erb_append_expr(erb_ob, erb_raw_buf, {v}); }}"
+                                            );
+                                            return "erb_ob".to_string();
+                                        }
+                                    }
                                     let _ = writeln!(
                                         ctx.out,
                                         "    rubun_erb_append_expr(erb_ob, erb_raw_buf, {});",
@@ -2214,6 +2309,9 @@ impl<'a> Codegen<'a> {
         }
 
         if self.sealed_builtins && !has_splat && !has_kw && node.receiver().is_some() {
+            if let Some(fast) = self.try_emit_fused_html_escape(ctx, node, recv, &name, &args) {
+                return fast;
+            }
             if let Some(fast) = self.try_emit_builtin_call(ctx, node, recv, &name, &args) {
                 return fast;
             }
@@ -2235,7 +2333,21 @@ impl<'a> Codegen<'a> {
 
         let return_rhs =
             node.is_attribute_write() && args.len() == 1 && !has_splat && !has_kw && name != "[]=";
-        self.emit_ic_call(ctx, recv, &name, &args, has_splat, has_kw, return_rhs)
+        let use_typed_ar_ic = !has_splat
+            && !has_kw
+            && args.is_empty()
+            && !ctx.in_erb
+            && self.is_typed_ar_column_call(ctx, node, &name);
+        self.emit_ic_call(
+            ctx,
+            recv,
+            &name,
+            &args,
+            has_splat,
+            has_kw,
+            return_rhs,
+            use_typed_ar_ic,
+        )
     }
 
     fn try_emit_wave17_pattern(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
@@ -2504,6 +2616,280 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn infer_expr_type(&self, ctx: &Ctx, node: &Node<'a>) -> Option<TypeRef> {
+        self.infer_expr_type_inner(ctx, node, 0)
+    }
+
+    fn infer_expr_type_inner(&self, ctx: &Ctx, node: &Node<'a>, depth: u8) -> Option<TypeRef> {
+        let hints = self.type_hints?;
+        if depth > 8 {
+            return None;
+        }
+        if let Some(pn) = node.as_parentheses_node() {
+            if let Some(stmts) = pn.body().and_then(|b| b.as_statements_node()) {
+                let mut iter = stmts.body().iter();
+                if let (Some(first), None) = (iter.next(), iter.next()) {
+                    return self.infer_expr_type_inner(ctx, &first, depth + 1);
+                }
+            }
+            return None;
+        }
+        if let Some(orn) = node.as_or_node() {
+            if let Some(lty) = self.infer_expr_type_inner(ctx, &orn.left(), depth + 1) {
+                return Some(lty);
+            }
+            return self.infer_expr_type_inner(ctx, &orn.right(), depth + 1);
+        }
+        if node.as_integer_node().is_some() {
+            return Some(TypeRef::Integer);
+        }
+        if node.as_float_node().is_some() {
+            return Some(TypeRef::Float);
+        }
+        if node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() {
+            return Some(TypeRef::String);
+        }
+        if node.as_true_node().is_some() || node.as_false_node().is_some() {
+            return Some(TypeRef::Bool);
+        }
+        if node.as_nil_node().is_some() {
+            return Some(TypeRef::Nil);
+        }
+        if node.as_symbol_node().is_some() {
+            return Some(TypeRef::Symbol);
+        }
+        if node.as_self_node().is_some() {
+            return self
+                .method_info(ctx)
+                .filter(|mi| !mi.is_singleton && !mi.owner_path.is_empty())
+                .map(|mi| TypeRef::Class(mi.owner_path.clone()));
+        }
+        if let Some(lv) = node.as_local_variable_read_node() {
+            return ctx.var_types.get(cid_str(&lv.name())).cloned();
+        }
+        if let Some(iv) = node.as_instance_variable_read_node() {
+            let iv_nm = cid_str(&iv.name());
+            if ctx.in_erb {
+                return ctx
+                    .erb_rel_path
+                    .as_deref()
+                    .and_then(|p| hints.lookup_erb(p))
+                    .and_then(|e| e.ivars.get(iv_nm))
+                    .cloned();
+            }
+            return self
+                .method_info(ctx)
+                .filter(|mi| !mi.owner_path.is_empty())
+                .and_then(|mi| hints.lookup_ivar(&mi.owner_path, iv_nm))
+                .cloned();
+        }
+        if let Some(cn) = node.as_call_node() {
+            if cn.block().is_some() {
+                return None;
+            }
+            let nm = cid_str(&cn.name());
+            let argc = cn.arguments().map(|a| a.arguments().len()).unwrap_or(0);
+            if ctx.in_erb && cn.receiver().is_none() && argc == 0 {
+                if let Some(ty) = ctx.var_types.get(nm) {
+                    return Some(ty.clone());
+                }
+            }
+            if let Some(rn) = cn.receiver() {
+                if Self::static_const_path(&rn) {
+                    let cpath = resolve_const_path_str(
+                        ctx.nesting_names.last().map(std::slice::from_ref).unwrap_or_default(),
+                        &rn,
+                    );
+                    if nm == "new" {
+                        if let Some(cp) = cpath.or_else(|| resolve_const_path_str(&[], &rn)) {
+                            return Some(TypeRef::Class(cp));
+                        }
+                        return None;
+                    }
+                    if let Some(ref cp) = cpath {
+                        if let Some(ret) = hints.resolve_call_return(cp, true, nm, argc) {
+                            return Some(ret);
+                        }
+                    }
+                    if !ctx.nesting_names.is_empty() {
+                        if let Some(bare) = resolve_const_path_str(&[], &rn) {
+                            if let Some(ret) = hints.resolve_call_return(&bare, true, nm, argc) {
+                                return Some(ret);
+                            }
+                        }
+                    }
+                    return None;
+                }
+                if let Some(rty) = self.infer_expr_type_inner(ctx, &rn, depth + 1) {
+                    if nm == "[]" && argc == 1 {
+                        if let Some(vty) = rty.hash_value_type() {
+                            return Some(vty);
+                        }
+                        if let Some(ety) = rty.iter_element_type() {
+                            return Some(ety);
+                        }
+                    }
+                    if matches!(nm, "first" | "last") && argc == 0 {
+                        if let Some(ety) = rty.iter_element_type() {
+                            return Some(ety);
+                        }
+                    }
+                    if nm == "to_s" && argc == 0 {
+                        return Some(TypeRef::String);
+                    }
+                    if nm == "to_i" && argc == 0 {
+                        return Some(TypeRef::Integer);
+                    }
+                    if let Some(cls) = rty.concrete_class() {
+                        return hints.resolve_call_return(cls, false, nm, argc);
+                    }
+                }
+                return None;
+            }
+            if !ctx.in_erb {
+                if let Some(mi) = self.method_info(ctx) {
+                    if !mi.owner_path.is_empty() {
+                        return hints.resolve_call_return(&mi.owner_path, mi.is_singleton, nm, argc);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_typed_ar_column_call(&self, ctx: &Ctx, node: &CallNode<'a>, name: &str) -> bool {
+        let Some(hints) = self.type_hints else {
+            return false;
+        };
+        if name.ends_with('!') || name.ends_with('=') {
+            return false;
+        }
+        if let Some(rn) = node.receiver() {
+            if let Some(rty) = self.infer_expr_type(ctx, &rn) {
+                if let Some(cls) = rty.concrete_class() {
+                    return hints.lookup_ar_column(cls, name).is_some();
+                }
+            }
+            return false;
+        }
+        if let Some(mi) = self.method_info(ctx) {
+            if !mi.is_singleton && !mi.owner_path.is_empty() {
+                return hints.lookup_ar_column(&mi.owner_path, name).is_some();
+            }
+        }
+        false
+    }
+
+    fn try_emit_fused_html_escape(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+        name: &str,
+        args: &[Node<'a>],
+    ) -> Option<String> {
+        if self.type_hints.is_none() || args.len() != 1 {
+            return None;
+        }
+        // Form A: Zero-allocation `out << ERB::Escape.html_escape(x.to_s)` / `out << CGI.escapeHTML(x.to_s)`
+        if name == "<<" {
+            if let Some(esc_call) = args[0].as_call_node() {
+                if esc_call.block().is_none() && !esc_call.is_safe_navigation() {
+                    let esc_nm = cid_str(&esc_call.name());
+                    if let (Some(esc_rnode), Some(esc_args)) = (esc_call.receiver(), esc_call.arguments()) {
+                        let eargs: Vec<Node<'a>> = esc_args.arguments().iter().collect();
+                        if eargs.len() == 1 && Self::static_const_path(&esc_rnode) {
+                            if let Some(cp) = resolve_const_path_str(&[], &esc_rnode) {
+                                let is_cgi_opt = if cp == "ERB::Escape" && esc_nm == "html_escape" {
+                                    Some(false)
+                                } else if cp == "CGI" && esc_nm == "escapeHTML" {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                                if let Some(is_cgi) = is_cgi_opt {
+                                    if let Some(inner_call) = eargs[0].as_call_node() {
+                                        if cid_str(&inner_call.name()) == "to_s"
+                                            && inner_call.arguments().is_none()
+                                            && inner_call.block().is_none()
+                                            && !inner_call.is_safe_navigation()
+                                        {
+                                            if let Some(inner_recv) = inner_call.receiver() {
+                                                if let Some(ty) = self.infer_expr_type(ctx, &inner_recv) {
+                                                    if ty.is_int_or_nil() || ty.is_str_or_nil() {
+                                                        let esc_rv = self.emit_expr(ctx, &esc_rnode);
+                                                        let inner_v = self.emit_expr(ctx, &inner_recv);
+                                                        let t = self.next_tmp();
+                                                        let mid_he = self.intern_id(esc_nm);
+                                                        let mid_tos = self.intern_id("to_s");
+                                                        let _ = writeln!(ctx.out, "    let {t}: VALUE = if rubun_erb_html_escape_append_checked({recv}, {esc_rv}, {inner_v}, {is_cgi}) != 0 {{");
+                                                        let _ = writeln!(ctx.out, "        {recv}");
+                                                        let _ = writeln!(ctx.out, "    }} else {{");
+                                                        let _ = writeln!(ctx.out, "        let _tos_{t}: VALUE = rb_funcallv({inner_v}, {mid_tos}, 0, core::ptr::null());");
+                                                        let _ = writeln!(ctx.out, "        let _esc_{t}: VALUE = rb_funcallv({esc_rv}, {mid_he}, 1, &_tos_{t});");
+                                                        let _ = writeln!(ctx.out, "        rubun_lshift({recv}, _esc_{t})");
+                                                        ctx.out.push_str("    };\n");
+                                                        return Some(t);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        // Form B: Standalone `ERB::Escape.html_escape(x.to_s)` / `CGI.escapeHTML(x.to_s)`
+        let rnode = node.receiver()?;
+        if !Self::static_const_path(&rnode) {
+            return None;
+        }
+        let cp = resolve_const_path_str(&[], &rnode)?;
+        let is_cgi = if cp == "ERB::Escape" && name == "html_escape" {
+            false
+        } else if cp == "CGI" && name == "escapeHTML" {
+            true
+        } else {
+            return None;
+        };
+        let inner_call = args[0].as_call_node()?;
+        if cid_str(&inner_call.name()) != "to_s"
+            || inner_call.arguments().is_some()
+            || inner_call.block().is_some()
+            || inner_call.is_safe_navigation()
+        {
+            return None;
+        }
+        let inner_recv = inner_call.receiver()?;
+        let ty = self.infer_expr_type(ctx, &inner_recv)?;
+        if !ty.is_int_or_nil() && !ty.is_str_or_nil() {
+            return None;
+        }
+        let inner_v = self.emit_expr(ctx, &inner_recv);
+        let t = self.next_tmp();
+        let mid_he = self.intern_id(name);
+        let mid_tos = self.intern_id("to_s");
+        let _ = writeln!(
+            ctx.out,
+            "    let mut {t}: VALUE = rubun_erb_html_escape_checked({recv}, {inner_v}, {is_cgi});"
+        );
+        let _ = writeln!(ctx.out, "    if {t} == QUNDEF {{");
+        let _ = writeln!(
+            ctx.out,
+            "        let _tos_{t}: VALUE = rb_funcallv({inner_v}, {mid_tos}, 0, core::ptr::null());"
+        );
+        let _ = writeln!(
+            ctx.out,
+            "        {t} = rb_funcallv({recv}, {mid_he}, 1, &_tos_{t});"
+        );
+        ctx.out.push_str("    }\n");
+        Some(t)
+    }
+
     fn try_emit_devirt_call(
         &mut self,
         ctx: &mut Ctx,
@@ -2514,6 +2900,7 @@ impl<'a> Codegen<'a> {
     ) -> Option<String> {
         let self_call = node.receiver().is_none()
             || node.receiver().as_ref().is_some_and(|r| r.as_self_node().is_some());
+        let mut typed_recv_devirt = false;
         let target = if self_call {
             self.method_info(ctx).filter(|mi| !mi.is_singleton).and_then(|mi| {
                 let found = self.sema.resolve_static_instance(&mi.owner_path, name, args.len())?;
@@ -2532,6 +2919,19 @@ impl<'a> Codegen<'a> {
                     if let Some(bare) = resolve_const_path_str(&[], &rnode) {
                         found = self.sema.resolve_static_singleton(&bare, name, args.len());
                     }
+                }
+                found
+            } else if self.type_hints.is_some() {
+                let cls = self
+                    .infer_expr_type(ctx, &rnode)
+                    .and_then(|t| t.concrete_class().map(|s| s.to_string()));
+                let found = cls.as_deref().and_then(|c| {
+                    self.sema
+                        .resolve_static_instance(c, name, args.len())
+                        .filter(|m| m.visibility == Visibility::Public && !m.needs_cfunc_frame)
+                });
+                if found.is_some() {
+                    typed_recv_devirt = true;
                 }
                 found
             } else {
@@ -2571,7 +2971,7 @@ impl<'a> Codegen<'a> {
         let t = self.next_tmp();
         let mid = self.intern_id(name);
 
-        let guard = if self.patch_mode() && self_call {
+        let guard = if (self.patch_mode() && self_call) || typed_recv_devirt {
             let cache = self.next_tmp();
             let _ = writeln!(ctx.out, "    static mut {cache}: RubunDirectCache = RubunDirectCache::new();");
             format!("{target_ov} == 0 && rubun_direct_matches(core::ptr::addr_of_mut!({cache}), {recv}, {mid}, {target_cname} as *mut c_void)")
@@ -2624,13 +3024,26 @@ impl<'a> Codegen<'a> {
         has_splat: bool,
         has_kw: bool,
         return_rhs: bool,
+        use_typed_ar_ic: bool,
     ) -> String {
         let mid = self.intern_id(name);
         let t = self.next_tmp();
 
         if !has_splat && !has_kw {
             let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
-            if !self.sema.aot_method_names.contains(name) {
+            // Inside ERB templates, 0-arg calls on explicit receivers (e.g. `item.title`,
+            // `board.slug`, `column.name`) frequently read ActiveRecord columns that are
+            // generated dynamically at runtime and therefore absent from `aot_method_names`.
+            // Route them through `rubun_ic_call0` so `AR_COLUMN_READ` (-12) bypasses
+            // `rb_funcallv` even under `+YJIT`!
+            let use_erb_ar_ic = ctx.in_erb
+                && vals.is_empty()
+                && recv != ctx.self_expr
+                && !name.ends_with('!')
+                && !name.ends_with('=')
+                && !name.ends_with('?')
+                && !matches!(name, "html_safe" | "to_json" | "as_json" | "iso8601" | "to_param");
+            if !self.sema.aot_method_names.contains(name) && !use_erb_ar_ic && !use_typed_ar_ic {
                 match vals.len() {
                     0 => {
                         let _ = writeln!(
@@ -3405,7 +3818,22 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "long2fix(_i)"));
         }
         let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
+        let saved_p0_ty = if self.type_hints.is_some() {
+            p0_name.map(|p0| {
+                let prev = ctx.var_types.insert(p0.to_string(), TypeRef::Integer);
+                (p0.to_string(), prev)
+            })
+        } else {
+            None
+        };
         self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        if let Some((k, prev)) = saved_p0_ty {
+            if let Some(ty) = prev {
+                ctx.var_types.insert(k, ty);
+            } else {
+                ctx.var_types.remove(&k);
+            }
+        }
         Self::pop_inlined_iter_env(ctx, saved_ienv);
         let _ = writeln!(ctx.out, "            let _ = {};", er);
         ctx.out.push_str("        }\n    } else {\n");
@@ -3449,7 +3877,22 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "long2fix(_i)"));
         }
         let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
+        let saved_p0_ty = if self.type_hints.is_some() {
+            p0_name.map(|p0| {
+                let prev = ctx.var_types.insert(p0.to_string(), TypeRef::Integer);
+                (p0.to_string(), prev)
+            })
+        } else {
+            None
+        };
         self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        if let Some((k, prev)) = saved_p0_ty {
+            if let Some(ty) = prev {
+                ctx.var_types.insert(k, ty);
+            } else {
+                ctx.var_types.remove(&k);
+            }
+        }
         Self::pop_inlined_iter_env(ctx, saved_ienv);
         let _ = writeln!(ctx.out, "            let _ = {};", er);
         if is_up {
@@ -3555,7 +3998,58 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_el"));
         }
         let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
+        let saved_iter_tys = if self.type_hints.is_some() {
+            let elem_ty = node
+                .receiver()
+                .and_then(|r| self.infer_expr_type(ctx, &r))
+                .and_then(|t| t.iter_element_type());
+            let mut saved: Vec<(String, Option<TypeRef>)> = Vec::new();
+            if m == "each_with_index" {
+                if let Some(p0) = p0_name {
+                    saved.push((p0.to_string(), ctx.var_types.get(p0).cloned()));
+                    if let Some(ety) = elem_ty {
+                        ctx.var_types.insert(p0.to_string(), ety);
+                    } else {
+                        ctx.var_types.remove(p0);
+                    }
+                }
+                if let Some(p1) = p1_name {
+                    saved.push((p1.to_string(), ctx.var_types.get(p1).cloned()));
+                    ctx.var_types.insert(p1.to_string(), TypeRef::Integer);
+                }
+            } else if p1_name.is_none() && memo.is_none() {
+                if let Some(p0) = p0_name {
+                    saved.push((p0.to_string(), ctx.var_types.get(p0).cloned()));
+                    if let Some(ety) = elem_ty {
+                        ctx.var_types.insert(p0.to_string(), ety);
+                    } else {
+                        ctx.var_types.remove(p0);
+                    }
+                }
+            } else {
+                if let Some(p0) = p0_name {
+                    saved.push((p0.to_string(), ctx.var_types.get(p0).cloned()));
+                    ctx.var_types.remove(p0);
+                }
+                if let Some(p1) = p1_name {
+                    saved.push((p1.to_string(), ctx.var_types.get(p1).cloned()));
+                    ctx.var_types.remove(p1);
+                }
+            }
+            Some(saved)
+        } else {
+            None
+        };
         self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        if let Some(saved) = saved_iter_tys {
+            for (k, prev) in saved {
+                if let Some(ty) = prev {
+                    ctx.var_types.insert(k, ty);
+                } else {
+                    ctx.var_types.remove(&k);
+                }
+            }
+        }
         Self::pop_inlined_iter_env(ctx, saved_ienv);
 
         match m {
@@ -4022,6 +4516,11 @@ impl<'a> Codegen<'a> {
         bctx.in_lambda = is_lambda;
         bctx.block_locals.extend(b_locals.iter().cloned());
         bctx.block_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
+        if self.type_hints.is_some() {
+            for lv in &b_locals {
+                bctx.var_types.remove(lv);
+            }
+        }
         bctx.loop_stack.clear();
         bctx.out = String::new();
 
@@ -4452,4 +4951,108 @@ impl<'a> Codegen<'a> {
         }
         t
     }
+}
+
+fn is_reserved_render_option(k: &str) -> bool {
+    matches!(
+        k,
+        "partial"
+            | "locals"
+            | "object"
+            | "collection"
+            | "layout"
+            | "formats"
+            | "variants"
+            | "handlers"
+            | "as"
+            | "spacer_template"
+            | "cached"
+            | "template"
+            | "inline"
+            | "plain"
+            | "html"
+            | "body"
+            | "json"
+            | "xml"
+            | "js"
+            | "file"
+            | "status"
+            | "content_type"
+            | "location"
+    )
+}
+
+fn extract_sym_pairs<'a>(
+    elems: ruby_prism::NodeList<'a>,
+    forbid_reserved: bool,
+) -> Option<Vec<(String, Node<'a>)>> {
+    let mut pairs: Vec<(String, Node<'a>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for e in elems.iter() {
+        let assoc = e.as_assoc_node()?;
+        let sym = assoc.key().as_symbol_node()?;
+        let k = String::from_utf8(sym.unescaped().to_vec()).ok()?;
+        if k.is_empty() || (forbid_reserved && is_reserved_render_option(&k)) {
+            return None;
+        }
+        if !seen.insert(k.clone()) {
+            return None;
+        }
+        pairs.push((k, assoc.value()));
+    }
+    if pairs.is_empty() || pairs.len() > 8 {
+        return None;
+    }
+    Some(pairs)
+}
+
+/// Recognizes static-partial ERB render sites whose locals can be passed on the stack
+/// without allocating a Ruby Hash:
+///   1. `render "boards/item_tile", board: board, item: item`
+///   2. `render partial: "boards/item_tile", locals: { board: board, item: item }`
+fn extract_static_partial_render<'a>(
+    rargs: &[Node<'a>],
+) -> Option<(Vec<u8>, Vec<(String, Node<'a>)>, bool)> {
+    if rargs.len() == 2 {
+        let lit = rargs[0].as_string_node()?;
+        let bytes = lit.unescaped().to_vec();
+        if bytes.is_empty() || bytes.len() > 192 {
+            return None;
+        }
+        let kw = rargs[1].as_keyword_hash_node()?;
+        let pairs = extract_sym_pairs(kw.elements(), true)?;
+        return Some((bytes, pairs, false));
+    }
+    if rargs.len() == 1 {
+        let kw = rargs[0].as_keyword_hash_node()?;
+        let mut partial_bytes: Option<Vec<u8>> = None;
+        let mut locals_pairs: Option<Vec<(String, Node<'a>)>> = None;
+        let mut count = 0usize;
+        for e in kw.elements().iter() {
+            let assoc = e.as_assoc_node()?;
+            let sym = assoc.key().as_symbol_node()?;
+            count += 1;
+            match sym.unescaped() {
+                b"partial" => {
+                    let lit = assoc.value().as_string_node()?;
+                    let b = lit.unescaped().to_vec();
+                    if b.is_empty() || b.len() > 192 {
+                        return None;
+                    }
+                    partial_bytes = Some(b);
+                }
+                b"locals" => {
+                    let h = assoc.value().as_hash_node()?;
+                    locals_pairs = Some(extract_sym_pairs(h.elements(), false)?);
+                }
+                _ => return None,
+            }
+        }
+        if count == 2 {
+            if let (Some(pb), Some(lp)) = (partial_bytes, locals_pairs) {
+                return Some((pb, lp, true));
+            }
+        }
+    }
+    None
 }

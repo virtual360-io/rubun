@@ -24,8 +24,12 @@ echo "=== [5/6] Wave 3+ Rails & multi-DB accelerators suite (test/run_wave3_acce
 ruby "$ROOT/test/run_wave3_accel_tests.rb"
 
 echo ""
-echo "=== [6/6] Rubun Rails gem & Railtie integration suite (test/run_gem_tests.rb) ==="
+echo "=== [6/7] Rubun Rails gem & Railtie integration suite (test/run_gem_tests.rb) ==="
 ruby "$ROOT/test/run_gem_tests.rb"
+
+echo ""
+echo "=== [7/7] Type hints, ActiveRecord IC & zero-Hash ERB suite (test/run_type_hints_tests.rb) ==="
+ruby "$ROOT/test/run_type_hints_tests.rb"
 
 echo ""
 echo "ALL RUBUN REGRESSION SUITES PASSED!"
