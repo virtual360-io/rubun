@@ -2,10 +2,10 @@
   const ABOARD_RPS_MIXES = [
     {
       id: "prod_c12",
-      rubunPct: 141.7,
-      rpsGain: "+41.7%",
-      cpuDelta: "-31.0%",
-      p95Delta: "-25.4%",
+      rubunMult: 1.42,
+      rpsGain: "1.42×",
+      cpuSpeedup: "1.45×",
+      p95Speedup: "1.34×",
       name: {
         en: "Production Mix (c=12)",
         "pt-BR": "Mix Produção (c=12)"
@@ -13,10 +13,10 @@
     },
     {
       id: "prod_c6",
-      rubunPct: 140.6,
-      rpsGain: "+40.6%",
-      cpuDelta: "-29.8%",
-      p95Delta: "-10.8%",
+      rubunMult: 1.41,
+      rpsGain: "1.41×",
+      cpuSpeedup: "1.42×",
+      p95Speedup: "1.12×",
       name: {
         en: "Production Mix (c=6)",
         "pt-BR": "Mix Produção (c=6)"
@@ -24,10 +24,10 @@
     },
     {
       id: "html_c6",
-      rubunPct: 126.3,
-      rpsGain: "+26.3%",
-      cpuDelta: "-23.1%",
-      p95Delta: "-30.0%",
+      rubunMult: 1.26,
+      rpsGain: "1.26×",
+      cpuSpeedup: "1.30×",
+      p95Speedup: "1.43×",
       name: {
         en: "HTML Mix (c=6)",
         "pt-BR": "Mix HTML (c=6)"
@@ -39,13 +39,13 @@
     {
       id: "rest_json",
       routes: 4,
-      p50Str: "-26.0%",
+      p50Str: "1.35×",
       p50Mag: 26.0,
-      nonDbStr: "-39.3%",
+      nonDbStr: "1.65×",
       nonDbMag: 39.3,
       viewsStr: null,
-      bestStr: "-81.3%",
-      bestCpuStr: "-80.6%",
+      bestStr: "5.35×",
+      bestCpuStr: "5.15×",
       sqliteStr: "26.2%",
       name: {
         en: "REST JSON API",
@@ -55,13 +55,13 @@
     {
       id: "internal_polling",
       routes: 4,
-      p50Str: "-26.6%",
+      p50Str: "1.36×",
       p50Mag: 26.6,
-      nonDbStr: "-32.3%",
+      nonDbStr: "1.48×",
       nonDbMag: 32.3,
       viewsStr: null,
-      bestStr: "-31.7%",
-      bestCpuStr: "-32.9%",
+      bestStr: "1.46×",
+      bestCpuStr: "1.49×",
       sqliteStr: "18.4%",
       name: {
         en: "Internal Polling / API",
@@ -71,13 +71,13 @@
     {
       id: "html_erb",
       routes: 20,
-      p50Str: "-16.8%",
+      p50Str: "1.20×",
       p50Mag: 16.8,
-      nonDbStr: "-32.1%",
+      nonDbStr: "1.47×",
       nonDbMag: 32.1,
-      viewsStr: "-31.1%",
-      bestStr: "-32.0%",
-      bestCpuStr: "-33.5%",
+      viewsStr: "1.45×",
+      bestStr: "1.47×",
+      bestCpuStr: "1.50×",
       sqliteStr: "51.1%",
       name: {
         en: "HTML / ERB Views",
@@ -87,13 +87,13 @@
     {
       id: "json_rpc",
       routes: 7,
-      p50Str: "-15.9%",
+      p50Str: "1.19×",
       p50Mag: 15.9,
-      nonDbStr: "-26.6%",
+      nonDbStr: "1.36×",
       nonDbMag: 26.6,
       viewsStr: null,
-      bestStr: "-25.3%",
-      bestCpuStr: "-23.2%",
+      bestStr: "1.34×",
+      bestCpuStr: "1.30×",
       sqliteStr: "31.6%",
       name: {
         en: "JSON-RPC Endpoints",
@@ -103,13 +103,13 @@
     {
       id: "healthcheck",
       routes: 1,
-      p50Str: "-7.2% (1.1ms)",
+      p50Str: "1.08× (1.1ms)",
       p50Mag: 7.2,
-      nonDbStr: "-7.2%",
+      nonDbStr: "1.08×",
       nonDbMag: 7.2,
       viewsStr: null,
-      bestStr: "-7.2%",
-      bestCpuStr: "-8.5%",
+      bestStr: "1.08×",
+      bestCpuStr: "1.09×",
       sqliteStr: "0.0%",
       name: {
         en: "Healthcheck",
@@ -281,13 +281,13 @@
       receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
       receiptParity: "36/36 faster · 0 errors",
       rStat1Label: "Prod Mix throughput (c=12)",
-      rStat1Sub: "-31.0% CPU · -25.4% p95",
+      rStat1Sub: "1.45× less CPU · 1.34× faster p95",
       rStat2Label: "HTML Mix throughput (c=6)",
-      rStat2Sub: "-23.1% CPU · -30.0% p95",
-      rStat3Label: "Prod-weighted p50",
-      rStat3Sub: "36/36 faster (-32.3% CPU)",
+      rStat2Sub: "1.30× less CPU · 1.43× faster p95",
+      rStat3Label: "Prod-weighted speed (p50)",
+      rStat3Sub: "36/36 faster · 1.48× less CPU",
       rStat4Label: "ERB views (20 HTML)",
-      rStat4Sub: "Up to -60.1% best route",
+      rStat4Sub: "Up to 2.51× faster best route",
       termHeader: "# bench/ci_rails_app (reproducible local workflow)",
       termCmd1: "bundle exec rubun build",
       termOut2: "✓ cold -O 3 build in 0.68s → rubun/ci_rails_app_aot.so",
@@ -355,36 +355,38 @@
       dsInspect: "Click to inspect →",
       dsAboardSub: "An internal Rails 8.1 application",
       dsAboardScope: "956 Ruby files · 489 ERB views · 6.6 GB SQLite DB · rubun v0.4.3 +YJIT",
-      dsAboardC1: "+41.7% Prod throughput",
-      dsAboardC2: "+26.3% HTML throughput",
-      dsAboardC3: "-33.0% weighted p50",
-      dsAboardC4: "-31.1% ERB Views",
-      dsAboardC5: "36/36 faster",
+      dsAboardC1: "1.42× Prod throughput",
+      dsAboardC2: "1.26× HTML throughput",
+      dsAboardC3: "1.49× weighted p50",
+      dsAboardC4: "1.45× ERB Views",
+      dsAboardC5: "Up to 5.35× API",
       dsCiPill: "Reproducible CI App · 9 Routes",
       dsCiSub: "Isolated synthetic Rails 8.1 + SQLite app",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Median of 3 A/B rounds",
-      dsCiC1: "+48.9% ERB req/s",
+      dsCiC1: "1.49× ERB req/s",
       dsCiC2: "0.03s rebuild",
-      dsCiC3: "-14.3% Minitest",
-      dsCiC4: "9/9 routes RPS",
+      dsCiC3: "1.17× Minitest",
+      dsCiC4: "9/9 routes faster",
       aboardTopDesc: "An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.3 +YJIT",
-      aboardLegendCpu: "Non-DB Ruby/Views Δ",
-      aboardLegendInstr: "End-to-End p50 Δ",
+      aboardLegendCpu: "Non-DB Ruby/Views Speedup",
+      aboardLegendInstr: "End-to-End p50 Speedup",
       rpsSectionTitle: "Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)",
-      rpsSteadyNote: "Steady-state Prod c=6: +54.4% · HTML c=6: +39.2%",
+      rpsSteadyNote: "Steady-state Prod c=6: 1.54× faster · HTML c=6: 1.39× faster",
       rpsBaselineLbl: "CRuby+YJIT",
       rpsRubunLbl: "rubun v0.4.3",
+      rpsFasterWord: "faster",
       rpsCpuLabel: "CPU/req:",
+      rpsLessWord: "less",
       rpsP95Label: "p95:",
-      abK1Kicker: "Prod-Weighted p50",
-      abK1Val: "-33.0%",
-      abK1Note: "-17.8% median · -32.3% CPU · 36/36 faster",
+      abK1Kicker: "Prod-Weighted Speed",
+      abK1Val: "1.49× faster",
+      abK1Note: "1.22× median · 1.48× less CPU · 36/36 faster",
       abK2Kicker: "ERB Views (views_ms)",
-      abK2Val: "-31.1%",
-      abK2Note: "20 HTML routes · up to -60.1% best route",
+      abK2Val: "1.45× faster",
+      abK2Note: "20 HTML routes · up to 2.51× best route",
       abK3Kicker: "Non-DB Ruby / Views",
-      abK3Val: "-31.2%",
-      abK3Note: "3-cycle median (up to -88.4% Ruby-bound API)",
+      abK3Val: "1.45× faster",
+      abK3Note: "3-cycle median · up to 8.6× Ruby-bound API",
       abK4Kicker: "HTTP 200 Parity",
       abK4Val: "36 / 36 OK",
       abK4Note: "36/36 faster · 0 errors across 3 Latin-square + 2 fixed-queue cycles",
@@ -394,19 +396,19 @@
       abBarP50: "Total p50",
       abViewsLbl: "Views:",
       abSqliteLbl: "SQLite:",
-      abBestP50Lbl: "Best p50:",
+      abBestP50Lbl: "Best:",
       abSummaryTitle: "All Routes (Median · 36 routes)",
-      abSummaryP50: "p50: -17.8% (Weighted: -33.0%)",
-      abSummaryNonDb: "Non-DB: -31.2%",
-      abSummaryBest: "Best p50: -81.3%",
+      abSummaryP50: "p50: 1.22× faster (Weighted: 1.49×)",
+      abSummaryNonDb: "Non-DB: 1.45× faster",
+      abSummaryBest: "Best route: 5.35× faster",
       aboardAmdahl:
-        "<strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.1% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-27% to -39%</strong> (ERB Views <strong>-31.1%</strong> median, up to <strong>-60.1%</strong>, and Ruby-bound API endpoints up to <strong>-81.3%</strong>) translates to <strong>-33.0%</strong> production-weighted latency (<strong>36/36 faster</strong>) and <strong>+26.3% to +41.7% throughput</strong> under multi-worker concurrency.",
+        "<strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.1% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why speeding up non-DB Ruby &amp; Views by <strong>1.36× to 1.65×</strong> (ERB Views <strong>1.45×</strong> median, up to <strong>2.51×</strong>, and Ruby-bound API endpoints up to <strong>5.35×</strong> end-to-end / <strong>8.6×</strong> non-DB) delivers <strong>1.49×</strong> production-weighted speed (<strong>36/36 faster</strong>) and <strong>1.26× to 1.42× throughput</strong> under multi-worker concurrency.",
       abT1Kicker: "AOT Bundle (v0.4.3, 8 Cores)",
       abT1Val: "41.6s cold",
       abT1Note: "956 Ruby + 489 ERB → 3,895 AOT methods (43.0%, 29.6 MB .so)",
       abT2Kicker: "Warmup (108 Reqs / 36 Routes)",
       abT2Val: "18.71s → 13.55s",
-      abT2Note: "-27.6% faster cold route warmup",
+      abT2Note: "1.38× faster cold route warmup",
       abT3Kicker: "Cluster Boot (3w×3t +YJIT)",
       abT3Val: "5.85s → 5.84s",
       abT3Note: "-0.2% (zero boot overhead loading 29.6 MB .so)",
@@ -432,7 +434,7 @@
       t2Note: "Content-addressed .rlib part reuse",
       t3Kicker: "Minitest Suite (YJIT=off)",
       t3Val: "0.91s → 0.78s",
-      t3Note: "-14.3% faster test suite startup & run",
+      t3Note: "1.17× faster test suite startup & run",
       t4Kicker: "Peak RSS (+YJIT Tradeoff)",
       t4Val: "187.1 → 214.8 MB",
       t4Note: "+27.7 MB native runtime & AOT code overhead",
@@ -609,13 +611,13 @@
       receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
       receiptParity: "36/36 mais rápidas · 0 erros",
       rStat1Label: "Vazão Mix Prod (c=12)",
-      rStat1Sub: "-31.0% CPU · -25.4% p95",
+      rStat1Sub: "1.45× menos CPU · p95 1.34× mais rápido",
       rStat2Label: "Vazão Mix HTML (c=6)",
-      rStat2Sub: "-23.1% CPU · -30.0% p95",
-      rStat3Label: "p50 ponderado (prod)",
-      rStat3Sub: "36/36 mais rápidas (-32.3% CPU)",
+      rStat2Sub: "1.30× menos CPU · p95 1.43× mais rápido",
+      rStat3Label: "Velocidade ponderada (p50)",
+      rStat3Sub: "36/36 mais rápidas · 1.48× menos CPU",
       rStat4Label: "Views ERB (20 HTML)",
-      rStat4Sub: "Até -60.1% na melhor rota",
+      rStat4Sub: "Até 2.51× mais rápida na melhor rota",
       termHeader: "# bench/ci_rails_app (fluxo local reproduzível)",
       termCmd1: "bundle exec rubun build",
       termOut2: "✓ build frio -O 3 em 0.68s → rubun/ci_rails_app_aot.so",
@@ -683,36 +685,38 @@
       dsInspect: "Clique para ver →",
       dsAboardSub: "Uma aplicação Rails 8.1 interna",
       dsAboardScope: "956 arquivos Ruby · 489 views ERB · banco SQLite 6.6 GB · rubun v0.4.3 +YJIT",
-      dsAboardC1: "+41.7% vazão Prod",
-      dsAboardC2: "+26.3% vazão HTML",
-      dsAboardC3: "-33.0% p50 ponderado",
-      dsAboardC4: "-31.1% Views ERB",
-      dsAboardC5: "36/36 mais rápidas",
+      dsAboardC1: "1.42× vazão Prod",
+      dsAboardC2: "1.26× vazão HTML",
+      dsAboardC3: "1.49× p50 ponderado",
+      dsAboardC4: "1.45× Views ERB",
+      dsAboardC5: "Até 5.35× API",
       dsCiPill: "App CI Reproduzível · 9 Rotas",
       dsCiSub: "App Rails 8.1 + SQLite sintético isolado",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Mediana de 3 rodadas A/B",
-      dsCiC1: "+48.9% req/s ERB",
+      dsCiC1: "1.49× req/s ERB",
       dsCiC2: "rebuild 0.03s",
-      dsCiC3: "-14.3% Minitest",
-      dsCiC4: "9/9 rotas RPS",
+      dsCiC3: "1.17× Minitest",
+      dsCiC4: "9/9 rotas mais rápidas",
       aboardTopDesc: "Uma aplicação Rails 8.1 interna · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.3 +YJIT",
-      aboardLegendCpu: "Redução Ruby/Views sem DB Δ",
-      aboardLegendInstr: "Redução p50 ponta-a-ponta Δ",
+      aboardLegendCpu: "Aceleração Ruby/Views sem DB",
+      aboardLegendInstr: "Aceleração p50 ponta-a-ponta",
       rpsSectionTitle: "Vazão Multi-Worker (3 Puma workers × 3 threads · Fila Fixa Determinística)",
-      rpsSteadyNote: "Regime permanente Prod c=6: +54.4% · HTML c=6: +39.2%",
+      rpsSteadyNote: "Regime permanente Prod c=6: 1.54× mais rápido · HTML c=6: 1.39× mais rápido",
       rpsBaselineLbl: "CRuby+YJIT",
       rpsRubunLbl: "rubun v0.4.3",
+      rpsFasterWord: "mais rápido",
       rpsCpuLabel: "CPU/req:",
+      rpsLessWord: "menos",
       rpsP95Label: "p95:",
-      abK1Kicker: "p50 Ponderado (Prod)",
-      abK1Val: "-33.0%",
-      abK1Note: "-17.8% mediano · -32.3% CPU · 36/36 mais rápidas",
+      abK1Kicker: "Velocidade Ponderada (Prod)",
+      abK1Val: "1.49× mais rápido",
+      abK1Note: "1.22× mediano · 1.48× menos CPU · 36/36 mais rápidas",
       abK2Kicker: "Views ERB (views_ms)",
-      abK2Val: "-31.1%",
-      abK2Note: "20 rotas HTML · até -60.1% na melhor rota",
+      abK2Val: "1.45× mais rápido",
+      abK2Note: "20 rotas HTML · até 2.51× na melhor rota",
       abK3Kicker: "Ruby / Views sem DB",
-      abK3Val: "-31.2%",
-      abK3Note: "Mediana 3 ciclos (até -88.4% em API Ruby-bound)",
+      abK3Val: "1.45× mais rápido",
+      abK3Note: "Mediana 3 ciclos · até 8.6× em API Ruby-bound",
       abK4Kicker: "Paridade HTTP 200",
       abK4Val: "36 / 36 OK",
       abK4Note: "36/36 mais rápidas · 0 erros em 3 ciclos quadrado latino + 2 fila fixa",
@@ -722,19 +726,19 @@
       abBarP50: "p50 Total",
       abViewsLbl: "Views:",
       abSqliteLbl: "SQLite:",
-      abBestP50Lbl: "Melhor p50:",
+      abBestP50Lbl: "Melhor:",
       abSummaryTitle: "Todas as Rotas (Mediana · 36 rotas)",
-      abSummaryP50: "p50: -17.8% (Ponderado: -33.0%)",
-      abSummaryNonDb: "Sem DB: -31.2%",
-      abSummaryBest: "Melhor p50: -81.3%",
+      abSummaryP50: "p50: 1.22× mais rápido (Ponderado: 1.49×)",
+      abSummaryNonDb: "Sem DB: 1.45× mais rápido",
+      abSummaryBest: "Melhor rota: 5.35× mais rápida",
       aboardAmdahl:
-        "<strong>Lei de Amdahl em banco SQLite de 6.6 GB:</strong> ~51.1% do tempo mediano de uma requisição HTML fica dentro de queries da <code>libsqlite3</code>. Por isso reduzir o tempo de Ruby e Views sem DB em <strong>-27% a -39%</strong> (Views ERB <strong>-31.1%</strong> mediano, até <strong>-60.1%</strong>, e APIs Ruby-bound até <strong>-81.3%</strong>) resulta em <strong>-33.0%</strong> de latência ponderada (<strong>36/36 mais rápidas</strong>) e <strong>+26.3% a +41.7% de vazão</strong> sob concorrência multi-worker.",
+        "<strong>Lei de Amdahl em banco SQLite de 6.6 GB:</strong> ~51.1% do tempo mediano de uma requisição HTML fica dentro de queries da <code>libsqlite3</code>. Por isso acelerar Ruby e Views sem DB em <strong>1.36× a 1.65×</strong> (Views ERB <strong>1.45×</strong> mediano, até <strong>2.51×</strong>, e APIs Ruby-bound até <strong>5.35×</strong> ponta-a-ponta / <strong>8.6×</strong> sem DB) entrega <strong>1.49×</strong> mais velocidade ponderada (<strong>36/36 mais rápidas</strong>) e <strong>1.26× a 1.42× de vazão</strong> sob concorrência multi-worker.",
       abT1Kicker: "Bundle AOT (v0.4.3, 8 Cores)",
       abT1Val: "41.6s frio",
       abT1Note: "956 Ruby + 489 ERB → 3.895 métodos AOT (43.0%, .so de 29.6 MB)",
       abT2Kicker: "Warmup (108 Reqs / 36 Rotas)",
       abT2Val: "18.71s → 13.55s",
-      abT2Note: "-27.6% mais rápido no aquecimento a frio",
+      abT2Note: "1.38× mais rápido no aquecimento a frio",
       abT3Kicker: "Boot Cluster (3w×3t +YJIT)",
       abT3Val: "5.85s → 5.84s",
       abT3Note: "-0.2% (zero overhead carregando o .so de 29.6 MB)",
@@ -760,7 +764,7 @@
       t2Note: "Reaproveitamento de partes .rlib por hash",
       t3Kicker: "Suíte Minitest (YJIT=off)",
       t3Val: "0.91s → 0.78s",
-      t3Note: "-14.3% mais rápida do boot ao fim",
+      t3Note: "1.17× mais rápida do boot ao fim",
       t4Kicker: "Pico de RSS (Tradeoff +YJIT)",
       t4Val: "187.1 → 214.8 MB",
       t4Note: "+27.7 MB de overhead do runtime nativo e código AOT",
@@ -957,16 +961,16 @@
     grid.innerHTML = ABOARD_RPS_MIXES.map((mix) => {
       const mixName = mix.name[currentLang] || mix.name.en;
       const rubunWidth = 96;
-      const crubyWidth = Math.max(12, (100 / mix.rubunPct) * rubunWidth);
-      const p95Chip = mix.p95Delta
-        ? `<span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Delta}</strong></span>`
+      const crubyWidth = Math.max(12, (1 / mix.rubunMult) * rubunWidth);
+      const p95Chip = mix.p95Speedup
+        ? `<span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Speedup} ${t("rpsFasterWord")}</strong></span>`
         : "";
 
       return `
         <div class="rps-card">
           <div class="rps-card-top">
             <span class="rps-mix-name">${mixName}</span>
-            <span class="speedup-badge tabular">${mix.rpsGain}</span>
+            <span class="speedup-badge tabular">${mix.rpsGain} ${t("rpsFasterWord")}</span>
           </div>
           <div class="rps-bars">
             <div class="rps-bar-row">
@@ -974,18 +978,18 @@
               <div class="bar-track">
                 <div class="bar-fill cruby" style="width: ${crubyWidth.toFixed(1)}%"></div>
               </div>
-              <span class="rps-bar-val tabular">100%</span>
+              <span class="rps-bar-val tabular">1.00×</span>
             </div>
             <div class="rps-bar-row">
               <span class="rps-bar-label is-rubun">${t("rpsRubunLbl")}</span>
               <div class="bar-track">
                 <div class="bar-fill rubun" style="width: ${rubunWidth}%"></div>
               </div>
-              <span class="rps-bar-val is-rubun tabular">${mix.rubunPct.toFixed(1)}%</span>
+              <span class="rps-bar-val is-rubun tabular">${mix.rubunMult.toFixed(2)}×</span>
             </div>
           </div>
           <div class="rps-sub-metrics tabular">
-            <span>${t("rpsCpuLabel")} <strong class="rps-sub-chip">${mix.cpuDelta}</strong></span>
+            <span>${t("rpsCpuLabel")} <strong class="rps-sub-chip">${mix.cpuSpeedup} ${t("rpsLessWord")}</strong></span>
             ${p95Chip}
           </div>
         </div>
@@ -1128,7 +1132,7 @@
               </div>
               <div class="bench-badges">
                 <span class="delta-tooltip tabular">${t("deltaPrefix")} +${delta} ${t("reqUnit")}</span>
-                <span class="speedup-badge tabular">${item.pct} · ${item.mult}</span>
+                <span class="speedup-badge tabular">${item.mult} ${t("rpsFasterWord")}</span>
               </div>
             </div>
             <div class="bench-bars">
