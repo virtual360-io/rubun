@@ -153,24 +153,24 @@
 
             <div class="receipt-metrics">
               <div class="receipt-stat">
-                <div class="receipt-stat-val emerald tabular">+41.7%</div>
+                <div class="receipt-stat-val emerald tabular">1.42×</div>
                 <div class="receipt-stat-label" data-i18n="rStat1Label">Prod Mix throughput (c=12)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">-31.0% CPU · -25.4% p95</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">1.45× less CPU · 1.34× faster p95</div>
               </div>
               <div class="receipt-stat">
-                <div class="receipt-stat-val emerald tabular">+26.3%</div>
+                <div class="receipt-stat-val emerald tabular">1.26×</div>
                 <div class="receipt-stat-label" data-i18n="rStat2Label">HTML Mix throughput (c=6)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">-23.1% CPU · -30.0% p95</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">1.30× less CPU · 1.43× faster p95</div>
               </div>
               <div class="receipt-stat">
-                <div class="receipt-stat-val brand tabular">-33.0%</div>
-                <div class="receipt-stat-label" data-i18n="rStat3Label">Prod-weighted p50</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat3Sub">36/36 faster (-32.3% CPU)</div>
+                <div class="receipt-stat-val brand tabular">1.49×</div>
+                <div class="receipt-stat-label" data-i18n="rStat3Label">Prod-weighted speed (p50)</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat3Sub">36/36 faster · 1.48× less CPU</div>
               </div>
               <div class="receipt-stat">
-                <div class="receipt-stat-val amber tabular">-31.1%</div>
+                <div class="receipt-stat-val amber tabular">1.45×</div>
                 <div class="receipt-stat-label" data-i18n="rStat4Label">ERB views (20 HTML)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat4Sub">Up to -60.1% best route</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat4Sub">Up to 2.51× faster best route</div>
               </div>
             </div>
 
@@ -410,11 +410,11 @@
             </div>
             <div class="dataset-scope" data-i18n="dsAboardScope">956 Ruby files · 489 ERB views · 6.6 GB SQLite DB · rubun v0.4.3 +YJIT</div>
             <div class="dataset-metrics">
-              <span class="dataset-chip tabular" data-i18n="dsAboardC1">+41.7% Prod throughput</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC2">+26.3% HTML throughput</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC3">-33.0% weighted p50</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC4">-31.1% ERB Views</span>
-              <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">36/36 faster</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC1">1.42× Prod throughput</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC2">1.26× HTML throughput</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC3">1.49× weighted p50</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC4">1.45× ERB Views</span>
+              <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">Up to 5.35× API</span>
             </div>
           </button>
 
@@ -429,10 +429,10 @@
             </div>
             <div class="dataset-scope" data-i18n="dsCiScope">Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Median of 3 A/B rounds</div>
             <div class="dataset-metrics">
-              <span class="dataset-chip tabular" data-i18n="dsCiC1">+48.9% ERB req/s</span>
+              <span class="dataset-chip tabular" data-i18n="dsCiC1">1.49× ERB req/s</span>
               <span class="dataset-chip tabular" data-i18n="dsCiC2">0.03s rebuild</span>
-              <span class="dataset-chip tabular" data-i18n="dsCiC3">-14.3% Minitest</span>
-              <span class="dataset-chip neutral tabular" data-i18n="dsCiC4">9/9 routes RPS</span>
+              <span class="dataset-chip tabular" data-i18n="dsCiC3">1.17× Minitest</span>
+              <span class="dataset-chip neutral tabular" data-i18n="dsCiC4">9/9 routes faster</span>
             </div>
           </button>
         </div>
@@ -443,44 +443,44 @@
             <div class="bench-topbar">
               <div class="bench-route-wrap">
                 <span class="bench-route bench-route-lg">aboard</span>
-                <span class="bench-route-desc" data-i18n="aboardTopDesc">An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.2 +YJIT</span>
+                <span class="bench-route-desc" data-i18n="aboardTopDesc">An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.3 +YJIT</span>
               </div>
               <div class="bench-legend">
                 <span class="legend-item">
                   <span class="legend-swatch swatch-cpu"></span>
-                  <span data-i18n="aboardLegendCpu">Non-DB Ruby/Views Δ</span>
+                  <span data-i18n="aboardLegendCpu">Non-DB Ruby/Views Speedup</span>
                 </span>
                 <span class="legend-item">
                   <span class="legend-swatch swatch-rubun"></span>
-                  <span data-i18n="aboardLegendInstr">End-to-End p50 Δ</span>
+                  <span data-i18n="aboardLegendInstr">End-to-End p50 Speedup</span>
                 </span>
               </div>
             </div>
 
-            <!-- Multi-Worker Throughput (Percentage Comparison) -->
+            <!-- Multi-Worker Throughput (Speedup Comparison) -->
             <div class="rps-section">
               <div class="rps-head">
                 <span class="rps-title" data-i18n="rpsSectionTitle">Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)</span>
-                <span class="rps-steady-note tabular" data-i18n="rpsSteadyNote">Steady-state Prod c=6: +54.4% · HTML c=6: +39.2%</span>
+                <span class="rps-steady-note tabular" data-i18n="rpsSteadyNote">Steady-state Prod c=6: 1.54× faster · HTML c=6: 1.39× faster</span>
               </div>
               <div id="aboard-rps-grid" class="rps-grid"></div>
             </div>
 
             <div class="aboard-kpis">
               <div class="aboard-kpi">
-                <div class="aboard-kpi-kicker" data-i18n="abK1Kicker">Prod-Weighted p50</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK1Val">-33.0%</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">-17.8% median · -32.3% CPU · 36/36 faster</div>
+                <div class="aboard-kpi-kicker" data-i18n="abK1Kicker">Prod-Weighted Speed</div>
+                <div class="aboard-kpi-val tabular" data-i18n="abK1Val">1.49× faster</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">1.22× median · 1.48× less CPU · 36/36 faster</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK2Kicker">ERB Views (views_ms)</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK2Val">-31.1%</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK2Note">20 HTML routes · up to -60.1% best route</div>
+                <div class="aboard-kpi-val tabular" data-i18n="abK2Val">1.45× faster</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK2Note">20 HTML routes · up to 2.51× best route</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK3Kicker">Non-DB Ruby / Views</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK3Val">-31.2%</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK3Note">3-cycle median (up to -88.4% Ruby-bound API)</div>
+                <div class="aboard-kpi-val tabular" data-i18n="abK3Val">1.45× faster</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK3Note">3-cycle median · up to 8.6× Ruby-bound API</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK4Kicker">HTTP 200 Parity</div>
@@ -494,7 +494,7 @@
             <div id="aboard-summary" class="aboard-summary-card"></div>
 
             <div class="amdahl-box" data-i18n-html="aboardAmdahl">
-              <strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.1% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why cutting non-DB Ruby &amp; Views time by <strong>-27% to -39%</strong> (ERB Views <strong>-31.1%</strong> median, up to <strong>-60.1%</strong>, and Ruby-bound API endpoints up to <strong>-81.3%</strong>) translates to <strong>-33.0%</strong> production-weighted latency (<strong>36/36 faster</strong>) and <strong>+26.3% to +41.7% throughput</strong> under multi-worker concurrency.
+              <strong>Amdahl’s Law on a 6.6 GB SQLite DB:</strong> ~51.1% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why speeding up non-DB Ruby &amp; Views by <strong>1.36× to 1.65×</strong> (ERB Views <strong>1.45×</strong> median, up to <strong>2.51×</strong>, and Ruby-bound API endpoints up to <strong>5.35×</strong> end-to-end / <strong>8.6×</strong> non-DB) delivers <strong>1.49×</strong> production-weighted speed (<strong>36/36 faster</strong>) and <strong>1.26× to 1.42× throughput</strong> under multi-worker concurrency.
             </div>
 
             <div class="tradeoff-grid">
@@ -506,7 +506,7 @@
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="abT2Kicker">Warmup (108 Reqs / 36 Routes)</div>
                 <div class="tradeoff-val tabular" data-i18n="abT2Val">18.71s → 13.55s</div>
-                <div class="tradeoff-note tabular" data-i18n="abT2Note">-27.6% faster cold route warmup</div>
+                <div class="tradeoff-note tabular" data-i18n="abT2Note">1.38× faster cold route warmup</div>
               </div>
               <div class="tradeoff-card is-neutral-rss">
                 <div class="tradeoff-kicker" data-i18n="abT3Kicker">Cluster Boot (3w×3t +YJIT)</div>
@@ -562,7 +562,7 @@
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="t3Kicker">Minitest Suite (YJIT=off)</div>
                 <div class="tradeoff-val tabular" data-i18n="t3Val">0.91s → 0.78s</div>
-                <div class="tradeoff-note" data-i18n="t3Note">-14.3% faster test suite startup &amp; run</div>
+                <div class="tradeoff-note" data-i18n="t3Note">1.17× faster test suite startup &amp; run</div>
               </div>
               <div class="tradeoff-card is-rss">
                 <div class="tradeoff-kicker" data-i18n="t4Kicker">Peak RSS (+YJIT Tradeoff)</div>
