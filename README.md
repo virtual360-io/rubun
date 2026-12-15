@@ -35,41 +35,41 @@ Unlike closed-world Ruby AOT compilers (such as Spinel) that drop the VM and rej
 
 ### 1. Real-World Internal Rails 8.1 App (`aboard`, 36 routes — Official GCP `n2-standard-8`)
 
-Measured on **`aboard`** (an internal Rails 8.1 application — 956 Ruby files, 489 ERB views, 6.6 GB SQLite database) in an isolated GCP **`n2-standard-8`** environment (`x86_64` Linux, **3 Puma workers × 3 threads**, `RAILS_ENV=production`) comparing stock **CRuby 4.0.10 `+YJIT`** vs **`rubun v0.4.3 +YJIT`** across **3 Latin-square cycles + 2 deterministic fixed-queue cycles** (**0 errors**, **36/36 HTTP 200 payload parity OK**, **36/36 routes faster**):
+Measured on **`aboard`** (an internal Rails 8.1 application — 962 Ruby files + 368 files across 6 bundled gems, 578 ERB views, 7.2 GB SQLite database) in an isolated GCP **`n2-standard-8`** environment (`x86_64` Linux, **3 Puma workers × 3 threads**, `RAILS_ENV=production`) comparing stock **CRuby 4.0.10 `+YJIT`** vs **`rubun v0.4.4 +YJIT`** across **3 Latin-square cycles + 2 deterministic fixed-queue cycles** (**0 errors**, **36/36 HTTP 200 payload parity OK**, **36/36 routes faster**):
 
 #### Multi-Worker Throughput (3 Puma workers × 3 threads, deterministic fixed-queue)
 
-| Mix / Concurrency | Throughput Δ (vs CRuby `+YJIT`) | CPU / req Δ | p95 Latency Δ |
+| Mix / Concurrency | Throughput Speedup (vs CRuby `+YJIT`) | CPU / req Speedup | p95 Latency Speedup |
 | :--- | ---: | ---: | ---: |
-| **Production Mix (`c=12`)** | **+41.7%** (`1.42×`) | **-31.0%** | **-25.4%** |
-| **Production Mix (`c=6`)** | **+40.6%** (`1.41×`) | **-29.8%** | **-10.8%** |
-| **HTML Mix (`c=6`)** | **+26.3%** (`1.26×`) | **-23.1%** | **-30.0%** |
+| **Production Mix (`c=6`)** | **`1.48×`** *(+47.9%)* | **`1.48×`** *(-32.3%)* | **`1.17×`** *(-14.5%)* |
+| **Production Mix (`c=12`)** | **`1.47×`** *(+47.4%)* | **`1.45×`** *(-31.2%)* | **`1.26×`** *(-20.8%)* |
+| **HTML Mix (`c=6`)** | **`1.39×`** *(+38.7%)* | **`1.34×`** *(-25.2%)* | **`1.31×`** *(-23.7%)* |
 
-*(In the 3-cycle steady-state open-loop mixes, throughput reached **`+54.4%`** on Prod Mix `c=6`, **`+45.4%`** on Prod Mix `c=12`, and **`+39.2%`** on HTML Mix `c=6` vs CRuby `+YJIT`.)*
+*(In the 3-cycle steady-state open-loop mixes, throughput reached **`1.40×`** on Prod Mix `c=6`, **`1.37×`** on HTML Mix `c=6`, and **`1.30×`** on Prod Mix `c=12` vs CRuby `+YJIT`.)*
 
 #### 36-Route Latency & Non-DB Ruby/Views Breakdown (3-cycle median)
 
-- **Production-weighted p50 latency:** **`-33.0%`** (weighted CPU **`-32.3%`**) · **36/36 routes faster**
-- **ERB Views rendering (`views_ms`, 20 HTML routes):** **`-31.1%` median** (up to **`-60.1%`** best route)
-- **Non-DB Ruby/Rails execution time (implied from 3-cycle p50 & SQLite share):** **`-31.2%` median** across all 36 routes (up to **`-88.4%`** on Ruby-heavy API routes)
+- **Production-weighted p50 speed:** **`1.48×`** *(-32.4%)* (weighted CPU **`1.48×`** / *-32.3%*) · **36/36 routes faster**
+- **ERB Views rendering (`views_ms`, 20 HTML routes):** **`1.51×` median** *(-33.7%)* (up to **`2.00×`** / *-50.0%* best route)
+- **Non-DB Ruby/Rails execution time (implied from 3-cycle p50 & SQLite share):** **`1.45×` median** *(-31.1%)* across all 36 routes (up to **`8.39×`** / *-88.1%* on Ruby-heavy API routes)
 
-| Category | Routes | End-to-End p50 Δ | Non-DB Ruby/Views Δ | Best Route p50 Δ | Median SQLite % |
+| Category | Routes | End-to-End p50 | Non-DB Ruby/Views | Best Route p50 | Median SQLite % |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **REST JSON API** | 4 | **-26.0%** | **-39.3%** | **-81.3%** *(CPU -80.6%)* | 26.2% |
-| **Internal Polling / API** | 4 | **-26.6%** | **-32.3%** | **-31.7%** *(CPU -32.9%)* | 18.4% |
-| **HTML / ERB Views** | 20 | **-16.8%** | **-32.1%** *(Views: **-31.1%**)* | **-32.0%** *(CPU -33.5%)* | 51.1% |
-| **JSON-RPC Endpoints** | 7 | **-15.9%** | **-26.6%** | **-25.3%** *(CPU -23.2%)* | 31.6% |
-| **Healthcheck** | 1 | **-7.2%** *(1.1ms)* | **-7.2%** | **-7.2%** *(CPU -8.5%)* | 0.0% |
-| **All Routes (Median)** | **36** | **-17.8%** *(Weighted: **-33.0%**)* | **-31.2%** | **-81.3%** | — |
+| **REST JSON API** | 4 | **1.32×** | **1.60×** | **5.35×** *(CPU 5.09×)* | 28.0% |
+| **Internal Polling / API** | 4 | **1.31×** | **1.41×** | **1.42×** *(CPU 1.44×)* | 17.5% |
+| **JSON-RPC Endpoints** | 7 | **1.20×** | **1.38×** | **1.54×** *(CPU 1.50×)* | 32.4% |
+| **HTML / ERB Views** | 20 | **1.18×** | **1.45×** *(Views: **1.51×**)* | **1.45×** *(CPU 1.56×)* | 50.5% |
+| **Healthcheck** | 1 | **1.11×** *(1.0ms)* | **1.11×** | **1.11×** *(CPU 1.14×)* | 0.0% |
+| **All Routes (Median)** | **36** | **1.20×** *(Weighted: **1.48×**)* | **1.45×** | **5.35×** | — |
 
-> **Amdahl's Law note:** On the 6.6 GB SQLite database, ~51% of median HTML request time is spent inside `libsqlite3` queries, which is why cutting non-DB Ruby/Views by **-27% to -39%** (ERB Views **-31.1%** median, up to **-60.1%**, and Ruby-bound API endpoints up to **-81.3%**) yields **-33.0%** production-weighted latency (**36/36 faster**) and **+26.3% to +41.7% multi-worker throughput**.
+> **Amdahl's Law note:** On the 7.2 GB SQLite database, ~50.5% of median HTML request time is spent inside `libsqlite3` queries, which is why speeding up non-DB Ruby/Views by **1.38× to 1.60×** (ERB Views **1.51×** median, up to **2.00×**, and Ruby-bound API endpoints up to **5.35×** end-to-end / **8.39×** non-DB) yields **1.48×** production-weighted speed (**36/36 faster**) and **1.39× to 1.48× multi-worker throughput**.
 
-#### Build, Warmup, Boot & Memory (6.6 GB DB, 3 workers)
+#### Build, Warmup, Boot & Memory (7.2 GB DB, 3 workers)
 
-- **AOT bundle (`v0.4.3`):** `956` Ruby files + `489` ERB views → `3,895` AOT methods (`43.0%`), `29.6 MB` `.so` in `41.6s` cold (8 cores).
-- **Warmup (108 reqs across 36 routes):** `18.71s` → **`13.55s` (`-27.6%`)**
-- **Boot (3-worker Puma cluster):** `5.85s` → **`5.84s` (`-0.2%`)**
-- **Steady-state cluster RSS (3 workers, fixed-queue `q_prod c=6`):** `2,094 MiB` → `2,195 MiB` (`+101 MiB` / `+4.8%` across 3 workers)
+- **AOT bundle (`v0.4.4`):** `962` Ruby files + `368` Ruby files across 6 bundled gems + `578` ERB views → `5,141` AOT methods (`44.2%`), `34.2 MB` `.so` in `45.2s` cold (8 cores).
+- **Warmup (108 reqs across 36 routes):** `18.03s` → **`13.48s` (`1.34×` faster)**
+- **Boot (3-worker Puma cluster):** `5.33s` → `5.85s` (`+0.52s` loading `34.2 MB` `.so`)
+- **Steady-state cluster RSS (3 workers, fixed-queue `q_prod c=6`):** `2,090 MiB` → `2,313 MiB` (`+223 MiB` / `+10.7%` across 3 workers)
 
 ### 2. Stacking `roundhouse --target ruby` + `rubun` vs Standalone `roundhouse` vs Stock Rails (10 routes — Official GCP `n2-standard-8`)
 
