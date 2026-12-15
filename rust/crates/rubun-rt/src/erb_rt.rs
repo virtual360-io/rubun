@@ -28,7 +28,188 @@
 use crate::core_rt::*;
 use crate::ruby_ffi::*;
 use libc::{c_char, c_int, c_long, c_void};
+use std::cell::Cell;
 use std::ptr;
+
+#[repr(C)]
+pub struct RubunErbStackLocals {
+    pub keys: *const ID,
+    pub vals: *const VALUE,
+    pub len: usize,
+}
+
+thread_local! {
+    static RUBUN_ERB_STACK_LOCALS_PTR: Cell<*const RubunErbStackLocals> = const { Cell::new(ptr::null()) };
+}
+
+#[inline(always)]
+pub unsafe fn rubun_erb_stack_locals_ptr() -> *const RubunErbStackLocals {
+    RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.get())
+}
+
+#[inline(always)]
+pub unsafe fn rubun_erb_stack_local_get_from(p: *const RubunErbStackLocals, id: ID) -> VALUE {
+    if p.is_null() {
+        return QUNDEF;
+    }
+    let sl = &*p;
+    let mut i = sl.len;
+    while i > 0 {
+        i -= 1;
+        if *sl.keys.add(i) == id {
+            return *sl.vals.add(i);
+        }
+    }
+    QUNDEF
+}
+
+#[inline(always)]
+pub unsafe fn rubun_erb_stack_local_get(id: ID) -> VALUE {
+    rubun_erb_stack_local_get_from(rubun_erb_stack_locals_ptr(), id)
+}
+
+#[inline(always)]
+pub unsafe fn rubun_erb_stack_locals_len() -> usize {
+    let p = RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.get());
+    if p.is_null() {
+        0
+    } else {
+        (*p).len
+    }
+}
+
+#[inline(never)]
+pub unsafe fn rubun_erb_stack_locals_to_hash() -> VALUE {
+    let p = RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.get());
+    if p.is_null() {
+        return rb_hash_new();
+    }
+    let sl = &*p;
+    let h = rb_hash_new_capa(sl.len as c_long);
+    for i in 0..sl.len {
+        rb_hash_aset(h, id2sym(*sl.keys.add(i)), *sl.vals.add(i));
+    }
+    h
+}
+
+/// Fast HTML-escape returning a plain `String` with exact CRuby encoding parity
+/// (used by fused `ERB::Escape.html_escape(expr.to_s)` / `CGI.escapeHTML(expr.to_s)`
+/// when static type hints predict `Integer`/`String`/`nil`).
+/// Returns `QUNDEF` if the input cannot be handled on the fast SIMD path so caller falls back.
+#[inline(always)]
+pub unsafe fn rubun_erb_html_escape_str_direct(val: VALUE) -> VALUE {
+    rubun_erb_init_enc_indices();
+    if nil_p(val) {
+        return rubun_erb_usascii_buf_new(0);
+    }
+    if fixnum_p(val) {
+        let dst = rubun_erb_usascii_buf_new(24);
+        rubun_erb_cat_fixnum(dst, fix2long(val) as c_long);
+        return dst;
+    }
+    if exact_str_p(val) {
+        let enc = string_encoding_index(val);
+        let len = rstring_len(val);
+        let dst = if enc == rubun_utf8_idx {
+            if len == 0 {
+                return rb_utf8_str_new(ptr::null(), 0);
+            }
+            rubun_erb_utf8_buf_new((len + 16) as c_long)
+        } else if enc == rubun_usascii_idx {
+            if len == 0 {
+                return rubun_erb_usascii_buf_new(0);
+            }
+            rubun_erb_usascii_buf_new((len + 16) as c_long)
+        } else {
+            return QUNDEF;
+        };
+        if rubun_erb_html_escape_into(dst, val) != 0 {
+            return dst;
+        }
+    }
+    QUNDEF
+}
+
+#[inline(always)]
+unsafe fn rubun_is_stdlib_html_escape(recv: VALUE, is_cgi: bool) -> bool {
+    static mut C_ERB_ESCAPE: VALUE = QUNDEF;
+    static mut C_CGI: VALUE = QUNDEF;
+    let expected = if is_cgi {
+        if C_CGI == QUNDEF {
+            let id_cgi = rb_intern(c"CGI".as_ptr());
+            if rb_const_defined_at(rb_cObject, id_cgi) != 0 {
+                let c = rb_const_get_at(rb_cObject, id_cgi);
+                if rb_type_p(c, RUBY_T_CLASS) || rb_type_p(c, RUBY_T_MODULE) {
+                    C_CGI = c;
+                    rubun_pin_static(ptr::addr_of_mut!(C_CGI));
+                }
+            }
+        }
+        C_CGI
+    } else {
+        if C_ERB_ESCAPE == QUNDEF {
+            let id_erb = rb_intern(c"ERB".as_ptr());
+            if rb_const_defined_at(rb_cObject, id_erb) != 0 {
+                let c_erb = rb_const_get_at(rb_cObject, id_erb);
+                if rb_type_p(c_erb, RUBY_T_CLASS) || rb_type_p(c_erb, RUBY_T_MODULE) {
+                    let id_esc = rb_intern(c"Escape".as_ptr());
+                    if rb_const_defined_at(c_erb, id_esc) != 0 {
+                        let c = rb_const_get_at(c_erb, id_esc);
+                        if rb_type_p(c, RUBY_T_CLASS) || rb_type_p(c, RUBY_T_MODULE) {
+                            C_ERB_ESCAPE = c;
+                            rubun_pin_static(ptr::addr_of_mut!(C_ERB_ESCAPE));
+                        }
+                    }
+                }
+            }
+        }
+        C_ERB_ESCAPE
+    };
+    expected != QUNDEF && recv == expected
+}
+
+/// Checked stdlib `ERB::Escape.html_escape(val.to_s)` / `CGI.escapeHTML(val.to_s)` fast path.
+/// Verifies `recv` matches top-level `::ERB::Escape` (is_cgi=false) or `::CGI` (is_cgi=true)
+/// before escaping `val` directly without allocating an intermediate `.to_s` String.
+#[inline(always)]
+pub unsafe fn rubun_erb_html_escape_checked(recv: VALUE, val: VALUE, is_cgi: bool) -> VALUE {
+    if !rubun_is_stdlib_html_escape(recv, is_cgi) {
+        return QUNDEF;
+    }
+    rubun_erb_html_escape_str_direct(val)
+}
+
+/// Zero-allocation fused `dst << ERB::Escape.html_escape(val.to_s)` / `dst << CGI.escapeHTML(val.to_s)`.
+/// Escapes `val` directly into `dst` (single NEON SIMD pass for String, direct decimal write for Fixnum)
+/// when `dst` is an unfrozen exact UTF-8/US-ASCII `String` and `esc_recv` is stdlib `ERB::Escape`/`CGI`.
+/// Returns 1 on fast-path completion, 0 to fall back to exact Ruby dispatch.
+#[inline(always)]
+pub unsafe fn rubun_erb_html_escape_append_checked(
+    dst: VALUE,
+    esc_recv: VALUE,
+    val: VALUE,
+    is_cgi: bool,
+) -> c_int {
+    rubun_erb_init_enc_indices();
+    if !exact_str_p(dst)
+        || obj_frozen(dst)
+        || !rubun_erb_enc_ok(string_encoding_index(dst))
+        || !rubun_is_stdlib_html_escape(esc_recv, is_cgi)
+    {
+        return 0;
+    }
+    if nil_p(val) {
+        return 1;
+    }
+    if fixnum_p(val) {
+        rubun_erb_cat_fixnum(dst, fix2long(val) as c_long);
+        return 1;
+    }
+    if exact_str_p(val) {
+        return rubun_erb_html_escape_into(dst, val);
+    }
+    0
+}
 
 // A view helper may capture, store, or rebind its block. Give it a Ruby Proc
 // with the source arity and a managed lexical frame, including when one helper
@@ -3555,6 +3736,29 @@ pub unsafe fn rubun_erb_render_partial_into(
     dst_ob: VALUE,
     dst_raw: VALUE,
 ) -> VALUE {
+    rubun_erb_render_partial_into_ex(idx, view, tmpl, locals, ptr::null(), dst_ob, dst_raw)
+}
+
+pub unsafe fn rubun_erb_render_partial_into_stack(
+    idx: c_int,
+    view: VALUE,
+    tmpl: VALUE,
+    stack_locals: *const RubunErbStackLocals,
+    dst_ob: VALUE,
+    dst_raw: VALUE,
+) -> VALUE {
+    rubun_erb_render_partial_into_ex(idx, view, tmpl, QUNDEF, stack_locals, dst_ob, dst_raw)
+}
+
+unsafe fn rubun_erb_render_partial_into_ex(
+    idx: c_int,
+    view: VALUE,
+    tmpl: VALUE,
+    locals: VALUE,
+    stack_locals: *const RubunErbStackLocals,
+    dst_ob: VALUE,
+    dst_raw: VALUE,
+) -> VALUE {
     if idx < 0 || idx >= rubun_erb_count || nil_p(dst_raw) {
         return QUNDEF;
     }
@@ -3581,6 +3785,12 @@ pub unsafe fn rubun_erb_render_partial_into(
     let tvp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tvp), tmpl, id_ivar_virtual_path);
     rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, tvp);
 
+    let prev_sl = RUBUN_ERB_STACK_LOCALS_PTR.with(|c| {
+        let old = c.get();
+        c.set(stack_locals);
+        old
+    });
+
     let ctx = RubunErbCallCtx {
         fn_ptr,
         view,
@@ -3595,6 +3805,7 @@ pub unsafe fn rubun_erb_render_partial_into(
         &mut state,
     );
 
+    RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.set(prev_sl));
     rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, old_vp);
     rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template, old_ct);
 

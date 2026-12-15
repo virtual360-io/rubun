@@ -6,6 +6,7 @@ mod codegen_main;
 mod erb;
 mod loader;
 mod sema;
+mod type_hints;
 
 use builder::{build_project, BuildConfig};
 use codegen::BuildMode;
@@ -40,6 +41,7 @@ Options:
   --rails-app-dir DIR                    Rails app root for ERB discovery in --patch-bundle mode
   --erb-dir DIR                          Extra ERB view directory to compile AOT (repeatable)
   --all-engine-views                     Auto-discover ERBs in vendor/*/app/{{views,components}} and engines/*
+  --type-hints FILE                      Optional tool-agnostic JSON static type hints (RBS / roundhouse --check)
   --bundle-name NAME                     Init_<NAME> symbol for bundle modes
   --disallow-code-generation-from-strings  Raise Rubun::EvalError on runtime eval
   --no-sealed-builtins                   Disable inline sealed built-in fast paths
@@ -120,6 +122,7 @@ fn main() {
     let mut gem_files = BTreeMap::new();
     let mut excluded_roots = Vec::new();
     let mut all_engine_views = false;
+    let mut type_hints_path: Option<String> = None;
     let mut bundle_name: Option<String> = None;
     let mut stats = true;
     let mut verbose = false;
@@ -232,6 +235,10 @@ fn main() {
                 }
             }
             "--all-engine-views" => all_engine_views = true,
+            "--type-hints" => {
+                i += 1;
+                type_hints_path = raw_args.get(i).map(|s| expand_path(s));
+            }
             "--bundle-name" => {
                 i += 1;
                 bundle_name = raw_args.get(i).cloned();
@@ -354,6 +361,7 @@ fn main() {
         rails_app_dir,
         erb_dirs,
         all_engine_views,
+        type_hints_path,
         gem_dirs,
         gem_files,
         excluded_roots,

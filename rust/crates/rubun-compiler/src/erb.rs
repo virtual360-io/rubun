@@ -85,6 +85,7 @@ pub struct ErbTemplateUnit<'a> {
     pub uses_tag_fusion: bool,
     pub uses_yield: bool,
     pub direct_layout_yield: bool,
+    pub uses_local_assigns: bool,
     pub static_bytes: usize,
 }
 
@@ -666,6 +667,7 @@ fn build_template_unit<'a>(src: &'a ErbSource) -> Option<ErbTemplateUnit<'a>> {
         uses_tag_fusion,
         uses_yield,
         direct_layout_yield,
+        uses_local_assigns,
         static_bytes,
     ) = {
         let prog = parsed.node().as_program_node()?;
@@ -741,6 +743,7 @@ fn build_template_unit<'a>(src: &'a ErbSource) -> Option<ErbTemplateUnit<'a>> {
 
         let static_bytes = count_static_bytes(&body);
         let (uses_yield, direct_layout_yield) = analyze_yield(&body);
+        let uses_local_assigns = uses_local_assigns_var(&body);
 
         (
             all_locals,
@@ -750,6 +753,7 @@ fn build_template_unit<'a>(src: &'a ErbSource) -> Option<ErbTemplateUnit<'a>> {
             uses_tag_fusion,
             uses_yield,
             direct_layout_yield,
+            uses_local_assigns,
             static_bytes,
         )
     };
@@ -775,8 +779,63 @@ fn build_template_unit<'a>(src: &'a ErbSource) -> Option<ErbTemplateUnit<'a>> {
         uses_tag_fusion,
         uses_yield,
         direct_layout_yield,
+        uses_local_assigns,
         static_bytes,
     })
+}
+
+fn uses_local_assigns_var(node: &Node<'_>) -> bool {
+    struct V {
+        found: bool,
+    }
+    impl<'pr> Visit<'pr> for V {
+        fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if n.name().as_slice() == b"local_assigns" {
+                self.found = true;
+            }
+        }
+        fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            if n.name().as_slice() == b"local_assigns" {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_write_node(self, n);
+        }
+        fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            if n.name().as_slice() == b"local_assigns" {
+                self.found = true;
+            }
+        }
+        fn visit_local_variable_operator_write_node(
+            &mut self,
+            n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+        ) {
+            if n.name().as_slice() == b"local_assigns" {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, n);
+        }
+        fn visit_local_variable_or_write_node(
+            &mut self,
+            n: &ruby_prism::LocalVariableOrWriteNode<'pr>,
+        ) {
+            if n.name().as_slice() == b"local_assigns" {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, n);
+        }
+        fn visit_local_variable_and_write_node(
+            &mut self,
+            n: &ruby_prism::LocalVariableAndWriteNode<'pr>,
+        ) {
+            if n.name().as_slice() == b"local_assigns" {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, n);
+        }
+    }
+    let mut v = V { found: false };
+    v.visit(node);
+    v.found
 }
 
 pub fn fusable_tag_call<'pr>(node: &Node<'pr>) -> Option<FusedTag<'pr>> {

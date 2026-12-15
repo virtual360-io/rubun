@@ -6,6 +6,7 @@ use crate::erb::{
     escape_html_static, is_boolean_attr, static_key_name, ErbTemplateUnit, FusedTag,
 };
 use crate::sema::{ArityKind, AttrKind, DualEntry, MethodInfo, Sema, Visibility};
+use crate::type_hints::{TypeHints, TypeRef};
 use ruby_prism::{
     ArrayNode, BlockParameterNode, CallNode, ClassNode, DefNode, ModuleNode, Node,
     SingletonClassNode,
@@ -24,7 +25,7 @@ pub enum BuildMode {
     RailsServer,
 }
 
-pub struct CodegenOptions {
+pub struct CodegenOptions<'a> {
     pub split_parts: usize,
     pub mode: BuildMode,
     pub disallow_eval: bool,
@@ -32,6 +33,7 @@ pub struct CodegenOptions {
     pub bundle_name: String,
     pub rails_app_dir: Option<String>,
     pub entry_file_id: usize,
+    pub type_hints: Option<&'a TypeHints>,
 }
 
 pub struct CodegenPart {
@@ -102,7 +104,9 @@ pub struct Ctx {
     pub prev_exc_var: Option<String>,
     pub no_block_variant: bool,
     pub in_erb: bool,
+    pub erb_rel_path: Option<String>,
     pub erb_bare_locals: Option<HashSet<String>>,
+    pub var_types: HashMap<String, TypeRef>,
     pub cur_visibility: Visibility,
     pub in_sclass: bool,
     pub out: String,
@@ -118,6 +122,7 @@ pub struct Codegen<'a> {
     pub bundle_name: String,
     pub rails_app_dir: Option<String>,
     pub entry_file_id: usize,
+    pub type_hints: Option<&'a TypeHints>,
 
     pub id_pool: HashMap<String, usize>,
     pub id_order: Vec<String>,
@@ -145,7 +150,7 @@ impl<'a> Codegen<'a> {
     pub fn new(
         sema: &'a Sema<'a>,
         erb_templates: &'a [ErbTemplateUnit<'a>],
-        opts: CodegenOptions,
+        opts: CodegenOptions<'a>,
     ) -> Self {
         let split_parts = opts.split_parts.max(1);
         Self {
@@ -158,6 +163,7 @@ impl<'a> Codegen<'a> {
             bundle_name: opts.bundle_name,
             rails_app_dir: opts.rails_app_dir,
             entry_file_id: opts.entry_file_id,
+            type_hints: opts.type_hints,
             id_pool: HashMap::new(),
             id_order: Vec::new(),
             fstr_pool: HashMap::new(),
@@ -543,7 +549,9 @@ impl<'a> Codegen<'a> {
             prev_exc_var: None,
             no_block_variant: false,
             in_erb: false,
+            erb_rel_path: None,
             erb_bare_locals: None,
+            var_types: HashMap::new(),
             cur_visibility: Visibility::Public,
             in_sclass: false,
             out: String::new(),
@@ -606,6 +614,17 @@ impl<'a> Codegen<'a> {
             Some("erb_env".to_string())
         };
 
+        let mut erb_var_types: HashMap<String, TypeRef> = HashMap::new();
+        if let Some(hints) = self.type_hints {
+            if let Some(eh) = hints.lookup_erb(&tunit.rel_path) {
+                for (k, ty) in &eh.locals {
+                    if *ty != TypeRef::Untyped {
+                        erb_var_types.insert(k.clone(), ty.clone());
+                    }
+                }
+            }
+        }
+
         let mut ctx = Ctx {
             part,
             file_id: None,
@@ -629,11 +648,13 @@ impl<'a> Codegen<'a> {
             prev_exc_var: None,
             no_block_variant: false,
             in_erb: true,
+            erb_rel_path: Some(tunit.rel_path.to_string()),
             erb_bare_locals: if bare_set.is_empty() {
                 None
             } else {
                 Some(bare_set.clone())
             },
+            var_types: erb_var_types,
             cur_visibility: Visibility::Public,
             in_sclass: false,
             out: String::new(),
@@ -670,15 +691,27 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        let w1 = self.emit_lvar_write(&ctx, "local_assigns", "local_assigns");
+        if tunit.uses_local_assigns {
+            ctx.out.push_str(
+                "    let local_assigns: VALUE = if local_assigns == QUNDEF { rubun_erb_stack_locals_to_hash() } else { local_assigns };\n",
+            );
+            let w1 = self.emit_lvar_write(&ctx, "local_assigns", "local_assigns");
+            let _ = writeln!(ctx.out, "    {};", w1);
+        } else {
+            let w1 = self.emit_lvar_write(&ctx, "local_assigns", "QNIL");
+            let _ = writeln!(ctx.out, "    {};", w1);
+        }
         let w2 = self.emit_lvar_write(&ctx, "output_buffer", "output_buffer");
-        let _ = writeln!(ctx.out, "    {};", w1);
         let _ = writeln!(ctx.out, "    {};", w2);
 
         if tunit.has_strict_locals {
-            ctx.out.push_str("    if !rb_type_p(local_assigns, RUBY_T_HASH) { return QUNDEF; }\n");
+            ctx.out.push_str(
+                "    let _sl_is_stack = local_assigns == QUNDEF;\n    if !_sl_is_stack && !rb_type_p(local_assigns, RUBY_T_HASH) { return QUNDEF; }\n",
+            );
             if tunit.strict_nokey {
-                ctx.out.push_str("    if !rhash_empty_p(local_assigns) { return QUNDEF; }\n");
+                ctx.out.push_str(
+                    "    if _sl_is_stack { if rubun_erb_stack_locals_len() != 0 { return QUNDEF; } } else if !rhash_empty_p(local_assigns) { return QUNDEF; }\n",
+                );
             } else {
                 ctx.out.push_str("    let mut _sl_matched: usize = 0;\n");
                 for k in &tunit.strict_req_keys {
@@ -686,8 +719,8 @@ impl<'a> Codegen<'a> {
                     let kid = self.intern_id(k);
                     let _ = writeln!(
                         ctx.out,
-                        "    let {}: VALUE = rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF);",
-                        tv, kid
+                        "    let {}: VALUE = if _sl_is_stack {{ rubun_erb_stack_local_get({}) }} else {{ rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) }};",
+                        tv, kid, kid
                     );
                     let _ = writeln!(ctx.out, "    if {} == QUNDEF {{ return QUNDEF; }}", tv);
                     ctx.out.push_str("    _sl_matched += 1;\n");
@@ -702,14 +735,15 @@ impl<'a> Codegen<'a> {
                     let kid = self.intern_id(k);
                     let _ = writeln!(
                         ctx.out,
-                        "    let {}: VALUE = rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF);",
-                        tv, kid
+                        "    let {}: VALUE = if _sl_is_stack {{ rubun_erb_stack_local_get({}) }} else {{ rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) }};",
+                        tv, kid, kid
                     );
                     let _ = writeln!(ctx.out, "    if {} != QUNDEF {{ _sl_matched += 1; }}", tv);
                     opt_tmps.push((k.clone(), tv));
                 }
-                ctx.out
-                    .push_str("    if rhash_size(local_assigns) != _sl_matched { return QUNDEF; }\n");
+                ctx.out.push_str(
+                    "    let _sl_total = if _sl_is_stack { rubun_erb_stack_locals_len() } else { rhash_size(local_assigns) };\n    if _sl_total != _sl_matched { return QUNDEF; }\n",
+                );
 
                 if let Some(ref sl_res) = tunit.strict_result {
                     let sl_prog = sl_res.node().as_program_node().unwrap();
@@ -740,7 +774,28 @@ impl<'a> Codegen<'a> {
             }
         } else if !tunit.assigned_locals.is_empty() || !tunit.bare_call_names.is_empty() {
             ctx.out.push_str(
-                "    if rb_type_p(local_assigns, RUBY_T_HASH) && !rhash_empty_p(local_assigns) {\n",
+                "    if local_assigns == QUNDEF {\n        let _sl_ptr = rubun_erb_stack_locals_ptr();\n",
+            );
+            for lv in &tunit.assigned_locals {
+                let tv = self.next_tmp();
+                let lvid = self.intern_id(lv);
+                let _ = writeln!(
+                    ctx.out,
+                    "        let {}: VALUE = rubun_erb_stack_local_get_from(_sl_ptr, {});",
+                    tv, lvid
+                );
+                let wlv = self.emit_lvar_write(&ctx, lv, &tv);
+                let _ = writeln!(ctx.out, "        if {} != QUNDEF {{ {}; }}", tv, wlv);
+            }
+            for nm in &tunit.bare_call_names {
+                let lkey = format!("__erb_loc_{}", nm);
+                let nmid = self.intern_id(nm);
+                let expr = format!("rubun_erb_stack_local_get_from(_sl_ptr, {})", nmid);
+                let wnm = self.emit_lvar_write(&ctx, &lkey, &expr);
+                let _ = writeln!(ctx.out, "        {};", wnm);
+            }
+            ctx.out.push_str(
+                "    } else if rb_type_p(local_assigns, RUBY_T_HASH) && !rhash_empty_p(local_assigns) {\n",
             );
             for lv in &tunit.assigned_locals {
                 let tv = self.next_tmp();
@@ -1962,6 +2017,18 @@ impl<'a> Codegen<'a> {
 
         let fixed_sig = !uses_keywords && !has_opt && !has_rest && req_count <= 6;
 
+        let mut m_var_types: HashMap<String, TypeRef> = HashMap::new();
+        if let Some(hints) = self.type_hints {
+            let mi = &self.sema.methods[midx];
+            if let Some(mh) = hints.lookup_method(&mi.owner_path, mi.is_singleton, &mi.name) {
+                for p in &mh.params {
+                    if p.param_type != TypeRef::Untyped {
+                        m_var_types.insert(p.name.clone(), p.param_type.clone());
+                    }
+                }
+            }
+        }
+
         let mut mctx = Ctx {
             part,
             file_id: Some(file_id),
@@ -1995,7 +2062,9 @@ impl<'a> Codegen<'a> {
             prev_exc_var: None,
             no_block_variant: false,
             in_erb: false,
+            erb_rel_path: None,
             erb_bare_locals: None,
+            var_types: m_var_types,
             cur_visibility: Visibility::Public,
             in_sclass,
             out: String::new(),
@@ -2207,6 +2276,18 @@ impl<'a> Codegen<'a> {
             )
         };
 
+        let mut init_var_types: HashMap<String, TypeRef> = HashMap::new();
+        if let Some(hints) = self.type_hints {
+            let mi = &self.sema.methods[midx];
+            if let Some(mh) = hints.lookup_method(&mi.owner_path, mi.is_singleton, &mi.name) {
+                for p in &mh.params {
+                    if p.param_type != TypeRef::Untyped {
+                        init_var_types.insert(p.name.clone(), p.param_type.clone());
+                    }
+                }
+            }
+        }
+
         // 1. No-block fast_fn
         let mut nb_ctx = Ctx {
             part,
@@ -2231,7 +2312,9 @@ impl<'a> Codegen<'a> {
             prev_exc_var: None,
             no_block_variant: true,
             in_erb: false,
+            erb_rel_path: None,
             erb_bare_locals: None,
+            var_types: init_var_types.clone(),
             cur_visibility: Visibility::Public,
             in_sclass,
             out: String::new(),
@@ -2266,6 +2349,7 @@ impl<'a> Codegen<'a> {
         let mut w_ctx = nb_ctx;
         w_ctx.no_block_variant = false;
         w_ctx.loop_stack.clear();
+        w_ctx.var_types = init_var_types;
         w_ctx.out = String::new();
         if may_clobber_backref {
             w_ctx.out.push_str("    let _rubun_backref_guard = RubunBackrefGuard::save();\n");

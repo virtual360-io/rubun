@@ -1137,6 +1137,9 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+        if a == -12 {
+            return crate::fast_wave14::rubun_ic_ar_read_fast(&mut (*ic).ivc, recv, (*ic).fast_fn as VALUE, id);
+        }
         if a == -4 {
             return rb_funcallv(recv, id, 0, ptr::null());
         }
@@ -1159,6 +1162,9 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         }
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2);
+        }
+        if a == -12 {
+            return crate::fast_wave14::rubun_ic_ar_read_fast(&mut (*ic).ivc, recv, (*ic).fast_fn2 as VALUE, id);
         }
         if a == -4 {
             return rb_funcallv(recv, id, 0, ptr::null());
@@ -1205,6 +1211,12 @@ pub unsafe fn rubun_ic_call0_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALU
             let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
             return fun(0, ptr::null_mut(), recv);
         }
+    }
+    let col_str = crate::fast_wave14::rubun_resolve_ar_attr_reader(rk, recv, id);
+    if col_str != QUNDEF {
+        rubun_aot_id_add(id);
+        rubun_ic_populate(ic, rk, id, col_str as *mut c_void, -12, 0);
+        return crate::fast_wave14::rubun_ic_ar_read_fast(&mut (*ic).ivc, recv, col_str, id);
     }
     rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
     rb_funcallv(recv, id, 0, ptr::null())
