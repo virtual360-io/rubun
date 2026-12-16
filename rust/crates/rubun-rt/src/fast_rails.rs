@@ -8216,6 +8216,23 @@ pub(crate) unsafe fn stock_method(owner: VALUE, name: ID, file: &[u8]) -> bool {
         && std::slice::from_raw_parts(rstring_ptr(path), rstring_len(path) as usize).ends_with(file)
 }
 
+/// Like `stock_method`, but allows `name` to be inherited from an ancestor class or included module
+/// as long as its defining `source_location` ends with `file` (rejects app overrides & monkey-patches).
+pub(crate) unsafe fn inherited_stock_method(klass: VALUE, name: ID, file: &[u8]) -> bool {
+    let symbol = id2sym(name);
+    if rb_method_boundp(klass, name, 0) == 0 {
+        return false;
+    }
+    let method = rb_funcallv(klass, rb_intern(c"instance_method".as_ptr()), 1, &symbol);
+    let loc = rb_funcallv(method, rb_intern(c"source_location".as_ptr()), 0, ptr::null());
+    if !exact_ary_p(loc) {
+        return false;
+    }
+    let path = rarray_aref(loc, 0);
+    exact_str_p(path)
+        && std::slice::from_raw_parts(rstring_ptr(path), rstring_len(path) as usize).ends_with(file)
+}
+
 unsafe fn json_date_pattern(regex: VALUE, expected: &[u8]) -> bool {
     if special_const_p(regex) || rbasic_class(regex) != rb_cRegexp {
         return false;

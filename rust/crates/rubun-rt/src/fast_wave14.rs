@@ -1775,12 +1775,15 @@ unsafe extern "C" fn rubun_ar_pk_reset_hook(self_val: VALUE) -> VALUE {
 
 #[inline(always)]
 unsafe fn ar_read_attr_direct_ivc(ivc: *mut RubunIvarCache, record: VALUE, attr_name: VALUE) -> VALUE {
+    if id_ivar_ar_attributes == 0 {
+        return QUNDEF;
+    }
     let las = rubun_ivar_get_ic(ivc, record, id_ivar_ar_attributes);
     rubun_lazy_attr_fetch_value_fast(las, attr_name)
 }
 
 #[inline(always)]
-unsafe fn ar_read_attr_direct(record: VALUE, attr_name: VALUE) -> VALUE {
+pub(crate) unsafe fn ar_read_attr_direct(record: VALUE, attr_name: VALUE) -> VALUE {
     static mut ivc_attrs: RubunIvarCache = RubunIvarCache::new();
     ar_read_attr_direct_ivc(ptr::addr_of_mut!(ivc_attrs), record, attr_name)
 }
