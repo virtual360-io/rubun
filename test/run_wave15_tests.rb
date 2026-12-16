@@ -254,6 +254,22 @@ File.write(dummy_rb, <<~'RUBY')
       end
       total
     end
+
+    def self.w25_time_current
+      Time.current
+    end
+
+    def self.w25_twz_cmp_all(a, b)
+      [a < b, a <= b, a > b, a >= b]
+    end
+
+    def self.w25_twz_dur_arith(t, d)
+      [t - d, t + d]
+    end
+
+    def self.w25_float_to_i(x)
+      x.to_i
+    end
   end
 
   class RubunW23Item
@@ -1298,7 +1314,218 @@ begin
   end
 end
 
-# 10g. GC.compact stress across all Wave 15 / 23 / 24 caches!
+# 10h. Wave 25: Time.current, TimeZone#now, Numeric#seconds/#minutes/#hours, Duration#ago/#since,
+#      TimeWithZone#+/#-, AOT TWZ comparisons + Float#to_i, AS::JSON.encode scratch reuse & UTF-8
+begin
+  require "active_support/testing/time_helpers"
+  prev_tz = Time.zone
+  prev_def = Time.zone_default
+
+  # 1) Time.current & TimeZone#now in UTC and America/Sao_Paulo
+  ["UTC", "America/Sao_Paulo", "Asia/Tokyo"].each do |zname|
+    Time.zone = zname
+    c1 = Time.current
+    c2 = RubunW15Dummy.w25_time_current
+    c3 = Time.zone.now
+    c_orig = Time.send(:__rubun_orig_time_current)
+    assert_eq(ActiveSupport::TimeWithZone, c1.class, "W25 Time.current class (#{zname})")
+    assert_eq(ActiveSupport::TimeWithZone, c2.class, "W25 AOT Time.current class (#{zname})")
+    assert_eq(ActiveSupport::TimeWithZone, c3.class, "W25 TimeZone#now class (#{zname})")
+    assert_eq(c_orig.time_zone, c1.time_zone, "W25 Time.current zone (#{zname})")
+    assert_eq(c_orig.utc?, c1.utc?, "W25 Time.current utc? (#{zname})")
+    assert_eq(c_orig.utc_offset, c1.utc_offset, "W25 Time.current utc_offset (#{zname})")
+    assert_eq(c_orig.zone, c1.zone, "W25 Time.current abbr (#{zname})")
+    assert_eq(c_orig.instance_variables, c1.instance_variables, "W25 Time.current exact ivar shape (#{zname})")
+    assert_eq(true, (c1.to_f - c_orig.to_f).abs < 2.0, "W25 Time.current timestamp close (#{zname})")
+    assert_eq(true, (c2.to_f - c_orig.to_f).abs < 2.0, "W25 AOT Time.current timestamp close (#{zname})")
+    assert_eq(true, (c3.to_f - c_orig.to_f).abs < 2.0, "W25 TimeZone#now timestamp close (#{zname})")
+  end
+
+  # 2) Time.zone = nil + Time.zone_default fallback
+  Time.zone = nil
+  Time.zone_default = nil
+  c_nil = Time.current
+  assert_eq(Time, c_nil.class, "W25 Time.current returns local Time when Time.zone & zone_default nil")
+  Time.zone_default = ActiveSupport::TimeZone["UTC"]
+  c_def = Time.current
+  assert_eq(ActiveSupport::TimeWithZone, c_def.class, "W25 Time.current uses Time.zone_default")
+  assert_eq("UTC", c_def.zone, "W25 Time.current zone_default is UTC")
+  Time.zone_default = nil
+  Time.zone = "America/Sao_Paulo"
+
+  # 3) Numeric#seconds/#minutes/#hours exact parity (0, small cached, negative, large, float)
+  [0, 1, 15, 75, 127, 128, -5, 500].each do |n|
+    [:seconds, :second, :minutes, :minute, :hours, :hour].each do |m|
+      orig_m = case m
+               when :seconds, :second then :__rubun_orig_num_seconds
+               when :minutes, :minute then :__rubun_orig_num_minutes
+               else :__rubun_orig_num_hours
+               end
+      d_fast = n.public_send(m)
+      d_orig = n.public_send(orig_m)
+      assert_eq(d_orig, d_fast, "W25 #{n}.#{m} value parity")
+      assert_eq(d_orig.parts, d_fast.parts, "W25 #{n}.#{m} parts parity")
+      assert_eq(d_orig.send(:variable?), d_fast.send(:variable?), "W25 #{n}.#{m} variable? parity")
+      assert_eq(true, d_fast.instance_variable_get(:@parts).frozen?, "W25 #{n}.#{m} @parts frozen")
+      # Mutating .parts dup must NEVER corrupt cached @parts
+      pdup = d_fast.parts
+      pdup[:extra] = 99
+      assert_eq(d_orig.parts, n.public_send(m).parts, "W25 #{n}.#{m} .parts dup isolation")
+    end
+  end
+  assert_eq(1.5.send(:__rubun_orig_num_minutes), 1.5.minutes, "W25 Float#minutes fallback parity")
+
+  # 4) Duration#ago/#until/#before & #since/#after/#from_now (0-arg, 1-arg TWZ, DST, calendar, float, error)
+  ny_tz = ActiveSupport::TimeZone["America/New_York"]
+  # Pre-spring-forward: 2024-03-10 01:30 EST (UTC-5) -> +2 hours = 04:30 EDT (UTC-4)!
+  pre_dst = ny_tz.local(2024, 3, 10, 1, 30, 0)
+  [
+    75.minutes, 30.seconds, 2.hours, 0.seconds, (-10).minutes,
+    1.day, 1.month, 1.5.seconds, (1.hour + 30.minutes),
+    ActiveSupport::Duration.new(45, {})
+  ].each do |d|
+    [:ago, :until, :before].each do |m|
+      got = d.public_send(m, pre_dst)
+      exp = d.send(:__rubun_orig_dur_ago, pre_dst)
+      assert_eq(exp, got, "W25 #{d.inspect}.#{m}(pre_dst) value parity")
+      assert_eq(exp.utc_offset, got.utc_offset, "W25 #{d.inspect}.#{m}(pre_dst) DST offset parity")
+      assert_eq(exp.zone, got.zone, "W25 #{d.inspect}.#{m}(pre_dst) DST zone abbr parity")
+    end
+    [:since, :after, :from_now].each do |m|
+      got = d.public_send(m, pre_dst)
+      exp = d.send(:__rubun_orig_dur_since, pre_dst)
+      assert_eq(exp, got, "W25 #{d.inspect}.#{m}(pre_dst) value parity")
+      assert_eq(exp.utc_offset, got.utc_offset, "W25 #{d.inspect}.#{m}(pre_dst) DST offset parity")
+      assert_eq(exp.zone, got.zone, "W25 #{d.inspect}.#{m}(pre_dst) DST zone abbr parity")
+    end
+  end
+  # 0-arg Duration#ago/#since close to original & right timezone
+  a0 = 75.minutes.ago
+  a0_orig = 75.minutes.send(:__rubun_orig_dur_ago)
+  assert_eq(a0_orig.time_zone, a0.time_zone, "W25 0-arg 75.minutes.ago zone")
+  assert_eq(true, (a0.to_f - a0_orig.to_f).abs < 2.0, "W25 0-arg 75.minutes.ago timestamp close")
+  s0 = 2.hours.since
+  s0_orig = 2.hours.send(:__rubun_orig_dur_since)
+  assert_eq(s0_orig.time_zone, s0.time_zone, "W25 0-arg 2.hours.since zone")
+  assert_eq(true, (s0.to_f - s0_orig.to_f).abs < 2.0, "W25 0-arg 2.hours.since timestamp close")
+  # Date & nil fallback
+  assert_eq(75.minutes.send(:__rubun_orig_dur_ago, Date.new(2026, 12, 16)), 75.minutes.ago(Date.new(2026, 12, 16)), "W25 Duration#ago(Date) fallback")
+  arg_err = false
+  begin
+    75.minutes.ago(nil)
+  rescue ArgumentError
+    arg_err = true
+  end
+  assert_eq(true, arg_err, "W25 Duration#ago(nil) raises ArgumentError")
+
+  # 5) TimeWithZone#- & #+ (TWZ - TWZ, TWZ - Time, TWZ +/- fixed Duration, TWZ +/- calendar Duration, TWZ +/- numeric)
+  t_a = pre_dst
+  t_b = 2.hours.since(pre_dst)
+  assert_eq(t_b.send(:__rubun_orig_twz_minus, t_a), t_b - t_a, "W25 TWZ - TWZ parity")
+  assert_eq(t_b.send(:__rubun_orig_twz_minus, t_a.utc), t_b - t_a.utc, "W25 TWZ - Time parity")
+  [75.minutes, 2.hours, 1.day, 1.5.seconds, 120].each do |other|
+    assert_eq(t_a.send(:__rubun_orig_twz_minus, other), t_a - other, "W25 TWZ - #{other.inspect} parity")
+    assert_eq(t_a.send(:__rubun_orig_twz_plus, other), t_a + other, "W25 TWZ + #{other.inspect} parity")
+  end
+  aot_sub, aot_add = RubunW15Dummy.w25_twz_dur_arith(t_a, 2.hours)
+  assert_eq(t_a.send(:__rubun_orig_twz_minus, 2.hours), aot_sub, "W25 AOT TWZ - 2.hours parity")
+  assert_eq(t_a.send(:__rubun_orig_twz_plus, 2.hours), aot_add, "W25 AOT TWZ + 2.hours parity")
+  assert_eq(-14400, aot_add.utc_offset, "W25 AOT TWZ + 2.hours DST offset (-04:00)")
+
+  # 6) AOT TWZ/Time comparisons & Float#to_i
+  t_eq = t_a.in_time_zone("UTC")
+  assert_eq([true, true, false, false], RubunW15Dummy.w25_twz_cmp_all(t_a, t_b), "W25 AOT TWZ < TWZ")
+  assert_eq([false, true, false, true], RubunW15Dummy.w25_twz_cmp_all(t_a, t_eq), "W25 AOT TWZ == TWZ across zones")
+  assert_eq([false, false, true, true], RubunW15Dummy.w25_twz_cmp_all(t_b, t_a), "W25 AOT TWZ > TWZ")
+  assert_eq([true, true, false, false], RubunW15Dummy.w25_twz_cmp_all(t_a, t_b.utc), "W25 AOT TWZ < Time")
+  assert_eq([false, true, false, true], RubunW15Dummy.w25_twz_cmp_all(t_a.utc, t_a), "W25 AOT Time == TWZ")
+  assert_eq(42, RubunW15Dummy.w25_float_to_i(42.9), "W25 AOT Float#to_i positive")
+  assert_eq(-1, RubunW15Dummy.w25_float_to_i(-1.9), "W25 AOT Float#to_i negative")
+  assert_eq(0, RubunW15Dummy.w25_float_to_i(-0.5), "W25 AOT Float#to_i neg zero")
+  assert_eq((1e25).to_i, RubunW15Dummy.w25_float_to_i(1e25), "W25 AOT Float#to_i Bignum fallback")
+  nan_err = false
+  begin
+    RubunW15Dummy.w25_float_to_i(Float::NAN)
+  rescue FloatDomainError
+    nan_err = true
+  end
+  assert_eq(true, nan_err, "W25 AOT Float::NAN.to_i raises FloatDomainError")
+
+  # 7) ActiveSupport::Testing::TimeHelpers#travel_to deopt AND re-enable!
+  th = Object.new
+  th.extend(ActiveSupport::Testing::TimeHelpers)
+  frozen_at = Time.utc(2020, 6, 15, 12, 0, 0)
+  Time.zone = "America/Sao_Paulo"
+  th.travel_to(frozen_at) do
+    assert_eq(frozen_at.in_time_zone("America/Sao_Paulo"), Time.current, "W25 Time.current respects travel_to")
+    assert_eq(frozen_at.in_time_zone("America/Sao_Paulo"), RubunW15Dummy.w25_time_current, "W25 AOT Time.current respects travel_to")
+    assert_eq(frozen_at.in_time_zone("America/Sao_Paulo"), Time.zone.now, "W25 TimeZone#now respects travel_to")
+    assert_eq((frozen_at - 4500).in_time_zone("America/Sao_Paulo"), 75.minutes.ago, "W25 75.minutes.ago respects travel_to")
+    assert_eq((frozen_at + 7200).in_time_zone("America/Sao_Paulo"), 2.hours.since, "W25 2.hours.since respects travel_to")
+  end
+  assert_eq(true, Time.current.year >= 2026, "W25 Time.current re-enables cleanly after travel_to")
+
+  # 8) ActiveSupport::JSON.encode scratch reuse, re-entrancy, exception safety, non-UTC TWZ, UTF-8 single-pass
+  # Large >4KB payload repeated (exercises scratch reuse)
+  large_obj = { items: Array.new(120) { |i| { id: i, slug: "slug-ascii-#{i}-#{'x' * 30}", ts: pre_dst } } }
+  j1 = ActiveSupport::JSON.encode(large_obj)
+  j2 = ActiveSupport::JSON.encode(large_obj)
+  assert_eq(true, j1.bytesize > 8192, "W25 JSON large payload > 8KB")
+  assert_eq(j1, j2, "W25 JSON scratch buffer reuse identical")
+  assert_eq(JSON.parse(j1)["items"].first["ts"], pre_dst.as_json, "W25 JSON non-UTC TWZ cached offset parity")
+
+  # Re-entrant nested ActiveSupport::JSON.encode inside as_json (>4KB outer + >4KB inner)
+  reent = Object.new
+  reent.define_singleton_method(:as_json) do |*_a|
+    inner = ActiveSupport::JSON.encode({ pad: "y" * 6000 })
+    { nested_len: inner.bytesize }
+  end
+  outer_reent = ActiveSupport::JSON.encode({ pad: "x" * 6000, sub: reent })
+  assert_eq(6010, JSON.parse(outer_reent)["sub"]["nested_len"], "W25 JSON scratch re-entrancy safe")
+
+  # Exception raised mid-encode on >4KB payload must release JSON_SCRATCH_IN_USE cleanly
+  boom_obj = Object.new
+  boom_obj.define_singleton_method(:as_json) { |*_a| raise RuntimeError, "w25_json_boom" }
+  raised_boom = false
+  begin
+    ActiveSupport::JSON.encode({ pad: "z" * 6000, boom: boom_obj })
+  rescue RuntimeError => e
+    raised_boom = (e.message == "w25_json_boom")
+  end
+  assert_eq(true, raised_boom, "W25 JSON exception propagates cleanly")
+  assert_eq(j1, ActiveSupport::JSON.encode(large_obj), "W25 JSON scratch reusable after exception")
+
+  # Fresh CODERANGE_UNKNOWN strings: pure ASCII, multibyte UTF-8, broken UTF-8, ASCII-8BIT 7-bit & binary
+  unk_ascii = String.new("hello_ascii_world_1234567890", encoding: "UTF-8")
+  unk_utf8 = String.new("olá ação 🚀 café 1234567890", encoding: "UTF-8")
+  unk_bin_ok = String.new("abcdef0123456789abcdef0123456789", encoding: "ASCII-8BIT")
+  assert_eq('"hello_ascii_world_1234567890"', ActiveSupport::JSON.encode(unk_ascii), "W25 JSON single-pass UNKNOWN ASCII")
+  assert_eq('"olá ação 🚀 café 1234567890"', ActiveSupport::JSON.encode(unk_utf8), "W25 JSON single-pass UNKNOWN UTF-8")
+  assert_eq('"abcdef0123456789abcdef0123456789"', ActiveSupport::JSON.encode(unk_bin_ok), "W25 JSON single-pass UNKNOWN ASCII-8BIT 7-bit")
+
+  unk_broken_short = (+"ab\xff").force_encoding("UTF-8")
+  broken_raised = false
+  begin
+    ActiveSupport::JSON.encode(unk_broken_short)
+  rescue StandardError
+    broken_raised = true
+  end
+  assert_eq(true, broken_raised, "W25 JSON rejects broken short UTF-8 (UNKNOWN coderange)")
+
+  unk_broken_long = (+("a" * 32 + "\xff" + "b" * 16)).force_encoding("UTF-8")
+  broken_long_raised = false
+  begin
+    ActiveSupport::JSON.encode(unk_broken_long)
+  rescue StandardError
+    broken_long_raised = true
+  end
+  assert_eq(true, broken_long_raised, "W25 JSON rejects broken SIMD UTF-8 (UNKNOWN coderange)")
+ensure
+  Time.zone = prev_tz
+  Time.zone_default = prev_def
+end
+
+# 10g. GC.compact stress across all Wave 15 / 23 / 24 / 25 caches!
 if GC.respond_to?(:verify_compaction_references)
   GC.verify_compaction_references(expand_heap: true, toward: :empty)
   assert_eq("cards", "card".pluralize, "Inflector survives GC.compact")
@@ -1307,6 +1534,9 @@ if GC.respond_to?(:verify_compaction_references)
   assert_eq(true, p_after.w15_children.size >= 1, "Preloader & Association survive GC.compact")
   assert_eq(Date.new(2026, 12, 15), RubunW15Dummy.w23_in_tz_to_date(Time.utc(2026, 12, 16, 1, 30, 0), "America/Sao_Paulo"), "W23 TZ cache survives GC.compact")
   assert_eq("16/12/2026", RubunW23ViewBase.new.render_dmy(Date.new(2026, 12, 16)), "W23 localize cache survives GC.compact")
+  Time.zone = "America/Sao_Paulo"
+  assert_eq(ActiveSupport::TimeWithZone, 75.minutes.ago.class, "W25 Duration/TWZ caches survive GC.compact")
+  assert_eq({ minutes: 75 }, 75.minutes.parts, "W25 DUR_PARTS_CACHE15 survives GC.compact")
 end
 
 # 9f. Watchpoint deopt tests (run LAST because they intentionally monkey-patch!)

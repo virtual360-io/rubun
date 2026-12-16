@@ -739,6 +739,8 @@ unsafe extern "C" fn rubun_join_part_extract_record(
 
 static mut c_ASTimeWithZone15: VALUE = QNIL;
 static mut c_ASTimeZone15: VALUE = QNIL;
+static mut c_ASDuration15: VALUE = QNIL;
+static mut m_Comparable15: VALUE = QNIL;
 static mut c_Date15: VALUE = QNIL;
 static mut m_DateAndTimeZones15: VALUE = QNIL;
 static mut m_ASIsoExec15: VALUE = QNIL;
@@ -746,20 +748,41 @@ static mut c_I18nBackendBase15: VALUE = QNIL;
 static mut m_AVTransHelper15: VALUE = QNIL;
 
 static mut id_ivar_twz15_utc: ID = 0;
+static mut id_ivar_twz15_time: ID = 0;
 static mut id_ivar_twz15_is_utc: ID = 0;
 static mut id_ivar_twz15_period: ID = 0;
 static mut id_ivar_twz15_tz: ID = 0;
 static mut id_ivar_tz_tzinfo15: ID = 0;
+static mut id_ivar_zone_default15: ID = 0;
+static mut id_ivar_dur_val15: ID = 0;
+static mut id_ivar_dur_parts15: ID = 0;
+static mut id_ivar_dur_var15: ID = 0;
+static mut sym_dur_seconds15: VALUE = QNIL;
+static mut sym_dur_minutes15: VALUE = QNIL;
+static mut sym_dur_hours15: VALUE = QNIL;
+static mut id_m_seconds15: ID = 0;
+static mut id_m_minutes15: ID = 0;
+static mut id_m_hours15: ID = 0;
+static mut DUR_PARTS_CACHE15: VALUE = QNIL;
+const DUR_PARTS_CACHE_LIMIT: usize = 128;
 static mut id_m_period_for_utc15: ID = 0;
 static mut id_m_utc_total_offset15: ID = 0;
+static mut id_m_abbreviation15: ID = 0;
 static mut id_m_utc_p15: ID = 0;
 static mut id_m_utc_offset15: ID = 0;
+static mut id_m_utc15: ID = 0;
 static mut id_m_getutc15: ID = 0;
 static mut id_m_in_time_zone15: ID = 0;
 static mut id_m_to_date15: ID = 0;
 static mut id_m_find_zone_bang15: ID = 0;
 static mut id_m_zone15: ID = 0;
 static mut id_m_zone_default15: ID = 0;
+static mut id_m_current15: ID = 0;
+static mut id_m_now15: ID = 0;
+static mut id_m_time_now15: ID = 0;
+static mut id_m_sum15: ID = 0;
+static mut id_m_since15: ID = 0;
+static mut id_m_cmp15: ID = 0;
 static mut id_m_civil15: ID = 0;
 static mut id_m_l15: ID = 0;
 static mut id_m_localize15: ID = 0;
@@ -772,6 +795,19 @@ static mut sym_time_zone15: VALUE = QNIL;
 
 static mut id_orig_twz_xmlschema: ID = 0;
 static mut id_orig_time_xmlschema: ID = 0;
+static mut id_orig_time_current: ID = 0;
+static mut id_orig_tz_now: ID = 0;
+static mut id_orig_dur_ago: ID = 0;
+static mut id_orig_dur_since: ID = 0;
+static mut id_orig_twz_minus: ID = 0;
+static mut id_orig_twz_plus: ID = 0;
+static mut id_orig_num_seconds: ID = 0;
+static mut id_orig_num_minutes: ID = 0;
+static mut id_orig_num_hours: ID = 0;
+static mut W25_TIME_CURRENT_PATCHED: bool = false;
+static mut W25_TZ_NOW_PATCHED: bool = false;
+static mut W25_TWZ_MINUS_PATCHED: bool = false;
+static mut W25_TWZ_PLUS_PATCHED: bool = false;
 
 /// Howard Hinnant's branchless Gregorian days-since-1970-01-01 to (year, month, day).
 #[inline(always)]
@@ -1015,6 +1051,65 @@ unsafe fn ensure_tz_period_cache_ready() -> bool {
 }
 
 #[inline]
+unsafe fn tz_period_for_utc_fast(tz_obj: VALUE, utc_sec: i64, utc_t: VALUE) -> Option<(VALUE, bool)> {
+    if special_const_p(tz_obj) || nil_p(c_ASTimeZone15) || rbasic_class(tz_obj) != c_ASTimeZone15 {
+        return None;
+    }
+    if !ensure_tz_period_cache_ready() {
+        return None;
+    }
+    let tzinfo = rb_attr_get(tz_obj, id_ivar_tz_tzinfo15);
+    if special_const_p(tzinfo) || rbasic_class(tzinfo) != c_TZDataTimezone15 {
+        return None;
+    }
+    for i in 0..TZ_CACHE_CAP {
+        let e = &TZ_PERIOD_CACHE[i];
+        if e.valid
+            && rarray_aref(TZ_PERIOD_ROOTS, (i * 2) as isize) == tzinfo
+            && (!e.has_start || utc_sec >= e.start_ts)
+            && (!e.has_end || utc_sec < e.end_ts)
+        {
+            return Some((rarray_aref(TZ_PERIOD_ROOTS, (i * 2 + 1) as isize), e.is_utc));
+        }
+    }
+    let period = rb_funcallv(tzinfo, id_m_period_for_utc15, 1, &utc_t);
+    if special_const_p(period) {
+        return None;
+    }
+    let is_utc = tz_period_is_utc(period);
+    tz_cache_store(tzinfo, period);
+    Some((period, is_utc))
+}
+
+/// Pure-C read-only TZ_PERIOD_CACHE lookup for TimeWithZone JSON serialization (0 Ruby calls).
+#[inline]
+pub(crate) unsafe fn rubun_tz_offset_for_twz_cached(twz_val: VALUE, utc_sec: i64) -> Option<i32> {
+    if nil_p(c_ASTimeZone15) || nil_p(c_TZDataTimezone15) || nil_p(TZ_PERIOD_ROOTS) {
+        return None;
+    }
+    static mut ivc_jtz: RubunIvarCache = RubunIvarCache::new();
+    let tz_obj = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_jtz), twz_val, id_ivar_twz15_tz);
+    if special_const_p(tz_obj) || rbasic_class(tz_obj) != c_ASTimeZone15 {
+        return None;
+    }
+    let tzinfo = rb_attr_get(tz_obj, id_ivar_tz_tzinfo15);
+    if special_const_p(tzinfo) || rbasic_class(tzinfo) != c_TZDataTimezone15 {
+        return None;
+    }
+    for i in 0..TZ_CACHE_CAP {
+        let e = &TZ_PERIOD_CACHE[i];
+        if e.valid
+            && rarray_aref(TZ_PERIOD_ROOTS, (i * 2) as isize) == tzinfo
+            && (!e.has_start || utc_sec >= e.start_ts)
+            && (!e.has_end || utc_sec < e.end_ts)
+        {
+            return Some(e.utc_total_offset as i32);
+        }
+    }
+    None
+}
+
+#[inline]
 unsafe fn tz_offset_for_utc_fast(tz_obj: VALUE, utc_sec: i64, utc_t: VALUE, may_need_getutc: bool) -> Option<i32> {
     if special_const_p(tz_obj) || nil_p(c_ASTimeZone15) || rbasic_class(tz_obj) != c_ASTimeZone15 {
         return None;
@@ -1153,11 +1248,12 @@ unsafe fn wave23_sub_check(need_time: bool, need_twz: bool) -> bool {
             );
         W23_SUB_TWZ_OK = !nil_p(c_ASTimeWithZone15)
             && id_ivar_twz15_utc != 0
-            && stock_method(
-                c_ASTimeWithZone15,
-                rubun_id_minus,
-                b"/active_support/time_with_zone.rb",
-            );
+            && ((W25_TWZ_MINUS_PATCHED && c_method_stock(c_ASTimeWithZone15, rubun_id_minus))
+                || stock_method(
+                    c_ASTimeWithZone15,
+                    rubun_id_minus,
+                    b"/active_support/time_with_zone.rb",
+                ));
         W23_SUB_EP = ep;
     }
     (!need_time || W23_SUB_TIME_OK) && (!need_twz || W23_SUB_TWZ_OK)
@@ -1228,6 +1324,565 @@ pub(crate) unsafe fn rubun_aot_twz_sub(a: VALUE, b: VALUE) -> VALUE {
         (ds as f64) + (dn as f64) / 1_000_000_000.0
     };
     rb_float_new(diff)
+}
+
+/* ============================================================================
+ * 3d. Wave 25 Time.current, TimeZone#now, Duration#ago/#since & AOT TWZ Cmp/Add
+ *     (ZERO rubun_aot_ids; dedicated rubun_wave23_tz_epoch + travel_to safe!)
+ * ============================================================================ */
+
+#[inline(always)]
+unsafe fn realtime_now_timespec() -> Option<(i64, i64)> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) == 0 {
+        Some((ts.tv_sec as i64, ts.tv_nsec as i64))
+    } else {
+        None
+    }
+}
+
+#[inline]
+unsafe fn time_now_is_stock() -> bool {
+    let scls = rb_singleton_class(rb_cTime);
+    stock_method(scls, id_m_now15, b"<internal:timev>") || c_method_stock(scls, id_m_now15)
+}
+
+#[inline]
+unsafe fn method_is_c_owned_by(klass: VALUE, mid: ID, expected_owner: VALUE) -> bool {
+    if rb_method_boundp(klass, mid, 0) == 0 {
+        return false;
+    }
+    let sym = id2sym(mid);
+    let um = rb_funcallv(klass, id_m_inst_method15, 1, &sym);
+    rb_funcallv(um, id_m_owner15, 0, ptr::null()) == expected_owner
+        && nil_p(rb_funcallv(um, id_m_srcloc15, 0, ptr::null()))
+}
+
+#[inline]
+unsafe fn current_time_zone_fast() -> VALUE {
+    if nil_p(m_ASIsoExec15) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::IsolatedExecutionState".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) {
+            m_ASIsoExec15 = v;
+            rubun_gc_pin(v);
+        } else {
+            return QUNDEF;
+        }
+    }
+    let scope = rb_attr_get(m_ASIsoExec15, id_ivar_iso_scope15);
+    let cur = if scope == rb_cThread {
+        rb_thread_current()
+    } else if !nil_p(c_Fiber15) && scope == c_Fiber15 {
+        rb_fiber_current()
+    } else {
+        return QUNDEF;
+    };
+    let state = rb_attr_get(cur, id_ivar_as_exec_state15);
+    if exact_hash_p(state) {
+        let tz = rb_hash_lookup2(state, sym_time_zone15, QNIL);
+        if rtest(tz) {
+            return tz;
+        }
+    } else if !nil_p(state) {
+        return QUNDEF;
+    }
+    rb_attr_get(rb_cTime, id_ivar_zone_default15)
+}
+
+#[inline]
+unsafe fn alloc_twz_from_utc_ts(sec: i64, nsec: i64, tz: VALUE) -> VALUE {
+    // Keep strictly within Gregorian 4-digit year range [0001..9999]
+    if nil_p(c_ASTimeWithZone15) || sec < -62_135_596_800 || sec > 253_402_300_799 {
+        return QUNDEF;
+    }
+    let utc_t = rubun_shim_time_utc_new(sec, nsec);
+    let Some((period, is_utc)) = tz_period_for_utc_fast(tz, sec, utc_t) else {
+        return QUNDEF;
+    };
+    let twz = rb_obj_alloc(c_ASTimeWithZone15);
+    rb_ivar_set(twz, id_ivar_twz15_tz, tz);
+    rb_ivar_set(twz, id_ivar_twz15_time, QNIL);
+    rb_ivar_set(twz, id_ivar_twz15_utc, utc_t);
+    rb_ivar_set(twz, id_ivar_twz15_period, period);
+    rb_ivar_set(twz, id_ivar_twz15_is_utc, if is_utc { QTRUE } else { QFALSE });
+    twz
+}
+
+static mut W25_TIME_EP: u64 = 0;
+static mut W25_TZ_NOW_OK: bool = false;
+static mut W25_TIME_CURRENT_OK: bool = false;
+static mut W25_DUR_OK: bool = false;
+static mut W25_TWZ_ADD_OK: bool = false;
+static mut W25_TWZ_SUB_DUR_OK: bool = false;
+static mut W25_NUM_DUR_OK: bool = false;
+static mut W25_CMP_TIME_OK: bool = false;
+static mut W25_CMP_TWZ_OK: bool = false;
+
+#[inline]
+unsafe fn wave25_ensure_checked() {
+    let ep = rubun_wave23_tz_epoch
+        .wrapping_add(rubun_const_epoch)
+        .wrapping_add(rubun_mixin_epoch);
+    if W25_TIME_EP == ep {
+        return;
+    }
+    if nil_p(c_ASTimeWithZone15) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::TimeWithZone".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ASTimeWithZone15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(c_ASTimeZone15) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::TimeZone".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ASTimeZone15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(c_ASDuration15) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Duration".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ASDuration15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(m_ASIsoExec15) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::IsolatedExecutionState".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) {
+            m_ASIsoExec15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(m_Comparable15) {
+        let v = rubun_lookup_const_path(c"Comparable".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) {
+            m_Comparable15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(m_DateAndTimeZones15) {
+        let v = rubun_lookup_const_path(c"DateAndTime::Zones".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) {
+            m_DateAndTimeZones15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+
+    let twz_init_ok = !nil_p(c_ASTimeWithZone15)
+        && id_ivar_twz15_utc != 0
+        && stock_method(
+            c_ASTimeWithZone15,
+            id_m_initialize15,
+            b"/active_support/time_with_zone.rb",
+        );
+    let now_ok = time_now_is_stock();
+    let in_tz_ok = !nil_p(m_DateAndTimeZones15) && {
+        let sym_itz = id2sym(id_m_in_time_zone15);
+        rb_method_boundp(rb_cTime, id_m_in_time_zone15, 0) != 0
+            && rb_funcallv(
+                rb_funcallv(rb_cTime, id_m_inst_method15, 1, &sym_itz),
+                id_m_owner15,
+                0,
+                ptr::null(),
+            ) == m_DateAndTimeZones15
+            && stock_method(
+                m_DateAndTimeZones15,
+                id_m_in_time_zone15,
+                b"/active_support/core_ext/date_and_time/zones.rb",
+            )
+    };
+    let tz_now_body_ok = !nil_p(c_ASTimeZone15)
+        && twz_init_ok
+        && now_ok
+        && stock_method(
+            c_ASTimeZone15,
+            id_m_time_now15,
+            b"/active_support/values/time_zone.rb",
+        )
+        && in_tz_ok
+        && rb_method_basic_definition_p(rb_cTime, id_m_utc15) != 0;
+    W25_TZ_NOW_OK = tz_now_body_ok;
+
+    let time_scls = rb_singleton_class(rb_cTime);
+    let iso_scls = if !nil_p(m_ASIsoExec15) {
+        rb_singleton_class(m_ASIsoExec15)
+    } else {
+        QNIL
+    };
+    let tz_now_dispatch_ok = tz_now_body_ok
+        && ((W25_TZ_NOW_PATCHED && c_method_stock(c_ASTimeZone15, id_m_now15))
+            || stock_method(c_ASTimeZone15, id_m_now15, b"/active_support/values/time_zone.rb"));
+    let time_cur_dispatch_ok = (W25_TIME_CURRENT_PATCHED && c_method_stock(time_scls, id_m_current15))
+        || stock_method(time_scls, id_m_current15, b"/active_support/core_ext/time/calculations.rb");
+    W25_TIME_CURRENT_OK = tz_now_dispatch_ok
+        && time_cur_dispatch_ok
+        && !nil_p(m_ASIsoExec15)
+        && stock_method(time_scls, id_m_zone15, b"/active_support/core_ext/time/zones.rb")
+        && stock_method(time_scls, id_m_zone_default15, b"/active_support/core_ext/time/zones.rb")
+        && (c_method_stock(iso_scls, id_m_i18n_aref)
+            || stock_method(
+                iso_scls,
+                id_m_i18n_aref,
+                b"/active_support/isolated_execution_state.rb",
+            ));
+
+    let twz_plus_ok = twz_init_ok
+        && ((W25_TWZ_PLUS_PATCHED && c_method_stock(c_ASTimeWithZone15, rubun_id_plus))
+            || stock_method(c_ASTimeWithZone15, rubun_id_plus, b"/active_support/time_with_zone.rb"));
+    let twz_minus_ok = twz_init_ok
+        && ((W25_TWZ_MINUS_PATCHED && c_method_stock(c_ASTimeWithZone15, rubun_id_minus))
+            || stock_method(c_ASTimeWithZone15, rubun_id_minus, b"/active_support/time_with_zone.rb"));
+    W25_TWZ_ADD_OK = twz_plus_ok && !nil_p(c_ASDuration15);
+    W25_TWZ_SUB_DUR_OK = twz_minus_ok && !nil_p(c_ASDuration15);
+    W25_DUR_OK = twz_plus_ok
+        && !nil_p(c_ASDuration15)
+        && stock_method(c_ASDuration15, id_m_sum15, b"/active_support/duration.rb")
+        && ((W25_TWZ_PLUS_PATCHED && c_method_stock(c_ASTimeWithZone15, id_m_since15))
+            || stock_method(c_ASTimeWithZone15, id_m_since15, b"/active_support/time_with_zone.rb"));
+    W25_NUM_DUR_OK = !nil_p(c_ASDuration15) && {
+        let dur_scls = rb_singleton_class(c_ASDuration15);
+        stock_method(c_ASDuration15, id_m_initialize15, b"/active_support/duration.rb")
+            && stock_method(dur_scls, id_m_seconds15, b"/active_support/duration.rb")
+            && stock_method(dur_scls, id_m_minutes15, b"/active_support/duration.rb")
+            && stock_method(dur_scls, id_m_hours15, b"/active_support/duration.rb")
+    };
+
+    let comp_ok = !nil_p(m_Comparable15)
+        && method_is_c_owned_by(rb_cTime, rubun_id_lt, m_Comparable15)
+        && method_is_c_owned_by(rb_cTime, rubun_id_le, m_Comparable15)
+        && method_is_c_owned_by(rb_cTime, rubun_id_gt, m_Comparable15)
+        && method_is_c_owned_by(rb_cTime, rubun_id_ge, m_Comparable15);
+    W25_CMP_TIME_OK = comp_ok
+        && (rb_method_basic_definition_p(rb_cTime, id_m_cmp15) != 0
+            || stock_method(rb_cTime, id_m_cmp15, b"/active_support/core_ext/time/calculations.rb"));
+    W25_CMP_TWZ_OK = !nil_p(c_ASTimeWithZone15)
+        && !nil_p(m_Comparable15)
+        && id_ivar_twz15_utc != 0
+        && stock_method(c_ASTimeWithZone15, id_m_cmp15, b"/active_support/time_with_zone.rb")
+        && method_is_c_owned_by(c_ASTimeWithZone15, rubun_id_lt, m_Comparable15)
+        && method_is_c_owned_by(c_ASTimeWithZone15, rubun_id_le, m_Comparable15)
+        && method_is_c_owned_by(c_ASTimeWithZone15, rubun_id_gt, m_Comparable15)
+        && method_is_c_owned_by(c_ASTimeWithZone15, rubun_id_ge, m_Comparable15);
+
+    W25_TIME_EP = ep;
+}
+
+/// Fast `Time.current` shared by both C method and AOT `rubun_thread_current(Time)`.
+pub(crate) unsafe fn rubun_aot_time_current() -> VALUE {
+    wave25_ensure_checked();
+    if !W25_TIME_CURRENT_OK {
+        return QUNDEF;
+    }
+    let tz = current_time_zone_fast();
+    if special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone15 {
+        return QUNDEF;
+    }
+    let Some((sec, nsec)) = realtime_now_timespec() else {
+        return QUNDEF;
+    };
+    alloc_twz_from_utc_ts(sec, nsec, tz)
+}
+
+unsafe extern "C" fn rubun_time_current(self_val: VALUE) -> VALUE {
+    if self_val == rb_cTime {
+        let v = rubun_aot_time_current();
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_funcallv(self_val, id_orig_time_current, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_tz_now(self_val: VALUE) -> VALUE {
+    if !special_const_p(self_val) && rbasic_class(self_val) == c_ASTimeZone15 {
+        wave25_ensure_checked();
+        if W25_TZ_NOW_OK {
+            if let Some((sec, nsec)) = realtime_now_timespec() {
+                let v = alloc_twz_from_utc_ts(sec, nsec, self_val);
+                if v != QUNDEF {
+                    return v;
+                }
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_tz_now, 0, ptr::null())
+}
+
+#[inline]
+unsafe fn duration_fixed_sec(dur: VALUE) -> Option<i64> {
+    if special_const_p(dur) || nil_p(c_ASDuration15) || rbasic_class(dur) != c_ASDuration15 {
+        return None;
+    }
+    static mut ivc_dur_var: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_dur_val: RubunIvarCache = RubunIvarCache::new();
+    if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_dur_var), dur, id_ivar_dur_var15) != QFALSE {
+        return None;
+    }
+    let val = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_dur_val), dur, id_ivar_dur_val15);
+    if fixnum_p(val) {
+        Some(fix2long(val) as i64)
+    } else {
+        None
+    }
+}
+
+#[inline]
+unsafe fn duration_shift_fast(self_val: VALUE, argc: c_int, argv: *mut VALUE, sign: i64) -> VALUE {
+    if argc > 1 {
+        return QUNDEF;
+    }
+    let Some(val_sec) = duration_fixed_sec(self_val) else {
+        return QUNDEF;
+    };
+    let Some(delta) = val_sec.checked_mul(sign) else {
+        return QUNDEF;
+    };
+    wave25_ensure_checked();
+    if !W25_DUR_OK {
+        return QUNDEF;
+    }
+    if argc == 0 {
+        if !W25_TIME_CURRENT_OK {
+            return QUNDEF;
+        }
+        let tz = current_time_zone_fast();
+        if special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone15 {
+            return QUNDEF;
+        }
+        let Some((sec, nsec)) = realtime_now_timespec() else {
+            return QUNDEF;
+        };
+        let Some(new_sec) = sec.checked_add(delta) else {
+            return QUNDEF;
+        };
+        return alloc_twz_from_utc_ts(new_sec, nsec, tz);
+    }
+    let t = *argv;
+    if special_const_p(t) {
+        return QUNDEF;
+    }
+    let tcls = rbasic_class(t);
+    if tcls == c_ASTimeWithZone15 {
+        static mut ivc_dtwz_utc: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_dtwz_tz: RubunIvarCache = RubunIvarCache::new();
+        let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_dtwz_utc), t, id_ivar_twz15_utc);
+        if special_const_p(utc_t) || rbasic_class(utc_t) != rb_cTime {
+            return QUNDEF;
+        }
+        let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_dtwz_tz), t, id_ivar_twz15_tz);
+        if special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone15 {
+            return QUNDEF;
+        }
+        let mut sec: i64 = 0;
+        let mut nsec: i64 = 0;
+        rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+        let Some(new_sec) = sec.checked_add(delta) else {
+            return QUNDEF;
+        };
+        return alloc_twz_from_utc_ts(new_sec, nsec, tz);
+    }
+    QUNDEF
+}
+
+unsafe extern "C" fn rubun_duration_ago(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    let v = duration_shift_fast(self_val, argc, argv, -1);
+    if v != QUNDEF {
+        return v;
+    }
+    rb_funcallv(self_val, id_orig_dur_ago, argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_duration_since(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    let v = duration_shift_fast(self_val, argc, argv, 1);
+    if v != QUNDEF {
+        return v;
+    }
+    rb_funcallv(self_val, id_orig_dur_since, argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_twz_minus(self_val: VALUE, other: VALUE) -> VALUE {
+    let v = rubun_aot_twz_sub(self_val, other);
+    if v != QUNDEF {
+        return v;
+    }
+    let vd = rubun_aot_twz_duration_add(self_val, other, -1);
+    if vd != QUNDEF {
+        return vd;
+    }
+    rb_funcallv(self_val, id_orig_twz_minus, 1, &other)
+}
+
+unsafe extern "C" fn rubun_twz_plus(self_val: VALUE, other: VALUE) -> VALUE {
+    let vd = rubun_aot_twz_duration_add(self_val, other, 1);
+    if vd != QUNDEF {
+        return vd;
+    }
+    rb_funcallv(self_val, id_orig_twz_plus, 1, &other)
+}
+
+#[inline]
+unsafe fn alloc_fixed_duration_fast(val: i64, mult: i64, unit_idx: usize, unit_sym: VALUE) -> VALUE {
+    let Some(sec_val) = val.checked_mul(mult) else {
+        return QUNDEF;
+    };
+    if !fixable(sec_val) {
+        return QUNDEF;
+    }
+    wave25_ensure_checked();
+    if !W25_NUM_DUR_OK {
+        return QUNDEF;
+    }
+    let parts = if val >= 0 && (val as usize) < DUR_PARTS_CACHE_LIMIT && !nil_p(DUR_PARTS_CACHE15) {
+        let idx = (unit_idx * DUR_PARTS_CACHE_LIMIT + (val as usize)) as isize;
+        let cached = rarray_aref(DUR_PARTS_CACHE15, idx);
+        if !nil_p(cached) {
+            cached
+        } else {
+            let h = rb_hash_new_capa(1);
+            rb_hash_aset(h, unit_sym, long2fix(val));
+            rb_obj_freeze(h);
+            rb_ary_store(DUR_PARTS_CACHE15, idx as c_long, h);
+            h
+        }
+    } else {
+        let h = rb_hash_new_capa(1);
+        rb_hash_aset(h, unit_sym, long2fix(val));
+        rb_obj_freeze(h);
+        h
+    };
+    let dur = rb_obj_alloc(c_ASDuration15);
+    rb_ivar_set(dur, id_ivar_dur_val15, long2fix(sec_val));
+    rb_ivar_set(dur, id_ivar_dur_parts15, parts);
+    rb_ivar_set(dur, id_ivar_dur_var15, QFALSE);
+    dur
+}
+
+unsafe extern "C" fn rubun_num_seconds(self_val: VALUE) -> VALUE {
+    if fixnum_p(self_val) {
+        let v = alloc_fixed_duration_fast(fix2long(self_val) as i64, 1, 0, sym_dur_seconds15);
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_funcallv(self_val, id_orig_num_seconds, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_num_minutes(self_val: VALUE) -> VALUE {
+    if fixnum_p(self_val) {
+        let v = alloc_fixed_duration_fast(fix2long(self_val) as i64, 60, 1, sym_dur_minutes15);
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_funcallv(self_val, id_orig_num_minutes, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_num_hours(self_val: VALUE) -> VALUE {
+    if fixnum_p(self_val) {
+        let v = alloc_fixed_duration_fast(fix2long(self_val) as i64, 3600, 2, sym_dur_hours15);
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_funcallv(self_val, id_orig_num_hours, 0, ptr::null())
+}
+
+/// AOT-only `TimeWithZone + fixed_Duration` and `TimeWithZone - fixed_Duration`.
+pub(crate) unsafe fn rubun_aot_twz_duration_add(a: VALUE, b: VALUE, sign: i64) -> VALUE {
+    if special_const_p(a) || special_const_p(b) || nil_p(c_ASTimeWithZone15) {
+        return QUNDEF;
+    }
+    if rbasic_class(a) != c_ASTimeWithZone15 {
+        return QUNDEF;
+    }
+    let Some(val_sec) = duration_fixed_sec(b) else {
+        return QUNDEF;
+    };
+    let Some(delta) = val_sec.checked_mul(sign) else {
+        return QUNDEF;
+    };
+    wave25_ensure_checked();
+    if (sign > 0 && !W25_TWZ_ADD_OK) || (sign < 0 && !W25_TWZ_SUB_DUR_OK) {
+        return QUNDEF;
+    }
+    static mut ivc_atwz_utc: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_atwz_tz: RubunIvarCache = RubunIvarCache::new();
+    let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_atwz_utc), a, id_ivar_twz15_utc);
+    if special_const_p(utc_t) || rbasic_class(utc_t) != rb_cTime {
+        return QUNDEF;
+    }
+    let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_atwz_tz), a, id_ivar_twz15_tz);
+    if special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone15 {
+        return QUNDEF;
+    }
+    let mut sec: i64 = 0;
+    let mut nsec: i64 = 0;
+    rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+    let Some(new_sec) = sec.checked_add(delta) else {
+        return QUNDEF;
+    };
+    alloc_twz_from_utc_ts(new_sec, nsec, tz)
+}
+
+/// AOT-only `Time` / `TimeWithZone` comparison (`<`, `<=`, `>`, `>=`).
+/// Returns -1, 0, 1 on match, or -2 to fall back to `rb_funcallv`.
+pub(crate) unsafe fn rubun_aot_twz_cmp(a: VALUE, b: VALUE) -> i8 {
+    if special_const_p(a) || special_const_p(b) {
+        return -2;
+    }
+    let ca = rbasic_class(a);
+    let cb = rbasic_class(b);
+    let a_time = ca == rb_cTime;
+    let b_time = cb == rb_cTime;
+    let a_twz = !a_time && !nil_p(c_ASTimeWithZone15) && ca == c_ASTimeWithZone15;
+    let b_twz = !b_time && !nil_p(c_ASTimeWithZone15) && cb == c_ASTimeWithZone15;
+    if !(a_time || a_twz) || !(b_time || b_twz) {
+        return -2;
+    }
+    wave25_ensure_checked();
+    if a_time && !W25_CMP_TIME_OK {
+        return -2;
+    }
+    if a_twz && !W25_CMP_TWZ_OK {
+        return -2;
+    }
+    static mut ivc_cmp_twz_utc: RubunIvarCache = RubunIvarCache::new();
+    let ta = if a_time {
+        a
+    } else {
+        let u = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cmp_twz_utc), a, id_ivar_twz15_utc);
+        if special_const_p(u) || rbasic_class(u) != rb_cTime {
+            return -2;
+        }
+        u
+    };
+    let tb = if b_time {
+        b
+    } else {
+        let u = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cmp_twz_utc), b, id_ivar_twz15_utc);
+        if special_const_p(u) || rbasic_class(u) != rb_cTime {
+            return -2;
+        }
+        u
+    };
+    let mut sa: i64 = 0;
+    let mut na: i64 = 0;
+    let mut sb: i64 = 0;
+    let mut nb: i64 = 0;
+    rubun_shim_time_timespec(ta, &mut sa, &mut na);
+    rubun_shim_time_timespec(tb, &mut sb, &mut nb);
+    if sa < sb {
+        -1
+    } else if sa > sb {
+        1
+    } else if na < nb {
+        -1
+    } else if na > nb {
+        1
+    } else {
+        0
+    }
 }
 
 static mut W23_TZ_DATE_EP: u64 = 0;
@@ -1333,20 +1988,25 @@ pub unsafe fn rubun_aot_in_time_zone_to_date(recv: VALUE, zone_arg: VALUE) -> VA
         return QUNDEF;
     }
     let zval = if zone_arg == QUNDEF {
-        if nil_p(m_ASIsoExec15) {
-            let v = rubun_lookup_const_path(c"ActiveSupport::IsolatedExecutionState".as_ptr());
-            if rb_type_p(v, RUBY_T_MODULE) {
-                m_ASIsoExec15 = v;
-                rubun_gc_pin(v);
-            } else {
-                return QUNDEF;
-            }
-        }
-        let cur_z = rb_funcallv(m_ASIsoExec15, id_m_i18n_aref, 1, &sym_time_zone15);
-        if rtest(cur_z) {
-            cur_z
+        let tz = current_time_zone_fast();
+        if tz != QUNDEF {
+            tz
         } else {
-            rb_funcallv(rb_cTime, id_m_zone_default15, 0, ptr::null())
+            if nil_p(m_ASIsoExec15) {
+                let v = rubun_lookup_const_path(c"ActiveSupport::IsolatedExecutionState".as_ptr());
+                if rb_type_p(v, RUBY_T_MODULE) {
+                    m_ASIsoExec15 = v;
+                    rubun_gc_pin(v);
+                } else {
+                    return QUNDEF;
+                }
+            }
+            let cur_z = rb_funcallv(m_ASIsoExec15, id_m_i18n_aref, 1, &sym_time_zone15);
+            if rtest(cur_z) {
+                cur_z
+            } else {
+                rb_funcallv(rb_cTime, id_m_zone_default15, 0, ptr::null())
+            }
         }
     } else {
         zone_arg
@@ -2117,6 +2777,7 @@ struct TzPeriodSlot {
     utc_total_offset: i64,
     has_start: bool,
     has_end: bool,
+    is_utc: bool,
     valid: bool,
 }
 
@@ -2126,6 +2787,7 @@ static mut TZ_PERIOD_CACHE: [TzPeriodSlot; TZ_CACHE_CAP] = [TzPeriodSlot {
     utc_total_offset: 0,
     has_start: false,
     has_end: false,
+    is_utc: false,
     valid: false,
 }; TZ_CACHE_CAP];
 static mut TZ_PERIOD_ROOTS: VALUE = QNIL;
@@ -2142,6 +2804,21 @@ static mut id_ivar_tz_end_tr: ID = 0;
 static mut id_ivar_tz_ts_val: ID = 0;
 static mut id_orig_tz_period_for_utc: ID = 0;
 static mut id_orig_tz_period_for_local: ID = 0;
+
+#[inline]
+unsafe fn tz_period_is_utc(period: VALUE) -> bool {
+    let abbr = rb_funcallv(period, id_m_abbreviation15, 0, ptr::null());
+    if exact_str_p(abbr) {
+        let s = std::slice::from_raw_parts(rstring_ptr(abbr), rstring_len(abbr) as usize);
+        s == b"UTC" || s == b"UCT"
+    } else if symbol_p(abbr) {
+        let s = rb_sym2str(abbr);
+        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        b == b"UTC" || b == b"UCT"
+    } else {
+        false
+    }
+}
 
 #[inline]
 unsafe fn tz_cache_store(tz: VALUE, period: VALUE) {
@@ -2179,6 +2856,7 @@ unsafe fn tz_cache_store(tz: VALUE, period: VALUE) {
         return;
     }
     let off = fix2long(off_v) as i64;
+    let is_utc = tz_period_is_utc(period);
     let slot = TZ_PERIOD_NEXT & (TZ_CACHE_CAP - 1);
     TZ_PERIOD_NEXT = TZ_PERIOD_NEXT.wrapping_add(1);
     rb_ary_store(TZ_PERIOD_ROOTS, (slot * 2) as c_long, tz);
@@ -2189,6 +2867,7 @@ unsafe fn tz_cache_store(tz: VALUE, period: VALUE) {
         utc_total_offset: off,
         has_start,
         has_end,
+        is_utc,
         valid: true,
     };
 }
@@ -4102,6 +4781,11 @@ pub unsafe fn install() {
     static mut DONE_RES_HASH_ROWS: bool = false;
     static mut DONE_TWZ_ISO: bool = false;
     static mut DONE_TIME_ISO: bool = false;
+    static mut DONE_TIME_CURRENT: bool = false;
+    static mut DONE_TZ_NOW: bool = false;
+    static mut DONE_DUR_SHIFT: bool = false;
+    static mut DONE_TWZ_ARITH: bool = false;
+    static mut DONE_NUM_DUR: bool = false;
     static mut DONE_REMOTE_IP: bool = false;
     static mut DONE_AR_MERGER: bool = false;
     static mut DONE_TZ_PERIOD: bool = false;
@@ -4153,20 +4837,39 @@ pub unsafe fn install() {
         id_ivar_ir_row = rb_intern(c"@row".as_ptr());
 
         id_ivar_twz15_utc = rb_intern(c"@utc".as_ptr());
+        id_ivar_twz15_time = rb_intern(c"@time".as_ptr());
         id_ivar_twz15_is_utc = rb_intern(c"@is_utc".as_ptr());
         id_ivar_twz15_period = rb_intern(c"@period".as_ptr());
         id_ivar_twz15_tz = rb_intern(c"@time_zone".as_ptr());
         id_ivar_tz_tzinfo15 = rb_intern(c"@tzinfo".as_ptr());
+        id_ivar_zone_default15 = rb_intern(c"@zone_default".as_ptr());
+        id_ivar_dur_val15 = rb_intern(c"@value".as_ptr());
+        id_ivar_dur_parts15 = rb_intern(c"@parts".as_ptr());
+        id_ivar_dur_var15 = rb_intern(c"@variable".as_ptr());
+        id_m_seconds15 = rb_intern(c"seconds".as_ptr());
+        id_m_minutes15 = rb_intern(c"minutes".as_ptr());
+        id_m_hours15 = rb_intern(c"hours".as_ptr());
+        sym_dur_seconds15 = id2sym(id_m_seconds15);
+        sym_dur_minutes15 = id2sym(id_m_minutes15);
+        sym_dur_hours15 = id2sym(id_m_hours15);
         id_m_period_for_utc15 = rb_intern(c"period_for_utc".as_ptr());
         id_m_utc_total_offset15 = rb_intern(c"utc_total_offset".as_ptr());
+        id_m_abbreviation15 = rb_intern(c"abbreviation".as_ptr());
         id_m_utc_p15 = rb_intern(c"utc?".as_ptr());
         id_m_utc_offset15 = rb_intern(c"utc_offset".as_ptr());
+        id_m_utc15 = rb_intern(c"utc".as_ptr());
         id_m_getutc15 = rb_intern(c"getutc".as_ptr());
         id_m_in_time_zone15 = rb_intern(c"in_time_zone".as_ptr());
         id_m_to_date15 = rb_intern(c"to_date".as_ptr());
         id_m_find_zone_bang15 = rb_intern(c"find_zone!".as_ptr());
         id_m_zone15 = rb_intern(c"zone".as_ptr());
         id_m_zone_default15 = rb_intern(c"zone_default".as_ptr());
+        id_m_current15 = rb_intern(c"current".as_ptr());
+        id_m_now15 = rb_intern(c"now".as_ptr());
+        id_m_time_now15 = rb_intern(c"time_now".as_ptr());
+        id_m_sum15 = rb_intern(c"sum".as_ptr());
+        id_m_since15 = rb_intern(c"since".as_ptr());
+        id_m_cmp15 = rb_intern(c"<=>".as_ptr());
         id_m_civil15 = rb_intern(c"civil".as_ptr());
         id_m_l15 = rb_intern(c"l".as_ptr());
         id_m_localize15 = rb_intern(c"localize".as_ptr());
@@ -4731,6 +5434,7 @@ pub unsafe fn install() {
                 rubun_gc_pin(v);
             }
             TZ_PERIOD_ROOTS = rb_ary_new_capa((TZ_CACHE_CAP * 2) as c_long);
+            rb_ary_store(TZ_PERIOD_ROOTS, (TZ_CACHE_CAP * 2 - 1) as c_long, QNIL);
             rubun_gc_pin(TZ_PERIOD_ROOTS);
 
             id_orig_tz_period_for_utc = rb_intern(c"__rubun_orig_tz_period_for_utc".as_ptr());
@@ -5337,6 +6041,156 @@ pub unsafe fn install() {
             id_orig_ar_core_hash = rb_intern(c"__rubun_orig_ar_core_hash".as_ptr());
             rubun_alias_once(m_core, id_orig_ar_core_hash, id_h);
             rb_define_method(m_core, c"hash".as_ptr(), rubun_ar_core_hash as *const c_void, 0);
+        }
+    }
+
+    // 13. Wave 25: Time.current, ActiveSupport::TimeZone#now, ActiveSupport::Duration#ago/#since
+    //     (2-alloc C factories replacing 6-12 alloc / 12-20 Ruby-frame chains; ZERO rubun_aot_ids!)
+    if !fast_skipped("time_current_duration") {
+        if !DONE_TIME_CURRENT {
+            let time_scls = rb_singleton_class(rb_cTime);
+            if stock_method(time_scls, id_m_current15, b"/active_support/core_ext/time/calculations.rb") {
+                DONE_TIME_CURRENT = true;
+                W25_TIME_CURRENT_PATCHED = true;
+                id_orig_time_current = rb_intern(c"__rubun_orig_time_current".as_ptr());
+                rubun_alias_once(time_scls, id_orig_time_current, id_m_current15);
+                rb_define_singleton_method(
+                    rb_cTime,
+                    c"current".as_ptr(),
+                    rubun_time_current as *const c_void,
+                    0,
+                );
+                W25_TIME_EP = 0;
+            }
+        }
+        if !DONE_TZ_NOW {
+            let c_atz = if !nil_p(c_ASTimeZone15) {
+                c_ASTimeZone15
+            } else {
+                rubun_lookup_const_path(c"ActiveSupport::TimeZone".as_ptr())
+            };
+            if rb_type_p(c_atz, RUBY_T_CLASS)
+                && stock_method(c_atz, id_m_now15, b"/active_support/values/time_zone.rb")
+            {
+                DONE_TZ_NOW = true;
+                W25_TZ_NOW_PATCHED = true;
+                if nil_p(c_ASTimeZone15) {
+                    c_ASTimeZone15 = c_atz;
+                    rubun_gc_pin(c_atz);
+                }
+                id_orig_tz_now = rb_intern(c"__rubun_orig_tz_now".as_ptr());
+                rubun_alias_once(c_atz, id_orig_tz_now, id_m_now15);
+                rb_define_method(c_atz, c"now".as_ptr(), rubun_tz_now as *const c_void, 0);
+                W25_TIME_EP = 0;
+            }
+        }
+        if !DONE_DUR_SHIFT {
+            let c_dur = if !nil_p(c_ASDuration15) {
+                c_ASDuration15
+            } else {
+                rubun_lookup_const_path(c"ActiveSupport::Duration".as_ptr())
+            };
+            let id_ago = rb_intern(c"ago".as_ptr());
+            let id_until = rb_intern(c"until".as_ptr());
+            let id_before = rb_intern(c"before".as_ptr());
+            let id_after = rb_intern(c"after".as_ptr());
+            let id_from_now = rb_intern(c"from_now".as_ptr());
+            if rb_type_p(c_dur, RUBY_T_CLASS)
+                && stock_method(c_dur, id_ago, b"/active_support/duration.rb")
+                && stock_method(c_dur, id_m_since15, b"/active_support/duration.rb")
+            {
+                DONE_DUR_SHIFT = true;
+                if nil_p(c_ASDuration15) {
+                    c_ASDuration15 = c_dur;
+                    rubun_gc_pin(c_dur);
+                }
+                id_orig_dur_ago = rb_intern(c"__rubun_orig_dur_ago".as_ptr());
+                rubun_alias_once(c_dur, id_orig_dur_ago, id_ago);
+                rb_define_method(c_dur, c"ago".as_ptr(), rubun_duration_ago as *const c_void, -1);
+                if stock_method(c_dur, id_until, b"/active_support/duration.rb") {
+                    rb_define_method(c_dur, c"until".as_ptr(), rubun_duration_ago as *const c_void, -1);
+                }
+                if stock_method(c_dur, id_before, b"/active_support/duration.rb") {
+                    rb_define_method(c_dur, c"before".as_ptr(), rubun_duration_ago as *const c_void, -1);
+                }
+
+                id_orig_dur_since = rb_intern(c"__rubun_orig_dur_since".as_ptr());
+                rubun_alias_once(c_dur, id_orig_dur_since, id_m_since15);
+                rb_define_method(c_dur, c"since".as_ptr(), rubun_duration_since as *const c_void, -1);
+                if stock_method(c_dur, id_after, b"/active_support/duration.rb") {
+                    rb_define_method(c_dur, c"after".as_ptr(), rubun_duration_since as *const c_void, -1);
+                }
+                if stock_method(c_dur, id_from_now, b"/active_support/duration.rb") {
+                    rb_define_method(c_dur, c"from_now".as_ptr(), rubun_duration_since as *const c_void, -1);
+                }
+                W25_TIME_EP = 0;
+            }
+        }
+        if !DONE_TWZ_ARITH {
+            let c_twz = if !nil_p(c_ASTimeWithZone15) {
+                c_ASTimeWithZone15
+            } else {
+                rubun_lookup_const_path(c"ActiveSupport::TimeWithZone".as_ptr())
+            };
+            if rb_type_p(c_twz, RUBY_T_CLASS)
+                && stock_method(c_twz, rubun_id_minus, b"/active_support/time_with_zone.rb")
+                && stock_method(c_twz, rubun_id_plus, b"/active_support/time_with_zone.rb")
+            {
+                DONE_TWZ_ARITH = true;
+                W25_TWZ_MINUS_PATCHED = true;
+                W25_TWZ_PLUS_PATCHED = true;
+                if nil_p(c_ASTimeWithZone15) {
+                    c_ASTimeWithZone15 = c_twz;
+                    rubun_gc_pin(c_twz);
+                }
+                id_orig_twz_minus = rb_intern(c"__rubun_orig_twz_minus".as_ptr());
+                rubun_alias_once(c_twz, id_orig_twz_minus, rubun_id_minus);
+                rb_define_method(c_twz, c"-".as_ptr(), rubun_twz_minus as *const c_void, 1);
+
+                id_orig_twz_plus = rb_intern(c"__rubun_orig_twz_plus".as_ptr());
+                rubun_alias_once(c_twz, id_orig_twz_plus, rubun_id_plus);
+                rb_define_method(c_twz, c"+".as_ptr(), rubun_twz_plus as *const c_void, 1);
+                W25_TIME_EP = 0;
+                W23_SUB_EP = 0;
+            }
+        }
+        if !DONE_NUM_DUR {
+            let c_num = rubun_lookup_const_path(c"Numeric".as_ptr());
+            if rb_type_p(c_num, RUBY_T_CLASS)
+                && stock_method(c_num, id_m_seconds15, b"/active_support/core_ext/numeric/time.rb")
+                && stock_method(c_num, id_m_minutes15, b"/active_support/core_ext/numeric/time.rb")
+                && stock_method(c_num, id_m_hours15, b"/active_support/core_ext/numeric/time.rb")
+            {
+                DONE_NUM_DUR = true;
+                DUR_PARTS_CACHE15 = rb_ary_new_capa((DUR_PARTS_CACHE_LIMIT * 3) as c_long);
+                rb_ary_store(DUR_PARTS_CACHE15, (DUR_PARTS_CACHE_LIMIT * 3 - 1) as c_long, QNIL);
+                rubun_gc_pin(DUR_PARTS_CACHE15);
+
+                id_orig_num_seconds = rb_intern(c"__rubun_orig_num_seconds".as_ptr());
+                rubun_alias_once(c_num, id_orig_num_seconds, id_m_seconds15);
+                rb_define_method(c_num, c"seconds".as_ptr(), rubun_num_seconds as *const c_void, 0);
+                let id_sec = rb_intern(c"second".as_ptr());
+                if stock_method(c_num, id_sec, b"/active_support/core_ext/numeric/time.rb") {
+                    rb_define_method(c_num, c"second".as_ptr(), rubun_num_seconds as *const c_void, 0);
+                }
+
+                id_orig_num_minutes = rb_intern(c"__rubun_orig_num_minutes".as_ptr());
+                rubun_alias_once(c_num, id_orig_num_minutes, id_m_minutes15);
+                rb_define_method(c_num, c"minutes".as_ptr(), rubun_num_minutes as *const c_void, 0);
+                let id_min = rb_intern(c"minute".as_ptr());
+                if stock_method(c_num, id_min, b"/active_support/core_ext/numeric/time.rb") {
+                    rb_define_method(c_num, c"minute".as_ptr(), rubun_num_minutes as *const c_void, 0);
+                }
+
+                id_orig_num_hours = rb_intern(c"__rubun_orig_num_hours".as_ptr());
+                rubun_alias_once(c_num, id_orig_num_hours, id_m_hours15);
+                rb_define_method(c_num, c"hours".as_ptr(), rubun_num_hours as *const c_void, 0);
+                let id_hr = rb_intern(c"hour".as_ptr());
+                if stock_method(c_num, id_hr, b"/active_support/core_ext/numeric/time.rb") {
+                    rb_define_method(c_num, c"hour".as_ptr(), rubun_num_hours as *const c_void, 0);
+                }
+                W25_TIME_EP = 0;
+            }
         }
     }
 

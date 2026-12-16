@@ -2088,6 +2088,33 @@ impl<'a> Codegen<'a> {
                 return false;
             }
         }
+        if let Some(rty) = self.infer_expr_type(ctx, &r) {
+            if let Some(cls) = rty.concrete_class() {
+                if self.sema.plain_classes.contains(cls)
+                    || matches!(
+                        cls,
+                        "String"
+                            | "Integer"
+                            | "Float"
+                            | "Array"
+                            | "Hash"
+                            | "Symbol"
+                            | "TrueClass"
+                            | "FalseClass"
+                            | "NilClass"
+                            | "Time"
+                            | "Date"
+                            | "DateTime"
+                            | "Regexp"
+                            | "Range"
+                            | "ActiveSupport::TimeWithZone"
+                            | "ActiveSupport::Duration"
+                    )
+                {
+                    return false;
+                }
+            }
+        }
         true
     }
 

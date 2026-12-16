@@ -936,11 +936,17 @@ static mut sym_escape_key: VALUE = QNIL;
 static mut json_utf8_enc_idx: c_int = -1;
 static mut json_usascii_enc_idx: c_int = -1;
 
+const JSON_SCRATCH_MAX_CAP: usize = 4 * 1024 * 1024;
+static mut JSON_SCRATCH_PTR: *mut u8 = ptr::null_mut();
+static mut JSON_SCRATCH_CAP: usize = 0;
+static mut JSON_SCRATCH_IN_USE: bool = false;
+
 struct JsonBuf {
     ptr: *mut u8,
     len: usize,
     cap: usize,
     heap: bool,
+    owns_scratch: bool,
     esc_html: bool,
     esc_js: bool,
     time_prec: u32,
@@ -957,6 +963,41 @@ unsafe fn jbuf_reserve(b: &mut JsonBuf, extra: usize) -> bool {
     let mut new_cap = if b.cap < 4096 { 8192 } else { b.cap * 2 };
     while new_cap < need {
         new_cap *= 2;
+    }
+    if !b.heap && !JSON_SCRATCH_IN_USE {
+        JSON_SCRATCH_IN_USE = true;
+        if !JSON_SCRATCH_PTR.is_null() && JSON_SCRATCH_CAP >= need {
+            if b.len > 0 {
+                ptr::copy_nonoverlapping(b.ptr, JSON_SCRATCH_PTR, b.len);
+            }
+            b.ptr = JSON_SCRATCH_PTR;
+            b.cap = JSON_SCRATCH_CAP;
+            b.heap = true;
+            b.owns_scratch = true;
+            JSON_SCRATCH_PTR = ptr::null_mut();
+            JSON_SCRATCH_CAP = 0;
+            return true;
+        }
+        let np = if !JSON_SCRATCH_PTR.is_null() {
+            libc::realloc(JSON_SCRATCH_PTR as *mut c_void, new_cap) as *mut u8
+        } else {
+            libc::malloc(new_cap) as *mut u8
+        };
+        if np.is_null() {
+            JSON_SCRATCH_IN_USE = false;
+            b.failed = true;
+            return false;
+        }
+        if b.len > 0 {
+            ptr::copy_nonoverlapping(b.ptr, np, b.len);
+        }
+        JSON_SCRATCH_PTR = ptr::null_mut();
+        JSON_SCRATCH_CAP = 0;
+        b.ptr = np;
+        b.cap = new_cap;
+        b.heap = true;
+        b.owns_scratch = true;
+        return true;
     }
     let np = if b.heap {
         libc::realloc(b.ptr as *mut c_void, new_cap) as *mut u8
@@ -979,7 +1020,20 @@ unsafe fn jbuf_reserve(b: &mut JsonBuf, extra: usize) -> bool {
 
 #[inline(always)]
 unsafe fn jbuf_free(b: &mut JsonBuf) {
-    if b.heap && !b.ptr.is_null() {
+    if b.owns_scratch {
+        if b.heap && !b.ptr.is_null() {
+            if b.cap <= JSON_SCRATCH_MAX_CAP {
+                JSON_SCRATCH_PTR = b.ptr;
+                JSON_SCRATCH_CAP = b.cap;
+            } else {
+                libc::free(b.ptr as *mut c_void);
+            }
+            b.ptr = ptr::null_mut();
+            b.heap = false;
+        }
+        b.owns_scratch = false;
+        JSON_SCRATCH_IN_USE = false;
+    } else if b.heap && !b.ptr.is_null() {
         libc::free(b.ptr as *mut c_void);
         b.ptr = ptr::null_mut();
         b.heap = false;
@@ -1143,26 +1197,35 @@ const JSON_ESC_LUT: [u8; 256] = {
 };
 
 /// Ultra-fast pointer-register SIMD JSON string encoder (NEON ARM64 + SSE2 x86_64)
+/// Single-pass ASCII fastpath: defers `rb_enc_str_coderange` when `RUBY_ENC_CODERANGE_UNKNOWN`
+/// unless a byte >= 0x80 is actually encountered during the SIMD/LUT copy.
 unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
     let enc = string_encoding_index(s);
     let cr = rb_enc_coderange(s);
+    let mut need_utf8_check = false;
+    let mut require_7bit = false;
     if enc != json_utf8_enc_idx && enc != json_usascii_enc_idx {
         // Allow ASCII-8BIT strings (e.g. Digest::SHA256.hexdigest) when pure 7-bit ASCII
-        let is_7bit = enc == rb_ascii8bit_encindex()
-            && (cr == RUBY_ENC_CODERANGE_7BIT
-                || (cr == RUBY_ENC_CODERANGE_UNKNOWN
-                    && rb_enc_str_coderange(s) as usize == RUBY_ENC_CODERANGE_7BIT));
-        if !is_7bit {
+        if enc == rb_ascii8bit_encindex() {
+            if cr == RUBY_ENC_CODERANGE_7BIT {
+                // Already verified pure 7-bit ASCII
+            } else if cr == RUBY_ENC_CODERANGE_UNKNOWN {
+                require_7bit = true;
+            } else {
+                b.failed = true;
+                return;
+            }
+        } else {
             b.failed = true;
             return;
         }
-    } else if cr == RUBY_ENC_CODERANGE_BROKEN
-        || (cr == RUBY_ENC_CODERANGE_UNKNOWN
-            && rb_enc_str_coderange(s) as usize == RUBY_ENC_CODERANGE_BROKEN)
-    {
+    } else if cr == RUBY_ENC_CODERANGE_BROKEN {
         b.failed = true;
         return;
+    } else if cr == RUBY_ENC_CODERANGE_UNKNOWN {
+        need_utf8_check = true;
     }
+    let saved_len = b.len;
     let len = rstring_len(s) as usize;
     let p = rstring_ptr(s);
     // Worst-case expansion is 6x; reserve len + len/4 + 128 upfront, grow only on heavy escaping
@@ -1176,6 +1239,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
     out = out.add(1);
 
     let mut i = 0usize;
+    let mut high_bits: u8 = 0;
     let esc_html = b.esc_html;
     let esc_js = b.esc_js;
     let lut_mask: u8 = 1u8 | (if esc_html { 2u8 } else { 0u8 }) | (if esc_js { 4u8 } else { 0u8 });
@@ -1184,6 +1248,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
     if len < 16 {
         while i < len {
             let c = *p.add(i);
+            high_bits |= c;
             if (JSON_ESC_LUT[c as usize] & lut_mask) == 0 {
                 *out = c;
                 out = out.add(1);
@@ -1192,6 +1257,15 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
                 let (no, step) = jbuf_emit_json_char_ptr(out, p, i, len, esc_html, esc_js);
                 out = no;
                 i += step;
+            }
+        }
+        if (high_bits & 0x80) != 0 {
+            if require_7bit
+                || (need_utf8_check && rb_enc_str_coderange(s) as usize == RUBY_ENC_CODERANGE_BROKEN)
+            {
+                b.len = saved_len;
+                b.failed = true;
+                return;
             }
         }
         *out = b'"';
@@ -1209,6 +1283,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
         let v_gt = vdupq_n_u8(b'>');
         let v_amp = vdupq_n_u8(b'&');
         let v_e2 = vdupq_n_u8(0xe2);
+        let mut v_high = vdupq_n_u8(0);
         while i + 16 <= len {
             if (cap_end as usize) - (out as usize) < 112 {
                 b.len = (out as usize) - (base as usize);
@@ -1220,6 +1295,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
                 cap_end = base.add(b.cap);
             }
             let v = vld1q_u8(p.add(i));
+            v_high = vorrq_u8(v_high, v);
             let mut m = vorrq_u8(
                 vcltq_u8(v, v_ctrl),
                 vorrq_u8(vceqq_u8(v, v_dq), vceqq_u8(v, v_bs)),
@@ -1256,6 +1332,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
                 }
             }
         }
+        high_bits |= vmaxvq_u8(v_high);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1269,6 +1346,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
         let v_e2 = _mm_set1_epi8(0xe2u8 as i8);
         let v_bias = _mm_set1_epi8(-128i8);
         let v_ctrl_biased = _mm_set1_epi8((0x20u8.wrapping_sub(128)) as i8);
+        let mut v_high = _mm_setzero_si128();
         while i + 16 <= len {
             if (cap_end as usize) - (out as usize) < 112 {
                 b.len = (out as usize) - (base as usize);
@@ -1280,6 +1358,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
                 cap_end = base.add(b.cap);
             }
             let v = _mm_loadu_si128(p.add(i) as *const __m128i);
+            v_high = _mm_or_si128(v_high, v);
             let v_ctrl = _mm_cmplt_epi8(_mm_xor_si128(v, v_bias), v_ctrl_biased);
             let mut m = _mm_or_si128(
                 v_ctrl,
@@ -1317,6 +1396,9 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
                 }
             }
         }
+        if _mm_movemask_epi8(v_high) != 0 {
+            high_bits |= 0x80;
+        }
     }
 
     if (cap_end as usize) - (out as usize) < (len - i) * 6 + 8 {
@@ -1329,6 +1411,7 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
     }
     while i < len {
         let c = *p.add(i);
+        high_bits |= c;
         if (JSON_ESC_LUT[c as usize] & lut_mask) == 0 {
             *out = c;
             out = out.add(1);
@@ -1337,6 +1420,16 @@ unsafe fn jbuf_push_json_str(b: &mut JsonBuf, s: VALUE) {
             let (no, step) = jbuf_emit_json_char_ptr(out, p, i, len, esc_html, esc_js);
             out = no;
             i += step;
+        }
+    }
+
+    if (high_bits & 0x80) != 0 {
+        if require_7bit
+            || (need_utf8_check && rb_enc_str_coderange(s) as usize == RUBY_ENC_CODERANGE_BROKEN)
+        {
+            b.len = saved_len;
+            b.failed = true;
+            return;
         }
     }
 
@@ -1861,6 +1954,13 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
                 jbuf_push_utc_iso8601(b, sec, nsec);
                 return;
             }
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+            if let Some(off_sec) = crate::fast_wave15::rubun_tz_offset_for_twz_cached(v, sec) {
+                jbuf_push_offset_iso8601(b, sec, nsec, off_sec, true);
+                return;
+            }
             static mut ivc_twz_period: RubunIvarCache = RubunIvarCache::new();
             static mut ivc_twz_tz: RubunIvarCache = RubunIvarCache::new();
             static mut id_twz_period_iv: ID = 0;
@@ -1877,7 +1977,28 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
             if nil_p(period) {
                 let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_tz), v, id_twz_tz_iv);
                 if !special_const_p(tz) {
-                    period = rb_funcallv(tz, id_twz_period_for_utc, 1, &utc_t);
+                    #[repr(C)]
+                    struct JPeriodArg {
+                        tz: VALUE,
+                        mid: ID,
+                        utc_t: VALUE,
+                    }
+                    unsafe extern "C" fn jperiod_cb(arg: VALUE) -> VALUE {
+                        let a = &*(arg as *const JPeriodArg);
+                        rb_funcallv(a.tz, a.mid, 1, &a.utc_t)
+                    }
+                    let a = JPeriodArg {
+                        tz,
+                        mid: id_twz_period_for_utc,
+                        utc_t,
+                    };
+                    let mut st: c_int = 0;
+                    period = rb_protect(jperiod_cb, &a as *const JPeriodArg as VALUE, &mut st);
+                    if st != 0 {
+                        b.exc_state = st;
+                        b.failed = true;
+                        return;
+                    }
                     rb_ivar_set(v, id_twz_period_iv, period);
                 }
             }
@@ -1887,9 +2008,6 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
                     return;
                 }
                 if fixnum_p(off_v) {
-                    let mut sec: i64 = 0;
-                    let mut nsec: i64 = 0;
-                    rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
                     jbuf_push_offset_iso8601(b, sec, nsec, fix2long(off_v) as i32, true);
                     return;
                 }
@@ -2032,6 +2150,7 @@ unsafe fn rubun_try_as_json_encode(val: VALUE, do_escape: bool) -> VALUE {
         len: 0,
         cap: stack_buf.len(),
         heap: false,
+        owns_scratch: false,
         esc_html,
         esc_js,
         time_prec,
