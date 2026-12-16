@@ -134,6 +134,9 @@ pub fn is_inline_block_method(name: &str) -> bool {
             | "find"
             | "detect"
             | "count"
+            | "flat_map"
+            | "collect_concat"
+            | "group_by"
             | "times"
             | "upto"
             | "downto"
@@ -157,8 +160,7 @@ const RUNTIME_FASTPATH_NAMES: &[&str] = &[
     "unwrapped_html_escape", "html_escape", "h", "xml_name_escape",
     "tag_options", "content_tag_string", "self_closing_tag_string", "dom_id",
     "safe_join", "token_list", "class_names", "link_to",
-    "iso8601", "xmlschema", "rfc3339", "in_time_zone", "to_date", "tv_sec", "strftime",
-    "records", "load_target",
+    "iso8601", "xmlschema", "rfc3339",
     "escape_segment", "escape_path", "escape_fragment",
     "fetch_header", "get_header", "has_header?", "set_header",
     "local_level", "now", "now_cpu", "join", "write", "call", "invoke_before", "invoke_after",
@@ -179,8 +181,7 @@ const C_RUNTIME_OVERRIDDEN_NAMES: &[&str] = &[
     "fetch_header", "get_header", "has_header?", "set_header",
     "attribute_aliases", "_reflections", "default_connection_handler",
     "symbolize_keys", "stringify_keys", "deep_symbolize_keys", "deep_stringify_keys",
-    "iso8601", "xmlschema", "rfc3339", "in_time_zone", "to_date", "tv_sec", "strftime",
-    "records", "load_target",
+    "iso8601", "xmlschema", "rfc3339",
     "safe_join", "token_list", "class_names", "link_to",
 ];
 
@@ -1623,6 +1624,9 @@ fn scan_body<'a>(
                     _ => {}
                 }
             }
+            if is_wave23_native_kernel_call(n) {
+                self.info.has_native_kernel = true;
+            }
             if matches!(cid_str(&n.name()), "getbyte" | "setbyte" | "casecmp" | "casecmp?") {
                 self.info.has_byte_loop_kernel = true;
             }
@@ -2100,6 +2104,9 @@ fn scan_block_body<'a>(
                     }
                     _ => {}
                 }
+            }
+            if is_wave23_native_kernel_call(n) {
+                self.info.has_native_kernel = true;
             }
             if matches!(cid_str(&n.name()), "getbyte" | "setbyte" | "casecmp" | "casecmp?") {
                 self.info.has_byte_loop_kernel = true;
@@ -2865,6 +2872,92 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
     }
 
     None
+}
+
+pub fn is_pure_numeric_strftime_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 64 || std::str::from_utf8(b).is_err() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 1 >= b.len() {
+                return false;
+            }
+            if !matches!(b[i + 1], b'Y' | b'y' | b'm' | b'd' | b'H' | b'M' | b'S' | b'%') {
+                return false;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+pub fn is_wave23_native_kernel_call(call: &CallNode<'_>) -> bool {
+    if call.block().is_some() || call.is_safe_navigation() {
+        return false;
+    }
+    let name = cid_str(&call.name());
+    // Pattern A: `<recv>.in_time_zone(<zone?>).to_date`
+    if name == "to_date" && call.arguments().is_none() {
+        if let Some(inner) = call.receiver().and_then(|r| r.as_call_node()) {
+            if cid_str(&inner.name()) == "in_time_zone"
+                && inner.block().is_none()
+                && !inner.is_safe_navigation()
+                && inner.receiver().is_some()
+            {
+                let zargs: Vec<Node<'_>> = inner
+                    .arguments()
+                    .map(|a| a.arguments().iter().collect())
+                    .unwrap_or_default();
+                if zargs.is_empty()
+                    || (zargs.len() == 1
+                        && zargs[0].as_splat_node().is_none()
+                        && zargs[0].as_keyword_hash_node().is_none())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // Pattern B: `l(obj, format: "<numeric>")` / `I18n.l(obj, format: "<numeric>")`
+    if matches!(name, "l" | "localize") {
+        if let Some(a) = call.arguments() {
+            let args: Vec<Node<'_>> = a.arguments().iter().collect();
+            if args.len() == 2
+                && args[0].as_splat_node().is_none()
+                && args[0].as_keyword_hash_node().is_none()
+            {
+                let recv_ok = match call.receiver() {
+                    None => true,
+                    Some(r) => {
+                        r.as_constant_read_node()
+                            .map_or(false, |cr| cid_str(&cr.name()) == "I18n")
+                            || r.as_constant_path_node().map_or(false, |cp| {
+                                cp.parent().is_none()
+                                    && cp.name().map_or(false, |id| cid_str(&id) == "I18n")
+                            })
+                    }
+                };
+                if recv_ok {
+                    if let Some(kh) = args[1].as_keyword_hash_node() {
+                        if kh.elements().len() == 1 {
+                            if let Some(assoc) = kh.elements().first().and_then(|e| e.as_assoc_node()) {
+                                if assoc.key().as_symbol_node().map_or(false, |s| s.unescaped() == b"format") {
+                                    if let Some(fsn) = assoc.value().as_string_node() {
+                                        return is_pure_numeric_strftime_bytes(fsn.unescaped());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {

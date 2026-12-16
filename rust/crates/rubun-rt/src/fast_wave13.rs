@@ -1767,7 +1767,7 @@ unsafe fn rubun_ar_ic_read_las_miss(
     val
 }
 
-#[inline(never)]
+#[inline(always)]
 pub(crate) unsafe fn rubun_ar_ic_read_las(
     slot: *mut crate::fast_wave14::RubunArSlot,
     las: VALUE,

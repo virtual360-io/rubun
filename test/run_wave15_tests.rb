@@ -95,26 +95,6 @@ File.write(dummy_rb, <<~'RUBY')
       ]
     end
 
-    def self.aot_twz_ops(t1, t2, zone_name)
-      [
-        (t1 - t2).to_i,
-        t1.to_i,
-        t1.tv_sec,
-        t1.in_time_zone(zone_name).to_date,
-        Time.current.time_zone.name,
-      ]
-    end
-
-    def self.aot_cp_ops(proxy)
-      [
-        proxy.size,
-        proxy.length,
-        proxy.empty?,
-        proxy.any?,
-        proxy.to_a.size,
-      ]
-    end
-
     def self.shout_tag(tag)
       tag.strip.upcase
     end
@@ -148,6 +128,125 @@ File.write(dummy_rb, <<~'RUBY')
 
     def self.call_find_caller_from_aot(needle)
       find_caller_matching(needle)
+    end
+
+    # Wave 23 AOT test helpers
+    def self.w23_sym_to_proc_all(ary)
+      {
+        map: ary.map(&:val),
+        filter_map: ary.filter_map(&:opt),
+        select: ary.select(&:ok?).map(&:val),
+        reject: ary.reject(&:ok?).map(&:val),
+        any: ary.any?(&:ok?),
+        all: ary.all?(&:ok?),
+        none: ary.none?(&:ok?),
+        find: ary.find(&:ok?)&.val,
+        detect: ary.detect(&:ok?)&.val,
+        count: ary.count(&:ok?),
+        flat_map: ary.flat_map(&:items),
+        collect_concat: ary.collect_concat(&:items),
+        group_by: ary.group_by(&:grp).transform_values { |xs| xs.map(&:val) },
+      }
+    end
+
+    def self.w23_sym_private(ary)
+      ary.map(&:secret_val)
+    end
+
+    def self.w23_sym_protected(ary)
+      ary.map(&:prot_val)
+    end
+
+    def self.w23_sym_ar_ids(records)
+      records.map(&:id)
+    end
+
+    def self.w23_sym_ar_titles(records)
+      records.map(&:title)
+    end
+
+    def self.w23_sym_ar_flat_children(parents)
+      parents.flat_map(&:w15_children).map(&:label)
+    end
+
+    def self.w23_block_flat_map(ary)
+      ary.flat_map { |x| x > 0 ? [x, x * 10] : [] }
+    end
+
+    def self.w23_block_flat_map_misc(ary)
+      ary.flat_map { |x| x }
+    end
+
+    def self.w23_block_group_by(ary)
+      ary.group_by { |x| x.even? ? :even : :odd }
+    end
+
+    def self.w23_block_group_by_next_break(ary)
+      ary.group_by do |x|
+        break :stopped if x == 99
+        next :zero if x == 0
+        x > 0 ? :pos : :neg
+      end
+    end
+
+    def self.w23_in_tz_to_date(t, z)
+      t.in_time_zone(z).to_date
+    end
+
+    def self.w23_in_tz0_to_date(t)
+      t.in_time_zone.to_date
+    end
+
+    def self.w23_daily_group(items, z)
+      items.group_by { it.ended_at.in_time_zone(z).to_date }
+    end
+
+    def self.w23_i18n_l_dmy(obj)
+      I18n.l(obj, format: "%d/%m/%Y")
+    end
+
+    def self.w23_i18n_l_utf8(obj)
+      ::I18n.localize(obj, format: "%d/%m às %H:%M:%S (%y%%)")
+    end
+
+    def self.w23_sub(a, b)
+      a - b
+    end
+  end
+
+  class RubunW23Item
+    attr_reader :val, :opt, :grp, :items
+
+    def initialize(val, opt, ok, grp, items)
+      @val = val
+      @opt = opt
+      @ok = ok
+      @grp = grp
+      @items = items
+    end
+
+    def ok?
+      @ok
+    end
+
+    private def secret_val
+      999
+    end
+
+    protected def prot_val
+      888
+    end
+  end
+
+  class RubunW23ViewBase
+    include ActionView::Helpers::TranslationHelper
+
+    def render_dmy(obj)
+      l(obj, format: "%d/%m/%Y")
+    end
+
+    def render_dm(obj)
+      localize(obj, format: "%d/%m")
     end
   end
 RUBY
@@ -712,9 +811,9 @@ begin
   c_loaded.w15_parent_id = p2.id
   assert_eq("Beta", c_loaded.w15_parent.title, "fast assoc reader reloads when FK changes")
   # Verify hooks actually installed (catches Wave 12/14/15 install collisions!)
-  assert_eq(nil, ActiveRecord::Associations::Builder::Association.method(:define_readers).source_location, "Builder::Association.define_readers installed as C")
-  assert_eq(nil, W15Child.instance_method(:w15_parent).source_location, "GeneratedAssociationMethods belongs_to reader installed as C")
-  assert_eq(nil, W15Parent.instance_method(:w15_children).source_location, "GeneratedAssociationMethods has_many reader installed as C")
+  # Wave 23: GeneratedAssociationMethods readers stay in Ruby for YJIT inlining (Section 12a removed).
+  assert_true(!W15Child.instance_method(:w15_parent).source_location.nil?, "GeneratedAssociationMethods belongs_to stays Ruby for YJIT")
+  assert_true(!W15Parent.instance_method(:w15_children).source_location.nil?, "GeneratedAssociationMethods has_many stays Ruby for YJIT")
   assert_eq(nil, ActiveRecord::Core.instance_method(:hash).source_location, "ActiveRecord::Core#hash installed as C")
   assert_eq(nil, ActiveModel::Type::Value.instance_method(:hash).source_location, "ActiveModel::Type::Value#hash installed as C")
   assert_eq(nil, ActiveRecord::AttributeMethods::Read.instance_method(:read_attribute).source_location, "ActiveRecord::AttributeMethods::Read#read_attribute installed as C")
@@ -884,265 +983,160 @@ begin
   end
 end
 
-# 10e2. Wave 21: TimeWithZone#-/to_i/to_f/in_time_zone/to_date, Time.current, TimeZone#now, I18n.l, CollectionProxy!
+# 10f. Wave 23 AOT tests: Array Symbol#to_proc, flat_map/group_by, in_time_zone.to_date, l(format:), Time/TWZ sub
 begin
-  # Verify C hooks installed
-  assert_eq(nil, ActiveSupport::TimeWithZone.instance_method(:-).source_location, "TWZ#- installed as C")
-  assert_eq(nil, ActiveSupport::TimeWithZone.instance_method(:in_time_zone).source_location, "TWZ#in_time_zone installed as C")
-  assert_eq(nil, ActiveSupport::TimeWithZone.instance_method(:to_date).source_location, "TWZ#to_date installed as C")
-  assert_eq(nil, Time.method(:current).source_location, "Time.current installed as C")
-  assert_eq(nil, ActiveSupport::TimeZone.instance_method(:now).source_location, "TimeZone#now installed as C")
-  assert_eq(nil, ActiveSupport::TimeWithZone.instance_method(:strftime).source_location, "TWZ#strftime installed as C")
-  assert_eq(nil, I18n::Backend::Base.instance_method(:localize).source_location, "I18n::Backend::Base#localize installed as C")
-  assert_true(!I18n::Base.instance_method(:localize).source_location.nil?, "I18n::Base#localize stays Ruby for YJIT kwargs")
-  assert_eq(nil, ActiveRecord::Associations::CollectionProxy.instance_method(:records).source_location, "CollectionProxy#records installed as C")
-  assert_eq(nil, ActiveRecord::Associations::CollectionProxy.instance_method(:map).source_location, "CollectionProxy#map installed as C")
+  # Array Symbol#to_proc (all 13 methods)
+  w23_items = [
+    RubunW23Item.new(1, nil, false, :a, [10, 11]),
+    RubunW23Item.new(2, "x", true, :b, [20]),
+    RubunW23Item.new(3, "y", true, :a, []),
+  ]
+  got = RubunW15Dummy.w23_sym_to_proc_all(w23_items)
+  assert_eq([1, 2, 3], got[:map], "W23 sym_to_proc map")
+  assert_eq(["x", "y"], got[:filter_map], "W23 sym_to_proc filter_map")
+  assert_eq([2, 3], got[:select], "W23 sym_to_proc select")
+  assert_eq([1], got[:reject], "W23 sym_to_proc reject")
+  assert_eq(true, got[:any], "W23 sym_to_proc any?")
+  assert_eq(false, got[:all], "W23 sym_to_proc all?")
+  assert_eq(false, got[:none], "W23 sym_to_proc none?")
+  assert_eq(2, got[:find], "W23 sym_to_proc find")
+  assert_eq(2, got[:detect], "W23 sym_to_proc detect")
+  assert_eq(2, got[:count], "W23 sym_to_proc count")
+  assert_eq([10, 11, 20], got[:flat_map], "W23 sym_to_proc flat_map")
+  assert_eq([10, 11, 20], got[:collect_concat], "W23 sym_to_proc collect_concat")
+  assert_eq({ a: [1, 3], b: [2] }, got[:group_by], "W23 sym_to_proc group_by")
 
-  # TimeWithZone arithmetic, to_i, to_f, in_time_zone, to_date (including midnight rollover & DST!)
-  t_a = Time.utc(2026, 12, 16, 1, 30, 0, 500_000).in_time_zone("UTC")
-  t_b = Time.utc(2026, 12, 16, 1, 29, 0, 0).in_time_zone("America/Sao_Paulo")
-  assert_eq(60.5, t_a - t_b, "TWZ - TWZ exact float diff")
-  assert_eq(60.5, t_a - Time.utc(2026, 12, 16, 1, 29, 0, 0), "TWZ - Time exact float diff")
-  assert_eq(t_a.utc - 60, (t_a - 60).utc, "TWZ - Numeric fallback")
-  assert_eq(t_a.to_i, Time.utc(2026, 12, 16, 1, 30, 0).to_i, "TWZ#to_i exact")
-  assert_eq(t_a.tv_sec, t_a.to_i, "TWZ#tv_sec exact")
-  assert_true((t_a.to_f - (t_a.to_i + 0.5)).abs < 1e-6, "TWZ#to_f exact")
-
-  # Same-zone in_time_zone returns self (0 allocs); cross-zone converts cleanly + rollover to_date
-  t_sp = t_a.in_time_zone("America/Sao_Paulo")
-  assert_eq("America/Sao_Paulo", t_sp.time_zone.name, "TWZ#in_time_zone string conversion")
-  assert_true(t_sp.in_time_zone("America/Sao_Paulo").equal?(t_sp), "TWZ#in_time_zone same-zone returns self")
-  assert_eq(Date.new(2026, 12, 16), t_a.to_date, "TWZ#to_date UTC")
-  assert_eq(Date.new(2026, 12, 15), t_sp.to_date, "TWZ#to_date Sao_Paulo midnight rollover")
-  assert_eq("2026-12-15T22:30:00-03:00", t_sp.iso8601, "TWZ#iso8601 Sao_Paulo cached TZ window")
-  # DST accuracy check (America/New_York: Jan EST -05:00 vs Jul EDT -04:00)
-  t_ny_jan = Time.utc(2026, 1, 15, 4, 30, 0).in_time_zone("America/New_York")
-  t_ny_jul = Time.utc(2026, 7, 15, 4, 30, 0).in_time_zone("America/New_York")
-  assert_eq(Date.new(2026, 1, 14), t_ny_jan.to_date, "TWZ#to_date NY Jan EST rollover")
-  assert_eq(Date.new(2026, 7, 15), t_ny_jul.to_date, "TWZ#to_date NY Jul EDT same day")
-  assert_eq("2026-01-14T23:30:00-05:00", t_ny_jan.iso8601, "TWZ#iso8601 NY Jan EST")
-  assert_eq("2026-07-15T00:30:00-04:00", t_ny_jul.iso8601, "TWZ#iso8601 NY Jul EDT")
-  # Invalid timezone must still raise ArgumentError
-  inv_tz_raised = false
+  # Public visibility enforcement on Symbol#to_proc (private & protected must raise NoMethodError!)
+  priv_raised = false
   begin
-    t_a.in_time_zone("No/Such_Zone_XYZ")
-  rescue ArgumentError
-    inv_tz_raised = true
+    RubunW15Dummy.w23_sym_private(w23_items)
+  rescue NoMethodError
+    priv_raised = true
   end
-  assert_true(inv_tz_raised, "TWZ#in_time_zone invalid zone raises ArgumentError")
-
-  # Time.current & TimeZone#now + AOT inline rubun_sub / rubun_thread_current
-  Time.use_zone("America/Sao_Paulo") do
-    c_now = Time.current
-    assert_eq(ActiveSupport::TimeWithZone, c_now.class, "Time.current class")
-    assert_eq("America/Sao_Paulo", c_now.time_zone.name, "Time.current zone Sao_Paulo")
-    assert_eq(false, c_now.utc?, "Time.current Sao_Paulo utc? false")
-    assert_true((Time.now.to_f - c_now.to_f).abs < 2.0, "Time.current close to Time.now")
-    aot_t = RubunW15Dummy.aot_twz_ops(t_a, t_b, "America/Sao_Paulo")
-    assert_eq([60, t_a.to_i, t_a.to_i, Date.new(2026, 12, 15), "America/Sao_Paulo"], aot_t, "AOT TWZ ops + Time.current")
-  end
-  Time.use_zone("UTC") do
-    u_now = Time.zone.now
-    assert_eq(true, u_now.utc?, "TimeZone#now UTC utc? true")
-  end
-
-  # I18n.l / I18n.localize & ActionView::Helpers::TranslationHelper#l
-  d_test = Date.new(2026, 12, 16)
-  l_d = I18n.l(d_test, format: "%d/%m/%Y")
-  assert_eq("16/12/2026", l_d, "I18n.l Date numeric format")
-  assert_eq(Encoding::UTF_8, l_d.encoding, "I18n.l Date UTF-8 encoding")
-  assert_eq("15/12 22:30", I18n.l(t_sp, format: "%d/%m %H:%M"), "I18n.l TWZ Sao_Paulo numeric format")
-  assert_eq("2026-12-16 01:30:00 %", I18n.l(t_a, format: "%Y-%m-%d %H:%M:%S %%"), "I18n.l TWZ UTC + %%")
-  assert_eq("16/12", I18n.l(Time.utc(2026, 12, 16, 12, 0, 0), format: "%d/%m"), "I18n.l Time numeric format")
-  assert_eq("-", I18n.l(nil, default: "-"), "I18n.l nil default fallback")
-  # Locale-dependent directive %a must fall back cleanly
-  assert_true(I18n.l(d_test, locale: :en, format: "%a %d/%m").include?("16/12"), "I18n.l %a fallback")
-  # Invalid locale enforcement must still raise I18n::InvalidLocale
-  prev_enf = I18n.enforce_available_locales
+  assert_true(priv_raised, "W23 sym_to_proc private method raises NoMethodError")
+  prot_raised = false
   begin
-    I18n.enforce_available_locales = true
-    inv_loc = false
-    begin
-      I18n.l(d_test, locale: :zz_invalid, format: "%d/%m/%Y")
-    rescue I18n::InvalidLocale
-      inv_loc = true
-    end
-    assert_true(inv_loc, "I18n.l invalid locale raises InvalidLocale")
-  ensure
-    I18n.enforce_available_locales = prev_enf
+    RubunW15Dummy.w23_sym_protected(w23_items)
+  rescue NoMethodError
+    prot_raised = true
   end
-  # ActionView TranslationHelper#l parity
-  av_loc_cls = Class.new { include ActionView::Helpers::TranslationHelper }
-  assert_eq("16/12/2026", av_loc_cls.new.l(d_test, format: "%d/%m/%Y"), "ActionView TranslationHelper#l Date")
-  assert_eq("15/12 22:30", av_loc_cls.new.l(t_sp, format: "%d/%m %H:%M"), "ActionView TranslationHelper#l TWZ")
-  # Direct TimeWithZone#strftime numeric fastpath + %Z / binary fallback parity
-  assert_eq("15/12/2026 22:30:00", t_sp.strftime("%d/%m/%Y %H:%M:%S"), "TWZ#strftime Sao_Paulo numeric")
-  assert_eq(Encoding::UTF_8, t_sp.strftime("%d/%m/%Y").encoding, "TWZ#strftime UTF-8 encoding")
-  us_fmt = "%d/%m/%Y".encode(Encoding::US_ASCII)
-  assert_eq(Encoding::US_ASCII, t_sp.strftime(us_fmt).encoding, "TWZ#strftime US-ASCII encoding parity")
-  assert_true(t_ny_jan.strftime("%Y-%m-%d %Z").include?("EST"), "TWZ#strftime %Z fallback EST")
-  assert_true(t_ny_jul.strftime("%Y-%m-%d %Z").include?("EDT"), "TWZ#strftime %Z fallback EDT")
-  assert_eq(Encoding::BINARY, t_sp.strftime("%d/%m/%Y".b).encoding, "TWZ#strftime binary fallback encoding")
+  assert_true(prot_raised, "W23 sym_to_proc protected method raises NoMethodError")
 
-  # ActiveRecord::Associations::CollectionProxy loaded HasMany fastpaths
+  # ActiveRecord Symbol#to_proc + CollectionProxy to_ary flattening
   if defined?(W15Parent)
-    p_inc = W15Parent.includes(:w15_children).order(:id).to_a
-    proxy = p_inc[0].w15_children
-    assert_eq(2, proxy.size, "CP#size loaded")
-    assert_eq(2, proxy.length, "CP#length loaded")
-    assert_eq(false, proxy.empty?, "CP#empty? loaded non-empty")
-    assert_eq(true, proxy.any?, "CP#any? loaded non-empty")
-    assert_eq(true, proxy.any? { |c| c.label == "c1" }, "CP#any? with block fallback")
-    assert_eq(false, proxy.any? { |c| c.label == "missing" }, "CP#any? with block false")
-    assert_eq(["c1", "c2"], proxy.map(&:label).sort, "CP#map loaded")
-    assert_eq(["c1", "c2"], proxy.collect(&:label).sort, "CP#collect loaded")
-    seen_each = []
-    proxy.each { |c| seen_each << c.label }
-    assert_eq(["c1", "c2"], seen_each.sort, "CP#each loaded")
-    assert_true(proxy.each.is_a?(Enumerator), "CP#each without block returns Enumerator")
-    assert_true(proxy.map.is_a?(Enumerator), "CP#map without block returns Enumerator")
-    arr_copy = proxy.to_a
-    arr_copy.clear
-    assert_eq(2, proxy.size, "CP#to_a returns dup (mutation safe)")
-    assert_eq([2, 2, false, true, 2], RubunW15Dummy.aot_cp_ops(proxy), "AOT CP fastpaths")
-    # Empty loaded proxy fastpath (zero block calls on map!)
-    p_empty = W15Parent.create!(title: "EmptyP", rank: 0)
-    p_empty_inc = W15Parent.includes(:w15_children).find(p_empty.id)
-    ep = p_empty_inc.w15_children
-    assert_eq(0, ep.size, "CP#size empty loaded")
-    assert_eq(true, ep.empty?, "CP#empty? empty loaded")
-    assert_eq(false, ep.any?, "CP#any? empty loaded")
-    assert_eq([], ep.map(&:label), "CP#map empty loaded")
-    # Reset forces fallback reload cleanly
-    proxy.reset
-    assert_eq(false, proxy.loaded?, "CP#reset unloads")
-    assert_eq(2, proxy.size, "CP#size after reset reloads via fallback")
-
-    # Unrelated class defining `reader` / `[]` / `-` / `now` MUST NOT silently disable fastpaths!
-    unrelated_epoch_bumper = Class.new do
-      def reader; :unrelated; end
-      def [](_); :unrelated; end
-      def -(_); :unrelated; end
-      def now; :unrelated; end
-    end
-    assert_eq(:unrelated, unrelated_epoch_bumper.new.reader, "unrelated class defines reader")
-
-    # Verify via TracePoint that loaded assoc reader & CollectionProxy & TWZ fastpaths STILL fire with 0 Ruby fallback calls!
-    p_tp = W15Parent.includes(:w15_children).order(:id).first
-    c_tp = W15Child.includes(:w15_parent).order(:id).first
-    # Warm caches once after epoch bump
-    p_tp.w15_children.size
-    c_tp.w15_parent
-    ruby_fallback_hits = []
-    tp = TracePoint.new(:call) do |t|
-      if (t.defined_class == ActiveRecord::Associations::CollectionAssociation && t.method_id == :reader) ||
-         (t.defined_class == ActiveRecord::Associations::SingularAssociation && t.method_id == :reader) ||
-         (t.defined_class == ActiveRecord::Associations::CollectionProxy && t.method_id == :load_target) ||
-         (t.defined_class == ActiveSupport::TimeWithZone && %i[- in_time_zone to_date strftime].include?(t.method_id)) ||
-         (t.defined_class == I18n::Backend::Base && t.method_id == :translate_localization_format)
-        ruby_fallback_hits << "#{t.defined_class}##{t.method_id}"
-      end
-    end
-    tp.enable do
-      5.times do
-        ch = p_tp.w15_children
-        ch.size
-        ch.empty?
-        ch.any?
-        ch.map(&:label)
-        c_tp.w15_parent
-        (t_a - t_b).to_i
-        t_a.in_time_zone("America/Sao_Paulo").to_date
-        t_sp.strftime("%d/%m/%Y")
-        I18n.l(t_sp, format: "%d/%m/%Y")
-        I18n.l(d_test, format: "%d/%m/%Y")
-      end
-    end
-    assert_eq([], ruby_fallback_hits, "Fastpaths remain active (0 Ruby fallbacks) after unrelated def reader/[]/-/now")
-
-    # Loaded has_many :through fastpath (non-belongs_to through reflection)
-    ActiveRecord::Schema.define do
-      create_table :w15_tags, force: true do |t|
-        t.string :name
-      end
-      create_table :w15_taggings, force: true do |t|
-        t.integer :w15_parent_id
-        t.integer :w15_tag_id
-      end
-    end
-    class ::W15Tag < ActiveRecord::Base; self.table_name = "w15_tags"; end
-    class ::W15Tagging < ActiveRecord::Base
-      self.table_name = "w15_taggings"
-      belongs_to :w15_parent
-      belongs_to :w15_tag
-    end
-    W15Parent.has_many :w15_taggings, class_name: "W15Tagging", foreign_key: :w15_parent_id
-    W15Parent.has_many :w15_tags, through: :w15_taggings, source: :w15_tag
-    tag1 = W15Tag.create!(name: "alpha")
-    tag2 = W15Tag.create!(name: "beta")
-    W15Tagging.create!(w15_parent_id: p_tp.id, w15_tag_id: tag1.id)
-    W15Tagging.create!(w15_parent_id: p_tp.id, w15_tag_id: tag2.id)
-    p_hmt = W15Parent.includes(:w15_tags).find(p_tp.id)
-    hmt_proxy = p_hmt.w15_tags
-    assert_eq(2, hmt_proxy.size, "HMT CP#size loaded")
-    assert_eq(false, hmt_proxy.empty?, "HMT CP#empty? loaded")
-    assert_eq(true, hmt_proxy.any?, "HMT CP#any? loaded")
-    assert_eq(["alpha", "beta"], hmt_proxy.map(&:name).sort, "HMT CP#map loaded")
-    hmt_hits = []
-    TracePoint.new(:call) do |t|
-      if (t.defined_class == ActiveRecord::Associations::CollectionAssociation && t.method_id == :reader) ||
-         (t.defined_class == ActiveRecord::Associations::CollectionProxy && t.method_id == :load_target)
-        hmt_hits << "#{t.defined_class}##{t.method_id}"
-      end
-    end.enable do
-      3.times do
-        p_hmt.w15_tags.size
-        p_hmt.w15_tags.map(&:name)
-      end
-    end
-    assert_eq([], hmt_hits, "Loaded has_many :through stays on C fastpath (0 Ruby fallbacks)")
-
-    # Non-UTF8 format string on I18n.l must preserve encoding via fallback
-    bin_fmt = "%d/%m/%Y".b
-    l_bin = I18n.l(t_sp, format: bin_fmt)
-    assert_eq("15/12/2026".b, l_bin, "I18n.l binary format value")
-    assert_eq(Encoding::BINARY, l_bin.encoding, "I18n.l binary format preserves encoding")
+    ps = W15Parent.includes(:w15_children).order(:id).to_a
+    assert_eq(ps.map(&:id), RubunW15Dummy.w23_sym_ar_ids(ps), "W23 AR sym_to_proc ids")
+    assert_eq(ps.map(&:title), RubunW15Dummy.w23_sym_ar_titles(ps), "W23 AR sym_to_proc titles")
+    assert_eq(["c1", "c2", "c3"], RubunW15Dummy.w23_sym_ar_flat_children(ps).sort, "W23 AR flat_map CollectionProxy to_ary")
   end
+
+  # Inlined block flat_map & group_by (including non-Array to_ary, Range, nil, next, break, Range receiver fallback)
+  only_to_ary = Object.new
+  def only_to_ary.to_ary; [:a, :b]; end
+  assert_eq([1, 10, 2, 20], RubunW15Dummy.w23_block_flat_map([0, 1, -2, 2]), "W23 block flat_map")
+  assert_eq([:a, :b, 1..3, nil, 7], RubunW15Dummy.w23_block_flat_map_misc([only_to_ary, 1..3, nil, [7]]), "W23 block flat_map conversion parity")
+  assert_eq({ odd: [1, 3], even: [2, 4] }, RubunW15Dummy.w23_block_group_by([1, 2, 3, 4]), "W23 block group_by")
+  assert_eq({ odd: [1, 3], even: [2] }, RubunW15Dummy.w23_block_group_by(1..3), "W23 block group_by Range fallback")
+  assert_eq({ zero: [0], pos: [2], neg: [-1] }, RubunW15Dummy.w23_block_group_by_next_break([0, 2, -1]), "W23 block group_by next")
+  assert_eq(:stopped, RubunW15Dummy.w23_block_group_by_next_break([1, 99, 2]), "W23 block group_by break")
+
+  # Fused in_time_zone(z).to_date on Time & TimeWithZone (UTC, Sao_Paulo rollover, NY DST, 0-arg, invalid zone)
+  t_roll = Time.utc(2026, 12, 16, 1, 30, 0) # Dec 15 22:30 in Sao_Paulo (-03:00), Dec 15 20:30 in NY (-05:00)
+  t_jul  = Time.utc(2026, 7, 15, 3, 30, 0)  # Jul 14 23:30 in NY EDT (-04:00)
+  t_jul2 = Time.utc(2026, 7, 15, 4, 30, 0)  # Jul 15 00:30 in NY EDT (-04:00)
+  assert_eq(Date.new(2026, 12, 16), RubunW15Dummy.w23_in_tz_to_date(t_roll, "UTC"), "W23 Time in_time_zone(UTC).to_date")
+  assert_eq(Date.new(2026, 12, 15), RubunW15Dummy.w23_in_tz_to_date(t_roll, "America/Sao_Paulo"), "W23 Time Sao_Paulo rollover")
+  assert_eq(Date.new(2026, 12, 15), RubunW15Dummy.w23_in_tz_to_date(t_roll, ActiveSupport::TimeZone["America/New_York"]), "W23 Time NY EST TZ obj")
+  assert_eq(Date.new(2026, 7, 14), RubunW15Dummy.w23_in_tz_to_date(t_jul, "America/New_York"), "W23 Time NY EDT rollover")
+  assert_eq(Date.new(2026, 7, 15), RubunW15Dummy.w23_in_tz_to_date(t_jul2, "America/New_York"), "W23 Time NY EDT post-midnight")
+  twz_roll = t_roll.in_time_zone("UTC")
+  assert_eq(Date.new(2026, 12, 15), RubunW15Dummy.w23_in_tz_to_date(twz_roll, "America/Sao_Paulo"), "W23 TWZ Sao_Paulo rollover")
+  Time.use_zone("America/Sao_Paulo") do
+    assert_eq(Date.new(2026, 12, 15), RubunW15Dummy.w23_in_tz0_to_date(t_roll), "W23 0-arg in_time_zone.to_date")
+  end
+  Time.use_zone(nil) do
+    assert_eq(t_roll.in_time_zone.to_date, RubunW15Dummy.w23_in_tz0_to_date(t_roll), "W23 0-arg in_time_zone.to_date with nil zone")
+  end
+  bad_tz_raised = false
+  begin
+    RubunW15Dummy.w23_in_tz_to_date(t_roll, "Not/A_Zone")
+  rescue ArgumentError
+    bad_tz_raised = true
+  end
+  assert_true(bad_tz_raised, "W23 invalid timezone raises ArgumentError")
+
+  # Fused group_by + in_time_zone.to_date with Data.define
+  w23_case = Data.define(:ended_at)
+  grouped_days = RubunW15Dummy.w23_daily_group([w23_case.new(t_roll), w23_case.new(t_jul2)], "America/Sao_Paulo")
+  assert_eq([Date.new(2026, 12, 15), Date.new(2026, 7, 15)], grouped_days.keys, "W23 daily group_by + in_time_zone.to_date")
+
+  # AOT l(obj, format: "<numeric>") & I18n.l(obj, format: "<numeric>")
+  d_sample = Date.new(2026, 12, 16)
+  twz_ny_est = Time.utc(2026, 1, 15, 2, 5, 9).in_time_zone("America/New_York")  # 2026-01-14 21:05:09
+  twz_ny_edt = Time.utc(2026, 7, 15, 2, 5, 9).in_time_zone("America/New_York")  # 2026-07-14 22:05:09
+  view_w23 = RubunW23ViewBase.new
+  assert_eq("16/12/2026", view_w23.render_dmy(d_sample), "W23 helper l(Date, %d/%m/%Y)")
+  assert_eq("16/12", view_w23.render_dm(d_sample), "W23 helper localize(Date, %d/%m)")
+  assert_eq("14/01/2026", view_w23.render_dmy(twz_ny_est), "W23 helper l(TWZ EST)")
+  assert_eq("14/07/2026", view_w23.render_dmy(twz_ny_edt), "W23 helper l(TWZ EDT)")
+  assert_eq("16/12/2026", RubunW15Dummy.w23_i18n_l_dmy(d_sample), "W23 I18n.l(Date)")
+  assert_eq("14/01 às 21:05:09 (26%)", RubunW15Dummy.w23_i18n_l_utf8(twz_ny_est), "W23 I18n.localize UTF-8 + %y%% TWZ EST")
+  assert_eq("14/07 às 22:05:09 (26%)", RubunW15Dummy.w23_i18n_l_utf8(twz_ny_edt), "W23 I18n.localize UTF-8 + %y%% TWZ EDT")
+  assert_eq(Encoding::UTF_8, RubunW15Dummy.w23_i18n_l_utf8(twz_ny_est).encoding, "W23 I18n.localize preserves UTF-8 encoding")
+  assert_eq(I18n.l(t_roll, format: "%d/%m/%Y"), RubunW15Dummy.w23_i18n_l_dmy(t_roll), "W23 I18n.l(Time)")
+  # nil raises ArgumentError identically to I18n
+  nil_l_raised = false
+  begin
+    RubunW15Dummy.w23_i18n_l_dmy(nil)
+  rescue ArgumentError
+    nil_l_raised = true
+  end
+  assert_true(nil_l_raised, "W23 I18n.l(nil) raises ArgumentError")
+  # Subclass overriding `def l` must bypass fastpath cleanly!
+  custom_view_cls = Class.new(RubunW23ViewBase) do
+    def l(obj, **opts); "CUSTOM:#{opts[:format]}"; end
+  end
+  assert_eq("CUSTOM:%d/%m/%Y", custom_view_cls.new.render_dmy(d_sample), "W23 subclass overriding l deopts cleanly")
+
+  # AOT Time - Time, TWZ - TWZ, TWZ - Time precision parity
+  t_a = Time.utc(2026, 12, 16, 12, 0, 0, 500_000)
+  t_b = Time.utc(2026, 12, 16, 11, 59, 0, 250_000)
+  z_a = t_a.in_time_zone("UTC")
+  z_b = t_b.in_time_zone("America/Sao_Paulo")
+  assert_eq(60.25, RubunW15Dummy.w23_sub(t_a, t_b), "W23 AOT Time - Time")
+  assert_eq(60.25, RubunW15Dummy.w23_sub(z_a, z_b), "W23 AOT TWZ - TWZ")
+  assert_eq(60.25, RubunW15Dummy.w23_sub(z_a, t_b), "W23 AOT TWZ - Time")
+  assert_eq(t_a - Time.utc(2025, 1, 1, 0, 0, 0, 123_456), RubunW15Dummy.w23_sub(t_a, Time.utc(2025, 1, 1, 0, 0, 0, 123_456)), "W23 AOT long-span Time - Time")
 end
 
-# 10f. GC.compact stress across all Wave 15 / 15.9 / 21 caches!
+# 10g. GC.compact stress across all Wave 15 / 23 caches!
 if GC.respond_to?(:verify_compaction_references)
   GC.verify_compaction_references(expand_heap: true, toward: :empty)
   assert_eq("cards", "card".pluralize, "Inflector survives GC.compact")
   assert_eq(:w15_children, W15Parent._reflect_on_association(:w15_children)&.name, "Reflection cache survives GC.compact")
-  p_after = W15Parent.includes(:w15_children, :w15_tags).first
+  p_after = W15Parent.includes(:w15_children).first
   assert_eq(true, p_after.w15_children.size >= 1, "Preloader & Association survive GC.compact")
-  assert_eq(2, p_after.w15_tags.size, "HMT cache survives GC.compact")
-  assert_eq("16/12/2026", I18n.l(Date.new(2026, 12, 16), format: "%d/%m/%Y"), "I18n.l cache survives GC.compact")
+  assert_eq(Date.new(2026, 12, 15), RubunW15Dummy.w23_in_tz_to_date(Time.utc(2026, 12, 16, 1, 30, 0), "America/Sao_Paulo"), "W23 TZ cache survives GC.compact")
+  assert_eq("16/12/2026", RubunW23ViewBase.new.render_dmy(Date.new(2026, 12, 16)), "W23 localize cache survives GC.compact")
 end
 
 # 9f. Watchpoint deopt tests (run LAST because they intentionally monkey-patch!)
-# Monkey-patching association on a model subclass must deopt rubun_fast_assoc_reader immediately!
-if defined?(W15Parent)
-  p_mp = W15Parent.includes(:w15_children).first
-  p_mp.w15_children # warm fastpath
-  assoc_override_called = false
-  p_mp.define_singleton_method(:association) do |name|
-    assoc_override_called = true
-    super(name)
-  end
-  assert_eq(2, p_mp.w15_children.size, "Singleton association override still works")
-  assert_true(assoc_override_called, "Singleton association override deopts rubun_fast_assoc_reader")
-end
-# Stubbing Time.now (as travel_to/freeze_time does) must invalidate Time.current & TimeZone#now immediately!
-frozen_t = Time.utc(2020, 1, 2, 3, 4, 5)
-Time.define_singleton_method(:now) { frozen_t }
-Time.use_zone("UTC") do
-  assert_eq(frozen_t, Time.current.utc, "Time.current watchpoint invalidates on Time.now stub")
-  assert_eq(frozen_t, Time.zone.now.utc, "TimeZone#now watchpoint invalidates on Time.now stub")
-  assert_eq(frozen_t, RubunW15Dummy.aot_twz_ops(t_a, t_b, "UTC")[4] == "UTC" ? Time.current.utc : nil, "AOT Time.current invalidated")
+# Monkey-patch DateAndTime::Zones#in_time_zone & I18n::Backend::Base#localize -> must deopt cleanly!
+orig_itz = DateAndTime::Zones.instance_method(:in_time_zone)
+begin
+  DateAndTime::Zones.define_method(:in_time_zone) { |*_a| Struct.new(:to_date).new(Date.new(1999, 1, 1)) }
+  assert_eq(Date.new(1999, 1, 1), RubunW15Dummy.w23_in_tz_to_date(Time.utc(2026, 12, 16), "UTC"), "W23 in_time_zone watchpoint deopt")
+ensure
+  DateAndTime::Zones.define_method(:in_time_zone, orig_itz)
 end
 
+orig_loc = I18n::Backend::Base.instance_method(:localize)
+begin
+  I18n::Backend::Base.define_method(:localize) { |*_a| "PATCHED_LOC" }
+  assert_eq("PATCHED_LOC", RubunW15Dummy.w23_i18n_l_dmy(Date.new(2026, 12, 16)), "W23 I18n.l watchpoint deopt")
+ensure
+  I18n::Backend::Base.define_method(:localize, orig_loc)
+end
 # Monkey-patch caller_locations on singleton of RubunW15Dummy -> must deopt cleanly!
 FakeLoc = Struct.new(:path, :lineno, :label)
 RubunW15Dummy.define_singleton_method(:caller_locations) do |*|

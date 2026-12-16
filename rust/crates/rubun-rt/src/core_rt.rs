@@ -16,6 +16,8 @@ pub static mut rubun_sealed_builtins: c_int = 1;
 pub static mut rubun_as_blank_sealed: c_int = 0;
 pub static mut rubun_caller_loc_clean: c_int = 1;
 pub static mut rubun_str_ops_clean: c_int = 1;
+pub static mut rubun_wave23_tz_epoch: u64 = 1;
+pub static mut rubun_wave23_loc_epoch: u64 = 1;
 pub static mut rubun_yjit_active: bool = false;
 
 pub static mut rubun_cHWIA: VALUE = QNIL;
@@ -1313,6 +1315,77 @@ pub unsafe fn rubun_ic_call0_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALU
 }
 
 #[inline]
+pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
+    let rk = fast_class_of(recv);
+    let ep = rubun_ic_epoch(rk, id);
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
+        if a == 0 {
+            let fun: RubunFn0 = std::mem::transmute((*ic).fast_fn);
+            return fun(recv);
+        }
+        if a == -2 {
+            return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
+        }
+        if a == -4 {
+            return rb_funcallv_public(recv, id, 0, ptr::null());
+        }
+        if a == -1 {
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn);
+            return fun(0, ptr::null_mut(), recv);
+        }
+    }
+    if (*ic).klass2 == rk && (*ic).epoch2 == ep {
+        let a = (*ic).fast_arity2;
+        if a == 0 {
+            let fun: RubunFn0 = std::mem::transmute((*ic).fast_fn2);
+            return fun(recv);
+        }
+        if a == -2 {
+            return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2);
+        }
+        if a == -4 {
+            return rb_funcallv_public(recv, id, 0, ptr::null());
+        }
+        if a == -1 {
+            let fun: RubunFnv = std::mem::transmute((*ic).fast_fn2);
+            return fun(0, ptr::null_mut(), recv);
+        }
+    }
+    rubun_ic_call0_public_slow(ic, recv, id)
+}
+
+#[inline(never)]
+pub unsafe fn rubun_ic_call0_public_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
+    static mut id_pub_def: ID = 0;
+    if id_pub_def == 0 {
+        id_pub_def = rb_intern(c"public_method_defined?".as_ptr());
+    }
+    let rk = rb_class_of(recv);
+    let e = rubun_resolve_aot_mro(rk, id);
+    if !e.is_null() && (*e).visibility == 0 {
+        let sym = id2sym(id);
+        if rb_funcallv(rk, id_pub_def, 1, &sym) == QTRUE {
+            let a = (*e).fast_arity;
+            if a == 0 || a == -1 || a == -2 {
+                rubun_ic_populate(ic, rk, id, (*e).fast_fn, a, (*e).ivar_id);
+                if a == 0 {
+                    let fun: RubunFn0 = std::mem::transmute((*e).fast_fn);
+                    return fun(recv);
+                }
+                if a == -2 {
+                    return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*e).ivar_id);
+                }
+                let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
+                return fun(0, ptr::null_mut(), recv);
+            }
+        }
+    }
+    rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
+    rb_funcallv_public(recv, id, 0, ptr::null())
+}
+
+#[inline]
 pub unsafe fn rubun_ic_call1(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE) -> VALUE {
     let rk = fast_class_of(recv);
     let ep = rubun_ic_epoch(rk, id);
@@ -1761,6 +1834,7 @@ pub unsafe fn rubun_define_rt_method(
     is_singleton: c_int,
     visibility: c_int,
 ) {
+    let prev_inst = rubun_installing;
     rubun_installing = 1;
     let target = if is_singleton != 0 {
         rb_singleton_class(klass)
@@ -1774,7 +1848,7 @@ pub unsafe fn rubun_define_rt_method(
     } else {
         rb_define_method(target, name, func, cruby_arity);
     }
-    rubun_installing = 0;
+    rubun_installing = prev_inst;
     let id = rb_intern(name);
     rubun_rt_protect_method(target, id);
     if !fast_fn.is_null() {
@@ -1800,6 +1874,7 @@ pub unsafe fn rubun_install_method(
     } else {
         klass
     };
+    let prev_inst = rubun_installing;
     rubun_installing = 1;
     if visibility == 1 {
         rb_define_private_method(target, name, wrapper, cruby_arity);
@@ -1808,7 +1883,7 @@ pub unsafe fn rubun_install_method(
     } else {
         rb_define_method(target, name, wrapper, cruby_arity);
     }
-    rubun_installing = 0;
+    rubun_installing = prev_inst;
     let id = rb_intern(name);
     if !ov_ptr.is_null() {
         *ov_ptr = 0;
@@ -1913,9 +1988,10 @@ pub unsafe fn rubun_install_attr_reader(
     ov_ptr: *mut u8,
     visibility: c_int,
 ) {
+    let prev_inst = rubun_installing;
     rubun_installing = 1;
     rb_attr(klass, method_id, 1, 0, if visibility != 0 { 1 } else { 0 });
-    rubun_installing = 0;
+    rubun_installing = prev_inst;
     if !ov_ptr.is_null() {
         *ov_ptr = 0;
     }
@@ -1930,6 +2006,7 @@ pub unsafe fn rubun_install_attr_writer(
     ov_ptr: *mut u8,
     visibility: c_int,
 ) {
+    let prev_inst = rubun_installing;
     rubun_installing = 1;
     let name_c = rb_id2name(method_id);
     let len = libc::strlen(name_c);
@@ -1939,7 +2016,7 @@ pub unsafe fn rubun_install_attr_writer(
         method_id
     };
     rb_attr(klass, base_id, 0, 1, if visibility != 0 { 1 } else { 0 });
-    rubun_installing = 0;
+    rubun_installing = prev_inst;
     if !ov_ptr.is_null() {
         *ov_ptr = 0;
     }
@@ -2189,13 +2266,57 @@ static mut id_wp_find: ID = 0;
 static mut id_wp_detect: ID = 0;
 static mut id_wp_filter: ID = 0;
 static mut id_wp_uniq: ID = 0;
+static mut id_wp_in_time_zone: ID = 0;
+static mut id_wp_to_date: ID = 0;
+static mut id_wp_zone: ID = 0;
+static mut id_wp_find_zone_bang: ID = 0;
+static mut id_wp_civil: ID = 0;
+static mut id_wp_utc_p: ID = 0;
+static mut id_wp_utc_offset: ID = 0;
+static mut id_wp_period_for_utc: ID = 0;
+static mut id_wp_l: ID = 0;
+static mut id_wp_localize: ID = 0;
+static mut id_wp_trans_loc_fmt: ID = 0;
+static mut id_wp_strftime: ID = 0;
+static mut id_wp_enforce_avail: ID = 0;
+static mut id_wp_locale_avail: ID = 0;
 static mut rubun_mEnumerable_wp: VALUE = QNIL;
+
+#[inline]
+unsafe fn rubun_wp_check_wave23_inval(id: ID) {
+    if id == 0 {
+        return;
+    }
+    if id == id_wp_in_time_zone
+        || id == id_wp_to_date
+        || id == id_wp_zone
+        || id == id_wp_find_zone_bang
+        || id == rubun_id_aref
+        || id == id_wp_civil
+        || id == id_wp_utc_p
+        || id == id_wp_utc_offset
+        || id == id_wp_period_for_utc
+        || id == rubun_id_minus
+    {
+        rubun_wave23_tz_epoch = rubun_wave23_tz_epoch.wrapping_add(1);
+    }
+    if id == id_wp_l
+        || id == id_wp_localize
+        || id == id_wp_trans_loc_fmt
+        || id == id_wp_strftime
+        || id == id_wp_enforce_avail
+        || id == id_wp_locale_avail
+    {
+        rubun_wave23_loc_epoch = rubun_wave23_loc_epoch.wrapping_add(1);
+    }
+}
 
 #[inline]
 unsafe fn rubun_wp_check_stage2_inval(owner: VALUE, id: ID) {
     if (id == id_wp_caller_locations || id == id_wp_each_caller_location) && id != 0 {
         rubun_caller_loc_clean = 0;
     }
+    rubun_wp_check_wave23_inval(id);
     if rubun_str_ops_clean != 0
         && (owner == rb_cString
             || owner == rb_cArray
@@ -2348,6 +2469,7 @@ unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> V
         if (id == id_wp_caller_locations || id == id_wp_each_caller_location) && id != 0 {
             rubun_caller_loc_clean = 0;
         }
+        rubun_wp_check_wave23_inval(id);
         if rb_type_p(self_val, RUBY_T_CLASS) || rb_type_p(self_val, RUBY_T_MODULE) {
             let scls = rb_singleton_class(self_val);
             if id == rubun_id_blank_p || id == rubun_id_present_p {
@@ -2367,9 +2489,10 @@ unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> V
             if !nil_p(rubun_mModMethodCbWp)
                 && (id == id_wp_method_added || id == id_wp_method_removed || id == id_wp_method_undefined)
             {
+                let prev_inst = rubun_installing;
                 rubun_installing = 1;
                 rb_prepend_module(scls, rubun_mModMethodCbWp);
-                rubun_installing = 0;
+                rubun_installing = prev_inst;
             }
         }
     }
@@ -2419,6 +2542,20 @@ pub unsafe fn rubun_install_watchpoints() {
         id_wp_detect = rb_intern(c"detect".as_ptr());
         id_wp_filter = rb_intern(c"filter".as_ptr());
         id_wp_uniq = rb_intern(c"uniq".as_ptr());
+        id_wp_in_time_zone = rb_intern(c"in_time_zone".as_ptr());
+        id_wp_to_date = rb_intern(c"to_date".as_ptr());
+        id_wp_zone = rb_intern(c"zone".as_ptr());
+        id_wp_find_zone_bang = rb_intern(c"find_zone!".as_ptr());
+        id_wp_civil = rb_intern(c"civil".as_ptr());
+        id_wp_utc_p = rb_intern(c"utc?".as_ptr());
+        id_wp_utc_offset = rb_intern(c"utc_offset".as_ptr());
+        id_wp_period_for_utc = rb_intern(c"period_for_utc".as_ptr());
+        id_wp_l = rb_intern(c"l".as_ptr());
+        id_wp_localize = rb_intern(c"localize".as_ptr());
+        id_wp_trans_loc_fmt = rb_intern(c"translate_localization_format".as_ptr());
+        id_wp_strftime = rb_intern(c"strftime".as_ptr());
+        id_wp_enforce_avail = rb_intern(c"enforce_available_locales!".as_ptr());
+        id_wp_locale_avail = rb_intern(c"locale_available?".as_ptr());
         let m_enum = crate::patch_rt::rubun_lookup_const_path(c"Enumerable".as_ptr());
         if rb_type_p(m_enum, RUBY_T_MODULE) {
             rubun_mEnumerable_wp = m_enum;
@@ -2682,7 +2819,7 @@ pub unsafe fn rubun_add(a: VALUE, b: VALUE) -> VALUE {
 
 #[inline(never)]
 unsafe fn rubun_sub_slow(a: VALUE, b: VALUE) -> VALUE {
-    let v = crate::fast_wave15::rubun_twz_minus_inline(a, b);
+    let v = crate::fast_wave15::rubun_aot_twz_sub(a, b);
     if v != QUNDEF {
         return v;
     }
@@ -4435,12 +4572,6 @@ pub unsafe fn rubun_clear0(v: VALUE) -> VALUE {
 pub unsafe fn rubun_thread_current(recv: VALUE) -> VALUE {
     if recv == rb_cThread {
         return rb_thread_current();
-    }
-    if recv == rb_cTime {
-        let v = crate::fast_wave15::rubun_time_current_inline();
-        if v != QUNDEF {
-            return v;
-        }
     }
     static mut id_cur: ID = 0;
     if id_cur == 0 {
