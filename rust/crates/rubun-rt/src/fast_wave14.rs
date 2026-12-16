@@ -1661,15 +1661,16 @@ static mut CP_STOCK_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
 static mut CP_STOCK_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
 static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
-// 128-slot direct-mapped GC-pinned cache for RubunIC ActiveRecord column reader resolution
-// (enables zero-rb_funcallv AR column reads from AOT ERB & AOT methods even under +YJIT!)
+// 128-slot direct-mapped GC-pinned cache for RubunArIC ActiveRecord column reader resolution
+// (enables zero-rb_funcallv O(1) indexed-row AR column reads even under +YJIT!)
 const AR_IC_CACHE_CAP: usize = 128;
 static mut AR_IC_READ_READY: bool = false;
-static mut AR_IC_READ_EPOCH: u64 = 0;
 static mut c_ARBase14: VALUE = QNIL;
 static mut m_ARPrimaryKey14: VALUE = QNIL;
 static mut id_m_primary_key14: ID = 0;
 static mut id_ivar_primary_key14: ID = 0;
+static mut id_orig_pk_set14: ID = 0;
+static mut id_orig_pk_reset14: ID = 0;
 static mut id_m_attribute_names14: ID = 0;
 static mut id_m_arity14: ID = 0;
 static mut id_m_public_method_defined14: ID = 0;
@@ -1678,6 +1679,72 @@ static mut sym__read_attribute14: VALUE = QNIL;
 static mut AR_IC_CACHE_EPOCHS: [u64; AR_IC_CACHE_CAP] = [u64::MAX; AR_IC_CACHE_CAP];
 static mut AR_IC_CACHE_IDS: [ID; AR_IC_CACHE_CAP] = [0; AR_IC_CACHE_CAP];
 static mut AR_IC_CACHE_ROOTS: VALUE = QNIL; // 2 VALUEs per slot: [cls, col_str or QFALSE]
+
+const AR_IC_FLAG_IS_PK: u8 = 1 << 0;
+const AR_IC_FLAG_NON_AR_AOT0: u8 = 1 << 1;
+const AR_IC_FLAG_NON_AR_IVAR: u8 = 1 << 2;
+const AR_IC_FLAG_NON_AR_AOTV: u8 = 1 << 3;
+
+/// Compact 64-byte (1 cache line) dual-slot inline cache dedicated to candidate
+/// ActiveRecord column readers (auto-detected from `db/schema.rb` or `--type-hints`).
+/// - Slot A (`ar_klass`): O(1) indexed-row `@attributes` reader guarded by `rubun_ar_read_epoch`
+///   and the bounded GC-pinned ABA-safe `(column_indexes, types)` ring buffer.
+/// - Slot B (`non_ar_klass`): zero-probe fast bypass for non-AR receivers or overridden AR
+///   methods (preserving direct AOT `RubunFn0` / monomorphic `attr_reader` dispatch).
+#[repr(C)]
+pub struct RubunArIC {
+    pub ar_klass: VALUE,
+    pub col_str: VALUE,
+    pub ivc_sid: u32,
+    pub ivc_idx: i32,
+    pub non_ar_klass: VALUE,
+    pub non_ar_fn: *mut c_void,
+    pub non_ar_epoch: u64,
+    pub ar_epoch: u32,
+    pub cidx_seq: u32,
+    pub cidx_slot: u16,
+    pub col_idx: i16,
+    pub type_kind: u8,
+    pub flags: u8,
+    pub precision: i8,
+    pub _pad: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<RubunArIC>() == 64);
+
+impl RubunArIC {
+    pub const fn new() -> Self {
+        Self {
+            ar_klass: 0,
+            col_str: QNIL,
+            ivc_sid: 0,
+            ivc_idx: -2,
+            non_ar_klass: 0,
+            non_ar_fn: ptr::null_mut(),
+            non_ar_epoch: u64::MAX,
+            ar_epoch: 0,
+            cidx_seq: 0,
+            cidx_slot: 0xFFFF,
+            col_idx: -1,
+            type_kind: 0,
+            flags: 0,
+            precision: -1,
+            _pad: 0,
+        }
+    }
+}
+
+unsafe extern "C" fn rubun_ar_pk_set_hook(self_val: VALUE, val: VALUE) -> VALUE {
+    let r = rb_funcallv(self_val, id_orig_pk_set14, 1, &val);
+    rubun_bump_ar_read_epoch();
+    r
+}
+
+unsafe extern "C" fn rubun_ar_pk_reset_hook(self_val: VALUE) -> VALUE {
+    let r = rb_funcallv(self_val, id_orig_pk_reset14, 0, ptr::null());
+    rubun_bump_ar_read_epoch();
+    r
+}
 
 #[inline(always)]
 unsafe fn ar_read_attr_direct_ivc(ivc: *mut RubunIvarCache, record: VALUE, attr_name: VALUE) -> VALUE {
@@ -1813,11 +1880,9 @@ pub(crate) unsafe fn rubun_resolve_ar_attr_reader(rk: VALUE, recv: VALUE, id: ID
     if nil_p(AR_IC_CACHE_ROOTS) {
         AR_IC_CACHE_ROOTS = new_pinned_nil_ary(AR_IC_CACHE_CAP * 2);
     }
-    let ra_ep = rubun_epoch_for_id(id_m_read_attr_internal);
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
-        .wrapping_add(rubun_epoch_for_id(id))
-        .wrapping_add(ra_ep);
+        .wrapping_add(rubun_ar_read_epoch);
     let slot = (mix64((rk as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (id as u64)) as usize)
         & (AR_IC_CACHE_CAP - 1);
     if AR_IC_CACHE_EPOCHS[slot] == ep
@@ -1828,7 +1893,6 @@ pub(crate) unsafe fn rubun_resolve_ar_attr_reader(rk: VALUE, recv: VALUE, id: ID
         if cached == QFALSE {
             return QUNDEF;
         }
-        AR_IC_READ_EPOCH = ra_ep;
         return cached;
     }
 
@@ -1852,27 +1916,145 @@ pub(crate) unsafe fn rubun_resolve_ar_attr_reader(rk: VALUE, recv: VALUE, id: ID
     if res == QFALSE {
         QUNDEF
     } else {
-        AR_IC_READ_EPOCH = ra_ep;
         res
     }
 }
 
 #[inline(never)]
-pub(crate) unsafe fn rubun_ic_ar_read_fast(
-    ivc: *mut RubunIvarCache,
-    recv: VALUE,
-    col_str: VALUE,
-    id: ID,
-) -> VALUE {
-    if rubun_epoch_for_id(id_m_read_attr_internal) == AR_IC_READ_EPOCH {
-        if id != id_m_id14 || rb_attr_get(rbasic_class(recv), id_ivar_primary_key14) == col_str {
-            let v = ar_read_attr_direct_ivc(ivc, recv, col_str);
+unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    let rk = rb_class_of(recv);
+    let col_str = rubun_resolve_ar_attr_reader(rk, recv, id);
+    if col_str != QUNDEF {
+        rubun_ar_id_add(id);
+        rubun_gc_pin_class(rk);
+        (*ic).ar_klass = rk;
+        (*ic).col_str = col_str;
+        (*ic).ar_epoch = rubun_ar_read_epoch as u32;
+        (*ic).ivc_sid = 0;
+        (*ic).ivc_idx = -2;
+        (*ic).cidx_slot = 0xFFFF;
+        (*ic).cidx_seq = 0;
+        (*ic).col_idx = -1;
+        (*ic).type_kind = 0;
+        (*ic).precision = -1;
+        if id == id_m_id14 {
+            (*ic).flags |= AR_IC_FLAG_IS_PK;
+        } else {
+            (*ic).flags &= !AR_IC_FLAG_IS_PK;
+        }
+        let las = rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, id_ivar_ar_attributes);
+        let v = crate::fast_wave13::rubun_ar_ic_read_las(ic, las);
+        if v != QUNDEF {
+            return v;
+        }
+        return rb_funcallv(recv, id, 0, ptr::null());
+    }
+
+    // If this class previously lived in Slot A and just got overridden, evict Slot A cleanly.
+    if (*ic).ar_klass == rk {
+        (*ic).ar_klass = 0;
+        (*ic).ar_epoch = 0;
+    }
+
+    let e = rubun_resolve_aot_mro(rk, id);
+    let mut non_ar_flag: u8 = 0;
+    let mut non_ar_fn: *mut c_void = ptr::null_mut();
+    if !e.is_null() {
+        let a = (*e).fast_arity;
+        if a == 0 {
+            non_ar_flag = AR_IC_FLAG_NON_AR_AOT0;
+            non_ar_fn = (*e).fast_fn;
+        } else if a == -2 {
+            non_ar_flag = AR_IC_FLAG_NON_AR_IVAR;
+            non_ar_fn = (*e).ivar_id as usize as *mut c_void;
+        } else if a == -1 {
+            non_ar_flag = AR_IC_FLAG_NON_AR_AOTV;
+            non_ar_fn = (*e).fast_fn;
+        }
+    }
+    if rubun_is_permanent_class(rk) {
+        rubun_gc_pin_class(rk);
+        (*ic).non_ar_klass = rk;
+        (*ic).non_ar_fn = non_ar_fn;
+        (*ic).non_ar_epoch = rubun_ic_epoch(rk, id);
+        (*ic).flags = ((*ic).flags & AR_IC_FLAG_IS_PK) | non_ar_flag;
+        if (*ic).ar_klass == 0 {
+            (*ic).ivc_sid = 0;
+            (*ic).ivc_idx = -2;
+        }
+    }
+    if non_ar_flag == AR_IC_FLAG_NON_AR_AOT0 {
+        let fun: RubunFn0 = std::mem::transmute(non_ar_fn);
+        return fun(recv);
+    }
+    if non_ar_flag == AR_IC_FLAG_NON_AR_IVAR {
+        let ivid = non_ar_fn as usize as ID;
+        if (*ic).ar_klass == 0 {
+            return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
+        }
+        return rb_attr_get(recv, ivid);
+    }
+    if non_ar_flag == AR_IC_FLAG_NON_AR_AOTV {
+        let fun: RubunFnv = std::mem::transmute(non_ar_fn);
+        return fun(0, ptr::null_mut(), recv);
+    }
+    rb_funcallv(recv, id, 0, ptr::null())
+}
+
+/// Out-of-line L1-resident dispatcher for compact 64B `RubunArIC` callsites.
+/// Callsites emit only a single direct call (~12 bytes) instead of inlining a 96B multi-branch IC.
+#[inline(never)]
+pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    if !special_const_p(recv) {
+        let rk = rbasic_class(recv);
+        if rk == (*ic).ar_klass && (*ic).ar_epoch == (rubun_ar_read_epoch as u32) {
+            let las = rubun_ivar_get_mono(
+                &mut (*ic).ivc_sid,
+                &mut (*ic).ivc_idx,
+                recv,
+                id_ivar_ar_attributes,
+            );
+            let v = crate::fast_wave13::rubun_ar_ic_read_las(ic, las);
             if v != QUNDEF {
                 return v;
             }
+            return rb_funcallv(recv, id, 0, ptr::null());
+        }
+        if rk == (*ic).non_ar_klass && (*ic).non_ar_epoch == rubun_ic_epoch(rk, id) {
+            let fl = (*ic).flags;
+            if (fl & AR_IC_FLAG_NON_AR_AOT0) != 0 {
+                let fun: RubunFn0 = std::mem::transmute((*ic).non_ar_fn);
+                return fun(recv);
+            }
+            if (fl & AR_IC_FLAG_NON_AR_IVAR) != 0 {
+                let ivid = (*ic).non_ar_fn as usize as ID;
+                if (*ic).ar_klass == 0 {
+                    return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
+                }
+                return rb_attr_get(recv, ivid);
+            }
+            if (fl & AR_IC_FLAG_NON_AR_AOTV) != 0 {
+                let fun: RubunFnv = std::mem::transmute((*ic).non_ar_fn);
+                return fun(0, ptr::null_mut(), recv);
+            }
+            return rb_funcallv(recv, id, 0, ptr::null());
+        }
+    } else {
+        let rk = rb_class_of(recv);
+        if rk == (*ic).non_ar_klass && (*ic).non_ar_epoch == rubun_ic_epoch(rk, id) {
+            let fl = (*ic).flags;
+            if (fl & AR_IC_FLAG_NON_AR_AOT0) != 0 {
+                let fun: RubunFn0 = std::mem::transmute((*ic).non_ar_fn);
+                return fun(recv);
+            }
+            if (fl & AR_IC_FLAG_NON_AR_AOTV) != 0 {
+                let fun: RubunFnv = std::mem::transmute((*ic).non_ar_fn);
+                return fun(0, ptr::null_mut(), recv);
+            }
+            return rb_funcallv(recv, id, 0, ptr::null());
         }
     }
-    rb_funcallv(recv, id, 0, ptr::null())
+    rubun_ar_ic_call_slow(ic, recv, id)
 }
 
 unsafe extern "C" fn rubun_ar_read_attribute_priv(self_val: VALUE, attr_name: VALUE) -> VALUE {
@@ -3048,7 +3230,25 @@ pub unsafe fn install() {
                     id_m_public_method_defined14 = rb_intern(c"public_method_defined?".as_ptr());
                     id_m_id14 = rb_intern(c"id".as_ptr());
                     sym__read_attribute14 = id2sym(id_m_read_attr_internal);
-                    AR_IC_READ_EPOCH = rubun_epoch_for_id(id_m_read_attr_internal);
+                    rubun_ar_id_add(id_m_read_attr_internal);
+                    rubun_ar_id_add(id_m_primary_key14);
+                    rubun_ar_id_add(id_m_attribute_aliases);
+                    rubun_ar_id_add(id_m_class_attr_aliases14);
+                    let m_pk_cm = rubun_lookup_const_path(c"ActiveRecord::AttributeMethods::PrimaryKey::ClassMethods".as_ptr());
+                    if rb_type_p(m_pk_cm, RUBY_T_MODULE) {
+                        let id_pk_set = rb_intern(c"primary_key=".as_ptr());
+                        if rb_method_boundp(m_pk_cm, id_pk_set, 0) != 0 {
+                            id_orig_pk_set14 = rb_intern(c"__rubun_orig_pk_set14".as_ptr());
+                            rubun_alias_once(m_pk_cm, id_orig_pk_set14, id_pk_set);
+                            rb_define_method(m_pk_cm, c"primary_key=".as_ptr(), rubun_ar_pk_set_hook as *const c_void, 1);
+                        }
+                        let id_pk_reset = rb_intern(c"reset_primary_key".as_ptr());
+                        if rb_method_boundp(m_pk_cm, id_pk_reset, 0) != 0 {
+                            id_orig_pk_reset14 = rb_intern(c"__rubun_orig_pk_reset14".as_ptr());
+                            rubun_alias_once(m_pk_cm, id_orig_pk_reset14, id_pk_reset);
+                            rb_define_method(m_pk_cm, c"reset_primary_key".as_ptr(), rubun_ar_pk_reset_hook as *const c_void, 0);
+                        }
+                    }
                     AR_IC_READ_READY = true;
                 }
             }

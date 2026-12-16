@@ -34,6 +34,7 @@ pub struct CodegenOptions<'a> {
     pub rails_app_dir: Option<String>,
     pub entry_file_id: usize,
     pub type_hints: Option<&'a TypeHints>,
+    pub schema_columns: &'a HashSet<String>,
 }
 
 pub struct CodegenPart {
@@ -123,6 +124,7 @@ pub struct Codegen<'a> {
     pub rails_app_dir: Option<String>,
     pub entry_file_id: usize,
     pub type_hints: Option<&'a TypeHints>,
+    pub schema_columns: &'a HashSet<String>,
 
     pub id_pool: HashMap<String, usize>,
     pub id_order: Vec<String>,
@@ -164,6 +166,7 @@ impl<'a> Codegen<'a> {
             rails_app_dir: opts.rails_app_dir,
             entry_file_id: opts.entry_file_id,
             type_hints: opts.type_hints,
+            schema_columns: opts.schema_columns,
             id_pool: HashMap::new(),
             id_order: Vec::new(),
             fstr_pool: HashMap::new(),
@@ -693,7 +696,7 @@ impl<'a> Codegen<'a> {
 
         if tunit.uses_local_assigns {
             ctx.out.push_str(
-                "    let local_assigns: VALUE = if local_assigns == QUNDEF { rubun_erb_stack_locals_to_hash() } else { local_assigns };\n",
+                "    let local_assigns: VALUE = if local_assigns == QUNDEF { rubun_erb_stack_locals_to_hash_from(_sl_ptr) } else { local_assigns };\n",
             );
             let w1 = self.emit_lvar_write(&ctx, "local_assigns", "local_assigns");
             let _ = writeln!(ctx.out, "    {};", w1);
@@ -710,7 +713,7 @@ impl<'a> Codegen<'a> {
             );
             if tunit.strict_nokey {
                 ctx.out.push_str(
-                    "    if _sl_is_stack { if rubun_erb_stack_locals_len() != 0 { return QUNDEF; } } else if !rhash_empty_p(local_assigns) { return QUNDEF; }\n",
+                    "    if _sl_is_stack { if rubun_erb_stack_locals_len_from(_sl_ptr) != 0 { return QUNDEF; } } else if !rhash_empty_p(local_assigns) { return QUNDEF; }\n",
                 );
             } else {
                 ctx.out.push_str("    let mut _sl_matched: usize = 0;\n");
@@ -719,7 +722,7 @@ impl<'a> Codegen<'a> {
                     let kid = self.intern_id(k);
                     let _ = writeln!(
                         ctx.out,
-                        "    let {}: VALUE = if _sl_is_stack {{ rubun_erb_stack_local_get({}) }} else {{ rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) }};",
+                        "    let {}: VALUE = if _sl_is_stack {{ rubun_erb_stack_local_get_from(_sl_ptr, {}) }} else {{ rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) }};",
                         tv, kid, kid
                     );
                     let _ = writeln!(ctx.out, "    if {} == QUNDEF {{ return QUNDEF; }}", tv);
@@ -735,14 +738,14 @@ impl<'a> Codegen<'a> {
                     let kid = self.intern_id(k);
                     let _ = writeln!(
                         ctx.out,
-                        "    let {}: VALUE = if _sl_is_stack {{ rubun_erb_stack_local_get({}) }} else {{ rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) }};",
+                        "    let {}: VALUE = if _sl_is_stack {{ rubun_erb_stack_local_get_from(_sl_ptr, {}) }} else {{ rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) }};",
                         tv, kid, kid
                     );
                     let _ = writeln!(ctx.out, "    if {} != QUNDEF {{ _sl_matched += 1; }}", tv);
                     opt_tmps.push((k.clone(), tv));
                 }
                 ctx.out.push_str(
-                    "    let _sl_total = if _sl_is_stack { rubun_erb_stack_locals_len() } else { rhash_size(local_assigns) };\n    if _sl_total != _sl_matched { return QUNDEF; }\n",
+                    "    let _sl_total = if _sl_is_stack { rubun_erb_stack_locals_len_from(_sl_ptr) } else { rhash_size(local_assigns) };\n    if _sl_total != _sl_matched { return QUNDEF; }\n",
                 );
 
                 if let Some(ref sl_res) = tunit.strict_result {
@@ -773,9 +776,7 @@ impl<'a> Codegen<'a> {
                 }
             }
         } else if !tunit.assigned_locals.is_empty() || !tunit.bare_call_names.is_empty() {
-            ctx.out.push_str(
-                "    if local_assigns == QUNDEF {\n        let _sl_ptr = rubun_erb_stack_locals_ptr();\n",
-            );
+            ctx.out.push_str("    if local_assigns == QUNDEF {\n");
             for lv in &tunit.assigned_locals {
                 let tv = self.next_tmp();
                 let lvid = self.intern_id(lv);
@@ -842,7 +843,7 @@ impl<'a> Codegen<'a> {
         let mut fn_buf = String::with_capacity(ctx.out.len() + 128);
         let _ = writeln!(
             fn_buf,
-            "\n#[no_mangle]\npub unsafe extern \"C\" fn {}(self_val: VALUE, local_assigns: VALUE, output_buffer: VALUE, raw_buf: VALUE) -> VALUE {{",
+            "\n#[no_mangle]\npub unsafe extern \"C\" fn {}(self_val: VALUE, local_assigns: VALUE, output_buffer: VALUE, raw_buf: VALUE, _sl_ptr: *const RubunErbStackLocals) -> VALUE {{",
             tunit.c_name
         );
         fn_buf.push_str(&ctx.out);

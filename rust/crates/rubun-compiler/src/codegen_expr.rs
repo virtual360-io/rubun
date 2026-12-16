@@ -3031,19 +3031,35 @@ impl<'a> Codegen<'a> {
 
         if !has_splat && !has_kw {
             let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
-            // Inside ERB templates, 0-arg calls on explicit receivers (e.g. `item.title`,
-            // `board.slug`, `column.name`) frequently read ActiveRecord columns that are
-            // generated dynamically at runtime and therefore absent from `aot_method_names`.
-            // Route them through `rubun_ic_call0` so `AR_COLUMN_READ` (-12) bypasses
-            // `rb_funcallv` even under `+YJIT`!
-            let use_erb_ar_ic = ctx.in_erb
-                && vals.is_empty()
-                && recv != ctx.self_expr
-                && !name.ends_with('!')
+            // Route candidate ActiveRecord column readers (auto-discovered zero-config from
+            // `db/schema.rb` or `--type-hints`) through the compact 64B `RubunArIC` + out-of-line
+            // `rubun_ar_ic_call` so generic `rubun_ic_call0` stays lean and non-column ERB calls
+            // do not bloat `.bss`/I-cache.
+            let explicit_recv = recv != ctx.self_expr;
+            let ar_candidate_name = !name.ends_with('!')
                 && !name.ends_with('=')
                 && !name.ends_with('?')
-                && !matches!(name, "html_safe" | "to_json" | "as_json" | "iso8601" | "to_param");
-            if !self.sema.aot_method_names.contains(name) && !use_erb_ar_ic && !use_typed_ar_ic {
+                && !crate::type_hints::is_core_non_ar_col_name(name);
+            let use_schema_ar_ic = vals.is_empty()
+                && (!ctx.in_erb || explicit_recv)
+                && ar_candidate_name
+                && self.schema_columns.contains(name);
+            let use_fallback_erb_ar_ic = ctx.in_erb
+                && self.schema_columns.is_empty()
+                && vals.is_empty()
+                && explicit_recv
+                && ar_candidate_name;
+            if vals.is_empty() && (use_typed_ar_ic || use_schema_ar_ic || use_fallback_erb_ar_ic) {
+                let ic = self.next_ic();
+                let _ = writeln!(ctx.out, "    static mut {}: RubunArIC = RubunArIC::new();", ic);
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = rubun_ar_ic_call(core::ptr::addr_of_mut!({}), {}, {});",
+                    t, ic, recv, mid
+                );
+                return t;
+            }
+            if !self.sema.aot_method_names.contains(name) {
                 match vals.len() {
                     0 => {
                         let _ = writeln!(

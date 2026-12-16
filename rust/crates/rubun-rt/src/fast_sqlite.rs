@@ -619,7 +619,10 @@ unsafe fn install_sqlite_conn_pool(m_rubun: VALUE) {
           self.results_as_hash = false if @results_as_hash
           self.busy_timeout = 0
           @__rubun_sq3_pooled = true
-          return nil if ::Rubun.__sq3_checkin(self, @__rubun_sq3_path, @__rubun_sq3_ro)
+          if ::Rubun.__sq3_checkin(self, @__rubun_sq3_path, @__rubun_sq3_ro)
+            ::Rubun.__sq3_ensure_unlink_drain!
+            return nil
+          end
           @__rubun_sq3_pooled = false
         rescue StandardError
           @__rubun_sq3_pooled = false
@@ -693,7 +696,11 @@ unsafe fn install_sqlite_conn_pool(m_rubun: VALUE) {
       super
     end
   end
-  ::File.singleton_class.prepend(::Rubun::FileUnlinkDrain)
+  ::Rubun.define_singleton_method(:__sq3_ensure_unlink_drain!) do
+    return if @__rubun_sq3_unlink_installed
+    @__rubun_sq3_unlink_installed = true
+    ::File.singleton_class.prepend(::Rubun::FileUnlinkDrain)
+  end
 
   at_exit { ::Rubun.__sq3_drain_all }
 end

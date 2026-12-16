@@ -2,9 +2,9 @@ use crate::codegen::{BuildMode, Codegen, CodegenOptions};
 use crate::erb;
 use crate::loader;
 use crate::sema::{ArityKind, Sema, SemaStats};
-use crate::type_hints::TypeHints;
+use crate::type_hints::{parse_schema_columns_from_rails_app, TypeHints};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -601,6 +601,11 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
         }
         None => None,
     };
+    let schema_columns: HashSet<String> = match &cfg.rails_app_dir {
+        Some(app_dir) => parse_schema_columns_from_rails_app(Path::new(app_dir)),
+        None => HashSet::new(),
+    };
+    let empty_schema_columns: HashSet<String> = HashSet::new();
 
     let result = (|| -> Result<BuildStats, String> {
         let mut st = SemaStats::default();
@@ -628,6 +633,11 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
                 BuildMode::PatchBundle | BuildMode::RailsTest | BuildMode::RailsServer
             );
             let app_hints = if key.is_none() { type_hints.as_ref() } else { None };
+            let app_schema_cols = if key.is_none() {
+                &schema_columns
+            } else {
+                &empty_schema_columns
+            };
             let sema = Sema::new_with_hints(&files, patch, app_hints).analyze();
             let codegen_start = Instant::now();
             let prefix =
@@ -649,6 +659,7 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
                     rails_app_dir: cfg.rails_app_dir.clone(),
                     entry_file_id: 0,
                     type_hints: app_hints,
+                    schema_columns: app_schema_cols,
                 },
             );
             let group_parts = cg.generate_parts(&work_dir, prefix.as_deref())?;

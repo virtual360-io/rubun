@@ -8,8 +8,10 @@
 
 #![allow(dead_code)]
 
+use crate::ast_util::cid_str;
+use ruby_prism::{CallNode, Node};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -475,6 +477,259 @@ impl TypeHints {
     }
 }
 
+/// Core Ruby / Rails method names that must never be routed through `RubunArIC`
+/// even if a database table happens to have a column with the same name.
+pub fn is_core_non_ar_col_name(name: &str) -> bool {
+    matches!(
+        name,
+        "class"
+            | "object_id"
+            | "hash"
+            | "to_s"
+            | "to_i"
+            | "to_f"
+            | "to_a"
+            | "to_h"
+            | "to_sym"
+            | "inspect"
+            | "nil?"
+            | "empty?"
+            | "blank?"
+            | "present?"
+            | "presence"
+            | "frozen?"
+            | "freeze"
+            | "dup"
+            | "clone"
+            | "size"
+            | "length"
+            | "count"
+            | "first"
+            | "last"
+            | "keys"
+            | "values"
+            | "each"
+            | "map"
+            | "select"
+            | "reject"
+            | "find"
+            | "any?"
+            | "none?"
+            | "one?"
+            | "all?"
+            | "sum"
+            | "min"
+            | "max"
+            | "uniq"
+            | "compact"
+            | "flatten"
+            | "sort"
+            | "reverse"
+            | "strip"
+            | "downcase"
+            | "upcase"
+            | "bytesize"
+            | "chars"
+            | "bytes"
+            | "lines"
+            | "split"
+            | "join"
+            | "include?"
+            | "start_with?"
+            | "end_with?"
+            | "html_safe"
+            | "to_json"
+            | "as_json"
+            | "iso8601"
+            | "to_param"
+            | "new"
+            | "call"
+            | "render"
+            | "params"
+            | "request"
+            | "response"
+            | "session"
+            | "headers"
+            | "cookies"
+            | "flash"
+            | "logger"
+            | "method"
+            | "format"
+            | "action"
+            | "controller"
+            | "errors"
+            | "valid?"
+            | "save"
+            | "update"
+            | "destroy"
+            | "delete"
+            | "create"
+            | "reload"
+            | "persisted?"
+            | "new_record?"
+            | "destroyed?"
+            | "attributes"
+            | "changes"
+            | "changed?"
+    )
+}
+
+fn schema_str_or_sym_arg(node: &Node<'_>) -> Option<String> {
+    if let Some(s) = node.as_string_node() {
+        return std::str::from_utf8(s.unescaped()).ok().map(|v| v.to_string());
+    }
+    if let Some(sym) = node.as_symbol_node() {
+        return std::str::from_utf8(sym.unescaped()).ok().map(|v| v.to_string());
+    }
+    None
+}
+
+fn schema_kwarg_val<'a>(call: &CallNode<'a>, key: &str) -> Option<Node<'a>> {
+    let args = call.arguments()?;
+    for arg in args.arguments().iter() {
+        let elements = if let Some(kh) = arg.as_keyword_hash_node() {
+            Some(kh.elements())
+        } else if let Some(h) = arg.as_hash_node() {
+            Some(h.elements())
+        } else {
+            None
+        };
+        if let Some(elems) = elements {
+            for el in elems.iter() {
+                if let Some(assoc) = el.as_assoc_node() {
+                    if schema_str_or_sym_arg(&assoc.key()).as_deref() == Some(key) {
+                        return Some(assoc.value());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_create_table_columns(call: &CallNode<'_>, cols: &mut HashSet<String>) {
+    let id_is_false = schema_kwarg_val(call, "id")
+        .map(|v| v.as_false_node().is_some())
+        .unwrap_or(false);
+    if !id_is_false {
+        cols.insert("id".to_string());
+    }
+    let Some(block_node) = call.block().and_then(|b| b.as_block_node()) else {
+        return;
+    };
+    let Some(body) = block_node.body() else {
+        return;
+    };
+    let Some(stmts) = body.as_statements_node() else {
+        return;
+    };
+    for stmt in stmts.body().iter() {
+        let Some(c) = stmt.as_call_node() else {
+            continue;
+        };
+        let mname = cid_str(&c.name());
+        match mname {
+            "index" | "check_constraint" | "foreign_key" | "exclusion_constraint"
+            | "unique_constraint" => continue,
+            "timestamps" => {
+                cols.insert("created_at".to_string());
+                cols.insert("updated_at".to_string());
+            }
+            "references" | "belongs_to" => {
+                if let Some(args) = c.arguments() {
+                    if let Some(first) = args.arguments().iter().next() {
+                        if let Some(base) = schema_str_or_sym_arg(&first) {
+                            let fk = format!("{}_id", base);
+                            if !is_core_non_ar_col_name(&fk) {
+                                cols.insert(fk);
+                            }
+                            let poly = schema_kwarg_val(&c, "polymorphic")
+                                .map(|v| v.as_false_node().is_none() && v.as_nil_node().is_none())
+                                .unwrap_or(false);
+                            if poly {
+                                let ft = format!("{}_type", base);
+                                if !is_core_non_ar_col_name(&ft) {
+                                    cols.insert(ft);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "string" | "text" | "integer" | "bigint" | "float" | "decimal" | "numeric"
+            | "datetime" | "timestamp" | "time" | "date" | "binary" | "blob" | "boolean"
+            | "json" | "jsonb" | "uuid" | "virtual" | "enum" | "citext" | "inet" | "cidr"
+            | "macaddr" | "hstore" | "primary_key" | "column" => {
+                if let Some(args) = c.arguments() {
+                    if let Some(first) = args.arguments().iter().next() {
+                        if let Some(cname) = schema_str_or_sym_arg(&first) {
+                            if !cname.is_empty() && !is_core_non_ar_col_name(&cname) {
+                                cols.insert(cname);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn walk_schema_node(node: &Node<'_>, cols: &mut HashSet<String>) {
+    if let Some(prog) = node.as_program_node() {
+        for s in prog.statements().body().iter() {
+            walk_schema_node(&s, cols);
+        }
+        return;
+    }
+    if let Some(stmts) = node.as_statements_node() {
+        for s in stmts.body().iter() {
+            walk_schema_node(&s, cols);
+        }
+        return;
+    }
+    if let Some(call) = node.as_call_node() {
+        let mname = cid_str(&call.name());
+        if mname == "create_table" {
+            collect_create_table_columns(&call, cols);
+            return;
+        }
+        if mname == "add_column" {
+            if let Some(args) = call.arguments() {
+                if let Some(second) = args.arguments().iter().nth(1) {
+                    if let Some(cname) = schema_str_or_sym_arg(&second) {
+                        if !cname.is_empty() && !is_core_non_ar_col_name(&cname) {
+                            cols.insert(cname);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
+            if let Some(body) = block.body() {
+                walk_schema_node(&body, cols);
+            }
+        }
+    }
+}
+
+/// Zero-config extraction of ActiveRecord column names from `db/schema.rb` using Prism.
+pub fn parse_schema_columns_from_bytes(bytes: &[u8]) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    let parsed = ruby_prism::parse(bytes);
+    walk_schema_node(&parsed.node(), &mut cols);
+    cols
+}
+
+pub fn parse_schema_columns_from_rails_app(app_dir: &Path) -> HashSet<String> {
+    let schema_path = app_dir.join("db").join("schema.rb");
+    match fs::read(&schema_path) {
+        Ok(bytes) => parse_schema_columns_from_bytes(&bytes),
+        Err(_) => HashSet::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +786,43 @@ mod tests {
         );
         let hv = erb.ivars.get("@items_by_column").unwrap().hash_value_type().unwrap();
         assert_eq!(hv.iter_element_type(), Some(TypeRef::Class("Item".to_string())));
+    }
+
+    #[test]
+    fn parse_rails_schema_rb_columns() {
+        let schema = br#"
+ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
+  create_table "items", force: :cascade do |t|
+    t.string "title", null: false
+    t.integer "position"
+    t.boolean "archived"
+    t.references :board, null: false
+    t.belongs_to :owner, polymorphic: true
+    t.timestamps
+    t.index ["board_id"], name: "idx_board"
+  end
+
+  create_table "join_rows", id: false do |t|
+    t.bigint "item_id"
+    t.string "format"
+  end
+
+  add_column :items, :slug, :string
+end
+"#;
+        let cols = parse_schema_columns_from_bytes(schema);
+        assert!(cols.contains("id"));
+        assert!(cols.contains("title"));
+        assert!(cols.contains("position"));
+        assert!(cols.contains("archived"));
+        assert!(cols.contains("board_id"));
+        assert!(cols.contains("owner_id"));
+        assert!(cols.contains("owner_type"));
+        assert!(cols.contains("created_at"));
+        assert!(cols.contains("updated_at"));
+        assert!(cols.contains("item_id"));
+        assert!(cols.contains("slug"));
+        assert!(!cols.contains("format"));
+        assert!(!cols.contains("idx_board"));
     }
 }

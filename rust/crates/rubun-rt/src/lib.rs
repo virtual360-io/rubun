@@ -33,4 +33,5 @@ pub use fast_sanitizer::*;
 pub use fast_journey::*;
 pub use fast_logging::*;
 pub use fast_wave13::{rubun_erb_render_into_or_call, rubun_erb_render_static_locals_or_call};
+pub use fast_wave14::{RubunArIC, rubun_ar_ic_call};
 pub use patch_rt::*;
