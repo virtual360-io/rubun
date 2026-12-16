@@ -157,8 +157,8 @@ const RUNTIME_FASTPATH_NAMES: &[&str] = &[
     "unwrapped_html_escape", "html_escape", "h", "xml_name_escape",
     "tag_options", "content_tag_string", "self_closing_tag_string", "dom_id",
     "safe_join", "token_list", "class_names", "link_to",
-    "iso8601", "xmlschema", "rfc3339", "in_time_zone", "to_date", "to_f", "tv_sec",
-    "localize", "l", "records", "load_target", "to_ary", "to_a",
+    "iso8601", "xmlschema", "rfc3339", "in_time_zone", "to_date", "tv_sec", "strftime",
+    "records", "load_target",
     "escape_segment", "escape_path", "escape_fragment",
     "fetch_header", "get_header", "has_header?", "set_header",
     "local_level", "now", "now_cpu", "join", "write", "call", "invoke_before", "invoke_after",
@@ -179,8 +179,8 @@ const C_RUNTIME_OVERRIDDEN_NAMES: &[&str] = &[
     "fetch_header", "get_header", "has_header?", "set_header",
     "attribute_aliases", "_reflections", "default_connection_handler",
     "symbolize_keys", "stringify_keys", "deep_symbolize_keys", "deep_stringify_keys",
-    "iso8601", "xmlschema", "rfc3339", "in_time_zone", "to_date", "to_f", "tv_sec",
-    "records", "load_target", "to_ary", "to_a",
+    "iso8601", "xmlschema", "rfc3339", "in_time_zone", "to_date", "tv_sec", "strftime",
+    "records", "load_target",
     "safe_join", "token_list", "class_names", "link_to",
 ];
 
