@@ -2346,8 +2346,12 @@ impl<'a> Codegen<'a> {
             }
             // Wave 17: Zero-alloc `s[i, k] == "lit"` / `s[i, k].to_s == "lit"` (and `!=`)
             // and fused `out << format("%02x", byte)` hex-append.
+            // Wave 23: Fused `expr.in_time_zone(z?).to_date` and zero-kw-Hash `l(obj, format: "<numeric>")`.
             if node.block().is_none() && !node.is_safe_navigation() {
                 if let Some(res) = self.try_emit_wave17_pattern(ctx, node) {
+                    return res;
+                }
+                if let Some(res) = self.try_emit_wave23_pattern(ctx, node) {
                     return res;
                 }
             }
@@ -2566,6 +2570,141 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
+        None
+    }
+
+    fn try_emit_wave23_pattern(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        let name = cid_str(&node.name());
+
+        // Pattern A: `<recv>.in_time_zone(<zone?>).to_date`
+        if name == "to_date" && node.arguments().is_none() {
+            if let Some(inner) = node.receiver().and_then(|r| r.as_call_node()) {
+                if cid_str(&inner.name()) == "in_time_zone"
+                    && inner.block().is_none()
+                    && !inner.is_safe_navigation()
+                {
+                    if let Some(inner_recv) = inner.receiver() {
+                        let zargs: Vec<Node<'a>> = inner
+                            .arguments()
+                            .map(|a| a.arguments().iter().collect())
+                            .unwrap_or_default();
+                        let ok_z = zargs.is_empty()
+                            || (zargs.len() == 1
+                                && zargs[0].as_splat_node().is_none()
+                                && zargs[0].as_keyword_hash_node().is_none());
+                        if ok_z {
+                            let tr_raw = self.emit_expr(ctx, &inner_recv);
+                            let tr = self.bind_tmp(ctx, &tr_raw);
+                            let tz = if zargs.len() == 1 {
+                                let tz_raw = self.emit_expr(ctx, &zargs[0]);
+                                Some(self.bind_tmp(ctx, &tz_raw))
+                            } else {
+                                None
+                            };
+                            let tz_expr = tz.as_deref().unwrap_or("QUNDEF");
+                            let res = self.next_tmp();
+                            let id_itz = self.intern_id("in_time_zone");
+                            let id_td = self.intern_id("to_date");
+                            let _ = writeln!(
+                                ctx.out,
+                                "    let mut {res}: VALUE = rubun_aot_in_time_zone_to_date({tr}, {tz_expr});"
+                            );
+                            let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                            if let Some(tzv) = tz {
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "        let _mid: VALUE = rb_funcallv({tr}, {id_itz}, 1, &{tzv});"
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "        let _mid: VALUE = rb_funcallv({tr}, {id_itz}, 0, core::ptr::null());"
+                                );
+                            }
+                            let _ = writeln!(
+                                ctx.out,
+                                "        {res} = rb_funcallv(_mid, {id_td}, 0, core::ptr::null());\n    }}"
+                            );
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pattern B: `l(obj, format: "<numeric>")` / `localize(obj, format: "<numeric>")`
+        // and `I18n.l(obj, format: "<numeric>")` / `::I18n.localize(...)`
+        if matches!(name, "l" | "localize") {
+            let args: Vec<Node<'a>> = node.arguments()?.arguments().iter().collect();
+            if args.len() == 2
+                && args[0].as_splat_node().is_none()
+                && args[0].as_keyword_hash_node().is_none()
+            {
+                let is_helper = match node.receiver() {
+                    None => true,
+                    Some(r) => {
+                        let is_i18n_const = r
+                            .as_constant_read_node()
+                            .map_or(false, |cr| cid_str(&cr.name()) == "I18n")
+                            || r.as_constant_path_node().map_or(false, |cp| {
+                                cp.parent().is_none()
+                                    && cp.name().map_or(false, |id| cid_str(&id) == "I18n")
+                            });
+                        if !is_i18n_const {
+                            return None;
+                        }
+                        false
+                    }
+                };
+                let kh = args[1].as_keyword_hash_node()?;
+                if kh.elements().len() != 1 {
+                    return None;
+                }
+                let assoc = kh.elements().first()?.as_assoc_node()?;
+                let ksym = assoc.key().as_symbol_node()?;
+                if ksym.unescaped() != b"format" {
+                    return None;
+                }
+                let fsn = assoc.value().as_string_node()?;
+                let fb = fsn.unescaped();
+                if !crate::sema::is_pure_numeric_strftime_bytes(fb) {
+                    return None;
+                }
+                let rcv_raw = match node.receiver() {
+                    Some(r) => self.emit_expr(ctx, &r),
+                    None => ctx.self_expr.clone(),
+                };
+                let rcv = self.bind_tmp(ctx, &rcv_raw);
+                let obj_raw = self.emit_expr(ctx, &args[0]);
+                let obj = self.bind_tmp(ctx, &obj_raw);
+                let fstr = self.intern_fstr(fb);
+                let mid = self.intern_id(name);
+                let id_format = self.intern_id("format");
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let mut {res}: VALUE = rubun_aot_localize_numeric({rcv}, {obj}, {fstr}, {is_helper});"
+                );
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                let _ = writeln!(ctx.out, "        let _kw: VALUE = rb_hash_new_capa(1);");
+                let fmt_fb = if ctx.frozen_string_literal {
+                    fstr.clone()
+                } else {
+                    format!("rb_str_dup({fstr})")
+                };
+                let _ = writeln!(
+                    ctx.out,
+                    "        rb_hash_aset(_kw, id2sym({id_format}), {fmt_fb});"
+                );
+                let _ = writeln!(ctx.out, "        let _av: [VALUE; 2] = [{obj}, _kw];");
+                let _ = writeln!(
+                    ctx.out,
+                    "        {res} = rb_funcallv_kw({rcv}, {mid}, 2, _av.as_ptr(), RB_PASS_KEYWORDS);\n    }}"
+                );
+                return Some(res);
+            }
+        }
+
         None
     }
 
@@ -3457,7 +3596,7 @@ impl<'a> Codegen<'a> {
                 let res = self.next_tmp();
                 let _ = writeln!(ctx.out, "    let mut {res}: VALUE = {helper}({rtmp});");
                 let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
-                let fb = self.emit_block_pass_call_with_recv(ctx, node, &rtmp);
+                let fb = self.emit_block_pass_call_with_recv_ex(ctx, node, &rtmp, false);
                 let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
                 Some(res)
             }
@@ -4100,8 +4239,11 @@ impl<'a> Codegen<'a> {
             "map" | "collect" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new_capa(_len as c_long);", res);
             }
-            "filter_map" | "select" | "filter" | "reject" => {
+            "filter_map" | "select" | "filter" | "reject" | "flat_map" | "collect_concat" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
+            }
+            "group_by" => {
+                let _ = writeln!(ctx.out, "        {} = rb_hash_new();", res);
             }
             "count" => {
                 has_cnt = true;
@@ -4246,6 +4388,18 @@ impl<'a> Codegen<'a> {
             }
             "find" | "detect" => {
                 let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = _el; break {}; }}", er, res, brk_lbl);
+            }
+            "flat_map" | "collect_concat" => {
+                let _ = writeln!(
+                    ctx.out,
+                    "            if exact_ary_p({er}) {{ rb_ary_concat({res}, {er}); }} else {{ let _fa = rb_check_array_type({er}); if !nil_p(_fa) {{ rb_ary_concat({res}, _fa); }} else {{ rb_ary_push({res}, {er}); }} }}"
+                );
+            }
+            "group_by" => {
+                let _ = writeln!(
+                    ctx.out,
+                    "            let _gb = rb_hash_lookup2({res}, {er}, QUNDEF); if _gb != QUNDEF {{ rb_ary_push(_gb, _el); }} else {{ let _nb = rb_ary_new_from_values(1, &_el); rb_hash_aset({res}, {er}, _nb); }}"
+                );
             }
             _ => {
                 let _ = writeln!(ctx.out, "            let _ = {};", er);
@@ -4433,6 +4587,16 @@ impl<'a> Codegen<'a> {
         node: &CallNode<'a>,
         recv: &str,
     ) -> String {
+        self.emit_block_pass_call_with_recv_ex(ctx, node, recv, true)
+    }
+
+    fn emit_block_pass_call_with_recv_ex(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+        allow_ary_inline: bool,
+    ) -> String {
         let ba = node.block().unwrap().as_block_argument_node().unwrap();
         let args: Vec<Node<'a>> = node
             .arguments()
@@ -4513,6 +4677,190 @@ impl<'a> Codegen<'a> {
                 );
             }
             return t;
+        }
+
+        // Wave 23: Generalized AOT Array `Symbol#to_proc` inlining (`arr.map(&:sym)`,
+        // `arr.select(&:sym)`, `arr.flat_map(&:sym)`, `arr.group_by(&:sym)`, etc.).
+        // Zero `Symbol#to_proc` / Proc allocation, dispatches via `RubunArIC` / `RubunIC`
+        // (public-only) or direct `rb_funcallv_public` in a tight Rust loop.
+        if allow_ary_inline && !is_fcall && args.is_empty() {
+            let mname = cid_str(&node.name());
+            if matches!(
+                mname,
+                "map"
+                    | "filter_map"
+                    | "select"
+                    | "reject"
+                    | "any?"
+                    | "all?"
+                    | "none?"
+                    | "find"
+                    | "detect"
+                    | "count"
+                    | "flat_map"
+                    | "collect_concat"
+                    | "group_by"
+            ) {
+                if let Some(sym_node) = bexpr_node.as_ref().and_then(|e| e.as_symbol_node()) {
+                    if let Ok(sym_name) = std::str::from_utf8(sym_node.unescaped()) {
+                        let rcv = self.bind_tmp(ctx, recv);
+                        let each_id = self.intern_id("each");
+                        let to_proc_id = self.intern_id("to_proc");
+                        let sym_id = self.intern_id(sym_name);
+                        let _ = writeln!(ctx.out, "    let mut {t}: VALUE = QNIL;");
+                        let _ = writeln!(
+                            ctx.out,
+                            "    if exact_ary_p({rcv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 && rb_method_basic_definition_p(rb_cSymbol, {to_proc_id}) != 0 {{"
+                        );
+                        let mut has_cnt = false;
+                        match mname {
+                            "map" => {
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "        {t} = rb_ary_new_capa(rarray_len({rcv}) as c_long);"
+                                );
+                            }
+                            "filter_map" | "select" | "reject" | "flat_map" | "collect_concat" => {
+                                let _ = writeln!(ctx.out, "        {t} = rb_ary_new();");
+                            }
+                            "group_by" => {
+                                let _ = writeln!(ctx.out, "        {t} = rb_hash_new();");
+                            }
+                            "count" => {
+                                has_cnt = true;
+                                let _ = writeln!(ctx.out, "        let mut _cnt: i64 = 0;");
+                            }
+                            "any?" => {
+                                let _ = writeln!(ctx.out, "        {t} = QFALSE;");
+                            }
+                            "all?" | "none?" => {
+                                let _ = writeln!(ctx.out, "        {t} = QTRUE;");
+                            }
+                            "find" | "detect" => {
+                                let _ = writeln!(ctx.out, "        {t} = QNIL;");
+                            }
+                            _ => {}
+                        }
+                        let ar_candidate_name = !sym_name.ends_with('!')
+                            && !sym_name.ends_with('=')
+                            && !sym_name.ends_with('?')
+                            && !crate::type_hints::is_core_non_ar_col_name(sym_name);
+                        let use_builtin = self.sealed_builtins
+                            && matches!(
+                                sym_name,
+                                "nil?" | "blank?" | "present?" | "empty?" | "zero?" | "to_i"
+                            );
+                        let use_ar_ic = !use_builtin
+                            && ar_candidate_name
+                            && self.schema_columns.contains(sym_name);
+                        let use_aot_ic = !use_builtin
+                            && !use_ar_ic
+                            && self.sema.aot_method_names.contains(sym_name);
+                        let ic_name = if use_ar_ic {
+                            let ic = self.next_ic();
+                            let _ = writeln!(
+                                ctx.out,
+                                "        static mut {ic}: RubunArIC = RubunArIC::new();"
+                            );
+                            Some(ic)
+                        } else if use_aot_ic {
+                            let ic = self.next_ic();
+                            let _ = writeln!(
+                                ctx.out,
+                                "        static mut {ic}: RubunIC = RubunIC::new();"
+                            );
+                            Some(ic)
+                        } else {
+                            None
+                        };
+                        let _ = writeln!(ctx.out, "        let mut _i: isize = 0;");
+                        let _ = writeln!(ctx.out, "        while _i < rarray_len({rcv}) {{");
+                        let _ = writeln!(ctx.out, "            let _el: VALUE = rarray_aref({rcv}, _i);");
+                        let val_expr = if use_builtin {
+                            match sym_name {
+                                "nil?" => "if nil_p(_el) { QTRUE } else { QFALSE }".to_string(),
+                                "blank?" => "rubun_blank_p(_el)".to_string(),
+                                "present?" => "rubun_present_p(_el)".to_string(),
+                                "empty?" => "rubun_empty_p(_el)".to_string(),
+                                "zero?" => "rubun_zero_p(_el)".to_string(),
+                                "to_i" => "rubun_to_i(_el)".to_string(),
+                                _ => unreachable!(),
+                            }
+                        } else if use_ar_ic {
+                            format!(
+                                "rubun_ar_ic_call_public(core::ptr::addr_of_mut!({}), _el, {})",
+                                ic_name.as_ref().unwrap(),
+                                sym_id
+                            )
+                        } else if use_aot_ic {
+                            format!(
+                                "rubun_ic_call0_public(core::ptr::addr_of_mut!({}), _el, {})",
+                                ic_name.as_ref().unwrap(),
+                                sym_id
+                            )
+                        } else {
+                            format!("rb_funcallv_public(_el, {sym_id}, 0, core::ptr::null())")
+                        };
+                        let _ = writeln!(ctx.out, "            let _v: VALUE = {val_expr};");
+                        match mname {
+                            "map" => {
+                                let _ = writeln!(ctx.out, "            rb_ary_push({t}, _v);");
+                            }
+                            "filter_map" => {
+                                let _ = writeln!(ctx.out, "            if rtest(_v) {{ rb_ary_push({t}, _v); }}");
+                            }
+                            "select" => {
+                                let _ = writeln!(ctx.out, "            if rtest(_v) {{ rb_ary_push({t}, _el); }}");
+                            }
+                            "reject" => {
+                                let _ = writeln!(ctx.out, "            if !rtest(_v) {{ rb_ary_push({t}, _el); }}");
+                            }
+                            "count" => {
+                                let _ = writeln!(ctx.out, "            if rtest(_v) {{ _cnt += 1; }}");
+                            }
+                            "any?" => {
+                                let _ = writeln!(ctx.out, "            if rtest(_v) {{ {t} = QTRUE; break; }}");
+                            }
+                            "all?" => {
+                                let _ = writeln!(ctx.out, "            if !rtest(_v) {{ {t} = QFALSE; break; }}");
+                            }
+                            "none?" => {
+                                let _ = writeln!(ctx.out, "            if rtest(_v) {{ {t} = QFALSE; break; }}");
+                            }
+                            "find" | "detect" => {
+                                let _ = writeln!(ctx.out, "            if rtest(_v) {{ {t} = _el; break; }}");
+                            }
+                            "flat_map" | "collect_concat" => {
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "            if exact_ary_p(_v) {{ rb_ary_concat({t}, _v); }} else {{ let _fa = rb_check_array_type(_v); if !nil_p(_fa) {{ rb_ary_concat({t}, _fa); }} else {{ rb_ary_push({t}, _v); }} }}"
+                                );
+                            }
+                            "group_by" => {
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "            let _gb = rb_hash_lookup2({t}, _v, QUNDEF); if _gb != QUNDEF {{ rb_ary_push(_gb, _el); }} else {{ let _nb = rb_ary_new_from_values(1, &_el); rb_hash_aset({t}, _v, _nb); }}"
+                                );
+                            }
+                            _ => {}
+                        }
+                        let _ = writeln!(ctx.out, "            _i += 1;\n        }}");
+                        if has_cnt {
+                            let _ = writeln!(ctx.out, "        {t} = long2num(_cnt);");
+                        }
+                        let _ = writeln!(ctx.out, "    }} else {{");
+                        let _ = writeln!(
+                            ctx.out,
+                            "        let _bp: VALUE = rb_funcallv(id2sym({sym_id}), {to_proc_id}, 0, core::ptr::null());"
+                        );
+                        let _ = writeln!(
+                            ctx.out,
+                            "        {t} = rb_funcall_with_block_kw({rcv}, {mid}, 0, core::ptr::null(), _bp, RB_NO_KEYWORDS);\n    }}"
+                        );
+                        return t;
+                    }
+                }
+            }
         }
 
         let bexpr = match bexpr_node {

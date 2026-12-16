@@ -1968,7 +1968,15 @@ unsafe fn ar_ic_sync_has_ar_flag(ic: *mut RubunArIC) {
 }
 
 #[inline(never)]
-unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+unsafe fn rubun_ar_ic_call_slow_inner<const PUBLIC_ONLY: bool>(
+    ic: *mut RubunArIC,
+    recv: VALUE,
+    id: ID,
+) -> VALUE {
+    static mut id_pub_def14: ID = 0;
+    if PUBLIC_ONLY && id_pub_def14 == 0 {
+        id_pub_def14 = rb_intern(c"public_method_defined?".as_ptr());
+    }
     let cur_ar_ep = rubun_ar_read_epoch as u32;
     if (*ic).ar_epoch != cur_ar_ep {
         if (*ic).s0.kind >= 1 && (*ic).s0.kind < 32 {
@@ -1996,7 +2004,18 @@ unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALU
         pick
     };
 
-    let col_str = rubun_resolve_ar_attr_reader(rk, recv, id);
+    let pub_ok = if PUBLIC_ONLY {
+        let sym = id2sym(id);
+        rb_funcallv(rk, id_pub_def14, 1, &sym) == QTRUE
+    } else {
+        true
+    };
+
+    let col_str = if pub_ok {
+        rubun_resolve_ar_attr_reader(rk, recv, id)
+    } else {
+        QUNDEF
+    };
     if col_str != QUNDEF {
         rubun_ar_id_add(id);
         rubun_gc_pin_class(rk);
@@ -2028,13 +2047,17 @@ unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALU
         if v != QUNDEF {
             return v;
         }
-        return rb_funcallv(recv, id, 0, ptr::null());
+        return if PUBLIC_ONLY {
+            rb_funcallv_public(recv, id, 0, ptr::null())
+        } else {
+            rb_funcallv(recv, id, 0, ptr::null())
+        };
     }
 
     let e = rubun_resolve_aot_mro(rk, id);
     let mut slot_kind: u8 = AR_SLOT_NON_AR_FUNCALLV;
     let mut payload: u64 = 0;
-    if !e.is_null() {
+    if !e.is_null() && (!PUBLIC_ONLY || ((*e).visibility == 0 && pub_ok)) {
         let a = (*e).fast_arity;
         if a == 0 {
             slot_kind = AR_SLOT_NON_AR_AOT0;
@@ -2090,12 +2113,19 @@ unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALU
         let fun: RubunFnv = std::mem::transmute(payload as *mut c_void);
         return fun(0, ptr::null_mut(), recv);
     }
-    rb_funcallv(recv, id, 0, ptr::null())
+    if PUBLIC_ONLY {
+        rb_funcallv_public(recv, id, 0, ptr::null())
+    } else {
+        rb_funcallv(recv, id, 0, ptr::null())
+    }
 }
 
-/// Out-of-line L1-resident 2-slot polymorphic dispatcher for compact 64B `RubunArIC` callsites.
-#[inline(never)]
-pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+#[inline(always)]
+unsafe fn rubun_ar_ic_call_inner<const PUBLIC_ONLY: bool>(
+    ic: *mut RubunArIC,
+    recv: VALUE,
+    id: ID,
+) -> VALUE {
     let is_heap = !special_const_p(recv);
     let rk = if is_heap {
         rbasic_class(recv)
@@ -2107,7 +2137,7 @@ pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE
     } else if rk == (*ic).s1.klass {
         ptr::addr_of_mut!((*ic).s1)
     } else {
-        return rubun_ar_ic_call_slow(ic, recv, id);
+        return rubun_ar_ic_call_slow_inner::<PUBLIC_ONLY>(ic, recv, id);
     };
     let k = (*slot).kind;
     if k < 32 {
@@ -2122,12 +2152,20 @@ pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE
             if v != QUNDEF {
                 return v;
             }
-            return rb_funcallv(recv, id, 0, ptr::null());
+            return if PUBLIC_ONLY {
+                rb_funcallv_public(recv, id, 0, ptr::null())
+            } else {
+                rb_funcallv(recv, id, 0, ptr::null())
+            };
         }
-        return rubun_ar_ic_call_slow(ic, recv, id);
+        return rubun_ar_ic_call_slow_inner::<PUBLIC_ONLY>(ic, recv, id);
     }
     if k == AR_SLOT_NON_AR_FUNCALLV {
-        return rb_funcallv(recv, id, 0, ptr::null());
+        return if PUBLIC_ONLY {
+            rb_funcallv_public(recv, id, 0, ptr::null())
+        } else {
+            rb_funcallv(recv, id, 0, ptr::null())
+        };
     }
     if ar_ic_epoch32(rubun_ic_epoch(rk, id)) == (*slot).meta {
         if k == AR_SLOT_NON_AR_AOT0 {
@@ -2148,7 +2186,19 @@ pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE
             return fun(0, ptr::null_mut(), recv);
         }
     }
-    rubun_ar_ic_call_slow(ic, recv, id)
+    rubun_ar_ic_call_slow_inner::<PUBLIC_ONLY>(ic, recv, id)
+}
+
+/// Out-of-line L1-resident 2-slot polymorphic dispatcher for compact 64B `RubunArIC` callsites.
+#[inline(never)]
+pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    rubun_ar_ic_call_inner::<false>(ic, recv, id)
+}
+
+/// Public-only variant of `rubun_ar_ic_call` for AOT `Array` `Symbol#to_proc` inlining.
+#[inline(never)]
+pub unsafe fn rubun_ar_ic_call_public(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    rubun_ar_ic_call_inner::<true>(ic, recv, id)
 }
 
 unsafe extern "C" fn rubun_ar_read_attribute_priv(self_val: VALUE, attr_name: VALUE) -> VALUE {
@@ -2267,9 +2317,6 @@ unsafe extern "C" fn rubun_coll_assoc_reader(self_val: VALUE) -> VALUE {
     static mut ivc_refl: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_stale: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_proxy: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_off: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_take: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_scope: RubunIvarCache = RubunIvarCache::new();
 
     let cls = rbasic_class(self_val);
     if cls == c_ARHasManyAssoc || cls == c_ARHabtmAssoc {
@@ -2277,9 +2324,15 @@ unsafe extern "C" fn rubun_coll_assoc_reader(self_val: VALUE) -> VALUE {
         if !special_const_p(proxy) && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_stale), self_val, id_ivar_assoc_stale)) {
             let refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_refl), self_val, id_ivar_assoc_refl);
             if !special_const_p(refl) && !nil_p(rb_attr_get(refl, id_ivar_refl_klass)) && cp_reset_scope_stock(rbasic_class(proxy)) {
-                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_off), proxy, id_ivar_cp_offsets, QNIL);
-                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_take), proxy, id_ivar_cp_take, QNIL);
-                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_scope), proxy, id_ivar_cp_scope, QNIL);
+                if !nil_p(rb_attr_get(proxy, id_ivar_cp_offsets)) {
+                    rb_ivar_set(proxy, id_ivar_cp_offsets, QNIL);
+                }
+                if !nil_p(rb_attr_get(proxy, id_ivar_cp_take)) {
+                    rb_ivar_set(proxy, id_ivar_cp_take, QNIL);
+                }
+                if !nil_p(rb_attr_get(proxy, id_ivar_cp_scope)) {
+                    rb_ivar_set(proxy, id_ivar_cp_scope, QNIL);
+                }
                 return proxy;
             }
         }
