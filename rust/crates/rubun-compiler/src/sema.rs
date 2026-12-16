@@ -208,6 +208,7 @@ pub struct Sema<'a> {
     pub methods: Vec<MethodInfo<'a>>,
     pub attrs: Vec<AttrInfo>,
     pub aot_method_names: HashSet<String>,
+    pub user_aot_method_names: HashSet<String>,
     pub yarv_method_names: HashSet<String>,
     pub pure_aot_method_names: HashSet<String>,
     pub typed_aot_methods: HashSet<(String, bool, String)>,
@@ -217,6 +218,7 @@ pub struct Sema<'a> {
     pub singleton_registry: HashMap<String, HashMap<String, usize>>,
     pub instance_registry: HashMap<String, HashMap<String, usize>>,
     pub class_parents: HashMap<String, String>,
+    pub plain_classes: HashSet<String>,
     pub subclasses: HashMap<String, HashSet<String>>,
     per_file_method_occ: HashMap<(usize, String, bool, String), usize>,
     pub stats: SemaStats,
@@ -239,6 +241,7 @@ impl<'a> Sema<'a> {
             methods: Vec::new(),
             attrs: Vec::new(),
             aot_method_names: HashSet::new(),
+            user_aot_method_names: HashSet::new(),
             yarv_method_names: HashSet::new(),
             pure_aot_method_names: HashSet::new(),
             typed_aot_methods: HashSet::new(),
@@ -248,6 +251,7 @@ impl<'a> Sema<'a> {
             singleton_registry: HashMap::new(),
             instance_registry: HashMap::new(),
             class_parents: HashMap::new(),
+            plain_classes: HashSet::new(),
             subclasses: HashMap::new(),
             per_file_method_occ: HashMap::new(),
             stats: SemaStats::default(),
@@ -274,6 +278,7 @@ impl<'a> Sema<'a> {
 
     fn rebuild_aot_method_names(&mut self) {
         self.aot_method_names.clear();
+        self.user_aot_method_names.clear();
         for &n in RUNTIME_FASTPATH_NAMES {
             self.aot_method_names.insert(n.to_string());
         }
@@ -287,6 +292,7 @@ impl<'a> Sema<'a> {
                 self.yarv_method_names.insert(m.name.clone());
             } else {
                 self.aot_method_names.insert(m.name.clone());
+                self.user_aot_method_names.insert(m.name.clone());
                 if !m.owner_path.is_empty() {
                     self.typed_aot_methods
                         .insert((m.owner_path.clone(), m.is_singleton, m.name.clone()));
@@ -295,6 +301,7 @@ impl<'a> Sema<'a> {
         }
         for a in &self.attrs {
             self.aot_method_names.insert(a.method_name.clone());
+            self.user_aot_method_names.insert(a.method_name.clone());
             if !a.owner_path.is_empty() {
                 self.typed_aot_methods
                     .insert((a.owner_path.clone(), false, a.method_name.clone()));
@@ -722,6 +729,34 @@ impl<'a> Sema<'a> {
         None
     }
 
+    /// Returns `true` when bare `self` calls inside `owner_path` may target ActiveRecord columns
+    /// (i.e. `owner_path` inherits from `ApplicationRecord`/`ActiveRecord::Base` OR is a `module`
+    /// concern that could be mixed into a model). Plain Ruby classes and controllers/services return `false`.
+    pub fn is_likely_ar_self(&self, owner_path: &str) -> bool {
+        if owner_path.is_empty() {
+            return false;
+        }
+        if self.class_parents.contains_key(owner_path) {
+            let mut cur = Some(owner_path);
+            for _ in 0..12 {
+                let Some(c) = cur else { break };
+                if c == "ApplicationRecord"
+                    || c == "ActiveRecord::Base"
+                    || c.ends_with("::ApplicationRecord")
+                    || (c.contains("ActiveRecord") && c.ends_with("::Base"))
+                {
+                    return true;
+                }
+                cur = self.class_parents.get(c).map(|s| s.as_str());
+            }
+            return false;
+        }
+        if self.plain_classes.contains(owner_path) {
+            return false;
+        }
+        true
+    }
+
     fn subclass_overrides(&self, owner_path: &str, name: &str) -> bool {
         let mut queue: VecDeque<&str> = VecDeque::new();
         if let Some(subs) = self.subclasses.get(owner_path) {
@@ -810,9 +845,15 @@ impl<'a> Sema<'a> {
                 None => nesting.to_vec(),
             };
             let mut new_lex = lexical_nesting.to_vec();
-            new_lex.push(new_nesting.join("::"));            if let (Some(cp), Some(sup_node)) = (&cls_path, cn.superclass()) {
-                if let Some(sup) = resolve_const_path_str(nesting, &sup_node) {
-                    self.class_parents.insert(cp.clone(), sup);
+            new_lex.push(new_nesting.join("::"));            if let Some(cp) = &cls_path {
+                if let Some(sup_node) = cn.superclass() {
+                    if let Some(sup) = resolve_const_path_str(nesting, &sup_node) {
+                        self.class_parents.insert(cp.clone(), sup);
+                    } else {
+                        self.plain_classes.insert(cp.clone());
+                    }
+                } else {
+                    self.plain_classes.insert(cp.clone());
                 }
             }
             if let Some(body) = cn.body() {

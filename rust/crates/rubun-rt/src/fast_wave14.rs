@@ -120,7 +120,7 @@ static mut ATTR_CLS_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
 static mut ATTR_CLS_ROOTS: VALUE = QNIL;
 
 #[inline(always)]
-unsafe fn new_pinned_nil_ary(cap: usize) -> VALUE {
+pub(crate) unsafe fn new_pinned_nil_ary(cap: usize) -> VALUE {
     let a = rb_ary_new_capa(cap as c_long);
     for _ in 0..cap {
         rb_ary_push(a, QNIL);
@@ -1663,7 +1663,7 @@ static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
 // 128-slot direct-mapped GC-pinned cache for RubunArIC ActiveRecord column reader resolution
 // (enables zero-rb_funcallv O(1) indexed-row AR column reads even under +YJIT!)
-const AR_IC_CACHE_CAP: usize = 128;
+const AR_IC_CACHE_CAP: usize = 512;
 static mut AR_IC_READ_READY: bool = false;
 static mut c_ARBase14: VALUE = QNIL;
 static mut m_ARPrimaryKey14: VALUE = QNIL;
@@ -1680,34 +1680,67 @@ static mut AR_IC_CACHE_EPOCHS: [u64; AR_IC_CACHE_CAP] = [u64::MAX; AR_IC_CACHE_C
 static mut AR_IC_CACHE_IDS: [ID; AR_IC_CACHE_CAP] = [0; AR_IC_CACHE_CAP];
 static mut AR_IC_CACHE_ROOTS: VALUE = QNIL; // 2 VALUEs per slot: [cls, col_str or QFALSE]
 
-const AR_IC_FLAG_IS_PK: u8 = 1 << 0;
-const AR_IC_FLAG_NON_AR_AOT0: u8 = 1 << 1;
-const AR_IC_FLAG_NON_AR_IVAR: u8 = 1 << 2;
-const AR_IC_FLAG_NON_AR_AOTV: u8 = 1 << 3;
+pub(crate) const AR_TK_NONE: u8 = 0;
+pub(crate) const AR_TK_INT: u8 = 1;
+pub(crate) const AR_TK_STR: u8 = 2;
+pub(crate) const AR_TK_FLOAT: u8 = 3;
+pub(crate) const AR_TK_BOOL: u8 = 4;
+pub(crate) const AR_TK_UTC_DT: u8 = 5;
+pub(crate) const AR_TK_TZ_CONV_FAST: u8 = 6;
+pub(crate) const AR_TK_TZ_CONV: u8 = 7;
+pub(crate) const AR_TK_DATE: u8 = 8;
+pub(crate) const AR_TK_JSON: u8 = 9;
+pub(crate) const AR_TK_UNCLASSED: u8 = 16;
 
-/// Compact 64-byte (1 cache line) dual-slot inline cache dedicated to candidate
+const AR_SLOT_NON_AR_AOT0: u8 = 32;
+const AR_SLOT_NON_AR_IVAR: u8 = 33;
+const AR_SLOT_NON_AR_AOTV: u8 = 34;
+const AR_SLOT_NON_AR_FUNCALLV: u8 = 35;
+
+const AR_IC_FLAG_IS_PK: u8 = 1 << 0;
+const AR_IC_FLAG_HAS_AR: u8 = 1 << 1;
+
+/// 24-byte polymorphic slot inside `RubunArIC`.
+/// Holds EITHER an ActiveRecord column reader (`kind` in `1..=16`) OR a non-AR/override
+/// fast dispatcher (`kind` in `32..=35`), so callsites with 2 AR models, 1 AR + 1 non-AR,
+/// or 2 non-AR models hit in O(1) with zero thrashing.
+#[repr(C)]
+pub struct RubunArSlot {
+    pub klass: VALUE,
+    pub payload: u64,
+    pub meta: u32,
+    pub col_idx: i16,
+    pub kind: u8,
+    pub prec: i8,
+}
+
+const _: () = assert!(std::mem::size_of::<RubunArSlot>() == 24);
+
+impl RubunArSlot {
+    pub const fn empty() -> Self {
+        Self {
+            klass: 0,
+            payload: 0,
+            meta: 0,
+            col_idx: -1,
+            kind: 0,
+            prec: -1,
+        }
+    }
+}
+
+/// Compact 64-byte (1 cache line) 2-slot polymorphic inline cache dedicated to candidate
 /// ActiveRecord column readers (auto-detected from `db/schema.rb` or `--type-hints`).
-/// - Slot A (`ar_klass`): O(1) indexed-row `@attributes` reader guarded by `rubun_ar_read_epoch`
-///   and the bounded GC-pinned ABA-safe `(column_indexes, types)` ring buffer.
-/// - Slot B (`non_ar_klass`): zero-probe fast bypass for non-AR receivers or overridden AR
-///   methods (preserving direct AOT `RubunFn0` / monomorphic `attr_reader` dispatch).
 #[repr(C)]
 pub struct RubunArIC {
-    pub ar_klass: VALUE,
-    pub col_str: VALUE,
+    pub s0: RubunArSlot,
+    pub s1: RubunArSlot,
     pub ivc_sid: u32,
     pub ivc_idx: i32,
-    pub non_ar_klass: VALUE,
-    pub non_ar_fn: *mut c_void,
-    pub non_ar_epoch: u64,
     pub ar_epoch: u32,
-    pub cidx_seq: u32,
-    pub cidx_slot: u16,
-    pub col_idx: i16,
-    pub type_kind: u8,
+    pub next_evict: u8,
     pub flags: u8,
-    pub precision: i8,
-    pub _pad: u8,
+    pub _pad: [u8; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<RubunArIC>() == 64);
@@ -1715,21 +1748,14 @@ const _: () = assert!(std::mem::size_of::<RubunArIC>() == 64);
 impl RubunArIC {
     pub const fn new() -> Self {
         Self {
-            ar_klass: 0,
-            col_str: QNIL,
+            s0: RubunArSlot::empty(),
+            s1: RubunArSlot::empty(),
             ivc_sid: 0,
             ivc_idx: -2,
-            non_ar_klass: 0,
-            non_ar_fn: ptr::null_mut(),
-            non_ar_epoch: u64::MAX,
             ar_epoch: 0,
-            cidx_seq: 0,
-            cidx_slot: 0xFFFF,
-            col_idx: -1,
-            type_kind: 0,
+            next_evict: 0,
             flags: 0,
-            precision: -1,
-            _pad: 0,
+            _pad: [0; 2],
         }
     }
 }
@@ -1920,138 +1946,241 @@ pub(crate) unsafe fn rubun_resolve_ar_attr_reader(rk: VALUE, recv: VALUE, id: ID
     }
 }
 
+#[inline(always)]
+fn ar_ic_epoch32(ep: u64) -> u32 {
+    (ep ^ (ep >> 32)) as u32
+}
+
+#[inline(always)]
+unsafe fn ar_ic_sync_has_ar_flag(ic: *mut RubunArIC) {
+    let had_ar = ((*ic).flags & AR_IC_FLAG_HAS_AR) != 0;
+    let has_ar = ((*ic).s0.kind >= 1 && (*ic).s0.kind < 32)
+        || ((*ic).s1.kind >= 1 && (*ic).s1.kind < 32);
+    if has_ar {
+        (*ic).flags |= AR_IC_FLAG_HAS_AR;
+    } else {
+        (*ic).flags &= !AR_IC_FLAG_HAS_AR;
+    }
+    if had_ar != has_ar {
+        (*ic).ivc_sid = 0;
+        (*ic).ivc_idx = -2;
+    }
+}
+
 #[inline(never)]
 unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    let cur_ar_ep = rubun_ar_read_epoch as u32;
+    if (*ic).ar_epoch != cur_ar_ep {
+        if (*ic).s0.kind >= 1 && (*ic).s0.kind < 32 {
+            (*ic).s0 = RubunArSlot::empty();
+        }
+        if (*ic).s1.kind >= 1 && (*ic).s1.kind < 32 {
+            (*ic).s1 = RubunArSlot::empty();
+        }
+        (*ic).ar_epoch = cur_ar_ep;
+        ar_ic_sync_has_ar_flag(ic);
+    }
+
     let rk = rb_class_of(recv);
+    let slot_idx: usize = if (*ic).s0.klass == rk {
+        0
+    } else if (*ic).s1.klass == rk {
+        1
+    } else if (*ic).s0.kind == 0 {
+        0
+    } else if (*ic).s1.kind == 0 {
+        1
+    } else {
+        let pick = ((*ic).next_evict & 1) as usize;
+        (*ic).next_evict ^= 1;
+        pick
+    };
+
     let col_str = rubun_resolve_ar_attr_reader(rk, recv, id);
     if col_str != QUNDEF {
         rubun_ar_id_add(id);
         rubun_gc_pin_class(rk);
-        (*ic).ar_klass = rk;
-        (*ic).col_str = col_str;
+        let slot: *mut RubunArSlot = if slot_idx == 0 {
+            ptr::addr_of_mut!((*ic).s0)
+        } else {
+            ptr::addr_of_mut!((*ic).s1)
+        };
+        (*slot).klass = rk;
+        (*slot).payload = col_str as u64;
+        (*slot).meta = 0;
+        (*slot).col_idx = -1;
+        (*slot).kind = AR_TK_UNCLASSED;
+        (*slot).prec = -1;
         (*ic).ar_epoch = rubun_ar_read_epoch as u32;
-        (*ic).ivc_sid = 0;
-        (*ic).ivc_idx = -2;
-        (*ic).cidx_slot = 0xFFFF;
-        (*ic).cidx_seq = 0;
-        (*ic).col_idx = -1;
-        (*ic).type_kind = 0;
-        (*ic).precision = -1;
         if id == id_m_id14 {
             (*ic).flags |= AR_IC_FLAG_IS_PK;
         } else {
             (*ic).flags &= !AR_IC_FLAG_IS_PK;
         }
-        let las = rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, id_ivar_ar_attributes);
-        let v = crate::fast_wave13::rubun_ar_ic_read_las(ic, las);
+        ar_ic_sync_has_ar_flag(ic);
+        let las = rubun_ivar_get_mono(
+            &mut (*ic).ivc_sid,
+            &mut (*ic).ivc_idx,
+            recv,
+            id_ivar_ar_attributes,
+        );
+        let v = crate::fast_wave13::rubun_ar_ic_read_las(slot, las);
         if v != QUNDEF {
             return v;
         }
         return rb_funcallv(recv, id, 0, ptr::null());
     }
 
-    // If this class previously lived in Slot A and just got overridden, evict Slot A cleanly.
-    if (*ic).ar_klass == rk {
-        (*ic).ar_klass = 0;
-        (*ic).ar_epoch = 0;
-    }
-
     let e = rubun_resolve_aot_mro(rk, id);
-    let mut non_ar_flag: u8 = 0;
-    let mut non_ar_fn: *mut c_void = ptr::null_mut();
+    let mut slot_kind: u8 = AR_SLOT_NON_AR_FUNCALLV;
+    let mut payload: u64 = 0;
     if !e.is_null() {
         let a = (*e).fast_arity;
         if a == 0 {
-            non_ar_flag = AR_IC_FLAG_NON_AR_AOT0;
-            non_ar_fn = (*e).fast_fn;
+            slot_kind = AR_SLOT_NON_AR_AOT0;
+            payload = (*e).fast_fn as u64;
         } else if a == -2 {
-            non_ar_flag = AR_IC_FLAG_NON_AR_IVAR;
-            non_ar_fn = (*e).ivar_id as usize as *mut c_void;
+            slot_kind = AR_SLOT_NON_AR_IVAR;
+            payload = (*e).ivar_id as u64;
         } else if a == -1 {
-            non_ar_flag = AR_IC_FLAG_NON_AR_AOTV;
-            non_ar_fn = (*e).fast_fn;
+            slot_kind = AR_SLOT_NON_AR_AOTV;
+            payload = (*e).fast_fn as u64;
         }
     }
     if rubun_is_permanent_class(rk) {
         rubun_gc_pin_class(rk);
-        (*ic).non_ar_klass = rk;
-        (*ic).non_ar_fn = non_ar_fn;
-        (*ic).non_ar_epoch = rubun_ic_epoch(rk, id);
-        (*ic).flags = ((*ic).flags & AR_IC_FLAG_IS_PK) | non_ar_flag;
-        if (*ic).ar_klass == 0 {
-            (*ic).ivc_sid = 0;
-            (*ic).ivc_idx = -2;
+        let slot: *mut RubunArSlot = if slot_idx == 0 {
+            ptr::addr_of_mut!((*ic).s0)
+        } else {
+            ptr::addr_of_mut!((*ic).s1)
+        };
+        (*slot).klass = rk;
+        (*slot).payload = payload;
+        (*slot).meta = if slot_kind == AR_SLOT_NON_AR_FUNCALLV {
+            0
+        } else {
+            ar_ic_epoch32(rubun_ic_epoch(rk, id))
+        };
+        (*slot).col_idx = -1;
+        (*slot).kind = slot_kind;
+        (*slot).prec = -1;
+        ar_ic_sync_has_ar_flag(ic);
+    } else {
+        // Non-permanent class (e.g. singleton mock): evict if rk was cached in either slot.
+        if (*ic).s0.klass == rk {
+            (*ic).s0 = RubunArSlot::empty();
+            ar_ic_sync_has_ar_flag(ic);
+        } else if (*ic).s1.klass == rk {
+            (*ic).s1 = RubunArSlot::empty();
+            ar_ic_sync_has_ar_flag(ic);
         }
     }
-    if non_ar_flag == AR_IC_FLAG_NON_AR_AOT0 {
-        let fun: RubunFn0 = std::mem::transmute(non_ar_fn);
+    if slot_kind == AR_SLOT_NON_AR_AOT0 {
+        let fun: RubunFn0 = std::mem::transmute(payload as *mut c_void);
         return fun(recv);
     }
-    if non_ar_flag == AR_IC_FLAG_NON_AR_IVAR {
-        let ivid = non_ar_fn as usize as ID;
-        if (*ic).ar_klass == 0 {
+    if slot_kind == AR_SLOT_NON_AR_IVAR {
+        let ivid = payload as usize as ID;
+        if ((*ic).flags & AR_IC_FLAG_HAS_AR) == 0 {
             return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
         }
         return rb_attr_get(recv, ivid);
     }
-    if non_ar_flag == AR_IC_FLAG_NON_AR_AOTV {
-        let fun: RubunFnv = std::mem::transmute(non_ar_fn);
+    if slot_kind == AR_SLOT_NON_AR_AOTV {
+        let fun: RubunFnv = std::mem::transmute(payload as *mut c_void);
         return fun(0, ptr::null_mut(), recv);
     }
     rb_funcallv(recv, id, 0, ptr::null())
 }
 
-/// Out-of-line L1-resident dispatcher for compact 64B `RubunArIC` callsites.
-/// Callsites emit only a single direct call (~12 bytes) instead of inlining a 96B multi-branch IC.
-#[inline(never)]
-pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
-    if !special_const_p(recv) {
-        let rk = rbasic_class(recv);
-        if rk == (*ic).ar_klass && (*ic).ar_epoch == (rubun_ar_read_epoch as u32) {
+#[inline(always)]
+unsafe fn rubun_ar_ic_dispatch_slot(
+    ic: *mut RubunArIC,
+    slot: *mut RubunArSlot,
+    rk: VALUE,
+    recv: VALUE,
+    id: ID,
+) -> VALUE {
+    let k = (*slot).kind;
+    if k < 32 {
+        if (*ic).ar_epoch == (rubun_ar_read_epoch as u32) {
             let las = rubun_ivar_get_mono(
                 &mut (*ic).ivc_sid,
                 &mut (*ic).ivc_idx,
                 recv,
                 id_ivar_ar_attributes,
             );
-            let v = crate::fast_wave13::rubun_ar_ic_read_las(ic, las);
+            let v = crate::fast_wave13::rubun_ar_ic_read_las(slot, las);
             if v != QUNDEF {
                 return v;
             }
             return rb_funcallv(recv, id, 0, ptr::null());
         }
-        if rk == (*ic).non_ar_klass && (*ic).non_ar_epoch == rubun_ic_epoch(rk, id) {
-            let fl = (*ic).flags;
-            if (fl & AR_IC_FLAG_NON_AR_AOT0) != 0 {
-                let fun: RubunFn0 = std::mem::transmute((*ic).non_ar_fn);
-                return fun(recv);
+        return QUNDEF;
+    }
+    if k == AR_SLOT_NON_AR_FUNCALLV {
+        return rb_funcallv(recv, id, 0, ptr::null());
+    }
+    if ar_ic_epoch32(rubun_ic_epoch(rk, id)) == (*slot).meta {
+        if k == AR_SLOT_NON_AR_AOT0 {
+            let fun: RubunFn0 = std::mem::transmute((*slot).payload as *mut c_void);
+            return fun(recv);
+        }
+        if k == AR_SLOT_NON_AR_IVAR {
+            let ivid = (*slot).payload as usize as ID;
+            if ((*ic).flags & AR_IC_FLAG_HAS_AR) == 0 {
+                return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
             }
-            if (fl & AR_IC_FLAG_NON_AR_IVAR) != 0 {
-                let ivid = (*ic).non_ar_fn as usize as ID;
-                if (*ic).ar_klass == 0 {
-                    return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
-                }
-                return rb_attr_get(recv, ivid);
+            return rb_attr_get(recv, ivid);
+        }
+        if k == AR_SLOT_NON_AR_AOTV {
+            let fun: RubunFnv = std::mem::transmute((*slot).payload as *mut c_void);
+            return fun(0, ptr::null_mut(), recv);
+        }
+    }
+    QUNDEF
+}
+
+/// Out-of-line L1-resident 2-slot polymorphic dispatcher for compact 64B `RubunArIC` callsites.
+#[inline(never)]
+pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    if !special_const_p(recv) {
+        let rk = rbasic_class(recv);
+        if rk == (*ic).s0.klass {
+            let v = rubun_ar_ic_dispatch_slot(ic, ptr::addr_of_mut!((*ic).s0), rk, recv, id);
+            if v != QUNDEF {
+                return v;
             }
-            if (fl & AR_IC_FLAG_NON_AR_AOTV) != 0 {
-                let fun: RubunFnv = std::mem::transmute((*ic).non_ar_fn);
-                return fun(0, ptr::null_mut(), recv);
+        } else if rk == (*ic).s1.klass {
+            let v = rubun_ar_ic_dispatch_slot(ic, ptr::addr_of_mut!((*ic).s1), rk, recv, id);
+            if v != QUNDEF {
+                return v;
             }
-            return rb_funcallv(recv, id, 0, ptr::null());
         }
     } else {
         let rk = rb_class_of(recv);
-        if rk == (*ic).non_ar_klass && (*ic).non_ar_epoch == rubun_ic_epoch(rk, id) {
-            let fl = (*ic).flags;
-            if (fl & AR_IC_FLAG_NON_AR_AOT0) != 0 {
-                let fun: RubunFn0 = std::mem::transmute((*ic).non_ar_fn);
-                return fun(recv);
+        let slot: *mut RubunArSlot = if rk == (*ic).s0.klass {
+            ptr::addr_of_mut!((*ic).s0)
+        } else if rk == (*ic).s1.klass {
+            ptr::addr_of_mut!((*ic).s1)
+        } else {
+            ptr::null_mut()
+        };
+        if !slot.is_null() {
+            let k = (*slot).kind;
+            if k == AR_SLOT_NON_AR_FUNCALLV {
+                return rb_funcallv(recv, id, 0, ptr::null());
             }
-            if (fl & AR_IC_FLAG_NON_AR_AOTV) != 0 {
-                let fun: RubunFnv = std::mem::transmute((*ic).non_ar_fn);
-                return fun(0, ptr::null_mut(), recv);
+            if k >= 32 && ar_ic_epoch32(rubun_ic_epoch(rk, id)) == (*slot).meta {
+                if k == AR_SLOT_NON_AR_AOT0 {
+                    let fun: RubunFn0 = std::mem::transmute((*slot).payload as *mut c_void);
+                    return fun(recv);
+                }
+                if k == AR_SLOT_NON_AR_AOTV {
+                    let fun: RubunFnv = std::mem::transmute((*slot).payload as *mut c_void);
+                    return fun(0, ptr::null_mut(), recv);
+                }
             }
-            return rb_funcallv(recv, id, 0, ptr::null());
         }
     }
     rubun_ar_ic_call_slow(ic, recv, id)
