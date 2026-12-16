@@ -146,6 +146,29 @@ static mut id_orig_sqlite3_perform_query: ID = 0;
 const UNPREP_CACHE_LIMIT: usize = 256;
 
 #[inline(always)]
+unsafe fn sql_is_pure_select(sql: VALUE) -> bool {
+    let len = rstring_len(sql) as usize;
+    if len < 8 {
+        return false;
+    }
+    let bytes = std::slice::from_raw_parts(rstring_ptr(sql), len);
+    let mut i = 0usize;
+    while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    let rest = &bytes[i..];
+    rest.len() >= 7
+        && (rest[0] | 0x20) == b's'
+        && (rest[1] | 0x20) == b'e'
+        && (rest[2] | 0x20) == b'l'
+        && (rest[3] | 0x20) == b'e'
+        && (rest[4] | 0x20) == b'c'
+        && (rest[5] | 0x20) == b't'
+        && matches!(rest[6], b' ' | b'\t' | b'\n' | b'\r')
+        && !rest.contains(&b';')
+}
+
+#[inline(always)]
 unsafe fn sql_is_cacheable_read_select(sql: VALUE) -> bool {
     let len = rstring_len(sql) as usize;
     if len < 8 || len > 8192 {
@@ -353,17 +376,28 @@ unsafe extern "C" fn rubun_sqlite3_perform_query(
                                 }
 
                                 if fixnum_p(cached_cc) && fix2long(cached_cc) > 0 && cached_tm == cur_tm {
-                                    let tc_before = rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null());
+                                    // Pure single-statement SELECT cannot modify rows in SQLite3:
+                                    // skip 2x raw_conn.total_changes C-ext roundtrips per query!
+                                    let is_pure_sel = sql_is_pure_select(sql);
+                                    let tc_before = if is_pure_sel {
+                                        QNIL
+                                    } else {
+                                        rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null())
+                                    };
                                     rb_funcallv(stmt, id_m_reset_bang, 0, ptr::null());
                                     if !nil_p(binds) && !(exact_ary_p(binds) && rarray_len(binds) == 0) {
                                         rb_funcallv(stmt, id_m_bind_params, 1, &tc_binds);
                                     }
                                     let rows = rb_funcallv(stmt, id_m_to_a, 0, ptr::null());
-                                    let tc_after = rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null());
-                                    let affected = if tc_after != tc_before {
-                                        rb_funcallv(raw_conn, id_m_changes, 0, ptr::null())
-                                    } else {
+                                    let affected = if is_pure_sel {
                                         int2fix(0)
+                                    } else {
+                                        let tc_after = rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null());
+                                        if tc_after != tc_before {
+                                            rb_funcallv(raw_conn, id_m_changes, 0, ptr::null())
+                                        } else {
+                                            int2fix(0)
+                                        }
                                     };
 
                                     let cols = rb_attr_get(stmt, id_ivar_rubun_cols);
@@ -757,10 +791,10 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
                                         rb_ivar_set(las, id_las_materialized, QFALSE);
 
                                         if i == 0 {
-                                            if IR_FAST_SID == 0 {
+                                            if IR_FAST_S1.sid == 0 || IR_FAST_S2.sid == 0 {
                                                 ensure_ir_fast_shape(idx_row);
                                             }
-                                            if LAS_FAST_SID == 0 {
+                                            if LAS_FAST_S1.sid == 0 || LAS_FAST_S2.sid == 0 {
                                                 ensure_las_fast_shape(las);
                                             }
                                         }
@@ -1079,25 +1113,63 @@ unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
     fast_deserialize_tz_with_prec(raw, prec)
 }
 
-/* ── Single-Shape LazyAttributeSet & IndexedRow Field Readers ── */
-static mut LAS_FAST_SID: u32 = 0;
-static mut LAS_IDX_ATTRS: isize = -1;
-static mut LAS_IDX_CASTED: isize = -1;
-static mut LAS_IDX_VALUES: isize = -1;
-static mut LAS_IDX_TYPES: isize = -1;
-static mut LAS_IDX_ADD_TYPES: isize = -1;
+/* ── 2-Shape LazyAttributeSet & IndexedRow Field Readers ── */
+#[derive(Clone, Copy)]
+struct LasShapeMap {
+    sid: u32,
+    attrs: isize,
+    casted: isize,
+    values: isize,
+    types: isize,
+    add_types: isize,
+}
 
-static mut IR_FAST_SID: u32 = 0;
-static mut IR_IDX_CIDX: isize = -1;
-static mut IR_IDX_ROW: isize = -1;
+impl LasShapeMap {
+    const fn empty() -> Self {
+        Self {
+            sid: 0,
+            attrs: -1,
+            casted: -1,
+            values: -1,
+            types: -1,
+            add_types: -1,
+        }
+    }
+}
+
+static mut LAS_FAST_S1: LasShapeMap = LasShapeMap::empty();
+static mut LAS_FAST_S2: LasShapeMap = LasShapeMap::empty();
+
+#[derive(Clone, Copy)]
+struct IrShapeMap {
+    sid: u32,
+    cidx: isize,
+    row: isize,
+}
+
+impl IrShapeMap {
+    const fn empty() -> Self {
+        Self {
+            sid: 0,
+            cidx: -1,
+            row: -1,
+        }
+    }
+}
+
+static mut IR_FAST_S1: IrShapeMap = IrShapeMap::empty();
+static mut IR_FAST_S2: IrShapeMap = IrShapeMap::empty();
 
 #[inline(never)]
 unsafe fn ensure_las_fast_shape(las: VALUE) {
-    if LAS_FAST_SID != 0 || special_const_p(las) || !rb_type_p(las, RUBY_T_OBJECT) {
+    if special_const_p(las) || !rb_type_p(las, RUBY_T_OBJECT) {
         return;
     }
     let sid = rubun_obj_shape_id(las);
-    if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+    if sid == 0 || sid == LAS_FAST_S1.sid || sid == LAS_FAST_S2.sid || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+        return;
+    }
+    if LAS_FAST_S1.sid != 0 && LAS_FAST_S2.sid != 0 {
         return;
     }
     let i_attrs = rubun_ivar_probe_shape_idx(las, id_las_attributes);
@@ -1106,44 +1178,76 @@ unsafe fn ensure_las_fast_shape(las: VALUE) {
     let i_types = rubun_ivar_probe_shape_idx(las, id_las_types);
     let i_add = rubun_ivar_probe_shape_idx(las, id_las_additional_types);
     if i_attrs >= 0 && i_casted >= 0 && i_values >= 0 && i_types >= 0 && i_add >= 0 {
-        LAS_IDX_ATTRS = i_attrs as isize;
-        LAS_IDX_CASTED = i_casted as isize;
-        LAS_IDX_VALUES = i_values as isize;
-        LAS_IDX_TYPES = i_types as isize;
-        LAS_IDX_ADD_TYPES = i_add as isize;
-        LAS_FAST_SID = sid;
+        let m = LasShapeMap {
+            sid,
+            attrs: i_attrs as isize,
+            casted: i_casted as isize,
+            values: i_values as isize,
+            types: i_types as isize,
+            add_types: i_add as isize,
+        };
+        if LAS_FAST_S1.sid == 0 {
+            LAS_FAST_S1 = m;
+        } else {
+            LAS_FAST_S2 = m;
+        }
     }
 }
 
 #[inline(never)]
 unsafe fn ensure_ir_fast_shape(ir: VALUE) {
-    if IR_FAST_SID != 0 || special_const_p(ir) || !rb_type_p(ir, RUBY_T_OBJECT) {
+    if special_const_p(ir) || !rb_type_p(ir, RUBY_T_OBJECT) {
         return;
     }
     let sid = rubun_obj_shape_id(ir);
-    if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+    if sid == 0 || sid == IR_FAST_S1.sid || sid == IR_FAST_S2.sid || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+        return;
+    }
+    if IR_FAST_S1.sid != 0 && IR_FAST_S2.sid != 0 {
         return;
     }
     let i_cidx = rubun_ivar_probe_shape_idx(ir, id_ar_column_indexes);
     let i_row = rubun_ivar_probe_shape_idx(ir, id_ar_row);
     if i_cidx >= 0 && i_row >= 0 {
-        IR_IDX_CIDX = i_cidx as isize;
-        IR_IDX_ROW = i_row as isize;
-        IR_FAST_SID = sid;
+        let m = IrShapeMap {
+            sid,
+            cidx: i_cidx as isize,
+            row: i_row as isize,
+        };
+        if IR_FAST_S1.sid == 0 {
+            IR_FAST_S1 = m;
+        } else {
+            IR_FAST_S2 = m;
+        }
     }
 }
 
 #[inline(always)]
 unsafe fn read_las_fields(las: VALUE) -> (VALUE, VALUE, VALUE, VALUE, VALUE) {
-    if rb_type_p(las, RUBY_T_OBJECT) && LAS_FAST_SID != 0 && rubun_obj_shape_id(las) == LAS_FAST_SID {
-        let f = robject_fields(las);
-        return (
-            *f.offset(LAS_IDX_ATTRS),
-            *f.offset(LAS_IDX_CASTED),
-            *f.offset(LAS_IDX_VALUES),
-            *f.offset(LAS_IDX_TYPES),
-            *f.offset(LAS_IDX_ADD_TYPES),
-        );
+    if rb_type_p(las, RUBY_T_OBJECT) {
+        let sid = rubun_obj_shape_id(las);
+        if sid != 0 {
+            if sid == LAS_FAST_S1.sid {
+                let f = robject_fields(las);
+                return (
+                    *f.offset(LAS_FAST_S1.attrs),
+                    *f.offset(LAS_FAST_S1.casted),
+                    *f.offset(LAS_FAST_S1.values),
+                    *f.offset(LAS_FAST_S1.types),
+                    *f.offset(LAS_FAST_S1.add_types),
+                );
+            }
+            if sid == LAS_FAST_S2.sid {
+                let f = robject_fields(las);
+                return (
+                    *f.offset(LAS_FAST_S2.attrs),
+                    *f.offset(LAS_FAST_S2.casted),
+                    *f.offset(LAS_FAST_S2.values),
+                    *f.offset(LAS_FAST_S2.types),
+                    *f.offset(LAS_FAST_S2.add_types),
+                );
+            }
+        }
     }
     static mut ivc_attrs: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_casted: RubunIvarCache = RubunIvarCache::new();
@@ -1155,7 +1259,10 @@ unsafe fn read_las_fields(las: VALUE) -> (VALUE, VALUE, VALUE, VALUE, VALUE) {
     let values = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_values), las, id_las_values);
     let types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_types), las, id_las_types);
     let add_types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_add_types), las, id_las_additional_types);
-    if LAS_FAST_SID == 0 && !special_const_p(values) && rbasic_class(values) == c_ARResultIndexedRow {
+    if (LAS_FAST_S1.sid == 0 || LAS_FAST_S2.sid == 0)
+        && !special_const_p(values)
+        && rbasic_class(values) == c_ARResultIndexedRow
+    {
         ensure_las_fast_shape(las);
     }
     (attrs, casted, values, types, add_types)
@@ -1163,15 +1270,24 @@ unsafe fn read_las_fields(las: VALUE) -> (VALUE, VALUE, VALUE, VALUE, VALUE) {
 
 #[inline(always)]
 unsafe fn read_ir_fields(values: VALUE) -> (VALUE, VALUE) {
-    if rb_type_p(values, RUBY_T_OBJECT) && IR_FAST_SID != 0 && rubun_obj_shape_id(values) == IR_FAST_SID {
-        let f = robject_fields(values);
-        return (*f.offset(IR_IDX_CIDX), *f.offset(IR_IDX_ROW));
+    if rb_type_p(values, RUBY_T_OBJECT) {
+        let sid = rubun_obj_shape_id(values);
+        if sid != 0 {
+            if sid == IR_FAST_S1.sid {
+                let f = robject_fields(values);
+                return (*f.offset(IR_FAST_S1.cidx), *f.offset(IR_FAST_S1.row));
+            }
+            if sid == IR_FAST_S2.sid {
+                let f = robject_fields(values);
+                return (*f.offset(IR_FAST_S2.cidx), *f.offset(IR_FAST_S2.row));
+            }
+        }
     }
     static mut ivc_ir_cidx: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_ir_row: RubunIvarCache = RubunIvarCache::new();
     let cidx = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_cidx), values, id_ar_column_indexes);
     let row = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_row), values, id_ar_row);
-    if IR_FAST_SID == 0 {
+    if IR_FAST_S1.sid == 0 || IR_FAST_S2.sid == 0 {
         ensure_ir_fast_shape(values);
     }
     (cidx, row)
@@ -1182,8 +1298,8 @@ unsafe fn read_ir_fields(values: VALUE) -> (VALUE, VALUE) {
  * `IN (...)` / `Preloader` queries by exact column-name list, so all queries on a
  * table share ONE frozen, pinned `cidx` Hash with ZERO per-query GC root churn.
  */
-const CANONICAL_CIDX_CAP: usize = 128;
-const CANONICAL_CIDX_BUCKETS: usize = 256;
+const CANONICAL_CIDX_CAP: usize = 512;
+const CANONICAL_CIDX_BUCKETS: usize = 1024;
 static mut CANONICAL_CIDX_ROOTS: VALUE = QNIL; // 2 VALUEs/slot: [cols_frozen, cidx_frozen]
 static mut CANONICAL_CIDX_HASHES: [u64; CANONICAL_CIDX_CAP] = [0; CANONICAL_CIDX_CAP];
 static mut CANONICAL_CIDX_NCOLS: [u16; CANONICAL_CIDX_CAP] = [0; CANONICAL_CIDX_CAP];
@@ -1328,8 +1444,8 @@ unsafe fn canonicalize_col_idx(cols: VALUE, existing_cidx: VALUE) -> VALUE {
     cidx
 }
 
-const CANONICAL_SCHEMA_CAP: usize = 256;
-const CANONICAL_SCHEMA_BUCKETS: usize = 512;
+const CANONICAL_SCHEMA_CAP: usize = 1024;
+const CANONICAL_SCHEMA_BUCKETS: usize = 2048;
 static mut CANONICAL_SCHEMA_ROOTS: VALUE = QNIL; // 2 VALUEs/slot: [cidx, types]
 static mut CANONICAL_SCHEMA_CIDX: [VALUE; CANONICAL_SCHEMA_CAP] = [QNIL; CANONICAL_SCHEMA_CAP];
 static mut CANONICAL_SCHEMA_TYPES: [VALUE; CANONICAL_SCHEMA_CAP] = [QNIL; CANONICAL_SCHEMA_CAP];
@@ -1651,7 +1767,7 @@ unsafe fn rubun_ar_ic_read_las_miss(
     val
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) unsafe fn rubun_ar_ic_read_las(
     slot: *mut crate::fast_wave14::RubunArSlot,
     las: VALUE,
@@ -1666,7 +1782,45 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
     }
 
     let col_str = (*slot).payload as VALUE;
-    let (attrs, casted, values, types, add_types) = read_las_fields(las);
+    let mut attrs: VALUE = QUNDEF;
+    let mut casted: VALUE = QUNDEF;
+    let mut values: VALUE = QUNDEF;
+    let mut types: VALUE = QUNDEF;
+    let mut add_types: VALUE = QUNDEF;
+    let mut fast_fields: *const VALUE = ptr::null();
+    let mut fast_casted_idx: isize = -1;
+
+    if rb_type_p(las, RUBY_T_OBJECT) {
+        let lsid = rubun_obj_shape_id(las);
+        if lsid != 0 {
+            if lsid == LAS_FAST_S1.sid {
+                let f = robject_fields(las);
+                attrs = *f.offset(LAS_FAST_S1.attrs);
+                values = *f.offset(LAS_FAST_S1.values);
+                types = *f.offset(LAS_FAST_S1.types);
+                add_types = *f.offset(LAS_FAST_S1.add_types);
+                fast_fields = f;
+                fast_casted_idx = LAS_FAST_S1.casted;
+            } else if lsid == LAS_FAST_S2.sid {
+                let f = robject_fields(las);
+                attrs = *f.offset(LAS_FAST_S2.attrs);
+                values = *f.offset(LAS_FAST_S2.values);
+                types = *f.offset(LAS_FAST_S2.types);
+                add_types = *f.offset(LAS_FAST_S2.add_types);
+                fast_fields = f;
+                fast_casted_idx = LAS_FAST_S2.casted;
+            }
+        }
+    }
+    if fast_fields.is_null() {
+        let (a, c, v, t, at) = read_las_fields(las);
+        attrs = a;
+        casted = c;
+        values = v;
+        types = t;
+        add_types = at;
+    }
+
     if !exact_hash_p(attrs)
         || (rhash_size(attrs) != 0 && rb_hash_lookup2(attrs, col_str, QUNDEF) != QUNDEF)
     {
@@ -1677,7 +1831,7 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
     let sid = (*slot).meta as usize;
 
     // Ultra-fast 0-Hash path for immutable/immediate columns (Int/Bool/Float):
-    // 2 shape checks total (`las` + `IndexedRow`), 0 Ruby Hash lookups on read #1 AND read #2..N!
+    // 2 shape checks total (`las` + `IndexedRow`), 0 Ruby Hash lookups AND lazy `@casted_values` load!
     if (tk == AR_TK_INT || tk == AR_TK_BOOL || tk == AR_TK_FLOAT) && sid != 0 {
         let sidx = sid - 1;
         if CANONICAL_SCHEMA_TYPES[sidx] == types
@@ -1713,6 +1867,9 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
         }
     }
 
+    if !fast_fields.is_null() {
+        casted = *fast_fields.offset(fast_casted_idx);
+    }
     if !exact_hash_p(casted) {
         return QUNDEF;
     }

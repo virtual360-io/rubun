@@ -3180,21 +3180,20 @@ impl<'a> Codegen<'a> {
             let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
             // Route candidate ActiveRecord column readers (auto-discovered zero-config from
             // `db/schema.rb` or `--type-hints`) through the compact 64B 2-slot `RubunArIC`.
-            // Outside ERB, preserve AOT-first `#[inline] rubun_ic_call0` for names in
-            // `aot_method_names` (unless explicitly typed as an AR column) and never hijack
-            // non-AR self-calls or obvious non-AR receivers.
+            // Because `RubunArIC` caches both ActiveRecord column readers AND non-AR AOT/ivar
+            // targets in its 2 polymorphic slots, we do not exclude schema columns that share
+            // a name with a user AOT method elsewhere in the codebase; `allow_schema_ar_ic`
+            // already guards non-AR `self` calls and obvious non-AR receivers.
             let explicit_recv = recv != ctx.self_expr;
             let ar_candidate_name = !name.ends_with('!')
                 && !name.ends_with('=')
                 && !name.ends_with('?')
                 && !crate::type_hints::is_core_non_ar_col_name(name);
             let is_aot_name = self.sema.aot_method_names.contains(name);
-            let is_user_aot_name = self.sema.user_aot_method_names.contains(name);
             let use_schema_ar_ic = vals.is_empty()
                 && allow_schema_ar_ic
                 && ar_candidate_name
-                && self.schema_columns.contains(name)
-                && (ctx.in_erb || name == "id" || !is_user_aot_name);
+                && self.schema_columns.contains(name);
             let use_fallback_erb_ar_ic = ctx.in_erb
                 && self.schema_columns.is_empty()
                 && vals.is_empty()

@@ -816,12 +816,14 @@ unsafe fn parse_iso_prec(argc: c_int, argv: *mut VALUE) -> Option<i32> {
 unsafe extern "C" fn rubun_twz_xmlschema(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
     if argc <= 1 && rbasic_class(self_val) == c_ASTimeWithZone15 {
         if let Some(prec) = parse_iso_prec(argc, argv) {
-            let utc_t = rb_attr_get(self_val, id_ivar_twz15_utc);
+            static mut ivc_twz_utc: RubunIvarCache = RubunIvarCache::new();
+            static mut ivc_twz_is_utc: RubunIvarCache = RubunIvarCache::new();
+            let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_utc), self_val, id_ivar_twz15_utc);
             if !special_const_p(utc_t) && rbasic_class(utc_t) == rb_cTime {
                 let mut sec: i64 = 0;
                 let mut nsec: i64 = 0;
                 rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
-                let is_utc = rb_attr_get(self_val, id_ivar_twz15_is_utc);
+                let is_utc = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_is_utc), self_val, id_ivar_twz15_is_utc);
                 if is_utc == QTRUE {
                     let s = format_iso8601_str(sec, nsec, 0, true, prec);
                     if s != QUNDEF {
@@ -3273,9 +3275,36 @@ pub unsafe fn install() {
 
             id_orig_twz_xmlschema = rb_intern(c"__rubun_orig_twz_xmlschema".as_ptr());
             rubun_alias_once(c_twz, id_orig_twz_xmlschema, id_xs);
-            rb_define_method(c_twz, c"xmlschema".as_ptr(), rubun_twz_xmlschema as *const c_void, -1);
-            rb_define_method(c_twz, c"iso8601".as_ptr(), rubun_twz_xmlschema as *const c_void, -1);
-            rb_define_method(c_twz, c"rfc3339".as_ptr(), rubun_twz_xmlschema as *const c_void, -1);
+            rubun_define_rt_method(
+                c_twz,
+                c"xmlschema".as_ptr(),
+                rubun_twz_xmlschema as *const c_void,
+                -1,
+                rubun_twz_xmlschema as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
+            rubun_define_rt_method(
+                c_twz,
+                c"iso8601".as_ptr(),
+                rubun_twz_xmlschema as *const c_void,
+                -1,
+                rubun_twz_xmlschema as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
+            rubun_define_rt_method(
+                c_twz,
+                c"rfc3339".as_ptr(),
+                rubun_twz_xmlschema as *const c_void,
+                -1,
+                rubun_twz_xmlschema as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
         }
     }
 
@@ -3286,9 +3315,36 @@ pub unsafe fn install() {
             DONE_TIME_ISO = true;
             id_orig_time_xmlschema = rb_intern(c"__rubun_orig_time_xmlschema".as_ptr());
             rubun_alias_once(rb_cTime, id_orig_time_xmlschema, id_xs);
-            rb_define_method(rb_cTime, c"xmlschema".as_ptr(), rubun_time_xmlschema as *const c_void, -1);
-            rb_define_method(rb_cTime, c"iso8601".as_ptr(), rubun_time_xmlschema as *const c_void, -1);
-            rb_define_method(rb_cTime, c"rfc3339".as_ptr(), rubun_time_xmlschema as *const c_void, -1);
+            rubun_define_rt_method(
+                rb_cTime,
+                c"xmlschema".as_ptr(),
+                rubun_time_xmlschema as *const c_void,
+                -1,
+                rubun_time_xmlschema as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
+            rubun_define_rt_method(
+                rb_cTime,
+                c"iso8601".as_ptr(),
+                rubun_time_xmlschema as *const c_void,
+                -1,
+                rubun_time_xmlschema as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
+            rubun_define_rt_method(
+                rb_cTime,
+                c"rfc3339".as_ptr(),
+                rubun_time_xmlschema as *const c_void,
+                -1,
+                rubun_time_xmlschema as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
         }
     }
 
