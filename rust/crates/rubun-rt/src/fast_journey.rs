@@ -228,6 +228,7 @@ struct ParsedSpec {
     has_opt_format: bool,
     has_trailing_glob: bool,
     glob_optional: bool, // true for `(/*path)` vs `/*path`
+    glob_name: Option<Vec<u8>>,
 }
 
 // Parse Journey route spec string like:
@@ -248,6 +249,7 @@ fn parse_route_spec(spec: &[u8]) -> Option<ParsedSpec> {
             has_opt_format: false,
             has_trailing_glob: false,
             glob_optional: false,
+            glob_name: None,
         });
     }
 
@@ -260,6 +262,7 @@ fn parse_route_spec(spec: &[u8]) -> Option<ParsedSpec> {
 
     let mut has_trailing_glob = false;
     let mut glob_optional = false;
+    let mut glob_name: Option<Vec<u8>> = None;
     if let Some(pos) = body.windows(3).position(|w| w == b"(/*") {
         // Must end with ')' and have no nested parens or slashes inside
         if !body.ends_with(b")") {
@@ -271,6 +274,7 @@ fn parse_route_spec(spec: &[u8]) -> Option<ParsedSpec> {
         }
         has_trailing_glob = true;
         glob_optional = true;
+        glob_name = Some(inner.to_vec());
         body = &body[..pos];
     }
 
@@ -285,6 +289,7 @@ fn parse_route_spec(spec: &[u8]) -> Option<ParsedSpec> {
             has_opt_format,
             has_trailing_glob,
             glob_optional,
+            glob_name,
         });
     }
 
@@ -309,6 +314,7 @@ fn parse_route_spec(spec: &[u8]) -> Option<ParsedSpec> {
             }
             has_trailing_glob = true;
             glob_optional = false;
+            glob_name = Some(gname.to_vec());
             continue;
         }
         if part[0] == b':' {
@@ -330,6 +336,7 @@ fn parse_route_spec(spec: &[u8]) -> Option<ParsedSpec> {
         has_opt_format,
         has_trailing_glob,
         glob_optional,
+        glob_name,
     })
 }
 
@@ -452,7 +459,21 @@ unsafe fn compile_route_table(
             continue;
         }
 
-        let is_tier2 = !reqs_empty || parsed.has_trailing_glob;
+        // Promote simple non-optional trailing globs (`/*name`, format: false, no custom reqs)
+        // to Tier-1 zero-regex matching, eliminating Ruby MatchData allocation on every request.
+        let is_tier1_glob = reqs_empty
+            && !parsed.has_opt_format
+            && parsed.has_trailing_glob
+            && !parsed.glob_optional
+            && parsed.glob_name.is_some()
+            && param_syms.len() < 8;
+        if is_tier1_glob {
+            let gname = parsed.glob_name.as_ref().unwrap();
+            let gid = rb_intern2(gname.as_ptr() as *const c_char, gname.len() as c_long);
+            param_syms.push(id2sym(gid));
+        }
+
+        let is_tier2 = !reqs_empty || (parsed.has_trailing_glob && !is_tier1_glob);
         let req_verb = rtest(rb_funcallv(r, id_requires_matching_verb_p, 0, ptr::null()));
         let prec = if fixnum_p(prec_val) {
             fix2long(prec_val)
@@ -552,11 +573,20 @@ fn trie_search(
 ) -> bool {
     let node = &cache.nodes[node_idx];
 
-    // Any trailing glob route at this node matches if there are >=1 remaining segments (or trailing slash)
+    // Any trailing glob route at this node matches if there are >=1 remaining segments (or trailing slash for Tier-2)
     if !node.glob_routes.is_empty() && (seg_i < segs.len() || has_trailing_slash) {
         for &ridx in &node.glob_routes {
             let route = &cache.routes[ridx];
-            if !record_hit(hits, hit_count, route, ridx, caps, cap_len, None) {
+            if !route.is_tier2 {
+                if seg_i < segs.len() && cap_len < 8 {
+                    let g_start = segs[seg_i].0;
+                    let g_len = (path.len() - g_start as usize) as u16;
+                    caps[cap_len] = (g_start, g_len);
+                    if !record_hit(hits, hit_count, route, ridx, caps, cap_len + 1, None) {
+                        return false;
+                    }
+                }
+            } else if !record_hit(hits, hit_count, route, ridx, caps, cap_len, None) {
                 return false;
             }
         }
@@ -803,9 +833,8 @@ unsafe fn yield_matched_routes(
     path_info: VALUE,
     hits: &[MatchHit],
 ) -> VALUE {
-    let p_ptr = rstring_ptr(path_info);
-
     for h in hits {
+        let p_ptr = rstring_ptr(path_info);
         let ref_base = ROUTE_TABLES[table_idx].routes[h.route_idx].ref_base;
         let refs_ptr = rarray_const_ptr(JOURNEY_GC_REFS);
         let route_val = *refs_ptr.add(ref_base);

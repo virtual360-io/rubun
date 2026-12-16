@@ -3333,13 +3333,19 @@ impl<'a> Codegen<'a> {
                 && allow_schema_ar_ic
                 && ar_candidate_name
                 && self.schema_columns.contains(name);
+            let use_struct_ar_ic = vals.is_empty()
+                && explicit_recv
+                && ar_candidate_name
+                && self.sema.struct_member_names.contains(name);
             let use_fallback_erb_ar_ic = ctx.in_erb
                 && self.schema_columns.is_empty()
                 && vals.is_empty()
                 && explicit_recv
                 && allow_schema_ar_ic
                 && ar_candidate_name;
-            if vals.is_empty() && (use_typed_ar_ic || use_schema_ar_ic || use_fallback_erb_ar_ic) {
+            if vals.is_empty()
+                && (use_typed_ar_ic || use_schema_ar_ic || use_struct_ar_ic || use_fallback_erb_ar_ic)
+            {
                 let ic = self.next_ic();
                 let _ = writeln!(ctx.out, "    static mut {}: RubunArIC = RubunArIC::new();", ic);
                 let _ = writeln!(
@@ -4752,7 +4758,8 @@ impl<'a> Codegen<'a> {
                             );
                         let use_ar_ic = !use_builtin
                             && ar_candidate_name
-                            && self.schema_columns.contains(sym_name);
+                            && (self.schema_columns.contains(sym_name)
+                                || self.sema.struct_member_names.contains(sym_name));
                         let use_aot_ic = !use_builtin
                             && !use_ar_ic
                             && self.sema.aot_method_names.contains(sym_name);
@@ -4851,11 +4858,7 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(ctx.out, "    }} else {{");
                         let _ = writeln!(
                             ctx.out,
-                            "        let _bp: VALUE = rb_funcallv(id2sym({sym_id}), {to_proc_id}, 0, core::ptr::null());"
-                        );
-                        let _ = writeln!(
-                            ctx.out,
-                            "        {t} = rb_funcall_with_block_kw({rcv}, {mid}, 0, core::ptr::null(), _bp, RB_NO_KEYWORDS);\n    }}"
+                            "        {t} = rubun_sym_block_pass_fallback({rcv}, {mid}, {sym_id});\n    }}"
                         );
                         return t;
                     }

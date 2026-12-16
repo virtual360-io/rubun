@@ -18,6 +18,8 @@ pub static mut rubun_caller_loc_clean: c_int = 1;
 pub static mut rubun_str_ops_clean: c_int = 1;
 pub static mut rubun_wave23_tz_epoch: u64 = 1;
 pub static mut rubun_wave23_loc_epoch: u64 = 1;
+pub static mut rubun_wave24_assoc_epoch: u64 = 1;
+pub static mut rubun_struct_method_epoch: u64 = 1;
 pub static mut rubun_yjit_active: bool = false;
 
 pub static mut rubun_cHWIA: VALUE = QNIL;
@@ -1226,6 +1228,127 @@ unsafe fn rubun_direct_refresh(
     matches
 }
 
+#[repr(C)]
+struct StructProbeArg {
+    rk: VALUE,
+    recv: VALUE,
+    id: ID,
+    public_only: bool,
+}
+
+unsafe extern "C" fn rubun_struct_member_probe_cb(arg: VALUE) -> VALUE {
+    static mut id_pub_def: ID = 0;
+    static mut id_inst_meth: ID = 0;
+    static mut id_arity: ID = 0;
+    static mut id_orig_name: ID = 0;
+    static mut id_owner: ID = 0;
+    static mut id_members: ID = 0;
+    if id_pub_def == 0 {
+        id_pub_def = rb_intern(c"public_method_defined?".as_ptr());
+        id_inst_meth = rb_intern(c"instance_method".as_ptr());
+        id_arity = rb_intern(c"arity".as_ptr());
+        id_orig_name = rb_intern(c"original_name".as_ptr());
+        id_owner = rb_intern(c"owner".as_ptr());
+        id_members = rb_intern(c"members".as_ptr());
+    }
+    let a = &*(arg as *const StructProbeArg);
+    let rk = a.rk;
+    let id = a.id;
+    if rb_method_boundp(rk, id, 0) == 0 {
+        return QFALSE;
+    }
+    let sym = id2sym(id);
+    if a.public_only && rb_funcallv(rk, id_pub_def, 1, &sym) != QTRUE {
+        return QFALSE;
+    }
+    let um = rb_funcallv(rk, id_inst_meth, 1, &sym);
+    if rb_funcallv(um, id_arity, 0, ptr::null()) != int2fix(0) {
+        return QFALSE;
+    }
+    if rb_funcallv(um, id_orig_name, 0, ptr::null()) != sym {
+        return QFALSE;
+    }
+    if !nil_p(crate::patch_rt::rubun_raw_source_location(um)) {
+        return QFALSE;
+    }
+    let owner = rb_funcallv(um, id_owner, 0, ptr::null());
+    if !rb_type_p(owner, RUBY_T_CLASS) || owner == rb_cStruct || owner == rubun_cData_wp {
+        return QFALSE;
+    }
+    let owner_is_sd = rb_class_inherited_p(owner, rb_cStruct) == QTRUE
+        || (!nil_p(rubun_cData_wp) && rb_class_inherited_p(owner, rubun_cData_wp) == QTRUE);
+    if !owner_is_sd {
+        return QFALSE;
+    }
+    let members = rb_funcallv(rk, id_members, 0, ptr::null());
+    if !exact_ary_p(members) {
+        return QFALSE;
+    }
+    let n = rarray_len(members);
+    if n <= 0 || n >= 32767 || rstruct_len(a.recv) != n {
+        return QFALSE;
+    }
+    for i in 0..n {
+        if rarray_aref(members, i) == sym {
+            return int2fix(i as i64);
+        }
+    }
+    QFALSE
+}
+
+#[inline(never)]
+pub(crate) unsafe fn rubun_resolve_struct_member_idx(
+    rk: VALUE,
+    recv: VALUE,
+    id: ID,
+    public_only: bool,
+) -> isize {
+    if special_const_p(recv)
+        || !rb_type_p(recv, RUBY_T_STRUCT)
+        || rbasic_class(recv) != rb_obj_class(recv)
+        || !rubun_is_permanent_class(rk)
+        || rk == rb_cStruct
+        || rk == rubun_cData_wp
+    {
+        return -1;
+    }
+    let is_sd = rb_class_inherited_p(rk, rb_cStruct) == QTRUE
+        || (!nil_p(rubun_cData_wp) && rb_class_inherited_p(rk, rubun_cData_wp) == QTRUE);
+    if !is_sd {
+        return -1;
+    }
+    let pa = StructProbeArg { rk, recv, id, public_only };
+    let mut state: c_int = 0;
+    let out = rb_protect(
+        rubun_struct_member_probe_cb,
+        &pa as *const StructProbeArg as VALUE,
+        &mut state,
+    );
+    if state != 0 {
+        rb_set_errinfo(QNIL);
+        return -1;
+    }
+    if fixnum_p(out) {
+        let idx = fix2long(out) as isize;
+        if idx >= 0 && idx < 32767 {
+            return idx;
+        }
+    }
+    -1
+}
+
+/// Out-of-line cold fallback for AOT `Array` `Symbol#to_proc` callsites when receiver
+/// is not a plain Array or Array/Symbol methods were monkey-patched.
+#[inline(never)]
+pub unsafe fn rubun_sym_block_pass_fallback(recv: VALUE, mid: ID, sym_id: ID) -> VALUE {
+    static mut id_to_proc_fb: ID = 0;
+    if id_to_proc_fb == 0 {
+        id_to_proc_fb = rb_intern(c"to_proc".as_ptr());
+    }
+    let bp = rb_funcallv(id2sym(sym_id), id_to_proc_fb, 0, ptr::null());
+    rb_funcall_with_block_kw(recv, mid, 0, ptr::null(), bp, RB_NO_KEYWORDS)
+}
+
 /* Fast IC Callers 0..4 + vararg */
 
 #[inline]
@@ -1240,6 +1363,12 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         }
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
+        }
+        if a == -5 {
+            if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
+                return rstruct_get(recv, (*ic).ivar_id as isize);
+            }
+            return rubun_ic_call0_slow(ic, recv, id);
         }
         if a == -4 {
             return rb_funcallv(recv, id, 0, ptr::null());
@@ -1263,6 +1392,12 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         }
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2);
+        }
+        if a == -5 {
+            if ((*ic).fast_fn2 as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
+                return rstruct_get(recv, (*ic).ivar_id2 as isize);
+            }
+            return rubun_ic_call0_slow(ic, recv, id);
         }
         if a == -4 {
             return rb_funcallv(recv, id, 0, ptr::null());
@@ -1310,6 +1445,20 @@ pub unsafe fn rubun_ic_call0_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALU
             return fun(0, ptr::null_mut(), recv);
         }
     }
+    if !special_const_p(recv) && rb_type_p(recv, RUBY_T_STRUCT) {
+        let sidx = rubun_resolve_struct_member_idx(rk, recv, id, false);
+        if sidx >= 0 {
+            rubun_ic_populate(
+                ic,
+                rk,
+                id,
+                rubun_struct_method_epoch as usize as *mut c_void,
+                -5,
+                sidx as ID,
+            );
+            return rstruct_get(recv, sidx);
+        }
+    }
     rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
     rb_funcallv(recv, id, 0, ptr::null())
 }
@@ -1327,6 +1476,12 @@ pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VA
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+        if a == -5 {
+            if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
+                return rstruct_get(recv, (*ic).ivar_id as isize);
+            }
+            return rubun_ic_call0_public_slow(ic, recv, id);
+        }
         if a == -4 {
             return rb_funcallv_public(recv, id, 0, ptr::null());
         }
@@ -1343,6 +1498,12 @@ pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VA
         }
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2);
+        }
+        if a == -5 {
+            if ((*ic).fast_fn2 as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
+                return rstruct_get(recv, (*ic).ivar_id2 as isize);
+            }
+            return rubun_ic_call0_public_slow(ic, recv, id);
         }
         if a == -4 {
             return rb_funcallv_public(recv, id, 0, ptr::null());
@@ -1379,6 +1540,20 @@ pub unsafe fn rubun_ic_call0_public_slow(ic: *mut RubunIC, recv: VALUE, id: ID) 
                 let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
                 return fun(0, ptr::null_mut(), recv);
             }
+        }
+    }
+    if !special_const_p(recv) && rb_type_p(recv, RUBY_T_STRUCT) {
+        let sidx = rubun_resolve_struct_member_idx(rk, recv, id, true);
+        if sidx >= 0 {
+            rubun_ic_populate(
+                ic,
+                rk,
+                id,
+                rubun_struct_method_epoch as usize as *mut c_void,
+                -5,
+                sidx as ID,
+            );
+            return rstruct_get(recv, sidx);
         }
     }
     rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
@@ -2280,7 +2455,40 @@ static mut id_wp_trans_loc_fmt: ID = 0;
 static mut id_wp_strftime: ID = 0;
 static mut id_wp_enforce_avail: ID = 0;
 static mut id_wp_locale_avail: ID = 0;
+static mut id_wp_association: ID = 0;
+static mut id_wp_dep_guard: ID = 0;
+static mut id_wp_reader: ID = 0;
+static mut id_wp_reset_scope: ID = 0;
+static mut id_wp_stale_state: ID = 0;
+static mut id_wp_default_scopes: ID = 0;
+static mut id_wp_default_scope: ID = 0;
+static mut id_wp_default_extensions: ID = 0;
+static mut id_wp_extensions: ID = 0;
+static mut id_wp_create: ID = 0;
 static mut rubun_mEnumerable_wp: VALUE = QNIL;
+static mut rubun_cData_wp: VALUE = QNIL;
+static mut rubun_struct_has_mixin: bool = false;
+
+#[inline]
+unsafe fn rubun_is_struct_or_data_cls(owner: VALUE) -> bool {
+    rb_type_p(owner, RUBY_T_CLASS)
+        && (rb_class_inherited_p(owner, rb_cStruct) == QTRUE
+            || (!nil_p(rubun_cData_wp) && rb_class_inherited_p(owner, rubun_cData_wp) == QTRUE))
+}
+
+#[inline]
+unsafe fn rubun_wp_check_struct_inval(owner: VALUE, is_mixin: bool) {
+    if is_mixin {
+        if rubun_is_struct_or_data_cls(owner) {
+            rubun_struct_has_mixin = true;
+            rubun_struct_method_epoch = rubun_struct_method_epoch.wrapping_add(1);
+        }
+    } else if rubun_is_struct_or_data_cls(owner)
+        || (rubun_struct_has_mixin && rb_type_p(owner, RUBY_T_MODULE))
+    {
+        rubun_struct_method_epoch = rubun_struct_method_epoch.wrapping_add(1);
+    }
+}
 
 #[inline]
 unsafe fn rubun_wp_check_wave23_inval(id: ID) {
@@ -2309,6 +2517,19 @@ unsafe fn rubun_wp_check_wave23_inval(id: ID) {
     {
         rubun_wave23_loc_epoch = rubun_wave23_loc_epoch.wrapping_add(1);
     }
+    if id == id_wp_association
+        || id == id_wp_dep_guard
+        || id == id_wp_reader
+        || id == id_wp_reset_scope
+        || id == id_wp_stale_state
+        || id == id_wp_default_scopes
+        || id == id_wp_default_scope
+        || id == id_wp_default_extensions
+        || id == id_wp_extensions
+        || id == id_wp_create
+    {
+        rubun_wave24_assoc_epoch = rubun_wave24_assoc_epoch.wrapping_add(1);
+    }
 }
 
 #[inline]
@@ -2317,6 +2538,7 @@ unsafe fn rubun_wp_check_stage2_inval(owner: VALUE, id: ID) {
         rubun_caller_loc_clean = 0;
     }
     rubun_wp_check_wave23_inval(id);
+    rubun_wp_check_struct_inval(owner, false);
     if rubun_str_ops_clean != 0
         && (owner == rb_cString
             || owner == rb_cArray
@@ -2422,6 +2644,7 @@ unsafe extern "C" fn rubun_wp_mod_mixin(argc: c_int, argv: *mut VALUE, self_val:
     if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
         rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
         rubun_bump_ar_read_epoch();
+        rubun_wp_check_struct_inval(self_val, true);
     }
     if rubun_installing == 0 && rubun_class_was_pinned(self_val) {
         rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
@@ -2436,6 +2659,7 @@ unsafe extern "C" fn rubun_wp_mod_prepend(argc: c_int, argv: *mut VALUE, self_va
         rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
         rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
         rubun_bump_ar_read_epoch();
+        rubun_wp_check_struct_inval(self_val, true);
         if self_val == rb_cString
             || self_val == rb_cArray
             || self_val == rb_cEnumerator
@@ -2556,10 +2780,25 @@ pub unsafe fn rubun_install_watchpoints() {
         id_wp_strftime = rb_intern(c"strftime".as_ptr());
         id_wp_enforce_avail = rb_intern(c"enforce_available_locales!".as_ptr());
         id_wp_locale_avail = rb_intern(c"locale_available?".as_ptr());
+        id_wp_association = rb_intern(c"association".as_ptr());
+        id_wp_dep_guard = rb_intern(c"deprecated_associations_api_guard".as_ptr());
+        id_wp_reader = rb_intern(c"reader".as_ptr());
+        id_wp_reset_scope = rb_intern(c"reset_scope".as_ptr());
+        id_wp_stale_state = rb_intern(c"stale_state".as_ptr());
+        id_wp_default_scopes = rb_intern(c"default_scopes".as_ptr());
+        id_wp_default_scope = rb_intern(c"default_scope".as_ptr());
+        id_wp_default_extensions = rb_intern(c"default_extensions".as_ptr());
+        id_wp_extensions = rb_intern(c"extensions".as_ptr());
+        id_wp_create = rb_intern(c"create".as_ptr());
         let m_enum = crate::patch_rt::rubun_lookup_const_path(c"Enumerable".as_ptr());
         if rb_type_p(m_enum, RUBY_T_MODULE) {
             rubun_mEnumerable_wp = m_enum;
             rubun_gc_pin(m_enum);
+        }
+        let c_data = crate::patch_rt::rubun_lookup_const_path(c"Data".as_ptr());
+        if rb_type_p(c_data, RUBY_T_CLASS) {
+            rubun_cData_wp = c_data;
+            rubun_gc_pin(c_data);
         }
 
         let m_mod_wp = rb_define_module_under(m_rubun, c"ModuleWatchpoint".as_ptr());

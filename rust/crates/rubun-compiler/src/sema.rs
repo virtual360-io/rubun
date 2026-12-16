@@ -217,6 +217,7 @@ pub struct Sema<'a> {
     pub aot_method_names: HashSet<String>,
     pub yarv_method_names: HashSet<String>,
     pub pure_aot_method_names: HashSet<String>,
+    pub struct_member_names: HashSet<String>,
     pub typed_aot_methods: HashSet<(String, bool, String)>,
     pub ruby2_keywords_methods: HashSet<(String, bool, String)>,
     pub node_to_method: HashMap<NodeKey, usize>,
@@ -249,6 +250,7 @@ impl<'a> Sema<'a> {
             aot_method_names: HashSet::new(),
             yarv_method_names: HashSet::new(),
             pure_aot_method_names: HashSet::new(),
+            struct_member_names: HashSet::new(),
             typed_aot_methods: HashSet::new(),
             ruby2_keywords_methods: HashSet::new(),
             node_to_method: HashMap::new(),
@@ -584,7 +586,10 @@ impl<'a> Sema<'a> {
                 ruby_prism::visit_local_variable_write_node(self, n);
             }
             fn visit_call_node(&mut self, n: &CallNode<'pr>) {
-                if n.block().and_then(|b| b.as_block_node()).is_some() && can_inline_block_call(n) {
+                if n.block().and_then(|b| b.as_block_node()).is_some()
+                    && can_inline_block_call(n)
+                    && !matches!(cid_str(&n.name()), "flat_map" | "collect_concat" | "group_by")
+                {
                     self.native_ops += 16;
                     self.has_loop = true;
                 } else {
@@ -849,6 +854,7 @@ impl<'a> Sema<'a> {
             let mut new_lex = lexical_nesting.to_vec();
             new_lex.push(new_nesting.join("::"));            if let Some(cp) = &cls_path {
                 if let Some(sup_node) = cn.superclass() {
+                    self.maybe_collect_struct_members(&sup_node);
                     if let Some(sup) = resolve_const_path_str(nesting, &sup_node) {
                         self.class_parents.insert(cp.clone(), sup);
                     } else {
@@ -939,8 +945,52 @@ impl<'a> Sema<'a> {
                     }
                 }
             }
+        } else if let Some(cw) = node.as_constant_write_node() {
+            self.maybe_collect_struct_members(&cw.value());
+        } else if let Some(cpw) = node.as_constant_path_write_node() {
+            self.maybe_collect_struct_members(&cpw.value());
         } else if let Some(dn) = node.as_def_node() {
             self.register_method(file_id, dn, nesting, lexical_nesting, in_sclass, vis, conditional);
+        }
+    }
+
+    fn maybe_collect_struct_members(&mut self, node: &Node<'a>) {
+        let Some(c) = node.as_call_node() else {
+            return;
+        };
+        let nm = cid_str(&c.name());
+        let Some(recv) = c.receiver() else {
+            return;
+        };
+        let Some(cp) = resolve_const_path_str(&[], &recv) else {
+            return;
+        };
+        let is_data_define = cp == "Data" && nm == "define";
+        let is_struct_new = cp == "Struct" && nm == "new";
+        if !is_data_define && !is_struct_new {
+            return;
+        }
+        let Some(args) = c.arguments() else {
+            return;
+        };
+        for (idx, arg) in args.arguments().iter().enumerate() {
+            if let Some(s) = arg.as_symbol_node() {
+                if let Ok(name) = std::str::from_utf8(s.unescaped()) {
+                    if !name.is_empty() {
+                        self.struct_member_names.insert(name.to_string());
+                    }
+                }
+            } else if let Some(s) = arg.as_string_node() {
+                if let Ok(name) = std::str::from_utf8(s.unescaped()) {
+                    // Struct.new("ClassName", :a, :b) passes a capitalized class name as arg 0.
+                    let is_struct_cls_name = is_struct_new
+                        && idx == 0
+                        && name.as_bytes().first().map_or(false, |b| b.is_ascii_uppercase());
+                    if !is_struct_cls_name && !name.is_empty() {
+                        self.struct_member_names.insert(name.to_string());
+                    }
+                }
+            }
         }
     }
 

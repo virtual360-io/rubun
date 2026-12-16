@@ -2581,7 +2581,7 @@ static mut id_orig_attr_btc: ID = 0;
 static mut id_orig_read_attr_btc: ID = 0;
 static mut id_orig_assoc_fk_for_p: ID = 0;
 
-const AA15_CAP: usize = 128;
+const AA15_CAP: usize = 512;
 static mut AA15_EPOCHS: [u64; AA15_CAP] = [u64::MAX; AA15_CAP];
 // GC-pinned Ruby Array: 2 VALUEs per slot [cls, aa_hash]
 static mut AA15_ROOTS: VALUE = QNIL;
@@ -2601,14 +2601,13 @@ unsafe extern "C" fn rubun_ar_reflections_eq(self_val: VALUE, val: VALUE) -> VAL
     rb_funcallv(self_val, id_orig_ar_reflections_eq, 1, &val)
 }
 
-const HA15_CAP: usize = 128;
+const HA15_CAP: usize = 512;
 static mut HA15_STATE: [(u64, bool); HA15_CAP] = [(u64::MAX, false); HA15_CAP];
 static mut HA15_ROOTS: VALUE = QNIL;
 
 #[inline(always)]
-fn cls_slot128(cls: VALUE) -> usize {
-    let x = cls as usize;
-    ((x >> 4) ^ (x >> 11)) & 127
+fn cls_slot512(cls: VALUE) -> usize {
+    (((cls as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 55) as usize
 }
 
 #[inline(always)]
@@ -2850,7 +2849,7 @@ unsafe fn ar15_aliases_hash(cls: VALUE) -> VALUE {
         .wrapping_add(rubun_epoch_for_id(id_m_attr_aliases15))
         .wrapping_add(rubun_epoch_for_id(id_m_class_attr_aliases15))
         .wrapping_add(RUBUN_AA_GEN.wrapping_mul(0x9e3779b97f4a7c15));
-    let slot = cls_slot128(cls);
+    let slot = cls_slot512(cls);
     if AA15_EPOCHS[slot] == ep && rarray_aref(AA15_ROOTS, (slot * 2) as isize) == cls {
         return rarray_aref(AA15_ROOTS, (slot * 2 + 1) as isize);
     }
@@ -2866,7 +2865,7 @@ unsafe fn ar15_aliases_hash(cls: VALUE) -> VALUE {
 
 unsafe fn ar15_has_attr_stock(cls: VALUE) -> bool {
     let ep = rubun_mixin_epoch.wrapping_add(rubun_epoch_for_id(id_m__has_attr_p15));
-    let slot = cls_slot128(cls);
+    let slot = cls_slot512(cls);
     if HA15_STATE[slot].0 == ep && rarray_aref(HA15_ROOTS, slot as isize) == cls {
         return HA15_STATE[slot].1;
     }
@@ -2961,7 +2960,7 @@ unsafe extern "C" fn rubun_assoc_foreign_key_for_p(self_val: VALUE, record: VALU
  * 10. ActiveRecord Reflection / Association / Preloader Fastpaths
  * ============================================================================ */
 
-const REFL_CACHE_CAP: usize = 128;
+const REFL_CACHE_CAP: usize = 512;
 static mut REFL_CACHE_EPOCHS: [u64; REFL_CACHE_CAP] = [u64::MAX; REFL_CACHE_CAP];
 // GC-pinned Ruby Array: 2 VALUEs per slot [model_cls, refls_hash]
 static mut REFL_CACHE_ROOTS: VALUE = QNIL;
@@ -3081,6 +3080,20 @@ unsafe fn ensure_assoc_classes_resolved() {
                 && stock_method(c_ca, id_rst, b"/active_record/associations/collection_association.rb");
         }
     }
+    if nil_p(c_ARHabtmAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::HasAndBelongsToManyAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ARHabtmAssoc15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(c_ARHasManyThroughAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::HasManyThroughAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ARHasManyThroughAssoc15 = v;
+            rubun_gc_pin(v);
+        }
+    }
 }
 
 #[inline]
@@ -3096,7 +3109,7 @@ unsafe fn reflect_on_assoc_hash_fast(model_cls: VALUE) -> VALUE {
         .wrapping_add(rubun_epoch_for_id(id_m__reflections15))
         .wrapping_add(rubun_epoch_for_id(id_m_class_attr_refls15))
         .wrapping_add(REFL_GEN.wrapping_mul(0x9e3779b97f4a7c15));
-    let slot = cls_slot128(model_cls);
+    let slot = cls_slot512(model_cls);
     if REFL_CACHE_EPOCHS[slot] == ep && rarray_aref(REFL_CACHE_ROOTS, (slot * 2) as isize) == model_cls {
         return rarray_aref(REFL_CACHE_ROOTS, (slot * 2 + 1) as isize);
     }
@@ -3282,7 +3295,8 @@ unsafe extern "C" fn rubun_pb_preloaders_for_reflection(
 }
 
 /* ============================================================================
- * 12. Wave 15.10 Hotpaths:
+ * 12. Wave 15.10 / Wave 24 Hotpaths:
+ *     - ActiveRecord::Associations::Builder::Association.define_readers (1-call C loaded reader)
  *     - ActiveRecord::Associations::Preloader::Association#derive_key
  *     - ActiveRecord::Relation::WhereClause.empty
  *     - ActiveRecord::ConnectionHandling#connection_specification_name
@@ -3294,21 +3308,583 @@ static mut v_WhereClauseEmpty15: VALUE = QNIL;
 static mut fstr_ar_base_name15: VALUE = QNIL;
 static mut fstr_id15: VALUE = QNIL;
 static mut m_ARPrimaryKey15: VALUE = QNIL;
+static mut m_ARAssoc15: VALUE = QNIL;
+static mut c_ARAssocBase15: VALUE = QNIL;
+static mut c_ARSingularAssoc15: VALUE = QNIL;
+static mut c_ARCollectionAssoc15: VALUE = QNIL;
+static mut m_ARThroughAssoc15: VALUE = QNIL;
+static mut c_ARCollectionProxy15: VALUE = QNIL;
+static mut m_ARDelClassMethods15: VALUE = QNIL;
+static mut m_ARScopingDefCM15: VALUE = QNIL;
+static mut m_ARScopingNamedCM15: VALUE = QNIL;
+static mut c_ARHabtmAssoc15: VALUE = QNIL;
+static mut c_ARHasManyThroughAssoc15: VALUE = QNIL;
 
 static mut id_m_primary_key15: ID = 0;
 static mut id_m_id15: ID = 0;
+static mut id_m_association15: ID = 0;
+static mut id_m_dep_guard15: ID = 0;
+static mut id_m_reader15: ID = 0;
+static mut id_m_reset_scope15: ID = 0;
+static mut id_m_stale_state15: ID = 0;
+static mut id_m_create15: ID = 0;
+static mut id_m_initialize15: ID = 0;
+static mut id_m_extensions15: ID = 0;
+static mut id_m_default_scope15: ID = 0;
+static mut id_m_default_scopes15: ID = 0;
+static mut id_m_default_extensions15: ID = 0;
 static mut id_ivar_assoc_proxy15: ID = 0;
+static mut id_ivar_assoc_through_refl15: ID = 0;
+static mut id_ivar_refl_delegate15: ID = 0;
+static mut id_ivar_refl_dep_nested15: ID = 0;
+static mut id_ivar_cp_assoc15: ID = 0;
+static mut id_ivar_cp_model15: ID = 0;
+static mut id_ivar_cp_table15: ID = 0;
+static mut id_ivar_cp_values15: ID = 0;
+static mut id_ivar_cp_loaded15: ID = 0;
+static mut id_ivar_cp_pb15: ID = 0;
+static mut id_ivar_cp_del_m15: ID = 0;
+static mut id_ivar_cp_fut15: ID = 0;
+static mut id_ivar_cp_recs15: ID = 0;
+static mut id_ivar_cp_async15: ID = 0;
+static mut id_ivar_cp_none15: ID = 0;
+static mut id_ivar_cp_offsets15: ID = 0;
+static mut id_ivar_cp_take15: ID = 0;
+static mut id_ivar_cp_scope15: ID = 0;
+static mut id_ivar_rel_del_cache15: ID = 0;
+static mut id_ivar_arel_table15: ID = 0;
+static mut id_ivar_pred_builder15: ID = 0;
+static mut id_ivar_iso_scope15: ID = 0;
+static mut id_ivar_as_exec_state15: ID = 0;
+static mut id_ivar_sr_current15: ID = 0;
+static mut id_ivar_sr_global15: ID = 0;
+static mut sym_extend15: VALUE = QNIL;
+static mut sym_ar_scope_reg15: VALUE = QNIL;
 static mut id_ivar_key_conv_req15: ID = 0;
 static mut id_ivar_conn_spec_name15: ID = 0;
 
+static mut id_orig_builder_define_readers: ID = 0;
+static mut id_orig_w14_sing_reader15: ID = 0;
+static mut id_orig_w14_coll_reader15: ID = 0;
+static mut sym_reader15: VALUE = QNIL;
 static mut id_orig_preloader_derive_key: ID = 0;
 static mut id_orig_wc_empty: ID = 0;
 static mut id_orig_conn_spec_name: ID = 0;
 static mut id_orig_ar_core_hash: ID = 0;
 
-const PK15_CAP: usize = 128;
+const CP15_CAP: usize = 512;
+static mut CP15_STATE: [(u64, bool); CP15_CAP] = [(u64::MAX, false); CP15_CAP];
+static mut CP15_ROOTS: VALUE = QNIL;
+
+const ASSOC_M_CAP: usize = 512;
+static mut ASSOC_M_STATE: [(u64, bool); ASSOC_M_CAP] = [(u64::MAX, false); ASSOC_M_CAP];
+static mut ASSOC_M_ROOTS: VALUE = QNIL;
+static mut ASSOC_GLOBAL_EP: u64 = u64::MAX;
+static mut ASSOC_GLOBAL_OK: bool = false;
+static mut CP_CREATE_GLOBAL_OK: bool = false;
+
+const CP_CR_CAP: usize = 512;
+static mut CP_CR_EPOCHS: [u64; CP_CR_CAP] = [u64::MAX; CP_CR_CAP];
+// 3 VALUEs per slot: [tgt_klass, proxy_cls (or QFALSE), default_scopes_ary (or QNIL)]
+static mut CP_CR_ROOTS: VALUE = QNIL;
+
+const PK15_CAP: usize = 512;
 static mut PK15_STATE: [(u64, bool); PK15_CAP] = [(u64::MAX, false); PK15_CAP];
 static mut PK15_ROOTS: VALUE = QNIL;
+
+#[inline]
+unsafe fn stock_or_rubun_c_method(cls: VALUE, mid: ID, sym: VALUE, orig_alias: ID, suffix: &[u8]) -> bool {
+    if stock_method(cls, mid, suffix) {
+        return true;
+    }
+    if rb_method_boundp(cls, orig_alias, 0) != 0 && method_owner_eq(cls, mid, cls) {
+        let um = rb_funcallv(cls, id_m_inst_method15, 1, &sym);
+        return nil_p(crate::patch_rt::rubun_raw_source_location(um));
+    }
+    false
+}
+
+#[inline(never)]
+unsafe fn assoc_global_stock_refresh(ep: u64) -> bool {
+    if nil_p(m_ARAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ARAssoc15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARAssocBase15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::Association".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARAssocBase15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARSingularAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::SingularAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARSingularAssoc15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARCollectionAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::CollectionAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARCollectionAssoc15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ARThroughAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::ThroughAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ARThroughAssoc15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARRelation15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Relation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARRelation15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ARDelClassMethods15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Delegation::ClassMethods".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ARDelClassMethods15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ARScopingDefCM15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Scoping::Default::ClassMethods".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ARScopingDefCM15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ARScopingNamedCM15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Scoping::Named::ClassMethods".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ARScopingNamedCM15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARBelongsToAssoc15) {
+        ensure_assoc_classes_resolved();
+    }
+    let ok = !nil_p(m_ARAssoc15)
+        && !nil_p(c_ARAssocBase15)
+        && !nil_p(c_ARSingularAssoc15)
+        && !nil_p(c_ARCollectionAssoc15)
+        && !nil_p(c_ARBelongsToAssoc15)
+        && stock_or_rubun_c_method(
+            c_ARSingularAssoc15,
+            id_m_reader15,
+            sym_reader15,
+            id_orig_w14_sing_reader15,
+            b"/active_record/associations/singular_association.rb",
+        )
+        && stock_or_rubun_c_method(
+            c_ARCollectionAssoc15,
+            id_m_reader15,
+            sym_reader15,
+            id_orig_w14_coll_reader15,
+            b"/active_record/associations/collection_association.rb",
+        )
+        && stock_method(c_ARAssocBase15, id_m_stale_state15, b"/active_record/associations/association.rb")
+        && stock_method(c_ARBelongsToAssoc15, id_m_stale_state15, b"/active_record/associations/belongs_to_association.rb")
+        && (nil_p(m_ARThroughAssoc15)
+            || stock_method(m_ARThroughAssoc15, id_m_stale_state15, b"/active_record/associations/through_association.rb"));
+    let cp_cr_ok = ok
+        && !nil_p(c_ARCollectionProxy15)
+        && !nil_p(c_ARRelation15)
+        && !nil_p(m_ARDelClassMethods15)
+        && !nil_p(m_ARScopingDefCM15)
+        && !nil_p(m_ARScopingNamedCM15)
+        && method_owner_eq(rb_singleton_class(c_ARCollectionProxy15), id_m_create15, m_ARDelClassMethods15)
+        && stock_method(m_ARDelClassMethods15, id_m_create15, b"/active_record/relation/delegation.rb")
+        && stock_method(c_ARCollectionProxy15, id_m_initialize15, b"/active_record/associations/collection_proxy.rb")
+        && stock_method(c_ARRelation15, id_m_initialize15, b"/active_record/relation.rb")
+        && stock_method(c_ARAssocBase15, id_m_extensions15, b"/active_record/associations/association.rb")
+        && stock_method(m_ARScopingDefCM15, id_m_default_scope15, b"/active_record/scoping/default.rb")
+        && stock_method(m_ARScopingNamedCM15, id_m_default_extensions15, b"/active_record/scoping/named.rb");
+    // Only cache once core association classes have autoloaded.
+    if !nil_p(c_ARSingularAssoc15) && !nil_p(c_ARCollectionAssoc15) && !nil_p(c_ARBelongsToAssoc15) {
+        ASSOC_GLOBAL_EP = ep;
+        ASSOC_GLOBAL_OK = ok;
+        CP_CREATE_GLOBAL_OK = cp_cr_ok;
+    }
+    ok
+}
+
+#[inline]
+unsafe fn assoc_reader_model_stock(cls: VALUE) -> bool {
+    let ep = rubun_wave24_assoc_epoch.wrapping_add(rubun_mixin_epoch);
+    let slot = cls_slot512(cls);
+    if ASSOC_M_STATE[slot].0 == ep && rarray_aref(ASSOC_M_ROOTS, slot as isize) == cls {
+        return ASSOC_M_STATE[slot].1;
+    }
+    let alt = slot ^ 1;
+    if ASSOC_M_STATE[alt].0 == ep && rarray_aref(ASSOC_M_ROOTS, alt as isize) == cls {
+        return ASSOC_M_STATE[alt].1;
+    }
+    assoc_reader_model_stock_slow(cls, ep, slot)
+}
+
+#[inline(never)]
+unsafe fn assoc_reader_model_stock_slow(cls: VALUE, ep: u64, slot: usize) -> bool {
+    let g_ok = if ASSOC_GLOBAL_EP == ep {
+        ASSOC_GLOBAL_OK
+    } else {
+        assoc_global_stock_refresh(ep)
+    };
+    let ok = g_ok
+        && !nil_p(m_ARAssoc15)
+        && method_owner_eq(cls, id_m_association15, m_ARAssoc15)
+        && method_owner_eq(cls, id_m_dep_guard15, m_ARAssoc15);
+    if ASSOC_GLOBAL_EP == ep {
+        let dst = if ASSOC_M_STATE[slot].0 == ep { slot ^ 1 } else { slot };
+        rb_ary_store(ASSOC_M_ROOTS, dst as c_long, cls);
+        ASSOC_M_STATE[dst] = (ep, ok);
+    }
+    ok
+}
+
+#[inline]
+unsafe fn cp15_reset_scope_stock(proxy: VALUE, pcls: VALUE) -> bool {
+    let ep = rubun_mixin_epoch.wrapping_add(rubun_wave24_assoc_epoch);
+    let slot = cls_slot512(pcls);
+    if CP15_STATE[slot].0 == ep && rarray_aref(CP15_ROOTS, slot as isize) == pcls {
+        return CP15_STATE[slot].1;
+    }
+    let alt = slot ^ 1;
+    if CP15_STATE[alt].0 == ep && rarray_aref(CP15_ROOTS, alt as isize) == pcls {
+        return CP15_STATE[alt].1;
+    }
+    cp15_reset_scope_stock_slow(proxy, pcls, ep, slot)
+}
+
+#[inline(never)]
+unsafe fn cp15_reset_scope_stock_slow(proxy: VALUE, pcls: VALUE, ep: u64, slot: usize) -> bool {
+    if pcls != rb_obj_class(proxy) {
+        return false;
+    }
+    if nil_p(c_ARCollectionProxy15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::CollectionProxy".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ARCollectionProxy15 = v;
+            rubun_gc_pin(v);
+        } else {
+            return false;
+        }
+    }
+    let ok = method_owner_eq(pcls, id_m_reset_scope15, c_ARCollectionProxy15);
+    let dst = if CP15_STATE[slot].0 == ep { slot ^ 1 } else { slot };
+    rb_ary_store(CP15_ROOTS, dst as c_long, pcls);
+    CP15_STATE[dst] = (ep, ok);
+    ok
+}
+
+#[inline]
+unsafe fn scope_registry_empty() -> bool {
+    if nil_p(m_ASIsoExec15) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::IsolatedExecutionState".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) {
+            m_ASIsoExec15 = v;
+            rubun_gc_pin(v);
+        } else {
+            return false;
+        }
+    }
+    let scope = rb_attr_get(m_ASIsoExec15, id_ivar_iso_scope15);
+    let cur = if scope == rb_cThread {
+        rb_thread_current()
+    } else if !nil_p(c_Fiber15) && scope == c_Fiber15 {
+        rb_fiber_current()
+    } else {
+        return false;
+    };
+    let state = rb_attr_get(cur, id_ivar_as_exec_state15);
+    if nil_p(state) {
+        return true;
+    }
+    if !exact_hash_p(state) {
+        return false;
+    }
+    let reg = rb_hash_lookup2(state, sym_ar_scope_reg15, QNIL);
+    if nil_p(reg) {
+        return true;
+    }
+    if special_const_p(reg) {
+        return false;
+    }
+    static mut ivc_sr_cur: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_sr_glob: RubunIvarCache = RubunIvarCache::new();
+    let cs = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_sr_cur), reg, id_ivar_sr_current15);
+    let gcs = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_sr_glob), reg, id_ivar_sr_global15);
+    exact_hash_p(cs) && rhash_empty_p(cs) && exact_hash_p(gcs) && rhash_empty_p(gcs)
+}
+
+#[inline]
+unsafe fn cp_create_proxy_cls_fast(tgt_klass: VALUE) -> VALUE {
+    if !CP_CREATE_GLOBAL_OK || nil_p(CP_CR_ROOTS) {
+        return QFALSE;
+    }
+    let ep = rubun_wave24_assoc_epoch.wrapping_add(rubun_mixin_epoch);
+    let slot = cls_slot512(tgt_klass);
+    if CP_CR_EPOCHS[slot] == ep && rarray_aref(CP_CR_ROOTS, (slot * 3) as isize) == tgt_klass {
+        let pcls = rarray_aref(CP_CR_ROOTS, (slot * 3 + 1) as isize);
+        if pcls != QFALSE {
+            let ds = rarray_aref(CP_CR_ROOTS, (slot * 3 + 2) as isize);
+            if exact_ary_p(ds) && rarray_len(ds) == 0 {
+                return pcls;
+            }
+        }
+        return QFALSE;
+    }
+    let alt = slot ^ 1;
+    if CP_CR_EPOCHS[alt] == ep && rarray_aref(CP_CR_ROOTS, (alt * 3) as isize) == tgt_klass {
+        let pcls = rarray_aref(CP_CR_ROOTS, (alt * 3 + 1) as isize);
+        if pcls != QFALSE {
+            let ds = rarray_aref(CP_CR_ROOTS, (alt * 3 + 2) as isize);
+            if exact_ary_p(ds) && rarray_len(ds) == 0 {
+                return pcls;
+            }
+        }
+        return QFALSE;
+    }
+    cp_create_proxy_cls_slow(tgt_klass, ep, slot)
+}
+
+#[inline(never)]
+unsafe fn cp_create_proxy_cls_slow(tgt_klass: VALUE, ep: u64, slot: usize) -> VALUE {
+    let mut pcls = QFALSE;
+    let mut ds_save = QNIL;
+    if rb_type_p(tgt_klass, RUBY_T_CLASS) {
+        let scls = rb_singleton_class(tgt_klass);
+        if method_owner_eq(scls, id_m_default_scope15, m_ARScopingDefCM15)
+            && method_owner_eq(scls, id_m_default_extensions15, m_ARScopingNamedCM15)
+        {
+            let ds = rb_funcallv(tgt_klass, id_m_default_scopes15, 0, ptr::null());
+            if exact_ary_p(ds) && rarray_len(ds) == 0 {
+                let rdc = rb_attr_get(tgt_klass, id_ivar_rel_del_cache15);
+                if exact_hash_p(rdc) {
+                    let pc = rb_hash_lookup2(rdc, c_ARCollectionProxy15, QUNDEF);
+                    if rb_type_p(pc, RUBY_T_CLASS)
+                        && method_owner_eq(pc, id_m_initialize15, c_ARCollectionProxy15)
+                        && method_owner_eq(pc, id_m_reset_scope15, c_ARCollectionProxy15)
+                    {
+                        pcls = pc;
+                        ds_save = ds;
+                    }
+                }
+            }
+        }
+    }
+    let dst = if CP_CR_EPOCHS[slot] == ep { slot ^ 1 } else { slot };
+    rb_ary_store(CP_CR_ROOTS, (dst * 3) as c_long, tgt_klass);
+    rb_ary_store(CP_CR_ROOTS, (dst * 3 + 1) as c_long, pcls);
+    rb_ary_store(CP_CR_ROOTS, (dst * 3 + 2) as c_long, ds_save);
+    CP_CR_EPOCHS[dst] = ep;
+    pcls
+}
+
+#[inline]
+unsafe fn assoc_reader_collection_fast(
+    assoc: VALUE,
+    proxy: VALUE,
+    tgt_klass: VALUE,
+    eff_refl: VALUE,
+) -> VALUE {
+    if !special_const_p(proxy) {
+        let pcls = rbasic_class(proxy);
+        if cp15_reset_scope_stock(proxy, pcls) {
+            static mut ivc_cp_off: RubunIvarCache = RubunIvarCache::new();
+            static mut ivc_cp_take: RubunIvarCache = RubunIvarCache::new();
+            static mut ivc_cp_scope: RubunIvarCache = RubunIvarCache::new();
+            if !nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cp_off), proxy, id_ivar_cp_offsets15)) {
+                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_off), proxy, id_ivar_cp_offsets15, QNIL);
+            }
+            if !nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cp_take), proxy, id_ivar_cp_take15)) {
+                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_take), proxy, id_ivar_cp_take15, QNIL);
+            }
+            if !nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cp_scope), proxy, id_ivar_cp_scope15)) {
+                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_scope), proxy, id_ivar_cp_scope15, QNIL);
+            }
+            return proxy;
+        }
+    } else if nil_p(proxy) {
+        // Pure-C zero-Ruby-frame CollectionProxy creation on 1st read when unscoped & unextended!
+        // Allocates 2 objects (proxy + @values={}) vs 8 in Ruby, preserving the exact 14-ivar object shape.
+        let pcls = cp_create_proxy_cls_fast(tgt_klass);
+        if pcls != QFALSE && nil_p(rb_attr_get(eff_refl, id_ivar_refl_scope15)) {
+            let opts = rb_attr_get(eff_refl, id_ivar_refl_options15);
+            if exact_hash_p(opts)
+                && nil_p(rb_hash_lookup2(opts, sym_extend15, QNIL))
+                && scope_registry_empty()
+            {
+                let arel_table = rb_attr_get(tgt_klass, id_ivar_arel_table15);
+                let pred_builder = rb_attr_get(tgt_klass, id_ivar_pred_builder15);
+                if !nil_p(arel_table) && !nil_p(pred_builder) {
+                    let new_proxy = rb_obj_alloc(pcls);
+                    let empty_vals = rb_hash_new();
+                    rb_ivar_set(new_proxy, id_ivar_cp_assoc15, assoc);
+                    rb_ivar_set(new_proxy, id_ivar_cp_model15, tgt_klass);
+                    rb_ivar_set(new_proxy, id_ivar_cp_table15, arel_table);
+                    rb_ivar_set(new_proxy, id_ivar_cp_values15, empty_vals);
+                    rb_ivar_set(new_proxy, id_ivar_cp_loaded15, QFALSE);
+                    rb_ivar_set(new_proxy, id_ivar_cp_pb15, pred_builder);
+                    rb_ivar_set(new_proxy, id_ivar_cp_del_m15, QFALSE);
+                    rb_ivar_set(new_proxy, id_ivar_cp_fut15, QNIL);
+                    rb_ivar_set(new_proxy, id_ivar_cp_recs15, QNIL);
+                    rb_ivar_set(new_proxy, id_ivar_cp_async15, QFALSE);
+                    rb_ivar_set(new_proxy, id_ivar_cp_none15, QFALSE);
+                    rb_ivar_set(new_proxy, id_ivar_cp_take15, QNIL);
+                    rb_ivar_set(new_proxy, id_ivar_cp_offsets15, QNIL);
+                    rb_ivar_set(new_proxy, id_ivar_cp_scope15, QNIL);
+                    rb_ivar_set(assoc, id_ivar_assoc_proxy15, new_proxy);
+                    return new_proxy;
+                }
+            }
+        }
+    }
+    QUNDEF
+}
+
+unsafe extern "C" fn rubun_fast_assoc_reader(self_val: VALUE) -> VALUE {
+    let mid = rb_frame_this_func();
+    let sym = id2sym(mid);
+    if !special_const_p(self_val) && assoc_reader_model_stock(rbasic_class(self_val)) {
+        static mut ivc_ac: RubunIvarCache = RubunIvarCache::new();
+        let cache = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ac), self_val, id_ivar_assoc_cache15);
+        if exact_hash_p(cache) {
+            let assoc = rb_hash_lookup2(cache, sym, QUNDEF);
+            if assoc != QUNDEF && !special_const_p(assoc) {
+                let acls = rbasic_class(assoc);
+                if acls != c_ARBelongsToAssoc15
+                    && acls != c_ARHasManyAssoc15
+                    && acls != c_ARHasOneAssoc15
+                    && acls != c_ARHabtmAssoc15
+                    && acls != c_ARHasManyThroughAssoc15
+                    && (nil_p(c_ARBelongsToAssoc15)
+                        || nil_p(c_ARHasManyAssoc15)
+                        || nil_p(c_ARHasOneAssoc15)
+                        || nil_p(c_ARHabtmAssoc15)
+                        || nil_p(c_ARHasManyThroughAssoc15))
+                {
+                    ensure_assoc_classes_resolved();
+                }
+                if !nil_p(c_ARBelongsToAssoc15) && acls == c_ARBelongsToAssoc15 {
+                    static mut ivc_bt_loaded: RubunIvarCache = RubunIvarCache::new();
+                    if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_loaded), assoc, id_ivar_assoc_loaded15) == QTRUE {
+                        static mut ivc_bt_refl: RubunIvarCache = RubunIvarCache::new();
+                        static mut ivc_bt_r_dep: RubunIvarCache = RubunIvarCache::new();
+                        static mut ivc_bt_r_klass: RubunIvarCache = RubunIvarCache::new();
+                        static mut ivc_bt_r_fk: RubunIvarCache = RubunIvarCache::new();
+                        static mut ivc_bt_attrs: RubunIvarCache = RubunIvarCache::new();
+                        static mut ivc_bt_stale: RubunIvarCache = RubunIvarCache::new();
+                        static mut ivc_bt_target: RubunIvarCache = RubunIvarCache::new();
+                        let refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_refl), assoc, id_ivar_assoc_refl15);
+                        if !special_const_p(refl)
+                            && rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_r_dep), refl, id_ivar_refl_deprecated15) == QFALSE
+                            && !nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_r_klass), refl, id_ivar_refl_klass15))
+                        {
+                            let fk = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_r_fk), refl, id_ivar_refl_fk15);
+                            if exact_str_p(fk) {
+                                let las = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_attrs), self_val, id_ivar_ar_attrs15);
+                                let cur = rubun_lazy_attr_fetch_value_fast(las, fk);
+                                if cur != QUNDEF {
+                                    let stale = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_stale), assoc, id_ivar_assoc_stale15);
+                                    if cur == stale
+                                        || (exact_str_p(cur)
+                                            && exact_str_p(stale)
+                                            && rb_str_equal(cur, stale) == QTRUE)
+                                    {
+                                        return rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_bt_target), assoc, id_ivar_assoc_target15);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (!nil_p(c_ARHasManyAssoc15) && acls == c_ARHasManyAssoc15)
+                    || (!nil_p(c_ARHabtmAssoc15) && acls == c_ARHabtmAssoc15)
+                {
+                    static mut ivc_hm_refl: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_hm_r_dep: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_hm_r_klass: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_hm_stale: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_hm_proxy: RubunIvarCache = RubunIvarCache::new();
+                    let refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_refl), assoc, id_ivar_assoc_refl15);
+                    if !special_const_p(refl)
+                        && rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_r_dep), refl, id_ivar_refl_deprecated15) == QFALSE
+                    {
+                        let tgt_klass = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_r_klass), refl, id_ivar_refl_klass15);
+                        if !nil_p(tgt_klass)
+                            && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_stale), assoc, id_ivar_assoc_stale15))
+                        {
+                            let proxy = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_proxy), assoc, id_ivar_assoc_proxy15);
+                            let res = assoc_reader_collection_fast(assoc, proxy, tgt_klass, refl);
+                            if res != QUNDEF {
+                                return res;
+                            }
+                        }
+                    }
+                } else if !nil_p(c_ARHasManyThroughAssoc15) && acls == c_ARHasManyThroughAssoc15 {
+                    static mut ivc_ht_refl: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_through: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_stale: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_proxy: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_r_klass: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_r_del: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_r_dnr: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ht_del_dep: RubunIvarCache = RubunIvarCache::new();
+                    let refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_refl), assoc, id_ivar_assoc_refl15);
+                    if !special_const_p(refl) {
+                        let tgt_klass = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_r_klass), refl, id_ivar_refl_klass15);
+                        let del_refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_r_del), refl, id_ivar_refl_delegate15);
+                        let dnr = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_r_dnr), refl, id_ivar_refl_dep_nested15);
+                        let through_refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_through), assoc, id_ivar_assoc_through_refl15);
+                        if !nil_p(tgt_klass)
+                            && !special_const_p(del_refl)
+                            && rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_del_dep), del_refl, id_ivar_refl_deprecated15) == QFALSE
+                            && exact_ary_p(dnr)
+                            && rarray_len(dnr) == 0
+                            && !special_const_p(through_refl)
+                            && ((!nil_p(c_ARHasManyRefl15) && rbasic_class(through_refl) == c_ARHasManyRefl15)
+                                || (!nil_p(c_ARHasOneRefl15) && rbasic_class(through_refl) == c_ARHasOneRefl15))
+                            && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_stale), assoc, id_ivar_assoc_stale15))
+                        {
+                            let proxy = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ht_proxy), assoc, id_ivar_assoc_proxy15);
+                            let res = assoc_reader_collection_fast(assoc, proxy, tgt_klass, del_refl);
+                            if res != QUNDEF {
+                                return res;
+                            }
+                        }
+                    }
+                } else if !nil_p(c_ARHasOneAssoc15) && acls == c_ARHasOneAssoc15 {
+                    static mut ivc_ho_loaded: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ho_stale: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ho_refl: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ho_r_dep: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ho_r_klass: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ho_target: RubunIvarCache = RubunIvarCache::new();
+                    if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ho_loaded), assoc, id_ivar_assoc_loaded15) == QTRUE
+                        && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ho_stale), assoc, id_ivar_assoc_stale15))
+                    {
+                        let refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ho_refl), assoc, id_ivar_assoc_refl15);
+                        if !special_const_p(refl)
+                            && rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ho_r_dep), refl, id_ivar_refl_deprecated15) == QFALSE
+                            && !nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ho_r_klass), refl, id_ivar_refl_klass15))
+                        {
+                            return rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ho_target), assoc, id_ivar_assoc_target15);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let assoc = rb_funcallv(self_val, id_m_association15, 1, &sym);
+    let g_args = [assoc, sym];
+    rb_funcallv(self_val, id_m_dep_guard15, 2, g_args.as_ptr());
+    rb_funcallv(assoc, id_m_reader15, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_builder_define_readers(
+    self_val: VALUE,
+    mixin: VALUE,
+    name: VALUE,
+) -> VALUE {
+    if rb_type_p(mixin, RUBY_T_MODULE) && (symbol_p(name) || exact_str_p(name)) {
+        let s = if symbol_p(name) { rb_sym2str(name) } else { name };
+        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        if !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            let mid = rubun_intern_bytes(b);
+            let cname = rb_id2name(mid);
+            if !cname.is_null() {
+                rb_define_method(mixin, cname, rubun_fast_assoc_reader as *const c_void, 0);
+                return id2sym(mid);
+            }
+        }
+    }
+    let args = [mixin, name];
+    rb_funcallv(self_val, id_orig_builder_define_readers, 2, args.as_ptr())
+}
 
 unsafe extern "C" fn rubun_preloader_derive_key(
     self_val: VALUE,
@@ -3361,7 +3937,7 @@ unsafe fn ar15_simple_id_pk(cls: VALUE) -> bool {
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(id_m_primary_key15))
         .wrapping_add(rubun_epoch_for_id(id_m_id15));
-    let slot = cls_slot128(cls);
+    let slot = cls_slot512(cls);
     if PK15_STATE[slot].0 == ep && rarray_aref(PK15_ROOTS, slot as isize) == cls {
         return PK15_STATE[slot].1;
     }
@@ -3540,6 +4116,7 @@ pub unsafe fn install() {
     static mut DONE_AR_ASSOCIATION: bool = false;
     static mut DONE_PRELOADER: bool = false;
     static mut DONE_INFLECTOR: bool = false;
+    static mut DONE_BUILDER_READERS: bool = false;
     static mut DONE_WC_EMPTY: bool = false;
     static mut DONE_CONN_SPEC: bool = false;
     static mut DONE_AR_CORE_HASH: bool = false;
@@ -3711,7 +4288,47 @@ pub unsafe fn install() {
 
         id_m_primary_key15 = rb_intern(c"primary_key".as_ptr());
         id_m_id15 = rb_intern(c"id".as_ptr());
+        id_m_association15 = rb_intern(c"association".as_ptr());
+        id_m_dep_guard15 = rb_intern(c"deprecated_associations_api_guard".as_ptr());
+        id_m_reader15 = rb_intern(c"reader".as_ptr());
+        sym_reader15 = id2sym(id_m_reader15);
+        id_orig_w14_sing_reader15 = rb_intern(c"__rubun_orig_sing_assoc_reader".as_ptr());
+        id_orig_w14_coll_reader15 = rb_intern(c"__rubun_orig_coll_assoc_reader".as_ptr());
+        id_m_reset_scope15 = rb_intern(c"reset_scope".as_ptr());
+        id_m_stale_state15 = rb_intern(c"stale_state".as_ptr());
+        id_m_create15 = rb_intern(c"create".as_ptr());
+        id_m_initialize15 = rb_intern(c"initialize".as_ptr());
+        id_m_extensions15 = rb_intern(c"extensions".as_ptr());
+        id_m_default_scope15 = rb_intern(c"default_scope".as_ptr());
+        id_m_default_scopes15 = rb_intern(c"default_scopes".as_ptr());
+        id_m_default_extensions15 = rb_intern(c"default_extensions".as_ptr());
         id_ivar_assoc_proxy15 = rb_intern(c"@proxy".as_ptr());
+        id_ivar_assoc_through_refl15 = rb_intern(c"@through_reflection".as_ptr());
+        id_ivar_refl_delegate15 = rb_intern(c"@delegate_reflection".as_ptr());
+        id_ivar_refl_dep_nested15 = rb_intern(c"@deprecated_nested_reflections".as_ptr());
+        id_ivar_cp_assoc15 = rb_intern(c"@association".as_ptr());
+        id_ivar_cp_model15 = rb_intern(c"@model".as_ptr());
+        id_ivar_cp_table15 = rb_intern(c"@table".as_ptr());
+        id_ivar_cp_values15 = rb_intern(c"@values".as_ptr());
+        id_ivar_cp_loaded15 = rb_intern(c"@loaded".as_ptr());
+        id_ivar_cp_pb15 = rb_intern(c"@predicate_builder".as_ptr());
+        id_ivar_cp_del_m15 = rb_intern(c"@delegate_to_model".as_ptr());
+        id_ivar_cp_fut15 = rb_intern(c"@future_result".as_ptr());
+        id_ivar_cp_recs15 = rb_intern(c"@records".as_ptr());
+        id_ivar_cp_async15 = rb_intern(c"@async".as_ptr());
+        id_ivar_cp_none15 = rb_intern(c"@none".as_ptr());
+        id_ivar_cp_offsets15 = rb_intern(c"@offsets".as_ptr());
+        id_ivar_cp_take15 = rb_intern(c"@take".as_ptr());
+        id_ivar_cp_scope15 = rb_intern(c"@scope".as_ptr());
+        id_ivar_rel_del_cache15 = rb_intern(c"@relation_delegate_cache".as_ptr());
+        id_ivar_arel_table15 = rb_intern(c"@arel_table".as_ptr());
+        id_ivar_pred_builder15 = rb_intern(c"@predicate_builder".as_ptr());
+        id_ivar_iso_scope15 = rb_intern(c"@scope".as_ptr());
+        id_ivar_as_exec_state15 = rb_intern(c"@active_support_execution_state".as_ptr());
+        id_ivar_sr_current15 = rb_intern(c"@current_scope".as_ptr());
+        id_ivar_sr_global15 = rb_intern(c"@global_current_scope".as_ptr());
+        sym_extend15 = id2sym(rb_intern(c"extend".as_ptr()));
+        sym_ar_scope_reg15 = id2sym(rb_intern(c"active_record_scope_registry".as_ptr()));
         id_ivar_key_conv_req15 = rb_intern(c"@key_conversion_required".as_ptr());
         id_ivar_conn_spec_name15 = rb_intern(c"@connection_specification_name".as_ptr());
         fstr_ar_base_name15 = rb_str_new_frozen(rb_utf8_str_new_cstr(c"ActiveRecord::Base".as_ptr()));
@@ -4572,6 +5189,98 @@ pub unsafe fn install() {
             id_orig_inf_clear = rb_intern(c"__rubun_orig_inf_clear".as_ptr());
             rubun_alias_once(c_infs, id_orig_inf_clear, id_cl);
             rb_define_method(c_infs, c"clear".as_ptr(), rubun_inf_bump_clear as *const c_void, -1);
+        }
+    }
+
+    // 12a. ActiveRecord::Associations::Builder::Association.define_readers — 1-call C loaded reader
+    if !DONE_BUILDER_READERS && !fast_skipped("ar_assoc_fast_reader") && DONE_AR_ASSOCIATION {
+        let c_ba = rubun_lookup_const_path(c"ActiveRecord::Associations::Builder::Association".as_ptr());
+        if rb_type_p(c_ba, RUBY_T_CLASS) {
+            let scls = rb_singleton_class(c_ba);
+            let id_dr = rb_intern(c"define_readers".as_ptr());
+            if stock_method(scls, id_dr, b"/active_record/associations/builder/association.rb") {
+                DONE_BUILDER_READERS = true;
+                let c_cp = rubun_lookup_const_path(c"ActiveRecord::Associations::CollectionProxy".as_ptr());
+                if rb_type_p(c_cp, RUBY_T_CLASS) {
+                    c_ARCollectionProxy15 = c_cp;
+                    rubun_gc_pin(c_cp);
+                }
+                ensure_assoc_classes_resolved();
+                CP15_ROOTS = rb_ary_new_capa(CP15_CAP as c_long);
+                rb_ary_store(CP15_ROOTS, (CP15_CAP - 1) as c_long, QNIL);
+                rubun_gc_pin(CP15_ROOTS);
+                ASSOC_M_ROOTS = rb_ary_new_capa(ASSOC_M_CAP as c_long);
+                rb_ary_store(ASSOC_M_ROOTS, (ASSOC_M_CAP - 1) as c_long, QNIL);
+                rubun_gc_pin(ASSOC_M_ROOTS);
+                CP_CR_ROOTS = rb_ary_new_capa((CP_CR_CAP * 3) as c_long);
+                rb_ary_store(CP_CR_ROOTS, (CP_CR_CAP * 3 - 1) as c_long, QNIL);
+                rubun_gc_pin(CP_CR_ROOTS);
+
+                id_orig_builder_define_readers = rb_intern(c"__rubun_orig_builder_define_readers".as_ptr());
+                rubun_alias_once(scls, id_orig_builder_define_readers, id_dr);
+                rb_define_private_method(
+                    scls,
+                    c"define_readers".as_ptr(),
+                    rubun_builder_define_readers as *const c_void,
+                    2,
+                );
+            }
+        }
+    }
+
+    // Retroactively upgrade already-eager-loaded models' stock GeneratedAssociationMethods readers
+    // (only re-scans when ActiveRecord::Base.descendants count grows, O(1) steady-state)
+    if DONE_BUILDER_READERS && !nil_p(c_ARBase15) {
+        static mut LAST_DESC_COUNT: isize = -1;
+        let id_desc = rb_intern(c"descendants".as_ptr());
+        let id_gam = rb_intern(c"GeneratedAssociationMethods".as_ptr());
+        let id_imeths = rb_intern(c"instance_methods".as_ptr());
+        let id_im = rb_intern(c"instance_method".as_ptr());
+        let id_ar = rb_intern(c"arity".as_ptr());
+        if rb_method_boundp(rb_singleton_class(c_ARBase15), id_desc, 0) != 0 {
+            let descs = rb_funcallv(c_ARBase15, id_desc, 0, ptr::null());
+            if exact_ary_p(descs) && rarray_len(descs) != LAST_DESC_COUNT {
+                let n = rarray_len(descs);
+                LAST_DESC_COUNT = n;
+                let false_arg = QFALSE;
+                for i in 0..n {
+                    let m = rarray_aref(descs, i);
+                    if rb_type_p(m, RUBY_T_CLASS) && rb_const_defined_at(m, id_gam) != 0 {
+                        let mixin = rb_const_get_at(m, id_gam);
+                        if rb_type_p(mixin, RUBY_T_MODULE) {
+                            let ms = rb_funcallv(mixin, id_imeths, 1, &false_arg);
+                            if exact_ary_p(ms) {
+                                let nm = rarray_len(ms);
+                                for j in 0..nm {
+                                    let sym = rarray_aref(ms, j);
+                                    if symbol_p(sym) {
+                                        let mid = rb_sym2id(sym);
+                                        if stock_method(
+                                            mixin,
+                                            mid,
+                                            b"/active_record/associations/builder/association.rb",
+                                        ) {
+                                            let um = rb_funcallv(mixin, id_im, 1, &sym);
+                                            let ar = rb_funcallv(um, id_ar, 0, ptr::null());
+                                            if ar == int2fix(0) {
+                                                let cname = rb_id2name(mid);
+                                                if !cname.is_null() {
+                                                    rb_define_method(
+                                                        mixin,
+                                                        cname,
+                                                        rubun_fast_assoc_reader as *const c_void,
+                                                        0,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
