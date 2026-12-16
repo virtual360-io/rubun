@@ -208,6 +208,7 @@ pub struct Sema<'a> {
     pub methods: Vec<MethodInfo<'a>>,
     pub attrs: Vec<AttrInfo>,
     pub aot_method_names: HashSet<String>,
+    pub user_aot_method_names: HashSet<String>,
     pub yarv_method_names: HashSet<String>,
     pub pure_aot_method_names: HashSet<String>,
     pub typed_aot_methods: HashSet<(String, bool, String)>,
@@ -240,6 +241,7 @@ impl<'a> Sema<'a> {
             methods: Vec::new(),
             attrs: Vec::new(),
             aot_method_names: HashSet::new(),
+            user_aot_method_names: HashSet::new(),
             yarv_method_names: HashSet::new(),
             pure_aot_method_names: HashSet::new(),
             typed_aot_methods: HashSet::new(),
@@ -276,6 +278,7 @@ impl<'a> Sema<'a> {
 
     fn rebuild_aot_method_names(&mut self) {
         self.aot_method_names.clear();
+        self.user_aot_method_names.clear();
         for &n in RUNTIME_FASTPATH_NAMES {
             self.aot_method_names.insert(n.to_string());
         }
@@ -289,6 +292,7 @@ impl<'a> Sema<'a> {
                 self.yarv_method_names.insert(m.name.clone());
             } else {
                 self.aot_method_names.insert(m.name.clone());
+                self.user_aot_method_names.insert(m.name.clone());
                 if !m.owner_path.is_empty() {
                     self.typed_aot_methods
                         .insert((m.owner_path.clone(), m.is_singleton, m.name.clone()));
@@ -297,6 +301,7 @@ impl<'a> Sema<'a> {
         }
         for a in &self.attrs {
             self.aot_method_names.insert(a.method_name.clone());
+            self.user_aot_method_names.insert(a.method_name.clone());
             if !a.owner_path.is_empty() {
                 self.typed_aot_methods
                     .insert((a.owner_path.clone(), false, a.method_name.clone()));

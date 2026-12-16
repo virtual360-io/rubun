@@ -3189,11 +3189,12 @@ impl<'a> Codegen<'a> {
                 && !name.ends_with('?')
                 && !crate::type_hints::is_core_non_ar_col_name(name);
             let is_aot_name = self.sema.aot_method_names.contains(name);
+            let is_user_aot_name = self.sema.user_aot_method_names.contains(name);
             let use_schema_ar_ic = vals.is_empty()
                 && allow_schema_ar_ic
                 && ar_candidate_name
                 && self.schema_columns.contains(name)
-                && (ctx.in_erb || !is_aot_name);
+                && (ctx.in_erb || name == "id" || !is_user_aot_name);
             let use_fallback_erb_ar_ic = ctx.in_erb
                 && self.schema_columns.is_empty()
                 && vals.is_empty()
