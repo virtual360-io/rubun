@@ -78,6 +78,23 @@ File.write(dummy_rb, <<~'RUBY')
       tag.strip.downcase
     end
 
+    def self.aot_iso8601(t)
+      t.iso8601
+    end
+
+    def self.aot_iso8601_p(t, p)
+      t.iso8601(p)
+    end
+
+    def self.aot_av_helpers(v, items, url)
+      [
+        v.safe_join(items, ", "),
+        v.token_list("btn", ["btn-sm", "btn"], { active: true, hidden: false }),
+        v.class_names("card", "active", "card"),
+        v.link_to("Go <now>", url),
+      ]
+    end
+
     def self.shout_tag(tag)
       tag.strip.upcase
     end
@@ -700,7 +717,154 @@ begin
   assert_eq("w15gizmoi", "w15gizmo".pluralize, "Inflector invalidates on custom irregular rule")
 end
 
-# 10e. GC.compact stress across all Wave 15 / 15.9 caches!
+# 10e. Wave 20: ActionView safe_join, token_list/class_names, link_to, JSON static-sym cache, AOT iso8601!
+begin
+  # Direct C dispatch via RubunIC for Time#iso8601 and TimeWithZone#iso8601
+  assert_eq("2026-12-14T15:30:45Z", RubunW15Dummy.aot_iso8601(t_utc), "AOT RubunIC Time#iso8601(0)")
+  assert_eq("2026-12-14T15:30:45.123Z", RubunW15Dummy.aot_iso8601_p(t_utc, 3), "AOT RubunIC Time#iso8601(3)")
+  assert_eq("2026-12-14T15:30:45Z", RubunW15Dummy.aot_iso8601(twz_utc), "AOT RubunIC TWZ#iso8601(0)")
+  assert_eq("2026-12-14T12:30:45.123-03:00", RubunW15Dummy.aot_iso8601_p(twz_br, 3), "AOT RubunIC TWZ#iso8601(3)")
+  # Subclass override of Time#iso8601 must invalidate RubunIC immediately
+  sub_time_cls = Class.new(Time) do
+    def iso8601(*); "CUSTOM_ISO"; end
+  end
+  assert_eq("CUSTOM_ISO", RubunW15Dummy.aot_iso8601(sub_time_cls.utc(2026, 12, 14, 15, 30, 45)), "AOT RubunIC Time subclass iso8601 override")
+
+  # JSON static-symbol key prefix cache (safe ASCII + unsafe/HTML/quote/control/UTF-8/>45B under both esc_html modes)
+  long_sym = ("k_" + "a" * 50).to_sym
+  json_payload = {
+    id: 42,
+    title: "Hello",
+    status: "open",
+    "a<b>c&d": 1,
+    :"q\"u\\ote" => 2,
+    :"ctrl\nkey" => 3,
+    :"café" => 4,
+    long_sym => 5,
+  }
+  prev_esc = ActiveSupport.escape_html_entities_in_json
+  begin
+    [true, false].each do |esc|
+      ActiveSupport.escape_html_entities_in_json = esc
+      2.times do |iter|
+        enc = ActiveSupport::JSON.encode(json_payload)
+        parsed = JSON.parse(enc)
+        assert_eq(42, parsed["id"], "JSON sym cache esc=#{esc} iter=#{iter} id")
+        assert_eq(1, parsed["a<b>c&d"], "JSON sym cache esc=#{esc} iter=#{iter} html key")
+        assert_eq(2, parsed["q\"u\\ote"], "JSON sym cache esc=#{esc} iter=#{iter} quote key")
+        assert_eq(3, parsed["ctrl\nkey"], "JSON sym cache esc=#{esc} iter=#{iter} ctrl key")
+        assert_eq(4, parsed["café"], "JSON sym cache esc=#{esc} iter=#{iter} utf8 key")
+        assert_eq(5, parsed[long_sym.to_s], "JSON sym cache esc=#{esc} iter=#{iter} long key")
+        if esc
+          assert_true(enc.include?('\u003cb\u003e') && enc.include?('\u0026'), "JSON sym cache esc=true escapes < > & in key")
+        else
+          assert_true(enc.include?('"a<b>c&d":1'), "JSON sym cache esc=false preserves raw < > & in key")
+        end
+      end
+    end
+  ensure
+    ActiveSupport.escape_html_entities_in_json = prev_esc
+  end
+
+  # ActionView helpers parity: safe_join, token_list, class_names, link_to
+  av_cls = Class.new do
+    include ActionView::Helpers::OutputSafetyHelper
+    include ActionView::Helpers::TagHelper
+    include ActionView::Helpers::UrlHelper
+  end
+  v = av_cls.new
+
+  # Verify C hooks installed
+  assert_eq(nil, ActionView::Helpers::OutputSafetyHelper.instance_method(:safe_join).source_location, "OutputSafetyHelper#safe_join installed as C")
+  assert_eq(nil, ActionView::Helpers::TagHelper.instance_method(:token_list).source_location, "TagHelper#token_list installed as C")
+  assert_eq(nil, ActionView::Helpers::TagHelper.instance_method(:class_names).source_location, "TagHelper#class_names installed as C")
+  assert_eq(nil, ActionView::Helpers::UrlHelper.instance_method(:link_to).source_location, "UrlHelper#link_to installed as C")
+
+  # safe_join tests
+  sj1 = v.safe_join(["<b>x</b>", ["<i>y</i>".html_safe, nil, 42, :sym, true, false]], ", ")
+  assert_eq("&lt;b&gt;x&lt;/b&gt;, <i>y</i>, , 42, sym, true, false", sj1.to_s, "safe_join nested + types")
+  assert_true(sj1.html_safe?, "safe_join returns html_safe SafeBuffer")
+  assert_eq("", v.safe_join([[]]).to_s, "safe_join nested empty")
+  assert_eq("a &amp; b", v.safe_join(["a", "b"], " & ").to_s, "safe_join escapes unsafe sep")
+  assert_eq("a<br>b", v.safe_join(["a", "b"], "<br>".html_safe).to_s, "safe_join preserves safe sep")
+  assert_eq(",x", v.safe_join([nil, "x"], ",").to_s, "safe_join leading nil emits sep")
+  unsafe_sb = "<b>raw</b>".html_safe
+  unsafe_sb.gsub!("raw", "mut") # sets @html_unsafe on SafeBuffer
+  assert_eq("&lt;b&gt;mut&lt;/b&gt;", v.safe_join([unsafe_sb]).to_s, "safe_join escapes @html_unsafe SafeBuffer")
+  custom_to_s = Object.new
+  def custom_to_s.to_s; "<custom>"; end
+  assert_eq("&lt;custom&gt;|1", v.safe_join([custom_to_s, 1], "|").to_s, "safe_join custom object fallback")
+  cyc = []
+  cyc << cyc
+  cyc_raised = false
+  begin
+    v.safe_join(cyc)
+  rescue ArgumentError
+    cyc_raised = true
+  end
+  assert_true(cyc_raised, "safe_join cyclic array raises ArgumentError")
+
+  # token_list / class_names tests
+  tl1 = v.token_list("btn btn-sm", ["btn", :primary, nil, false, true, 7], { active: true, disabled: false, "  ": true, "a b": true })
+  assert_eq("btn btn-sm primary true 7 active a b", tl1.to_s, "token_list mixed + dedup + order")
+  assert_true(tl1.html_safe?, "token_list returns html_safe")
+  assert_eq("active", v.class_names(active: true, hidden: false).to_s, "class_names keyword args")
+  assert_eq("", v.token_list("", "  \t\n ", nil, false, {}).to_s, "token_list all blank/empty")
+  assert_eq(" foo bar", v.token_list(" foo bar ").to_s, "token_list leading whitespace parity")
+  assert_eq("a&lt;b c", v.token_list("a<b", "c").to_s, "token_list escapes HTML chars")
+  assert_eq("&lt;b&gt;x&lt;/b&gt;", v.token_list("<b>x</b>".html_safe).to_s, "token_list escapes SafeBuffer tokens")
+  assert_eq("&amp;foo bar", v.token_list("&amp;foo", "bar").to_s, "token_list entity unescape fallback parity")
+  assert_eq("café btn", v.token_list("café", "btn").to_s, "token_list UTF-8 fallback parity")
+
+  # Subclass overriding build_tag_values must invalidate token_list fastpath
+  av_btv_sub = Class.new(av_cls) do
+    def build_tag_values(*); ["override-cls"]; end
+  end
+  assert_eq("override-cls", av_btv_sub.new.token_list("ignored").to_s, "token_list build_tag_values override fallback")
+
+  # link_to tests
+  l1 = v.link_to("Home", "/home")
+  assert_eq('<a href="/home">Home</a>', l1.to_s, "link_to basic 2-arg")
+  assert_true(l1.html_safe?, "link_to returns html_safe")
+  assert_eq('<a class="btn active" data-turbo-frame="main" href="/cards?a=1&amp;b=2">&lt;Card&gt;</a>',
+            v.link_to("<Card>", "/cards?a=1&b=2", class: ["btn", "active"], data: { turbo_frame: "main" }).to_s,
+            "link_to attr order + escaping + data")
+  assert_eq('<a href="/x">&lt;b&gt;bold&lt;/b&gt;</a>', v.link_to("<b>bold</b>", "/x").to_s, "link_to escapes unsafe string name")
+  assert_eq('<a href="/x"><b>bold</b></a>', v.link_to("<b>bold</b>".html_safe, "/x").to_s, "link_to preserves SafeBuffer name")
+  assert_eq('<a href="/only">/only</a>', v.link_to(nil, "/only").to_s, "link_to nil name uses url")
+  assert_eq('<a href="/only">/only</a>', v.link_to(false, "/only").to_s, "link_to false name uses url")
+  assert_eq('<a href="/empty"></a>', v.link_to("", "/empty").to_s, "link_to empty string name stays empty")
+  assert_eq('<a href="/n">42</a>', v.link_to(42, "/n").to_s, "link_to integer name")
+  assert_eq('<a class="b" href="/mix">Mix</a>', v.link_to("Mix", "/mix", { :class => "a", "class" => "b" }).to_s, "link_to mixed sym/str keys fallback parity")
+  assert_eq('<a rel="nofollow" data-method="delete" href="/del">Del</a>', v.link_to("Del", "/del", method: :delete).to_s, "link_to :method fallback parity")
+  assert_eq('<a data-remote="true" href="/rem">Rem</a>', v.link_to("Rem", "/rem", remote: true).to_s, "link_to :remote fallback parity")
+  assert_eq('<a href="/override">Ov</a>', v.link_to("Ov", "/ignored", href: "/override").to_s, "link_to :href fallback parity")
+  assert_eq('<a class="blk" href="/blk"><span>Hi</span></a>',
+            v.link_to("/blk", class: "blk") { "<span>Hi</span>".html_safe }.to_s,
+            "link_to block form fallback parity")
+
+  # Subclass overriding url_for must invalidate link_to fastpath
+  av_uf_sub = Class.new(av_cls) do
+    def url_for(opts = nil); "/prefixed#{opts}"; end
+  end
+  assert_eq('<a href="/prefixed/hi">Hi</a>', av_uf_sub.new.link_to("Hi", "/hi").to_s, "link_to url_for override invalidation")
+
+  # AOT RubunIC calls to safe_join / token_list / class_names / link_to (ensures zero block/kw frame leaks!)
+  aot_res = RubunW15Dummy.aot_av_helpers(v, ["<a", "b>".html_safe], "/u?x=1&y=2")
+  assert_eq(["&lt;a, b>", "btn btn-sm active", "card active", '<a href="/u?x=1&amp;y=2">Go &lt;now&gt;</a>'],
+            aot_res.map(&:to_s), "AOT RubunIC safe_join/token_list/class_names/link_to parity")
+
+  # Pure-SELECT SQLite3 affected_rows == 0 vs INSERT/UPDATE/DELETE affected_rows > 0
+  if defined?(W15Parent) && W15Parent.connection.adapter_name =~ /sqlite/i
+    res_sel = W15Parent.connection.exec_query("SELECT id, title FROM w15_parents ORDER BY id")
+    assert_eq(0, res_sel.affected_rows, "SQLite3 pure SELECT affected_rows == 0")
+    assert_true(res_sel.rows.size >= 2, "SQLite3 pure SELECT returns rows")
+    res_upd = W15Parent.connection.exec_query("UPDATE w15_parents SET rank = rank + 1 WHERE title = 'Beta'")
+    assert_eq(1, res_upd.affected_rows, "SQLite3 UPDATE affected_rows == 1")
+  end
+end
+
+# 10f. GC.compact stress across all Wave 15 / 15.9 caches!
 if GC.respond_to?(:verify_compaction_references)
   GC.verify_compaction_references(expand_heap: true, toward: :empty)
   assert_eq("cards", "card".pluralize, "Inflector survives GC.compact")

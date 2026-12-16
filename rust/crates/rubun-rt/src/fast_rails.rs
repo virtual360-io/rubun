@@ -1567,6 +1567,74 @@ unsafe fn jbuf_call0_protected(b: &mut JsonBuf, recv: VALUE, mid: ID) -> VALUE {
     r
 }
 
+/* 256-slot (16 KiB L1D) cache of pre-quoted `"key":` bytes for immortal static Symbols.
+ * Only pure safe printable ASCII `[0x20..=0x7e] \ {'"', '\\', '<', '>', '&'}` keys <= 45B
+ * are cached so the emitted prefix is 100% invariant across all esc_html / esc_js modes,
+ * with ZERO GC pinning required (static symbols are immediate tagged VALUEs). */
+const JSON_SYM_KEY_CAP: usize = 256;
+const JSON_SYM_KEY_MAX_RAW: usize = 45;
+const JSON_SYM_KEY_BUF_LEN: usize = JSON_SYM_KEY_MAX_RAW + 3; // `"key":`
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct JsonSymKeyEntry {
+    sym: VALUE,
+    len: u8,
+    bytes: [u8; JSON_SYM_KEY_BUF_LEN],
+}
+
+static mut JSON_SYM_KEY_CACHE: [JsonSymKeyEntry; JSON_SYM_KEY_CAP] = [JsonSymKeyEntry {
+    sym: 0,
+    len: 0,
+    bytes: [0u8; JSON_SYM_KEY_BUF_LEN],
+}; JSON_SYM_KEY_CAP];
+
+#[inline(always)]
+unsafe fn jbuf_push_static_sym_key_colon(b: &mut JsonBuf, key: VALUE) -> bool {
+    let slot = (((key as u64) >> 8).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+    let ent = JSON_SYM_KEY_CACHE.as_mut_ptr().add(slot);
+    if (*ent).sym == key {
+        let n = (*ent).len as usize;
+        if jbuf_reserve(b, n) {
+            ptr::copy_nonoverlapping((*ent).bytes.as_ptr(), b.ptr.add(b.len), n);
+            b.len += n;
+        }
+        return true;
+    }
+    let s = rb_sym2str(key);
+    let enc = string_encoding_index(s);
+    let slen = rstring_len(s) as usize;
+    if (enc == json_utf8_enc_idx || enc == json_usascii_enc_idx) && slen <= JSON_SYM_KEY_MAX_RAW {
+        let p = rstring_ptr(s);
+        let mut safe = true;
+        let mut i = 0usize;
+        while i < slen {
+            let c = *p.add(i);
+            if c < 0x20 || c >= 0x7f || c == b'"' || c == b'\\' || c == b'<' || c == b'>' || c == b'&' {
+                safe = false;
+                break;
+            }
+            i += 1;
+        }
+        if safe {
+            let total = slen + 3;
+            (*ent).bytes[0] = b'"';
+            ptr::copy_nonoverlapping(p, (*ent).bytes.as_mut_ptr().add(1), slen);
+            (*ent).bytes[1 + slen] = b'"';
+            (*ent).bytes[2 + slen] = b':';
+            (*ent).len = total as u8;
+            (*ent).sym = key;
+            if jbuf_reserve(b, total) {
+                ptr::copy_nonoverlapping((*ent).bytes.as_ptr(), b.ptr.add(b.len), total);
+                b.len += total;
+            }
+            return true;
+        }
+    }
+    jbuf_push_json_str(b, s);
+    false
+}
+
 unsafe extern "C" fn json_hash_each_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_int {
     let ctx = &mut *(arg as *mut JsonHashCtx);
     let b = &mut *ctx.buf;
@@ -1575,7 +1643,10 @@ unsafe extern "C" fn json_hash_each_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_
     } else {
         ctx.first = false;
     }
-    if symbol_p(key) {
+    let mut colon_written = false;
+    if static_sym_p(key) {
+        colon_written = jbuf_push_static_sym_key_colon(b, key);
+    } else if symbol_p(key) {
         let s = rb_sym2str(key);
         jbuf_push_json_str(b, s);
     } else if exact_str_p(key) {
@@ -1602,7 +1673,9 @@ unsafe extern "C" fn json_hash_each_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_
     if b.failed {
         return ST_STOP;
     }
-    jbuf_push_byte(b, b':');
+    if !colon_written {
+        jbuf_push_byte(b, b':');
+    }
     jbuf_encode_val(b, val, ctx.depth + 1);
     if b.failed {
         ST_STOP

@@ -581,6 +581,14 @@ Dir.mktmpdir("rubun_schema_aric_") do |dir|
   app_files = Dir.glob(File.join(CI_APP, "app", "**", "*.rb")).sort
   probe_rb = File.join(dir, "aric_probe.rb")
   File.write(probe_rb, <<~'RUBY')
+    class PoroTitleHolder
+      attr_reader :title
+
+      def initialize(title)
+        @title = title
+      end
+    end
+
     module AricProbe
       def self.read_cols(obj)
         [obj.id, obj.title, obj.priority]
@@ -673,10 +681,14 @@ Dir.mktmpdir("rubun_schema_aric_") do |dir|
       raise "poly AR id/ts Item failed" unless id_i == in_items.first.id && ca_i == in_items.first.created_at && ua_i == in_items.first.updated_at
     end
 
-    # Non-AR object sharing column names (:id, :title, :priority) at the SAME AOT RubunArIC callsites!
+    # Non-AR object sharing column names (:id, :title, :priority) AND AOT PORO sharing :title
+    # (Wave 20: schema columns sharing a user AOT method name still get 2-slot RubunArIC!)
     FakeItem = Struct.new(:id, :title, :priority)
     fake = FakeItem.new(999, "NonAR", "high")
+    poro = PoroTitleHolder.new("AotPoroTitle")
     raise "non-AR RubunArIC failed" unless AricProbe.read_cols(fake) == [999, "NonAR", "high"]
+    raise "AOT PORO RubunArIC .title failed" unless AricProbe.read_title(poro) == "AotPoroTitle"
+    raise "AR post-PORO .title failed" unless AricProbe.read_title(items2.first) == items2.first.title
     # Real AR object still works at the exact same callsite after non-AR polymorphic hit!
     raise "AR post-non-AR failed" unless AricProbe.read_cols(items2.first) == first_cols.first
 

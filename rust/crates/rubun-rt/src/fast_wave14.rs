@@ -1661,9 +1661,9 @@ static mut CP_STOCK_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
 static mut CP_STOCK_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
 static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
-// 128-slot direct-mapped GC-pinned cache for RubunArIC ActiveRecord column reader resolution
+// 256-slot direct-mapped GC-pinned cache for RubunArIC ActiveRecord column reader resolution
 // (enables zero-rb_funcallv O(1) indexed-row AR column reads even under +YJIT!)
-const AR_IC_CACHE_CAP: usize = 512;
+const AR_IC_CACHE_CAP: usize = 256;
 static mut AR_IC_READ_READY: bool = false;
 static mut c_ARBase14: VALUE = QNIL;
 static mut m_ARPrimaryKey14: VALUE = QNIL;
@@ -2093,17 +2093,25 @@ unsafe fn rubun_ar_ic_call_slow(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALU
     rb_funcallv(recv, id, 0, ptr::null())
 }
 
-#[inline(always)]
-unsafe fn rubun_ar_ic_dispatch_slot(
-    ic: *mut RubunArIC,
-    slot: *mut RubunArSlot,
-    rk: VALUE,
-    recv: VALUE,
-    id: ID,
-) -> VALUE {
+/// Out-of-line L1-resident 2-slot polymorphic dispatcher for compact 64B `RubunArIC` callsites.
+#[inline(never)]
+pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
+    let is_heap = !special_const_p(recv);
+    let rk = if is_heap {
+        rbasic_class(recv)
+    } else {
+        rb_class_of(recv)
+    };
+    let slot: *mut RubunArSlot = if rk == (*ic).s0.klass {
+        ptr::addr_of_mut!((*ic).s0)
+    } else if rk == (*ic).s1.klass {
+        ptr::addr_of_mut!((*ic).s1)
+    } else {
+        return rubun_ar_ic_call_slow(ic, recv, id);
+    };
     let k = (*slot).kind;
     if k < 32 {
-        if (*ic).ar_epoch == (rubun_ar_read_epoch as u32) {
+        if is_heap && (*ic).ar_epoch == (rubun_ar_read_epoch as u32) {
             let las = rubun_ivar_get_mono(
                 &mut (*ic).ivc_sid,
                 &mut (*ic).ivc_idx,
@@ -2116,7 +2124,7 @@ unsafe fn rubun_ar_ic_dispatch_slot(
             }
             return rb_funcallv(recv, id, 0, ptr::null());
         }
-        return QUNDEF;
+        return rubun_ar_ic_call_slow(ic, recv, id);
     }
     if k == AR_SLOT_NON_AR_FUNCALLV {
         return rb_funcallv(recv, id, 0, ptr::null());
@@ -2127,60 +2135,17 @@ unsafe fn rubun_ar_ic_dispatch_slot(
             return fun(recv);
         }
         if k == AR_SLOT_NON_AR_IVAR {
-            let ivid = (*slot).payload as usize as ID;
-            if ((*ic).flags & AR_IC_FLAG_HAS_AR) == 0 {
-                return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
+            if is_heap {
+                let ivid = (*slot).payload as usize as ID;
+                if ((*ic).flags & AR_IC_FLAG_HAS_AR) == 0 {
+                    return rubun_ivar_get_mono(&mut (*ic).ivc_sid, &mut (*ic).ivc_idx, recv, ivid);
+                }
+                return rb_attr_get(recv, ivid);
             }
-            return rb_attr_get(recv, ivid);
         }
         if k == AR_SLOT_NON_AR_AOTV {
             let fun: RubunFnv = std::mem::transmute((*slot).payload as *mut c_void);
             return fun(0, ptr::null_mut(), recv);
-        }
-    }
-    QUNDEF
-}
-
-/// Out-of-line L1-resident 2-slot polymorphic dispatcher for compact 64B `RubunArIC` callsites.
-#[inline(never)]
-pub unsafe fn rubun_ar_ic_call(ic: *mut RubunArIC, recv: VALUE, id: ID) -> VALUE {
-    if !special_const_p(recv) {
-        let rk = rbasic_class(recv);
-        if rk == (*ic).s0.klass {
-            let v = rubun_ar_ic_dispatch_slot(ic, ptr::addr_of_mut!((*ic).s0), rk, recv, id);
-            if v != QUNDEF {
-                return v;
-            }
-        } else if rk == (*ic).s1.klass {
-            let v = rubun_ar_ic_dispatch_slot(ic, ptr::addr_of_mut!((*ic).s1), rk, recv, id);
-            if v != QUNDEF {
-                return v;
-            }
-        }
-    } else {
-        let rk = rb_class_of(recv);
-        let slot: *mut RubunArSlot = if rk == (*ic).s0.klass {
-            ptr::addr_of_mut!((*ic).s0)
-        } else if rk == (*ic).s1.klass {
-            ptr::addr_of_mut!((*ic).s1)
-        } else {
-            ptr::null_mut()
-        };
-        if !slot.is_null() {
-            let k = (*slot).kind;
-            if k == AR_SLOT_NON_AR_FUNCALLV {
-                return rb_funcallv(recv, id, 0, ptr::null());
-            }
-            if k >= 32 && ar_ic_epoch32(rubun_ic_epoch(rk, id)) == (*slot).meta {
-                if k == AR_SLOT_NON_AR_AOT0 {
-                    let fun: RubunFn0 = std::mem::transmute((*slot).payload as *mut c_void);
-                    return fun(recv);
-                }
-                if k == AR_SLOT_NON_AR_AOTV {
-                    let fun: RubunFnv = std::mem::transmute((*slot).payload as *mut c_void);
-                    return fun(0, ptr::null_mut(), recv);
-                }
-            }
         }
     }
     rubun_ar_ic_call_slow(ic, recv, id)
