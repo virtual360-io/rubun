@@ -892,8 +892,9 @@ begin
   assert_eq(nil, ActiveSupport::TimeWithZone.instance_method(:to_date).source_location, "TWZ#to_date installed as C")
   assert_eq(nil, Time.method(:current).source_location, "Time.current installed as C")
   assert_eq(nil, ActiveSupport::TimeZone.instance_method(:now).source_location, "TimeZone#now installed as C")
-  assert_eq(nil, I18n::Base.instance_method(:localize).source_location, "I18n::Base#localize installed as C")
-  assert_eq(nil, ActionView::Helpers::TranslationHelper.instance_method(:localize).source_location, "TranslationHelper#localize installed as C")
+  assert_eq(nil, ActiveSupport::TimeWithZone.instance_method(:strftime).source_location, "TWZ#strftime installed as C")
+  assert_eq(nil, I18n::Backend::Base.instance_method(:localize).source_location, "I18n::Backend::Base#localize installed as C")
+  assert_true(!I18n::Base.instance_method(:localize).source_location.nil?, "I18n::Base#localize stays Ruby for YJIT kwargs")
   assert_eq(nil, ActiveRecord::Associations::CollectionProxy.instance_method(:records).source_location, "CollectionProxy#records installed as C")
   assert_eq(nil, ActiveRecord::Associations::CollectionProxy.instance_method(:map).source_location, "CollectionProxy#map installed as C")
 
@@ -974,6 +975,14 @@ begin
   av_loc_cls = Class.new { include ActionView::Helpers::TranslationHelper }
   assert_eq("16/12/2026", av_loc_cls.new.l(d_test, format: "%d/%m/%Y"), "ActionView TranslationHelper#l Date")
   assert_eq("15/12 22:30", av_loc_cls.new.l(t_sp, format: "%d/%m %H:%M"), "ActionView TranslationHelper#l TWZ")
+  # Direct TimeWithZone#strftime numeric fastpath + %Z / binary fallback parity
+  assert_eq("15/12/2026 22:30:00", t_sp.strftime("%d/%m/%Y %H:%M:%S"), "TWZ#strftime Sao_Paulo numeric")
+  assert_eq(Encoding::UTF_8, t_sp.strftime("%d/%m/%Y").encoding, "TWZ#strftime UTF-8 encoding")
+  us_fmt = "%d/%m/%Y".encode(Encoding::US_ASCII)
+  assert_eq(Encoding::US_ASCII, t_sp.strftime(us_fmt).encoding, "TWZ#strftime US-ASCII encoding parity")
+  assert_true(t_ny_jan.strftime("%Y-%m-%d %Z").include?("EST"), "TWZ#strftime %Z fallback EST")
+  assert_true(t_ny_jul.strftime("%Y-%m-%d %Z").include?("EDT"), "TWZ#strftime %Z fallback EDT")
+  assert_eq(Encoding::BINARY, t_sp.strftime("%d/%m/%Y".b).encoding, "TWZ#strftime binary fallback encoding")
 
   # ActiveRecord::Associations::CollectionProxy loaded HasMany fastpaths
   if defined?(W15Parent)
@@ -1029,8 +1038,8 @@ begin
       if (t.defined_class == ActiveRecord::Associations::CollectionAssociation && t.method_id == :reader) ||
          (t.defined_class == ActiveRecord::Associations::SingularAssociation && t.method_id == :reader) ||
          (t.defined_class == ActiveRecord::Associations::CollectionProxy && t.method_id == :load_target) ||
-         (t.defined_class == ActiveSupport::TimeWithZone && %i[- in_time_zone to_date].include?(t.method_id)) ||
-         (t.defined_class == I18n::Base && t.method_id == :localize)
+         (t.defined_class == ActiveSupport::TimeWithZone && %i[- in_time_zone to_date strftime].include?(t.method_id)) ||
+         (t.defined_class == I18n::Backend::Base && t.method_id == :translate_localization_format)
         ruby_fallback_hits << "#{t.defined_class}##{t.method_id}"
       end
     end
@@ -1044,7 +1053,9 @@ begin
         c_tp.w15_parent
         (t_a - t_b).to_i
         t_a.in_time_zone("America/Sao_Paulo").to_date
+        t_sp.strftime("%d/%m/%Y")
         I18n.l(t_sp, format: "%d/%m/%Y")
+        I18n.l(d_test, format: "%d/%m/%Y")
       end
     end
     assert_eq([], ruby_fallback_hits, "Fastpaths remain active (0 Ruby fallbacks) after unrelated def reader/[]/-/now")
