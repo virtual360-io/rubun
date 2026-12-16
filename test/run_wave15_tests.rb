@@ -18,7 +18,9 @@ require "active_support"
 require "active_support/all"
 require "active_record"
 require "action_dispatch"
+require "action_controller"
 require "action_view"
+require "useragent"
 require "rails/rack/logger"
 
 ROOT = File.expand_path("..", __dir__)
@@ -1525,7 +1527,201 @@ ensure
   Time.zone_default = prev_def
 end
 
-# 10g. GC.compact stress across all Wave 15 / 23 / 24 / 25 caches!
+# ── 11. Wave 26: URL Context Skip, Base UrlHelper (Constrained + Multi-Query/Anchor),
+#        options_for_select, Zero-Array dom_id, and BrowserBlocker Cache ──────────────────
+
+# 11a. Unconstrained + Constrained UrlHelper#call, Multi-Query + Anchor, SCRIPT_NAME & Deopts
+w26_routes = ActionDispatch::Routing::RouteSet.new
+w26_routes.draw do
+  get "/items/:id", to: "items#show", as: :w26_item
+  get "/slugs/:slug/items/:id",
+      to: "items#show",
+      as: :w26_constrained_item,
+      constraints: { slug: /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/, id: /\d+/ }
+  get "/files/*path", to: "files#show", as: :w26_glob_file
+end
+
+class W26TestController < ActionController::Base
+end
+W26TestController.include(w26_routes.url_helpers)
+
+class W26TrailingController < ActionController::Base
+  self.default_url_options = { trailing_slash: true }
+end
+W26TrailingController.include(w26_routes.url_helpers)
+
+class W26CustomUrlOptsController < ActionController::Base
+  def url_options
+    super.merge(trailing_slash: true)
+  end
+end
+W26CustomUrlOptsController.include(w26_routes.url_helpers)
+
+w26_make_vc = lambda do |ctrl_cls, env_extra = {}|
+  env = Rack::MockRequest.env_for("http://example.com/", env_extra)
+  req = ActionDispatch::Request.new(env)
+  req.routes = w26_routes
+  c = ctrl_cls.new
+  c.set_request!(req)
+  c.set_response!(ActionDispatch::Response.new)
+  [c, c.view_context]
+end
+
+w26_ctrl, w26_vc = w26_make_vc.call(W26TestController)
+w26_rec = W15Parent.first
+
+# Warm up + repeat to test cache hits
+3.times do
+  assert_eq("/items/#{w26_rec.id}", w26_vc.w26_item_path(w26_rec), "W26 unconstrained item_path via view")
+  assert_eq("/items/#{w26_rec.id}", w26_ctrl.w26_item_path(w26_rec), "W26 unconstrained item_path via ctrl")
+  assert_eq("/slugs/alpha-1/items/42", w26_vc.w26_constrained_item_path("alpha-1", 42), "W26 constrained path (str, int)")
+  assert_eq("/slugs/alpha-1/items/#{w26_rec.id}", w26_vc.w26_constrained_item_path("alpha-1", w26_rec), "W26 constrained path (str, AR)")
+end
+
+# Constraint violation MUST fall back and raise ActionController::UrlGenerationError
+bad_slug_raised = false
+begin
+  w26_vc.w26_constrained_item_path("BAD_SLUG!!", 42)
+rescue ActionController::UrlGenerationError
+  bad_slug_raised = true
+end
+assert_eq(true, bad_slug_raised, "W26 constrained route rejects invalid slug with UrlGenerationError")
+
+bad_id_raised = false
+begin
+  w26_vc.w26_constrained_item_path("alpha-1", "not-a-num")
+rescue ActionController::UrlGenerationError
+  bad_id_raised = true
+end
+assert_eq(true, bad_id_raised, "W26 constrained route rejects invalid id with UrlGenerationError")
+
+# Multi-key sorted query params + anchor + nil/bool/tilde/special chars
+assert_eq(
+  "/slugs/alpha-1/items/42?a=hi+there&flag=true&off=false&tilde=a~b&z=2#sec%201/2?q",
+  w26_vc.w26_constrained_item_path("alpha-1", 42, z: 2, a: "hi there", skip: nil, flag: true, off: false, tilde: "a~b", anchor: "sec 1/2?q"),
+  "W26 constrained multi-query + anchor + tilde + nil skip"
+)
+assert_eq("/slugs/alpha-1/items/42#", w26_vc.w26_constrained_item_path("alpha-1", 42, anchor: ""), "W26 empty anchor emits #")
+assert_eq("/slugs/alpha-1/items/42", w26_vc.w26_constrained_item_path("alpha-1", 42, anchor: nil, x: nil), "W26 nil anchor & nil query omitted")
+assert_eq("/slugs/alpha-1/items/42?a-b=2&a=3&a_b=1", w26_vc.w26_constrained_item_path("alpha-1", 42, a_b: 1, "a-b" => 2, a: 3), "W26 exact Hash#to_query byte sort order (a-b < a= < a_b)")
+assert_eq("/slugs/alpha-1/items/42?k=", w26_vc.w26_constrained_item_path("alpha-1", 42, k: ""), "W26 empty query value preserved")
+assert_eq("/items/42.json", w26_vc.w26_item_path(42, format: :json), "W26 format option falls back cleanly")
+assert_eq("/files/a/b/c.txt", w26_vc.w26_glob_file_path("a/b/c.txt"), "W26 glob route falls back cleanly")
+
+# SCRIPT_NAME & ORIGINAL_SCRIPT_NAME must NOT be bypassed
+_, w26_sub_vc = w26_make_vc.call(W26TestController, "SCRIPT_NAME" => "/mounted")
+assert_eq("/mounted/slugs/alpha-1/items/42", w26_sub_vc.w26_constrained_item_path("alpha-1", 42), "W26 non-empty SCRIPT_NAME respected")
+w26_osn_env = Rack::MockRequest.env_for("http://example.com/", "ORIGINAL_SCRIPT_NAME" => "/orig")
+w26_osn_req = ActionDispatch::Request.new(w26_osn_env)
+w26_osn_ctrl = W26TestController.new
+w26_osn_ctrl.set_request!(w26_osn_req)
+w26_osn_ctrl.set_response!(ActionDispatch::Response.new)
+assert_eq("/orig/items/42", w26_osn_ctrl.view_context.w26_item_path(42), "W26 cross-origin ORIGINAL_SCRIPT_NAME respected")
+
+# Custom default_url_options & custom url_options deopt
+_, w26_tr_vc = w26_make_vc.call(W26TrailingController)
+assert_eq("/items/42/", w26_tr_vc.w26_item_path(42), "W26 custom default_url_options trailing_slash respected")
+_, w26_cuo_vc = w26_make_vc.call(W26CustomUrlOptsController)
+assert_eq("/items/42/", w26_cuo_vc.w26_item_path(42), "W26 overridden url_options respected")
+
+# In-place mutation of default_url_options must immediately take effect on cached controller class!
+begin
+  W26TestController.default_url_options[:trailing_slash] = true
+  _, w26_mut_vc = w26_make_vc.call(W26TestController)
+  assert_eq("/items/42/", w26_mut_vc.w26_item_path(42), "W26 in-place default_url_options mutation respected")
+ensure
+  W26TestController.default_url_options.delete(:trailing_slash)
+end
+_, w26_restored_vc = w26_make_vc.call(W26TestController)
+assert_eq("/items/42", w26_restored_vc.w26_item_path(42), "W26 restored default_url_options fastpath")
+
+# 11b. ActionView::RecordIdentifier#dom_id Zero-Array Fastpath + Deopt
+w26_loaded = W15Parent.find(w26_rec.id)
+w26_new = W15Parent.new
+assert_eq("w15_parent_#{w26_loaded.id}", w26_vc.dom_id(w26_loaded), "W26 dom_id zero-Array persisted")
+assert_eq("result_w15_parent_#{w26_loaded.id}", w26_vc.dom_id(w26_loaded, :result), "W26 dom_id zero-Array symbol prefix")
+assert_eq("card_w15_parent_#{w26_loaded.id}", w26_vc.dom_id(w26_loaded, "card"), "W26 dom_id zero-Array string prefix")
+assert_eq("new_w15_parent", w26_vc.dom_id(w26_new), "W26 dom_id zero-Array new record")
+assert_eq("edit_w15_parent", w26_vc.dom_id(w26_new, :edit), "W26 dom_id zero-Array new record with prefix")
+
+class W26CustomKeyParent < W15Parent
+  self.table_name = "w15_parents"
+  def to_key
+    [999_001]
+  end
+end
+w26_ck = W26CustomKeyParent.find(w26_rec.id)
+assert_eq("w26_custom_key_parent_999001", w26_vc.dom_id(w26_ck), "W26 dom_id custom to_key respected")
+
+class W26CustomModelParent < W15Parent
+  self.table_name = "w15_parents"
+  def to_model
+    W15Parent.new
+  end
+end
+w26_cm = W26CustomModelParent.find(w26_rec.id)
+assert_eq("new_w15_parent", w26_vc.dom_id(w26_cm), "W26 dom_id custom to_model respected")
+
+# 11c. ActionView::Helpers::FormOptionsHelper#options_for_select
+s_pass = "<option value=\"x\">X</option>".html_safe
+assert_true(w26_vc.options_for_select(s_pass).equal?(s_pass), "W26 options_for_select String passthrough identity")
+empty_ofs = w26_vc.options_for_select([])
+assert_eq("", empty_ofs, "W26 options_for_select empty array")
+assert_true(empty_ofs.html_safe?, "W26 options_for_select returns SafeBuffer")
+assert_eq(
+  "<option selected=\"selected\" value=\"a\">a</option>\n<option value=\"b\">b</option>",
+  w26_vc.options_for_select(["a", "b"], "a"),
+  "W26 options_for_select scalar strings"
+)
+assert_eq(
+  "<option value=\"v&amp;&lt;&quot;&#39;\">A &amp; &lt;B&gt; &#39;&quot;x&quot;</option>\n<option value=\"\">Safe &amp; <b>bold</b></option>\n<option value=\"\"></option>\n<option selected=\"selected\" value=\"42\">sym</option>",
+  w26_vc.options_for_select([["A & <B> '\"x\"", "v&<\"'"], ["Safe &amp; <b>bold</b>".html_safe, ""], [nil, nil], [:sym, 42]], 42),
+  "W26 options_for_select pairs + HTML escape + html_safe text + nil/sym/int"
+)
+assert_eq(
+  "<option selected=\"selected\" value=\"1\">One</option>\n<option selected=\"selected\" value=\"2\">Two</option>",
+  w26_vc.options_for_select([["One", 1], ["Two", 2]], [1, "2"]),
+  "W26 options_for_select multi-selected array"
+)
+assert_eq("<option value=\"\">Foo</option>", w26_vc.options_for_select([["Foo", nil]], nil), "W26 options_for_select nil selected selects nothing")
+assert_eq("<option selected=\"selected\" value=\"\">Foo</option>", w26_vc.options_for_select([["Foo", ""]], ""), "W26 options_for_select empty string selected matches empty")
+assert_eq("<option selected=\"selected\" value=\"false\">No</option>\n<option value=\"true\">Yes</option>", w26_vc.options_for_select([["No", false], ["Yes", true]], false), "W26 options_for_select false selected matches false")
+assert_eq("<option value=\"x&amp;&quot;y\">A&amp;B</option>", w26_vc.options_for_select([["A&B", "x&\"y"]]), "W26 options_for_select plain value escapes &")
+assert_eq("<option value=\"x&&quot;y\">A&B</option>", w26_vc.options_for_select([["A&B".html_safe, "x&\"y".html_safe]]), "W26 options_for_select SafeBuffer value falls back to exact Rails behavior")
+assert_eq(
+  "<option selected=\"selected\" value=\"1\">One</option>\n<option disabled=\"disabled\" value=\"2\">Two</option>",
+  w26_vc.options_for_select([["One", 1], ["Two", 2]], selected: 1, disabled: 2),
+  "W26 options_for_select Hash selected:/disabled: fallback"
+)
+assert_eq(
+  "<option class=\"hi\" value=\"1\">One</option>",
+  w26_vc.options_for_select([["One", 1, { class: "hi" }]]),
+  "W26 options_for_select 3-elem attr tuple fallback"
+)
+assert_eq(
+  "<option data-x=\"1\" value=\"One\">One</option>",
+  w26_vc.options_for_select([["One", { data: { x: 1 } }]]),
+  "W26 options_for_select 2-elem with Hash attr fallback"
+)
+
+# 11d. ActionController::AllowBrowser::BrowserBlocker#blocked? 64-slot cache
+ua_chrome130 = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+ua_chrome100 = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Safari/537.36"
+ua_bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+make_bb_req = ->(ua) { ActionDispatch::Request.new(Rack::MockRequest.env_for("http://example.com/", ua ? { "HTTP_USER_AGENT" => ua } : {})) }
+
+3.times do
+  assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome130), versions: :modern).blocked?, "W26 BrowserBlocker Chrome 130 allowed (:modern)")
+  assert_eq(true, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome100), versions: :modern).blocked?, "W26 BrowserBlocker Chrome 100 blocked (:modern)")
+  assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(nil), versions: :modern).blocked?, "W26 BrowserBlocker nil UA allowed")
+  assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call("   \t\n "), versions: :modern).blocked?, "W26 BrowserBlocker blank UA allowed")
+  assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_bot), versions: :modern).blocked?, "W26 BrowserBlocker bot allowed")
+  assert_eq(true, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome130), versions: { chrome: 135 }).blocked?, "W26 BrowserBlocker custom Hash blocks Chrome 130 < 135")
+  assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome130), versions: { chrome: 120, safari: 17.2 }).blocked?, "W26 BrowserBlocker custom Hash allows Chrome 130 >= 120")
+  assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome130), versions: { safari: 17.2, chrome: 120 }).blocked?, "W26 BrowserBlocker canonical key order hit")
+end
+
+# 10g. GC.compact stress across all Wave 15 / 23 / 24 / 25 / 26 caches!
 if GC.respond_to?(:verify_compaction_references)
   GC.verify_compaction_references(expand_heap: true, toward: :empty)
   assert_eq("cards", "card".pluralize, "Inflector survives GC.compact")
@@ -1537,6 +1733,23 @@ if GC.respond_to?(:verify_compaction_references)
   Time.zone = "America/Sao_Paulo"
   assert_eq(ActiveSupport::TimeWithZone, 75.minutes.ago.class, "W25 Duration/TWZ caches survive GC.compact")
   assert_eq({ minutes: 75 }, 75.minutes.parts, "W25 DUR_PARTS_CACHE15 survives GC.compact")
+  assert_eq("/slugs/alpha-1/items/42?a=1&b=2#top", w26_vc.w26_constrained_item_path("alpha-1", 42, b: 2, a: 1, anchor: "top"), "W26 URL plan & ctx caches survive GC.compact")
+  assert_eq("result_w15_parent_#{w26_loaded.id}", w26_vc.dom_id(w26_loaded, :result), "W26 dom_id cache survives GC.compact")
+  assert_eq("<option selected=\"selected\" value=\"a\">a</option>", w26_vc.options_for_select(["a"], "a"), "W26 options_for_select survives GC.compact")
+  assert_eq(true, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome100), versions: :modern).blocked?, "W26 BrowserBlocker cache survives GC.compact")
+end
+
+# Wave 26 watchpoint deopt: monkey-patch option_value_selected? -> must deopt cleanly!
+orig_ovs = ActionView::Helpers::FormOptionsHelper.instance_method(:option_value_selected?)
+begin
+  ActionView::Helpers::FormOptionsHelper.define_method(:option_value_selected?) { |val, _sel| val == "b" }
+  assert_eq(
+    "<option value=\"a\">a</option>\n<option selected=\"selected\" disabled=\"disabled\" value=\"b\">b</option>",
+    w26_vc.options_for_select(["a", "b"], nil),
+    "W26 options_for_select watchpoint deopt on option_value_selected?"
+  )
+ensure
+  ActionView::Helpers::FormOptionsHelper.define_method(:option_value_selected?, orig_ovs)
 end
 
 # 9f. Watchpoint deopt tests (run LAST because they intentionally monkey-patch!)

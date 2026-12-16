@@ -19,6 +19,7 @@ pub static mut rubun_str_ops_clean: c_int = 1;
 pub static mut rubun_wave23_tz_epoch: u64 = 1;
 pub static mut rubun_wave23_loc_epoch: u64 = 1;
 pub static mut rubun_wave24_assoc_epoch: u64 = 1;
+pub static mut rubun_wave26_url_epoch: u64 = 1;
 pub static mut rubun_struct_method_epoch: u64 = 1;
 pub static mut rubun_yjit_active: bool = false;
 
@@ -2481,6 +2482,34 @@ static mut id_wp_default_scope: ID = 0;
 static mut id_wp_default_extensions: ID = 0;
 static mut id_wp_extensions: ID = 0;
 static mut id_wp_create: ID = 0;
+static mut id_wp_url_options: ID = 0;
+static mut id_wp_optimize_routes_p: ID = 0;
+static mut id_wp__routes: ID = 0;
+static mut id_wp_default_url_options: ID = 0;
+static mut id_wp_controller: ID = 0;
+static mut id_wp_script_name: ID = 0;
+static mut id_wp_original_script_name: ID = 0;
+static mut id_wp_engine_script_name: ID = 0;
+static mut id_wp_routes: ID = 0;
+static mut id_wp_user_agent: ID = 0;
+static mut id_wp_options_for_select: ID = 0;
+static mut id_wp_option_text_and_value: ID = 0;
+static mut id_wp_option_html_attributes: ID = 0;
+static mut id_wp_option_value_selected_p: ID = 0;
+static mut id_wp_extract_selected_and_disabled: ID = 0;
+static mut id_wp_option: ID = 0;
+static mut id_wp_tag_builder: ID = 0;
+static mut id_wp_blocked_p: ID = 0;
+static mut id_wp_unsupported_browser_p: ID = 0;
+static mut id_wp_user_agent_ver_reported_p: ID = 0;
+static mut id_wp_parsed_user_agent: ID = 0;
+static mut id_wp_expanded_versions: ID = 0;
+static mut id_wp_parse: ID = 0;
+static mut id_wp_to_key: ID = 0;
+static mut id_wp_primary_key: ID = 0;
+static mut id_wp_id_m: ID = 0;
+static mut id_wp__read_attribute: ID = 0;
+static mut id_wp_to_model: ID = 0;
 static mut rubun_mEnumerable_wp: VALUE = QNIL;
 static mut rubun_cData_wp: VALUE = QNIL;
 static mut rubun_struct_has_mixin: bool = false;
@@ -2566,6 +2595,37 @@ unsafe fn rubun_wp_check_wave23_inval(id: ID) {
         || id == id_wp_create
     {
         rubun_wave24_assoc_epoch = rubun_wave24_assoc_epoch.wrapping_add(1);
+    }
+    if id == id_wp_url_options
+        || id == id_wp_optimize_routes_p
+        || id == id_wp__routes
+        || id == id_wp_default_url_options
+        || id == id_wp_controller
+        || id == id_wp_script_name
+        || id == id_wp_original_script_name
+        || id == id_wp_engine_script_name
+        || id == id_wp_routes
+        || id == id_wp_user_agent
+        || id == id_wp_options_for_select
+        || id == id_wp_option_text_and_value
+        || id == id_wp_option_html_attributes
+        || id == id_wp_option_value_selected_p
+        || id == id_wp_extract_selected_and_disabled
+        || id == id_wp_option
+        || id == id_wp_tag_builder
+        || id == id_wp_blocked_p
+        || id == id_wp_unsupported_browser_p
+        || id == id_wp_user_agent_ver_reported_p
+        || id == id_wp_parsed_user_agent
+        || id == id_wp_expanded_versions
+        || id == id_wp_parse
+        || id == id_wp_to_key
+        || id == id_wp_primary_key
+        || id == id_wp_id_m
+        || id == id_wp__read_attribute
+        || id == id_wp_to_model
+    {
+        rubun_wave26_url_epoch = rubun_wave26_url_epoch.wrapping_add(1);
     }
 }
 
@@ -2843,6 +2903,34 @@ pub unsafe fn rubun_install_watchpoints() {
         id_wp_default_extensions = rb_intern(c"default_extensions".as_ptr());
         id_wp_extensions = rb_intern(c"extensions".as_ptr());
         id_wp_create = rb_intern(c"create".as_ptr());
+        id_wp_url_options = rb_intern(c"url_options".as_ptr());
+        id_wp_optimize_routes_p = rb_intern(c"optimize_routes_generation?".as_ptr());
+        id_wp__routes = rb_intern(c"_routes".as_ptr());
+        id_wp_default_url_options = rb_intern(c"default_url_options".as_ptr());
+        id_wp_controller = rb_intern(c"controller".as_ptr());
+        id_wp_script_name = rb_intern(c"script_name".as_ptr());
+        id_wp_original_script_name = rb_intern(c"original_script_name".as_ptr());
+        id_wp_engine_script_name = rb_intern(c"engine_script_name".as_ptr());
+        id_wp_routes = rb_intern(c"routes".as_ptr());
+        id_wp_user_agent = rb_intern(c"user_agent".as_ptr());
+        id_wp_options_for_select = rb_intern(c"options_for_select".as_ptr());
+        id_wp_option_text_and_value = rb_intern(c"option_text_and_value".as_ptr());
+        id_wp_option_html_attributes = rb_intern(c"option_html_attributes".as_ptr());
+        id_wp_option_value_selected_p = rb_intern(c"option_value_selected?".as_ptr());
+        id_wp_extract_selected_and_disabled = rb_intern(c"extract_selected_and_disabled".as_ptr());
+        id_wp_option = rb_intern(c"option".as_ptr());
+        id_wp_tag_builder = rb_intern(c"tag_builder".as_ptr());
+        id_wp_blocked_p = rb_intern(c"blocked?".as_ptr());
+        id_wp_unsupported_browser_p = rb_intern(c"unsupported_browser?".as_ptr());
+        id_wp_user_agent_ver_reported_p = rb_intern(c"user_agent_version_reported?".as_ptr());
+        id_wp_parsed_user_agent = rb_intern(c"parsed_user_agent".as_ptr());
+        id_wp_expanded_versions = rb_intern(c"expanded_versions".as_ptr());
+        id_wp_parse = rb_intern(c"parse".as_ptr());
+        id_wp_to_key = rb_intern(c"to_key".as_ptr());
+        id_wp_primary_key = rb_intern(c"primary_key".as_ptr());
+        id_wp_id_m = rb_intern(c"id".as_ptr());
+        id_wp__read_attribute = rb_intern(c"_read_attribute".as_ptr());
+        id_wp_to_model = rb_intern(c"to_model".as_ptr());
         let m_enum = crate::patch_rt::rubun_lookup_const_path(c"Enumerable".as_ptr());
         if rb_type_p(m_enum, RUBY_T_MODULE) {
             rubun_mEnumerable_wp = m_enum;
