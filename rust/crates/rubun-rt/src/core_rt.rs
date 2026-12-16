@@ -2680,6 +2680,15 @@ pub unsafe fn rubun_add(a: VALUE, b: VALUE) -> VALUE {
     rb_funcallv(a, rubun_id_plus, 1, &b)
 }
 
+#[inline(never)]
+unsafe fn rubun_sub_slow(a: VALUE, b: VALUE) -> VALUE {
+    let v = crate::fast_wave15::rubun_twz_minus_inline(a, b);
+    if v != QUNDEF {
+        return v;
+    }
+    rb_funcallv(a, rubun_id_minus, 1, &b)
+}
+
 #[inline]
 pub unsafe fn rubun_sub(a: VALUE, b: VALUE) -> VALUE {
     if fixnum_p(a) && fixnum_p(b) {
@@ -2694,7 +2703,7 @@ pub unsafe fn rubun_sub(a: VALUE, b: VALUE) -> VALUE {
     if rb_float_type_p(a) && rb_float_type_p(b) {
         return rb_float_new(rfloat_value(a) - rfloat_value(b));
     }
-    rb_funcallv(a, rubun_id_minus, 1, &b)
+    rubun_sub_slow(a, b)
 }
 
 #[inline]
@@ -4427,7 +4436,17 @@ pub unsafe fn rubun_thread_current(recv: VALUE) -> VALUE {
     if recv == rb_cThread {
         return rb_thread_current();
     }
-    rb_funcallv(recv, rb_intern(c"current".as_ptr()), 0, ptr::null())
+    if recv == rb_cTime {
+        let v = crate::fast_wave15::rubun_time_current_inline();
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    static mut id_cur: ID = 0;
+    if id_cur == 0 {
+        id_cur = rb_intern(c"current".as_ptr());
+    }
+    rb_funcallv(recv, id_cur, 0, ptr::null())
 }
 
 #[inline]

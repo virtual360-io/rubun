@@ -130,13 +130,25 @@ static mut id_orig_i18n_store_trans: ID = 0;
 static mut id_orig_i18n_reload: ID = 0;
 static mut id_m_i18n_owned_by: ID = 0;
 static mut I18N_OWNED_BY_BASE_EP: u64 = 0;
+static mut I18N_OWNED_BY_STILL_STOCK: bool = true;
+
+#[inline(always)]
+unsafe fn i18n_owned_by_still_stock() -> bool {
+    if id_m_i18n_owned_by == 0 {
+        return true;
+    }
+    let cur = rubun_epoch_for_id(id_m_i18n_owned_by);
+    if cur == I18N_OWNED_BY_BASE_EP {
+        return I18N_OWNED_BY_STILL_STOCK;
+    }
+    I18N_OWNED_BY_STILL_STOCK = stock_method(c_I18nConfig15, id_m_i18n_owned_by, b"/i18n/config.rb");
+    I18N_OWNED_BY_BASE_EP = cur;
+    I18N_OWNED_BY_STILL_STOCK
+}
 
 #[inline(always)]
 unsafe fn i18n_config_fast() -> VALUE {
-    if nil_p(c_Fiber15)
-        || nil_p(c_I18nConfig15)
-        || (id_m_i18n_owned_by != 0 && rubun_epoch_for_id(id_m_i18n_owned_by) != I18N_OWNED_BY_BASE_EP)
-    {
+    if nil_p(c_Fiber15) || nil_p(c_I18nConfig15) || !i18n_owned_by_still_stock() {
         return QUNDEF;
     }
     let cur = rb_funcallv(c_Fiber15, id_m_i18n_aref, 1, &sym_i18n_config);
@@ -683,17 +695,305 @@ unsafe extern "C" fn rubun_join_part_extract_record(
  * ============================================================================ */
 
 static mut c_ASTimeWithZone15: VALUE = QNIL;
+static mut c_ASTimeZone15: VALUE = QNIL;
+static mut c_Date15: VALUE = QNIL;
 static mut id_ivar_twz15_utc: ID = 0;
 static mut id_ivar_twz15_is_utc: ID = 0;
 static mut id_ivar_twz15_period: ID = 0;
 static mut id_ivar_twz15_tz: ID = 0;
+static mut id_ivar_twz15_time: ID = 0;
+static mut id_ivar_time_zone_default15: ID = 0;
+static mut sym_time_zone15: VALUE = QNIL;
 static mut id_m_period_for_utc15: ID = 0;
 static mut id_m_utc_total_offset15: ID = 0;
+static mut id_m_abbreviation15: ID = 0;
 static mut id_m_utc_p15: ID = 0;
 static mut id_m_utc_offset15: ID = 0;
+static mut id_m_civil15: ID = 0;
+static mut id_m_strftime15: ID = 0;
+static mut id_m_now15: ID = 0;
+static mut id_m_time_now15: ID = 0;
+static mut id_m_zone15: ID = 0;
+static mut id_m_current15: ID = 0;
+static mut id_m_tz_aref15: ID = 0;
+static mut id_m_twz_minus15: ID = 0;
+
+static mut BASE_TIME_NOW_EP: u64 = 0;
+static mut TIME_NOW_STILL_C: bool = true;
+static mut BASE_TZ_TIME_NOW_EP: u64 = 0;
+static mut TZ_TIME_NOW_STILL_STOCK: bool = true;
+static mut BASE_TIME_ZONE_EP: u64 = 0;
+static mut TIME_ZONE_STILL_STOCK: bool = true;
+static mut BASE_TIME_CURRENT_EP: u64 = 0;
+static mut BASE_TZ_AREF_EP: u64 = 0;
+static mut TZ_AREF_STILL_STOCK: bool = true;
+static mut BASE_TWZ_MINUS_EP: u64 = 0;
+static mut TWZ_CORE_READY: bool = false;
+static mut TIME_CURRENT_READY: bool = false;
+
+#[inline(always)]
+unsafe fn rt_method_still_active(target: VALUE, id: ID, cached_ep: *mut u64) -> bool {
+    let cur = rubun_epoch_for_id(id);
+    if cur == *cached_ep {
+        return true;
+    }
+    let e = rubun_mt_lookup(target, id);
+    if !e.is_null() && (*e).overridden == 0 {
+        *cached_ep = cur;
+        return true;
+    }
+    false
+}
+
+#[inline(always)]
+unsafe fn time_now_still_c() -> bool {
+    let cur = rubun_epoch_for_id(id_m_now15);
+    if cur == BASE_TIME_NOW_EP {
+        return TIME_NOW_STILL_C;
+    }
+    // Stock CRuby Time.now is a C method (source_location == nil); travel_to/stubs define Ruby Time.now.
+    let scls = rb_singleton_class(rb_cTime);
+    let sym = id2sym(id_m_now15);
+    let um = rb_funcallv(scls, id_m_inst_method15, 1, &sym);
+    let loc = crate::rubun_raw_source_location(um);
+    TIME_NOW_STILL_C = nil_p(loc);
+    BASE_TIME_NOW_EP = cur;
+    TIME_NOW_STILL_C
+}
+
+#[inline(always)]
+unsafe fn tz_time_now_still_stock() -> bool {
+    let cur = rubun_epoch_for_id(id_m_time_now15);
+    if cur == BASE_TZ_TIME_NOW_EP {
+        return TZ_TIME_NOW_STILL_STOCK;
+    }
+    TZ_TIME_NOW_STILL_STOCK = stock_method(c_ASTimeZone15, id_m_time_now15, b"/active_support/values/time_zone.rb");
+    BASE_TZ_TIME_NOW_EP = cur;
+    TZ_TIME_NOW_STILL_STOCK
+}
+
+#[inline(always)]
+unsafe fn time_zone_still_stock() -> bool {
+    let cur = rubun_epoch_for_id(id_m_zone15);
+    if cur == BASE_TIME_ZONE_EP {
+        return TIME_ZONE_STILL_STOCK;
+    }
+    TIME_ZONE_STILL_STOCK = stock_method(rb_singleton_class(rb_cTime), id_m_zone15, b"/active_support/core_ext/time/zones.rb");
+    BASE_TIME_ZONE_EP = cur;
+    TIME_ZONE_STILL_STOCK
+}
+
+#[inline(always)]
+unsafe fn tz_aref_still_stock() -> bool {
+    let cur = rubun_epoch_for_id(id_m_tz_aref15);
+    if cur == BASE_TZ_AREF_EP {
+        return TZ_AREF_STILL_STOCK;
+    }
+    TZ_AREF_STILL_STOCK = stock_method(rb_singleton_class(c_ASTimeZone15), id_m_tz_aref15, b"/active_support/values/time_zone.rb");
+    BASE_TZ_AREF_EP = cur;
+    TZ_AREF_STILL_STOCK
+}
 
 static mut id_orig_twz_xmlschema: ID = 0;
 static mut id_orig_time_xmlschema: ID = 0;
+static mut id_orig_twz_minus: ID = 0;
+static mut id_orig_twz_to_i: ID = 0;
+static mut id_orig_twz_to_f: ID = 0;
+static mut id_orig_twz_in_time_zone: ID = 0;
+static mut id_orig_twz_to_date: ID = 0;
+static mut id_orig_time_current: ID = 0;
+static mut id_orig_tz_now: ID = 0;
+
+// 32-slot TZInfo period window cache keyed by ActiveSupport::TimeZone pointer + UTC sec window.
+const TZ_WIN_CAP: usize = 32;
+
+#[derive(Clone, Copy)]
+struct TzWinEntry {
+    const_epoch: u64,
+    start_sec: i64,
+    end_sec: i64,
+    offset_sec: i32,
+    is_utc: bool,
+    valid: bool,
+}
+
+static mut TZ_WIN_CACHE: [TzWinEntry; TZ_WIN_CAP] = [TzWinEntry {
+    const_epoch: 0,
+    start_sec: 0,
+    end_sec: 0,
+    offset_sec: 0,
+    is_utc: false,
+    valid: false,
+}; TZ_WIN_CAP];
+static mut TZ_WIN_ROOTS: VALUE = QNIL; // 2 VALUEs/slot: [tz, period]
+
+#[inline]
+unsafe fn tz_win_lookup(tz: VALUE, utc_t: VALUE, utc_sec: i64) -> Option<(VALUE, i32, bool)> {
+    if nil_p(c_ASTimeZone15) || special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone15 {
+        return None;
+    }
+    if nil_p(TZ_WIN_ROOTS) {
+        TZ_WIN_ROOTS = rb_ary_new_capa((TZ_WIN_CAP * 2) as c_long);
+        rb_ary_store(TZ_WIN_ROOTS, (TZ_WIN_CAP * 2 - 1) as c_long, QNIL);
+        rubun_gc_pin(TZ_WIN_ROOTS);
+    }
+    let slot = (((tz as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+    let e = &TZ_WIN_CACHE[slot];
+    let ep = rubun_const_epoch;
+    if e.valid
+        && e.const_epoch == ep
+        && rarray_aref(TZ_WIN_ROOTS, (slot * 2) as isize) == tz
+        && utc_sec >= e.start_sec
+        && utc_sec < e.end_sec
+    {
+        return Some((
+            rarray_aref(TZ_WIN_ROOTS, (slot * 2 + 1) as isize),
+            e.offset_sec,
+            e.is_utc,
+        ));
+    }
+    // Slow miss: ask tz.period_for_utc(utc_t) once and extract exact transition bounds.
+    let period = rb_funcallv(tz, id_m_period_for_utc15, 1, &utc_t);
+    if special_const_p(period) {
+        return None;
+    }
+    let pcls = rbasic_class(period);
+    let (start_sec, end_sec) = if !nil_p(c_TZOffsetPeriod15) && pcls == c_TZOffsetPeriod15 {
+        (i64::MIN, i64::MAX)
+    } else if !nil_p(c_TZTransPeriod15) && pcls == c_TZTransPeriod15 {
+        let st = rb_attr_get(period, id_ivar_tz_start_tr);
+        let et = rb_attr_get(period, id_ivar_tz_end_tr);
+        let s = if nil_p(st) {
+            i64::MIN
+        } else if !special_const_p(st) && rbasic_class(st) == c_TZTransition15 {
+            let v = rb_attr_get(st, id_ivar_tz_ts_val);
+            if fixnum_p(v) { fix2long(v) as i64 } else { return None; }
+        } else {
+            return None;
+        };
+        let en = if nil_p(et) {
+            i64::MAX
+        } else if !special_const_p(et) && rbasic_class(et) == c_TZTransition15 {
+            let v = rb_attr_get(et, id_ivar_tz_ts_val);
+            if fixnum_p(v) { fix2long(v) as i64 } else { return None; }
+        } else {
+            return None;
+        };
+        (s, en)
+    } else {
+        return None;
+    };
+    let off_v = rb_funcallv(period, id_m_utc_total_offset15, 0, ptr::null());
+    if !fixnum_p(off_v) {
+        return None;
+    }
+    let off = fix2long(off_v) as i32;
+    let abbr = rb_funcallv(period, id_m_abbreviation15, 0, ptr::null());
+    let is_utc = exact_str_p(abbr)
+        && rstring_len(abbr) == 3
+        && {
+            let b = std::slice::from_raw_parts(rstring_ptr(abbr), 3);
+            b == b"UTC" || b == b"UCT"
+        };
+    if utc_sec >= start_sec && utc_sec < end_sec {
+        rb_ary_store(TZ_WIN_ROOTS, (slot * 2) as c_long, tz);
+        rb_ary_store(TZ_WIN_ROOTS, (slot * 2 + 1) as c_long, period);
+        TZ_WIN_CACHE[slot] = TzWinEntry {
+            const_epoch: ep,
+            start_sec,
+            end_sec,
+            offset_sec: off,
+            is_utc,
+            valid: true,
+        };
+    }
+    Some((period, off, is_utc))
+}
+
+// 32-slot cache for ActiveSupport::TimeZone[name_str] lookups (e.g. "America/Sao_Paulo", "UTC").
+const TZ_NAME_CAP: usize = 32;
+const TZ_NAME_MAX_LEN: usize = 48;
+
+#[derive(Clone, Copy)]
+struct TzNameEntry {
+    const_epoch: u64,
+    hash: u64,
+    len: u8,
+    valid: bool,
+    bytes: [u8; TZ_NAME_MAX_LEN],
+}
+
+static mut TZ_NAME_CACHE: [TzNameEntry; TZ_NAME_CAP] = [TzNameEntry {
+    const_epoch: 0,
+    hash: 0,
+    len: 0,
+    valid: false,
+    bytes: [0u8; TZ_NAME_MAX_LEN],
+}; TZ_NAME_CAP];
+static mut TZ_NAME_ROOTS: VALUE = QNIL; // 1 VALUE/slot: tz
+
+#[inline]
+unsafe fn tz_find_by_name_fast(name_str: VALUE) -> VALUE {
+    if nil_p(c_ASTimeZone15) || !exact_str_p(name_str) || !tz_aref_still_stock() {
+        return QUNDEF;
+    }
+    let len = rstring_len(name_str) as usize;
+    if len == 0 || len > TZ_NAME_MAX_LEN {
+        return QUNDEF;
+    }
+    if nil_p(TZ_NAME_ROOTS) {
+        TZ_NAME_ROOTS = rb_ary_new_capa(TZ_NAME_CAP as c_long);
+        rb_ary_store(TZ_NAME_ROOTS, (TZ_NAME_CAP - 1) as c_long, QNIL);
+        rubun_gc_pin(TZ_NAME_ROOTS);
+    }
+    let bytes = std::slice::from_raw_parts(rstring_ptr(name_str), len);
+    let h = fnv1a_bytes(0xcbf29ce484222325, bytes);
+    let slot = (h as usize) & (TZ_NAME_CAP - 1);
+    let ep = rubun_const_epoch;
+    let e = &TZ_NAME_CACHE[slot];
+    if e.valid
+        && e.const_epoch == ep
+        && e.hash == h
+        && (e.len as usize) == len
+        && &e.bytes[..len] == bytes
+    {
+        return rarray_aref(TZ_NAME_ROOTS, slot as isize);
+    }
+    let tz = rb_funcallv(c_ASTimeZone15, id_m_tz_aref15, 1, &name_str);
+    if !special_const_p(tz) && rbasic_class(tz) == c_ASTimeZone15 {
+        rb_ary_store(TZ_NAME_ROOTS, slot as c_long, tz);
+        let ent = &mut TZ_NAME_CACHE[slot];
+        ent.const_epoch = ep;
+        ent.hash = h;
+        ent.len = len as u8;
+        ent.bytes[..len].copy_from_slice(bytes);
+        ent.valid = true;
+        return tz;
+    }
+    QUNDEF
+}
+
+#[inline(always)]
+unsafe fn alloc_twz_fast(tz: VALUE, utc_t: VALUE, period: VALUE, is_utc: bool) -> VALUE {
+    // Exact 5-ivar Ruby 4.0 shape order for ActiveSupport::TimeWithZone!
+    static mut ivc_set_tz: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_set_time: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_set_utc: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_set_period: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_set_is_utc: RubunIvarCache = RubunIvarCache::new();
+    let twz = rb_obj_alloc(c_ASTimeWithZone15);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_set_tz), twz, id_ivar_twz15_tz, tz);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_set_time), twz, id_ivar_twz15_time, QNIL);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_set_utc), twz, id_ivar_twz15_utc, utc_t);
+    rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_set_period), twz, id_ivar_twz15_period, period);
+    rubun_ivar_set_ic(
+        ptr::addr_of_mut!(ivc_set_is_utc),
+        twz,
+        id_ivar_twz15_is_utc,
+        if is_utc { QTRUE } else { QFALSE },
+    );
+    twz
+}
 
 /// Howard Hinnant's branchless Gregorian days-since-1970-01-01 to (year, month, day).
 #[inline(always)]
@@ -830,9 +1130,18 @@ unsafe extern "C" fn rubun_twz_xmlschema(argc: c_int, argv: *mut VALUE, self_val
                         return s;
                     }
                 } else {
+                    static mut ivc_twz_tz: RubunIvarCache = RubunIvarCache::new();
+                    let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_tz), self_val, id_ivar_twz15_tz);
+                    if let Some((_per, off, _iu)) = tz_win_lookup(tz, utc_t, sec) {
+                        if off % 60 == 0 {
+                            let s = format_iso8601_str(sec, nsec, off, true, prec);
+                            if s != QUNDEF {
+                                return s;
+                            }
+                        }
+                    }
                     let mut period = rb_attr_get(self_val, id_ivar_twz15_period);
                     if nil_p(period) {
-                        let tz = rb_attr_get(self_val, id_ivar_twz15_tz);
                         if !special_const_p(tz) {
                             period = rb_funcallv(tz, id_m_period_for_utc15, 1, &utc_t);
                             rb_ivar_set(self_val, id_ivar_twz15_period, period);
@@ -886,6 +1195,512 @@ unsafe extern "C" fn rubun_time_xmlschema(argc: c_int, argv: *mut VALUE, self_va
         }
     }
     rb_funcallv(self_val, id_orig_time_xmlschema, argc, argv as *const VALUE)
+}
+
+#[inline(always)]
+unsafe fn twz_minus_core(self_val: VALUE, other: VALUE) -> VALUE {
+    if !special_const_p(self_val)
+        && rbasic_class(self_val) == c_ASTimeWithZone15
+        && !special_const_p(other)
+    {
+        let ocls = rbasic_class(other);
+        if ocls == c_ASTimeWithZone15 || ocls == rb_cTime {
+            static mut ivc_sub_u1: RubunIvarCache = RubunIvarCache::new();
+            static mut ivc_sub_u2: RubunIvarCache = RubunIvarCache::new();
+            let u1 = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_sub_u1), self_val, id_ivar_twz15_utc);
+            let u2 = if ocls == c_ASTimeWithZone15 {
+                rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_sub_u2), other, id_ivar_twz15_utc)
+            } else {
+                other
+            };
+            if !special_const_p(u1)
+                && rbasic_class(u1) == rb_cTime
+                && !special_const_p(u2)
+                && rbasic_class(u2) == rb_cTime
+            {
+                let mut s1: i64 = 0;
+                let mut ns1: i64 = 0;
+                let mut s2: i64 = 0;
+                let mut ns2: i64 = 0;
+                rubun_shim_time_timespec(u1, &mut s1, &mut ns1);
+                rubun_shim_time_timespec(u2, &mut s2, &mut ns2);
+                let ds = s1.wrapping_sub(s2);
+                if ds.abs() < (1i64 << 45) {
+                    let diff = (ds as f64) + ((ns1 - ns2) as f64) / 1_000_000_000.0;
+                    return rb_float_new(diff);
+                }
+            }
+        }
+    }
+    QUNDEF
+}
+
+pub(crate) unsafe fn rubun_twz_minus_inline(a: VALUE, b: VALUE) -> VALUE {
+    if !TWZ_CORE_READY
+        || !rt_method_still_active(c_ASTimeWithZone15, id_m_twz_minus15, ptr::addr_of_mut!(BASE_TWZ_MINUS_EP))
+    {
+        return QUNDEF;
+    }
+    twz_minus_core(a, b)
+}
+
+unsafe extern "C" fn rubun_twz_minus(self_val: VALUE, other: VALUE) -> VALUE {
+    let v = twz_minus_core(self_val, other);
+    if v != QUNDEF {
+        return v;
+    }
+    rb_funcallv(self_val, id_orig_twz_minus, 1, &other)
+}
+
+unsafe extern "C" fn rubun_twz_to_i(self_val: VALUE) -> VALUE {
+    if rbasic_class(self_val) == c_ASTimeWithZone15 {
+        static mut ivc_toi_u: RubunIvarCache = RubunIvarCache::new();
+        let u = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_toi_u), self_val, id_ivar_twz15_utc);
+        if !special_const_p(u) && rbasic_class(u) == rb_cTime {
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            rubun_shim_time_timespec(u, &mut sec, &mut nsec);
+            if fixable(sec) {
+                return long2fix(sec);
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_twz_to_i, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_twz_to_f(self_val: VALUE) -> VALUE {
+    if rbasic_class(self_val) == c_ASTimeWithZone15 {
+        static mut ivc_tof_u: RubunIvarCache = RubunIvarCache::new();
+        let u = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tof_u), self_val, id_ivar_twz15_utc);
+        if !special_const_p(u) && rbasic_class(u) == rb_cTime {
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            rubun_shim_time_timespec(u, &mut sec, &mut nsec);
+            if sec.abs() < (1i64 << 45) {
+                return rb_float_new((sec as f64) + (nsec as f64) / 1_000_000_000.0);
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_twz_to_f, 0, ptr::null())
+}
+
+#[inline(always)]
+unsafe fn current_time_zone_fast() -> VALUE {
+    if !time_zone_still_stock() {
+        return QUNDEF;
+    }
+    let mut tz = crate::rails_rt::rubun_ies_lookup_key(sym_time_zone15);
+    if tz == QUNDEF {
+        return QUNDEF;
+    }
+    if nil_p(tz) {
+        tz = rb_attr_get(rb_cTime, id_ivar_time_zone_default15);
+    }
+    tz
+}
+
+unsafe extern "C" fn rubun_twz_in_time_zone(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if argc <= 1 && rbasic_class(self_val) == c_ASTimeWithZone15 && !nil_p(c_ASTimeZone15) {
+        let tz = if argc == 0 {
+            current_time_zone_fast()
+        } else {
+            let arg = *argv;
+            if !special_const_p(arg) && rbasic_class(arg) == c_ASTimeZone15 {
+                arg
+            } else if exact_str_p(arg) {
+                tz_find_by_name_fast(arg)
+            } else {
+                QUNDEF
+            }
+        };
+        if tz != QUNDEF && !special_const_p(tz) && rbasic_class(tz) == c_ASTimeZone15 {
+            static mut ivc_itz_tz: RubunIvarCache = RubunIvarCache::new();
+            static mut ivc_itz_u: RubunIvarCache = RubunIvarCache::new();
+            let cur_tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_itz_tz), self_val, id_ivar_twz15_tz);
+            if tz == cur_tz {
+                return self_val;
+            }
+            let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_itz_u), self_val, id_ivar_twz15_utc);
+            if !special_const_p(utc_t) && rbasic_class(utc_t) == rb_cTime {
+                let mut sec: i64 = 0;
+                let mut nsec: i64 = 0;
+                rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+                if let Some((period, _off, is_utc)) = tz_win_lookup(tz, utc_t, sec) {
+                    return alloc_twz_fast(tz, utc_t, period, is_utc);
+                }
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_twz_in_time_zone, argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_twz_to_date(self_val: VALUE) -> VALUE {
+    if rbasic_class(self_val) == c_ASTimeWithZone15 && !nil_p(c_Date15) {
+        static mut ivc_td_u: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_td_iu: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_td_tz: RubunIvarCache = RubunIvarCache::new();
+        let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_td_u), self_val, id_ivar_twz15_utc);
+        if !special_const_p(utc_t) && rbasic_class(utc_t) == rb_cTime {
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+            let is_utc = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_td_iu), self_val, id_ivar_twz15_is_utc);
+            let off_opt = if is_utc == QTRUE {
+                Some(0i32)
+            } else {
+                let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_td_tz), self_val, id_ivar_twz15_tz);
+                tz_win_lookup(tz, utc_t, sec).map(|(_, off, _)| off)
+            };
+            if let Some(off) = off_opt {
+                let days = (sec + off as i64).div_euclid(86400);
+                let (year, mon, day) = civil_from_days(days);
+                if (1..=9999).contains(&year) {
+                    let args = [int2fix(year), int2fix(mon as i64), int2fix(day as i64)];
+                    return rb_funcallv(c_Date15, id_m_civil15, 3, args.as_ptr());
+                }
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_twz_to_date, 0, ptr::null())
+}
+
+#[inline(always)]
+unsafe fn tz_now_core(tz: VALUE) -> VALUE {
+    if !time_now_still_c() || !tz_time_now_still_stock() {
+        return QUNDEF;
+    }
+    if special_const_p(tz) || rbasic_class(tz) != c_ASTimeZone15 {
+        return QUNDEF;
+    }
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) != 0 {
+        return QUNDEF;
+    }
+    let utc_t = rb_time_timespec_new(&ts, c_int::MAX - 1);
+    if let Some((period, _off, is_utc)) = tz_win_lookup(tz, utc_t, ts.tv_sec as i64) {
+        return alloc_twz_fast(tz, utc_t, period, is_utc);
+    }
+    QUNDEF
+}
+
+pub(crate) unsafe fn rubun_time_current_inline() -> VALUE {
+    if !TIME_CURRENT_READY
+        || !rt_method_still_active(
+            rb_singleton_class(rb_cTime),
+            id_m_current15,
+            ptr::addr_of_mut!(BASE_TIME_CURRENT_EP),
+        )
+    {
+        return QUNDEF;
+    }
+    let tz = current_time_zone_fast();
+    if tz != QUNDEF && !nil_p(tz) {
+        return tz_now_core(tz);
+    }
+    QUNDEF
+}
+
+unsafe extern "C" fn rubun_time_current(self_val: VALUE) -> VALUE {
+    if self_val == rb_cTime {
+        let tz = current_time_zone_fast();
+        if tz != QUNDEF && !nil_p(tz) {
+            let v = tz_now_core(tz);
+            if v != QUNDEF {
+                return v;
+            }
+        }
+    }
+    rb_funcallv(self_val, id_orig_time_current, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_tz_now(self_val: VALUE) -> VALUE {
+    let v = tz_now_core(self_val);
+    if v != QUNDEF {
+        return v;
+    }
+    rb_funcallv(self_val, id_orig_tz_now, 0, ptr::null())
+}
+
+/* ============================================================================
+ * 3c. I18n::Base#localize/#l & ActionView::Helpers::TranslationHelper#localize/#l
+ * ============================================================================ */
+
+static mut sym_i18n_format15: VALUE = QNIL;
+static mut id_cvar_enforce_avail15: ID = 0;
+static mut id_cvar_avail_set15: ID = 0;
+static mut id_m_i18n_localize15: ID = 0;
+static mut BASE_I18N_LOCALIZE_EP: u64 = 0;
+static mut id_orig_i18n_localize: ID = 0;
+static mut id_orig_av_localize: ID = 0;
+static mut I18N_LOC_READY: bool = false;
+
+// GC-pinned 2-element Array [@@available_locales_set, symbol_locale] for compaction-safe cache
+static mut I18N_AVAIL_ROOT: VALUE = QNIL;
+
+#[inline(always)]
+unsafe fn i18n_locale_allowed_fast(locale: VALUE) -> bool {
+    if locale == QFALSE || nil_p(locale) || nil_p(c_I18nConfig15) {
+        return false;
+    }
+    if rb_cvar_defined(c_I18nConfig15, id_cvar_enforce_avail15) == QFALSE {
+        return false;
+    }
+    if !rtest(rb_cvar_get(c_I18nConfig15, id_cvar_enforce_avail15)) {
+        return true;
+    }
+    if rb_cvar_defined(c_I18nConfig15, id_cvar_avail_set15) == QFALSE {
+        return false;
+    }
+    let aset = rb_cvar_get(c_I18nConfig15, id_cvar_avail_set15);
+    if special_const_p(aset) {
+        return false;
+    }
+    if nil_p(I18N_AVAIL_ROOT) {
+        I18N_AVAIL_ROOT = rb_ary_new_capa(2);
+        rb_ary_store(I18N_AVAIL_ROOT, 0, QNIL);
+        rb_ary_store(I18N_AVAIL_ROOT, 1, QNIL);
+        rubun_gc_pin(I18N_AVAIL_ROOT);
+    }
+    if symbol_p(locale)
+        && rarray_aref(I18N_AVAIL_ROOT, 0) == aset
+        && rarray_aref(I18N_AVAIL_ROOT, 1) == locale
+    {
+        return true;
+    }
+    if rtest(rb_funcallv(aset, id_m_include_p15, 1, &locale)) {
+        if symbol_p(locale) {
+            rb_ary_store(I18N_AVAIL_ROOT, 0, aset);
+            rb_ary_store(I18N_AVAIL_ROOT, 1, locale);
+        }
+        return true;
+    }
+    false
+}
+
+struct I18nLocKw {
+    ok: bool,
+    fmt: VALUE,
+    locale: VALUE,
+}
+
+unsafe extern "C" fn i18n_loc_kw_cb(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let st = &mut *(arg as *mut I18nLocKw);
+    if k == sym_i18n_format15 {
+        st.fmt = v;
+        ST_CONTINUE
+    } else if k == sym_i18n_locale {
+        st.locale = v;
+        ST_CONTINUE
+    } else {
+        st.ok = false;
+        ST_STOP
+    }
+}
+
+#[inline(always)]
+fn fmt_is_pure_numeric_strftime(b: &[u8]) -> bool {
+    let n = b.len();
+    if n == 0 || n > 64 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'%' {
+            if i + 1 >= n {
+                return false;
+            }
+            match b[i + 1] {
+                b'Y' | b'y' | b'm' | b'd' | b'H' | b'M' | b'S' | b'%' => {
+                    i += 2;
+                }
+                _ => return false,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+#[inline]
+unsafe fn format_twz_numeric_strftime(
+    twz: VALUE,
+    fmt_bytes: &[u8],
+) -> VALUE {
+    static mut ivc_loc_u: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_loc_iu: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_loc_tz: RubunIvarCache = RubunIvarCache::new();
+    let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_loc_u), twz, id_ivar_twz15_utc);
+    if special_const_p(utc_t) || rbasic_class(utc_t) != rb_cTime {
+        return QUNDEF;
+    }
+    let mut sec: i64 = 0;
+    let mut nsec: i64 = 0;
+    rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+    let is_utc = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_loc_iu), twz, id_ivar_twz15_is_utc);
+    let off = if is_utc == QTRUE {
+        0i32
+    } else {
+        let tz = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_loc_tz), twz, id_ivar_twz15_tz);
+        match tz_win_lookup(tz, utc_t, sec) {
+            Some((_, o, _)) => o,
+            None => return QUNDEF,
+        }
+    };
+    let local_sec = sec + (off as i64);
+    let days = local_sec.div_euclid(86400);
+    let rem = local_sec.rem_euclid(86400) as u32;
+    let (year, mon, day) = civil_from_days(days);
+    if !(0..=9999).contains(&year) {
+        return QUNDEF;
+    }
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sc = rem % 60;
+
+    let mut out = [0u8; 128];
+    let mut pos = 0usize;
+    let n = fmt_bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if fmt_bytes[i] == b'%' {
+            let c = fmt_bytes[i + 1];
+            i += 2;
+            match c {
+                b'Y' => {
+                    if pos + 4 > out.len() { return QUNDEF; }
+                    put_4d(&mut out, pos, year as u32);
+                    pos += 4;
+                }
+                b'y' => {
+                    if pos + 2 > out.len() { return QUNDEF; }
+                    put_2d(&mut out, pos, (year as u32) % 100);
+                    pos += 2;
+                }
+                b'm' => {
+                    if pos + 2 > out.len() { return QUNDEF; }
+                    put_2d(&mut out, pos, mon);
+                    pos += 2;
+                }
+                b'd' => {
+                    if pos + 2 > out.len() { return QUNDEF; }
+                    put_2d(&mut out, pos, day);
+                    pos += 2;
+                }
+                b'H' => {
+                    if pos + 2 > out.len() { return QUNDEF; }
+                    put_2d(&mut out, pos, hour);
+                    pos += 2;
+                }
+                b'M' => {
+                    if pos + 2 > out.len() { return QUNDEF; }
+                    put_2d(&mut out, pos, min);
+                    pos += 2;
+                }
+                b'S' => {
+                    if pos + 2 > out.len() { return QUNDEF; }
+                    put_2d(&mut out, pos, sc);
+                    pos += 2;
+                }
+                b'%' => {
+                    if pos + 1 > out.len() { return QUNDEF; }
+                    out[pos] = b'%';
+                    pos += 1;
+                }
+                _ => return QUNDEF,
+            }
+        } else {
+            if pos + 1 > out.len() { return QUNDEF; }
+            out[pos] = fmt_bytes[i];
+            pos += 1;
+            i += 1;
+        }
+    }
+    rb_utf8_str_new(out.as_ptr() as *const c_char, pos as c_long)
+}
+
+#[inline]
+unsafe fn i18n_localize_fast(argc: c_int, argv: *mut VALUE) -> VALUE {
+    if !I18N_LOC_READY || argc != 2 || rb_keyword_given_p() == 0 {
+        return QUNDEF;
+    }
+    let obj = *argv;
+    let kw = *argv.add(1);
+    if special_const_p(obj) || !exact_hash_p(kw) || rhash_size(kw) == 0 || rhash_size(kw) > 2 {
+        return QUNDEF;
+    }
+    let mut kws = I18nLocKw {
+        ok: true,
+        fmt: QNIL,
+        locale: QNIL,
+    };
+    rb_hash_foreach(kw, i18n_loc_kw_cb, &mut kws as *mut I18nLocKw as VALUE);
+    if !kws.ok || !exact_str_p(kws.fmt) {
+        return QUNDEF;
+    }
+    let fbytes = std::slice::from_raw_parts(rstring_ptr(kws.fmt), rstring_len(kws.fmt) as usize);
+    if !fmt_is_pure_numeric_strftime(fbytes) {
+        return QUNDEF;
+    }
+    let locale = if !nil_p(kws.locale) { kws.locale } else { i18n_locale_fast() };
+    let backend = i18n_backend_fast();
+    if special_const_p(backend)
+        || rbasic_class(backend) != c_I18nSimple15
+        || !i18n_locale_allowed_fast(locale)
+    {
+        return QUNDEF;
+    }
+    let ocls = rbasic_class(obj);
+    if !nil_p(c_ASTimeWithZone15) && ocls == c_ASTimeWithZone15 {
+        let enc = rb_enc_get_index(kws.fmt);
+        if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            return format_twz_numeric_strftime(obj, fbytes);
+        }
+        return QUNDEF;
+    }
+    if (!nil_p(c_Date15) && ocls == c_Date15) || ocls == rb_cTime {
+        return rb_funcallv(obj, id_m_strftime15, 1, &kws.fmt);
+    }
+    QUNDEF
+}
+
+unsafe extern "C" fn rubun_i18n_localize(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if self_val == m_I18n15 {
+        let v = i18n_localize_fast(argc, argv);
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_funcallv_kw(
+        self_val,
+        id_orig_i18n_localize,
+        argc,
+        argv as *const VALUE,
+        rb_pass_called_keywords(),
+    )
+}
+
+unsafe extern "C" fn rubun_av_localize(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if rt_method_still_active(m_I18nBase15, id_m_i18n_localize15, ptr::addr_of_mut!(BASE_I18N_LOCALIZE_EP)) {
+        let v = i18n_localize_fast(argc, argv);
+        if v != QUNDEF {
+            return v;
+        }
+    }
+    rb_funcallv_kw(
+        self_val,
+        id_orig_av_localize,
+        argc,
+        argv as *const VALUE,
+        rb_pass_called_keywords(),
+    )
 }
 
 /* ============================================================================
@@ -2203,16 +3018,25 @@ static mut REFL_CACHE_EPOCHS: [u64; REFL_CACHE_CAP] = [u64::MAX; REFL_CACHE_CAP]
 // GC-pinned Ruby Array: 2 VALUEs per slot [model_cls, refls_hash]
 static mut REFL_CACHE_ROOTS: VALUE = QNIL;
 
+static mut m_ARAssociations15: VALUE = QNIL;
 static mut m_ARReflectionCM15: VALUE = QNIL;
 static mut c_ARBelongsToRefl15: VALUE = QNIL;
 static mut c_ARHasOneRefl15: VALUE = QNIL;
 static mut c_ARHasManyRefl15: VALUE = QNIL;
 static mut c_ARHabtmRefl15: VALUE = QNIL;
+static mut c_ARThroughRefl15: VALUE = QNIL;
+static mut c_ARSingularAssoc15: VALUE = QNIL;
+static mut c_ARCollectionAssoc15: VALUE = QNIL;
 static mut c_ARBelongsToAssoc15: VALUE = QNIL;
 static mut c_ARHasOneAssoc15: VALUE = QNIL;
 static mut c_ARHasManyAssoc15: VALUE = QNIL;
+static mut c_ARHasManyThroughAssoc15: VALUE = QNIL;
 static mut c_PreloaderBranch15: VALUE = QNIL;
 static mut c_Set15: VALUE = QNIL;
+static mut AR_ASSOC_WRAPPED15: bool = false;
+static mut DEP_GUARD_WRAPPED15: bool = false;
+static mut id_m_through_refl15: ID = 0;
+static mut id_m_belongs_to_p15: ID = 0;
 
 static mut id_m__reflections15: ID = 0;
 static mut id_m_class_attr_refls15: ID = 0;
@@ -2272,6 +3096,18 @@ unsafe fn ensure_assoc_classes_resolved() {
         let v = rubun_lookup_const_path(c"ActiveRecord::Reflection::HasAndBelongsToManyReflection".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) { c_ARHabtmRefl15 = v; rubun_gc_pin(v); }
     }
+    if nil_p(c_ARThroughRefl15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Reflection::ThroughReflection".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARThroughRefl15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARSingularAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::SingularAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARSingularAssoc15 = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARCollectionAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::CollectionAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARCollectionAssoc15 = v; rubun_gc_pin(v); }
+    }
     if !ASSOC_BASE_STOCK {
         let c_as = rubun_lookup_const_path(c"ActiveRecord::Associations::Association".as_ptr());
         if rb_type_p(c_as, RUBY_T_CLASS) {
@@ -2322,6 +3158,13 @@ unsafe fn ensure_assoc_classes_resolved() {
         let v = rubun_lookup_const_path(c"ActiveRecord::Associations::HasAndBelongsToManyAssociation".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) {
             c_ARHabtmAssoc15 = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(c_ARHasManyThroughAssoc15) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Associations::HasManyThroughAssociation".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_ARHasManyThroughAssoc15 = v;
             rubun_gc_pin(v);
         }
     }
@@ -2561,7 +3404,13 @@ static mut id_orig_wc_empty: ID = 0;
 static mut id_orig_conn_spec_name: ID = 0;
 static mut id_orig_ar_core_hash: ID = 0;
 
-static mut ASSOC_READER_BASE_EP: u64 = 0;
+const AR_READER_CAP: usize = 128;
+static mut AR_READER_STATE: [(u64, bool); AR_READER_CAP] = [(u64::MAX, false); AR_READER_CAP];
+static mut AR_READER_ROOTS: VALUE = QNIL;
+
+const HMT_REFL_CAP: usize = 64;
+static mut HMT_REFL_STATE: [(u64, bool); HMT_REFL_CAP] = [(u64::MAX, false); HMT_REFL_CAP];
+static mut HMT_REFL_ROOTS: VALUE = QNIL;
 
 const CP15_CAP: usize = 128;
 static mut CP15_STATE: [(u64, bool); CP15_CAP] = [(u64::MAX, false); CP15_CAP];
@@ -2573,9 +3422,108 @@ static mut PK15_ROOTS: VALUE = QNIL;
 
 #[inline]
 unsafe fn assoc_reader_guard_ep() -> u64 {
-    rubun_epoch_for_id(id_m_association15)
+    rubun_mixin_epoch
+        .wrapping_add(rubun_epoch_for_id(id_m_association15))
         .wrapping_add(rubun_epoch_for_id(id_m_dep_guard15))
         .wrapping_add(rubun_epoch_for_id(id_m_reader15))
+}
+
+unsafe fn method_stock_or_c_wrapper(mod_v: VALUE, mid: ID, suffix: &[u8], wrapped: bool) -> bool {
+    if stock_method(mod_v, mid, suffix) {
+        return true;
+    }
+    if wrapped {
+        let sym = id2sym(mid);
+        let um = rb_funcallv(mod_v, id_m_inst_method15, 1, &sym);
+        return nil_p(crate::rubun_raw_source_location(um));
+    }
+    false
+}
+
+#[inline]
+unsafe fn assoc_reader_model_stock(cls: VALUE) -> bool {
+    if nil_p(m_ARAssociations15) || nil_p(AR_READER_ROOTS) {
+        return false;
+    }
+    let ep = assoc_reader_guard_ep();
+    let slot = cls_slot128(cls);
+    if AR_READER_STATE[slot].0 == ep && rarray_aref(AR_READER_ROOTS, slot as isize) == cls {
+        return AR_READER_STATE[slot].1;
+    }
+    ensure_assoc_classes_resolved();
+    let mut ok = method_owner_eq(cls, id_m_association15, m_ARAssociations15)
+        && method_owner_eq(cls, id_m_dep_guard15, m_ARAssociations15)
+        && method_stock_or_c_wrapper(
+            m_ARAssociations15,
+            id_m_association15,
+            b"/active_record/associations.rb",
+            AR_ASSOC_WRAPPED15,
+        )
+        && method_stock_or_c_wrapper(
+            m_ARAssociations15,
+            id_m_dep_guard15,
+            b"/active_record/associations.rb",
+            DEP_GUARD_WRAPPED15,
+        );
+    if ok && !nil_p(c_ARSingularAssoc15) {
+        ok = stock_method(
+            c_ARSingularAssoc15,
+            id_m_reader15,
+            b"/active_record/associations/singular_association.rb",
+        );
+        if ok && !nil_p(c_ARBelongsToAssoc15) {
+            ok = method_owner_eq(c_ARBelongsToAssoc15, id_m_reader15, c_ARSingularAssoc15);
+        }
+        if ok && !nil_p(c_ARHasOneAssoc15) {
+            ok = method_owner_eq(c_ARHasOneAssoc15, id_m_reader15, c_ARSingularAssoc15);
+        }
+    }
+    if ok && !nil_p(c_ARCollectionAssoc15) {
+        ok = stock_method(
+            c_ARCollectionAssoc15,
+            id_m_reader15,
+            b"/active_record/associations/collection_association.rb",
+        );
+        if ok && !nil_p(c_ARHasManyAssoc15) {
+            ok = method_owner_eq(c_ARHasManyAssoc15, id_m_reader15, c_ARCollectionAssoc15);
+        }
+        if ok && !nil_p(c_ARHabtmAssoc15) {
+            ok = method_owner_eq(c_ARHabtmAssoc15, id_m_reader15, c_ARCollectionAssoc15);
+        }
+        if ok && !nil_p(c_ARHasManyThroughAssoc15) {
+            ok = method_owner_eq(c_ARHasManyThroughAssoc15, id_m_reader15, c_ARCollectionAssoc15);
+        }
+    }
+    rb_ary_store(AR_READER_ROOTS, slot as c_long, cls);
+    AR_READER_STATE[slot] = (ep, ok);
+    ok
+}
+
+#[inline]
+unsafe fn through_refl_non_belongs_to(refl: VALUE) -> bool {
+    if special_const_p(refl) || nil_p(c_ARThroughRefl15) || rbasic_class(refl) != c_ARThroughRefl15 {
+        return false;
+    }
+    if nil_p(HMT_REFL_ROOTS) {
+        HMT_REFL_ROOTS = rb_ary_new_capa(HMT_REFL_CAP as c_long);
+        rb_ary_store(HMT_REFL_ROOTS, (HMT_REFL_CAP - 1) as c_long, QNIL);
+        rubun_gc_pin(HMT_REFL_ROOTS);
+    }
+    let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    let slot = ((((refl as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize;
+    if HMT_REFL_STATE[slot].0 == ep && rarray_aref(HMT_REFL_ROOTS, slot as isize) == refl {
+        return HMT_REFL_STATE[slot].1;
+    }
+    let tr = rb_funcallv(refl, id_m_through_refl15, 0, ptr::null());
+    let dep = rb_funcallv(refl, rb_intern(c"deprecated?".as_ptr()), 0, ptr::null());
+    let kls = rb_funcallv(refl, rb_intern(c"klass".as_ptr()), 0, ptr::null());
+    let ok = !special_const_p(tr)
+        && !rtest(rb_funcallv(tr, id_m_belongs_to_p15, 0, ptr::null()))
+        && !rtest(dep)
+        && !nil_p(kls);
+    rb_ary_store(HMT_REFL_ROOTS, slot as c_long, refl);
+    HMT_REFL_STATE[slot] = (ep, ok);
+    ok
 }
 
 unsafe fn cp15_reset_scope_stock(cls: VALUE) -> bool {
@@ -2602,65 +3550,95 @@ unsafe fn cp15_reset_scope_stock(cls: VALUE) -> bool {
 unsafe extern "C" fn rubun_fast_assoc_reader(self_val: VALUE) -> VALUE {
     let mid = rb_frame_this_func();
     let sym = id2sym(mid);
-    if assoc_reader_guard_ep() == ASSOC_READER_BASE_EP {
+    if !special_const_p(self_val) && assoc_reader_model_stock(rbasic_class(self_val)) {
         static mut ivc_ac: RubunIvarCache = RubunIvarCache::new();
         let cache = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ac), self_val, id_ivar_assoc_cache15);
         if exact_hash_p(cache) {
             let assoc = rb_hash_lookup2(cache, sym, QUNDEF);
             if assoc != QUNDEF && !special_const_p(assoc) {
-                let refl = rb_attr_get(assoc, id_ivar_assoc_refl15);
-                if !special_const_p(refl)
-                    && rb_attr_get(refl, id_ivar_refl_deprecated15) == QFALSE
-                    && !nil_p(rb_attr_get(refl, id_ivar_refl_klass15))
-                {
+                static mut ivc_ar_refl: RubunIvarCache = RubunIvarCache::new();
+                static mut ivc_ar_dep: RubunIvarCache = RubunIvarCache::new();
+                static mut ivc_ar_cls: RubunIvarCache = RubunIvarCache::new();
+                let refl = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_refl), assoc, id_ivar_assoc_refl15);
+                if !special_const_p(refl) {
                     let acls = rbasic_class(assoc);
                     if acls != c_ARBelongsToAssoc15
                         && acls != c_ARHasManyAssoc15
                         && acls != c_ARHasOneAssoc15
                         && acls != c_ARHabtmAssoc15
+                        && acls != c_ARHasManyThroughAssoc15
                         && (nil_p(c_ARBelongsToAssoc15)
                             || nil_p(c_ARHasManyAssoc15)
                             || nil_p(c_ARHasOneAssoc15)
-                            || nil_p(c_ARHabtmAssoc15))
+                            || nil_p(c_ARHabtmAssoc15)
+                            || nil_p(c_ARHasManyThroughAssoc15))
                     {
                         ensure_assoc_classes_resolved();
                     }
-                    if !nil_p(c_ARBelongsToAssoc15) && acls == c_ARBelongsToAssoc15 {
-                        if rb_attr_get(assoc, id_ivar_assoc_loaded15) == QTRUE {
-                            let fk = rb_attr_get(refl, id_ivar_refl_fk15);
-                            if exact_str_p(fk) {
-                                let las = rb_attr_get(self_val, id_ivar_ar_attrs15);
-                                let cur = rubun_lazy_attr_fetch_value_fast(las, fk);
-                                if cur != QUNDEF {
-                                    let stale = rb_attr_get(assoc, id_ivar_assoc_stale15);
-                                    if cur == stale
-                                        || (exact_str_p(cur)
-                                            && exact_str_p(stale)
-                                            && rb_str_equal(cur, stale) == QTRUE)
-                                    {
-                                        return rb_attr_get(assoc, id_ivar_assoc_target15);
+                    static mut ivc_ar_loaded: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ar_stale: RubunIvarCache = RubunIvarCache::new();
+                    static mut ivc_ar_target: RubunIvarCache = RubunIvarCache::new();
+                    if !nil_p(c_ARHasManyThroughAssoc15) && acls == c_ARHasManyThroughAssoc15 {
+                        if through_refl_non_belongs_to(refl) {
+                            static mut ivc_ar_hmt_proxy: RubunIvarCache = RubunIvarCache::new();
+                            let proxy = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_hmt_proxy), assoc, id_ivar_assoc_proxy15);
+                            if !special_const_p(proxy)
+                                && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_stale), assoc, id_ivar_assoc_stale15))
+                                && cp15_reset_scope_stock(rbasic_class(proxy))
+                            {
+                                static mut ivc_cp_off: RubunIvarCache = RubunIvarCache::new();
+                                static mut ivc_cp_tak: RubunIvarCache = RubunIvarCache::new();
+                                static mut ivc_cp_scp: RubunIvarCache = RubunIvarCache::new();
+                                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_off), proxy, id_ivar_cp_offsets15, QNIL);
+                                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_tak), proxy, id_ivar_cp_take15, QNIL);
+                                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_scp), proxy, id_ivar_cp_scope15, QNIL);
+                                return proxy;
+                            }
+                        }
+                    } else if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_dep), refl, id_ivar_refl_deprecated15) == QFALSE
+                        && !nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_cls), refl, id_ivar_refl_klass15))
+                    {
+                        if !nil_p(c_ARBelongsToAssoc15) && acls == c_ARBelongsToAssoc15 {
+                            if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_loaded), assoc, id_ivar_assoc_loaded15) == QTRUE {
+                                let fk = rb_attr_get(refl, id_ivar_refl_fk15);
+                                if exact_str_p(fk) {
+                                    let las = rb_attr_get(self_val, id_ivar_ar_attrs15);
+                                    let cur = rubun_lazy_attr_fetch_value_fast(las, fk);
+                                    if cur != QUNDEF {
+                                        let stale = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_stale), assoc, id_ivar_assoc_stale15);
+                                        if cur == stale
+                                            || (exact_str_p(cur)
+                                                && exact_str_p(stale)
+                                                && rb_str_equal(cur, stale) == QTRUE)
+                                        {
+                                            return rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_target), assoc, id_ivar_assoc_target15);
+                                        }
                                     }
                                 }
                             }
-                        }
-                    } else if !nil_p(c_ARHasOneAssoc15) && acls == c_ARHasOneAssoc15 {
-                        if rb_attr_get(assoc, id_ivar_assoc_loaded15) == QTRUE
-                            && nil_p(rb_attr_get(assoc, id_ivar_assoc_stale15))
+                        } else if !nil_p(c_ARHasOneAssoc15) && acls == c_ARHasOneAssoc15 {
+                            if rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_loaded), assoc, id_ivar_assoc_loaded15) == QTRUE
+                                && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_stale), assoc, id_ivar_assoc_stale15))
+                            {
+                                return rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_target), assoc, id_ivar_assoc_target15);
+                            }
+                        } else if (!nil_p(c_ARHasManyAssoc15) && acls == c_ARHasManyAssoc15)
+                            || (!nil_p(c_ARHabtmAssoc15) && acls == c_ARHabtmAssoc15)
                         {
-                            return rb_attr_get(assoc, id_ivar_assoc_target15);
-                        }
-                    } else if (!nil_p(c_ARHasManyAssoc15) && acls == c_ARHasManyAssoc15)
-                        || (!nil_p(c_ARHabtmAssoc15) && acls == c_ARHabtmAssoc15)
-                    {
-                        let proxy = rb_attr_get(assoc, id_ivar_assoc_proxy15);
-                        if !special_const_p(proxy)
-                            && nil_p(rb_attr_get(assoc, id_ivar_assoc_stale15))
-                            && cp15_reset_scope_stock(rbasic_class(proxy))
-                        {
-                            rb_ivar_set(proxy, id_ivar_cp_offsets15, QNIL);
-                            rb_ivar_set(proxy, id_ivar_cp_take15, QNIL);
-                            rb_ivar_set(proxy, id_ivar_cp_scope15, QNIL);
-                            return proxy;
+                            static mut ivc_ar_proxy: RubunIvarCache = RubunIvarCache::new();
+                            let proxy = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_proxy), assoc, id_ivar_assoc_proxy15);
+                            if !special_const_p(proxy)
+                                && nil_p(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ar_stale), assoc, id_ivar_assoc_stale15))
+                                && cp15_reset_scope_stock(rbasic_class(proxy))
+                            {
+                                static mut ivc_cp_off: RubunIvarCache = RubunIvarCache::new();
+                                static mut ivc_cp_tak: RubunIvarCache = RubunIvarCache::new();
+                                static mut ivc_cp_scp: RubunIvarCache = RubunIvarCache::new();
+                                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_off), proxy, id_ivar_cp_offsets15, QNIL);
+                                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_tak), proxy, id_ivar_cp_take15, QNIL);
+                                rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_cp_scp), proxy, id_ivar_cp_scope15, QNIL);
+                                return proxy;
+                            }
                         }
                     }
                 }
@@ -2903,16 +3881,215 @@ unsafe extern "C" fn rubun_apply_inflections(argc: c_int, argv: *mut VALUE, self
 }
 
 /* ============================================================================
+ * 13. ActiveRecord::Associations::CollectionProxy — Loaded HasMany Fastpaths
+ * ============================================================================ */
+
+static mut id_ivar_cp_assoc15: ID = 0;
+static mut id_m_load_target15: ID = 0;
+static mut id_m_each15: ID = 0;
+static mut id_m_map15: ID = 0;
+static mut CP_LOAD_TARGET_BASE_EP: u64 = 0;
+
+static mut id_orig_cp_records: ID = 0;
+static mut id_orig_cp_load_target: ID = 0;
+static mut id_orig_cp_size: ID = 0;
+static mut id_orig_cp_length: ID = 0;
+static mut id_orig_cp_empty_p: ID = 0;
+static mut id_orig_cp_any_p: ID = 0;
+static mut id_orig_cp_to_ary: ID = 0;
+static mut id_orig_cp_to_a: ID = 0;
+static mut id_orig_cp_each: ID = 0;
+static mut id_orig_cp_map: ID = 0;
+static mut id_orig_cp_collect: ID = 0;
+
+#[inline(always)]
+unsafe fn cp_loaded_hm_target(self_val: VALUE) -> VALUE {
+    if special_const_p(self_val)
+        || !rt_method_still_active(
+            c_ARCollectionProxy15,
+            id_m_load_target15,
+            ptr::addr_of_mut!(CP_LOAD_TARGET_BASE_EP),
+        )
+    {
+        return QUNDEF;
+    }
+    if nil_p(c_ARHasManyAssoc15) || nil_p(c_ARHasManyThroughAssoc15) {
+        ensure_assoc_classes_resolved();
+    }
+    static mut ivc_cp_none: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_cp_assoc: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_hm_loaded: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_hm_target: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_hm_stale: RubunIvarCache = RubunIvarCache::new();
+    static mut ivc_hm_refl: RubunIvarCache = RubunIvarCache::new();
+    if rtest(rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cp_none), self_val, id_ivar_rel_none)) {
+        return QUNDEF;
+    }
+    let assoc = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_cp_assoc), self_val, id_ivar_cp_assoc15);
+    if !special_const_p(assoc) {
+        let acls = rbasic_class(assoc);
+        let eligible = (!nil_p(c_ARHasManyAssoc15) && acls == c_ARHasManyAssoc15)
+            || (!nil_p(c_ARHasManyThroughAssoc15)
+                && acls == c_ARHasManyThroughAssoc15
+                && nil_p(rubun_ivar_get_ic(
+                    ptr::addr_of_mut!(ivc_hm_stale),
+                    assoc,
+                    id_ivar_assoc_stale15,
+                ))
+                && through_refl_non_belongs_to(rubun_ivar_get_ic(
+                    ptr::addr_of_mut!(ivc_hm_refl),
+                    assoc,
+                    id_ivar_assoc_refl15,
+                )));
+        if eligible
+            && rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_loaded), assoc, id_ivar_assoc_loaded15)
+                == QTRUE
+        {
+            let target =
+                rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_hm_target), assoc, id_ivar_assoc_target15);
+            if exact_ary_p(target) {
+                return target;
+            }
+        }
+    }
+    QUNDEF
+}
+
+unsafe extern "C" fn rubun_cp_records(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return t;
+    }
+    rb_funcallv(self_val, id_orig_cp_records, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_cp_load_target(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return t;
+    }
+    rb_funcallv(self_val, id_orig_cp_load_target, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_cp_size(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return long2fix(rarray_len(t) as i64);
+    }
+    rb_funcallv(self_val, id_orig_cp_size, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_cp_length(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return long2fix(rarray_len(t) as i64);
+    }
+    rb_funcallv(self_val, id_orig_cp_length, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_cp_empty_p(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return if rarray_len(t) == 0 { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(self_val, id_orig_cp_empty_p, 0, ptr::null())
+}
+
+#[inline]
+unsafe fn rubun_cp_any_p_core(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+    has_block: bool,
+) -> VALUE {
+    if argc == 0 && !has_block {
+        let t = cp_loaded_hm_target(self_val);
+        if t != QUNDEF {
+            return if rarray_len(t) > 0 { QTRUE } else { QFALSE };
+        }
+    }
+    if has_block {
+        rb_funcall_passing_block(self_val, id_orig_cp_any_p, argc, argv as *const VALUE)
+    } else {
+        rb_funcallv(self_val, id_orig_cp_any_p, argc, argv as *const VALUE)
+    }
+}
+
+unsafe extern "C" fn rubun_cp_any_p(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    rubun_cp_any_p_core(argc, argv, self_val, rb_block_given_p() != 0)
+}
+
+unsafe extern "C" fn rubun_cp_any_p_fast(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    rubun_cp_any_p_core(argc, argv, self_val, false)
+}
+
+unsafe extern "C" fn rubun_cp_to_ary(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return rb_ary_dup(t);
+    }
+    rb_funcallv(self_val, id_orig_cp_to_ary, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_cp_to_a(self_val: VALUE) -> VALUE {
+    let t = cp_loaded_hm_target(self_val);
+    if t != QUNDEF {
+        return rb_ary_dup(t);
+    }
+    rb_funcallv(self_val, id_orig_cp_to_a, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_cp_each(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if argc == 0 && rb_block_given_p() != 0 {
+        let t = cp_loaded_hm_target(self_val);
+        if t != QUNDEF {
+            return rb_funcall_passing_block(t, id_m_each15, 0, ptr::null());
+        }
+    }
+    rb_funcall_passing_block(self_val, id_orig_cp_each, argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_cp_map(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if argc == 0 && rb_block_given_p() != 0 {
+        let t = cp_loaded_hm_target(self_val);
+        if t != QUNDEF {
+            if rarray_len(t) == 0 {
+                return rb_ary_new();
+            }
+            return rb_funcall_passing_block(t, id_m_map15, 0, ptr::null());
+        }
+    }
+    rb_funcall_passing_block(self_val, id_orig_cp_map, argc, argv as *const VALUE)
+}
+
+unsafe extern "C" fn rubun_cp_collect(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if argc == 0 && rb_block_given_p() != 0 {
+        let t = cp_loaded_hm_target(self_val);
+        if t != QUNDEF {
+            if rarray_len(t) == 0 {
+                return rb_ary_new();
+            }
+            return rb_funcall_passing_block(t, id_m_map15, 0, ptr::null());
+        }
+    }
+    rb_funcall_passing_block(self_val, id_orig_cp_collect, argc, argv as *const VALUE)
+}
+
+/* ============================================================================
  * Public Installer (idempotent, safe to call repeatedly on require)
  * ============================================================================ */
 
 pub unsafe fn install() {
     static mut INIT_IDS: bool = false;
     static mut DONE_I18N: bool = false;
+    static mut DONE_I18N_LOC: bool = false;
+    static mut DONE_AV_LOC: bool = false;
     static mut DONE_JOIN_PART: bool = false;
     static mut DONE_RES_HASH_ROWS: bool = false;
     static mut DONE_TWZ_ISO: bool = false;
+    static mut DONE_TWZ_CORE: bool = false;
     static mut DONE_TIME_ISO: bool = false;
+    static mut DONE_TIME_CURRENT: bool = false;
     static mut DONE_REMOTE_IP: bool = false;
     static mut DONE_AR_MERGER: bool = false;
     static mut DONE_TZ_PERIOD: bool = false;
@@ -2931,6 +4108,7 @@ pub unsafe fn install() {
     static mut DONE_WC_EMPTY: bool = false;
     static mut DONE_CONN_SPEC: bool = false;
     static mut DONE_AR_CORE_HASH: bool = false;
+    static mut DONE_CP_FAST: bool = false;
 
     if fast_skipped("wave15") {
         return;
@@ -2965,10 +4143,32 @@ pub unsafe fn install() {
         id_ivar_twz15_is_utc = rb_intern(c"@is_utc".as_ptr());
         id_ivar_twz15_period = rb_intern(c"@period".as_ptr());
         id_ivar_twz15_tz = rb_intern(c"@time_zone".as_ptr());
+        id_ivar_twz15_time = rb_intern(c"@time".as_ptr());
+        id_ivar_time_zone_default15 = rb_intern(c"@zone_default".as_ptr());
+        sym_time_zone15 = id2sym(rb_intern(c"time_zone".as_ptr()));
         id_m_period_for_utc15 = rb_intern(c"period_for_utc".as_ptr());
         id_m_utc_total_offset15 = rb_intern(c"utc_total_offset".as_ptr());
+        id_m_abbreviation15 = rb_intern(c"abbreviation".as_ptr());
         id_m_utc_p15 = rb_intern(c"utc?".as_ptr());
         id_m_utc_offset15 = rb_intern(c"utc_offset".as_ptr());
+        id_m_civil15 = rb_intern(c"civil".as_ptr());
+        id_m_strftime15 = rb_intern(c"strftime".as_ptr());
+        id_m_now15 = rb_intern(c"now".as_ptr());
+        id_m_time_now15 = rb_intern(c"time_now".as_ptr());
+        id_m_zone15 = rb_intern(c"zone".as_ptr());
+        id_m_current15 = rb_intern(c"current".as_ptr());
+        id_m_tz_aref15 = rb_intern(c"[]".as_ptr());
+        id_m_twz_minus15 = rb_intern(c"-".as_ptr());
+
+        sym_i18n_format15 = id2sym(rb_intern(c"format".as_ptr()));
+        id_cvar_enforce_avail15 = rb_intern(c"@@enforce_available_locales".as_ptr());
+        id_cvar_avail_set15 = rb_intern(c"@@available_locales_set".as_ptr());
+        id_m_i18n_localize15 = rb_intern(c"localize".as_ptr());
+
+        id_ivar_cp_assoc15 = rb_intern(c"@association".as_ptr());
+        id_m_load_target15 = rb_intern(c"load_target".as_ptr());
+        id_m_each15 = rb_intern(c"each".as_ptr());
+        id_m_map15 = rb_intern(c"map".as_ptr());
 
         id_ivar_gip_req15 = rb_intern(c"@req".as_ptr());
         id_ivar_gip_proxies15 = rb_intern(c"@proxies".as_ptr());
@@ -3083,6 +4283,8 @@ pub unsafe fn install() {
         id_m_dep_guard15 = rb_intern(c"deprecated_associations_api_guard".as_ptr());
         id_m_reader15 = rb_intern(c"reader".as_ptr());
         id_m_reset_scope15 = rb_intern(c"reset_scope".as_ptr());
+        id_m_through_refl15 = rb_intern(c"through_reflection".as_ptr());
+        id_m_belongs_to_p15 = rb_intern(c"belongs_to?".as_ptr());
         id_m_primary_key15 = rb_intern(c"primary_key".as_ptr());
         id_m_id15 = rb_intern(c"id".as_ptr());
         id_ivar_assoc_proxy15 = rb_intern(c"@proxy".as_ptr());
@@ -3504,6 +4706,11 @@ pub unsafe fn install() {
             && stock_method(m_assoc, id_guard, b"/active_record/associations.rb")
         {
             DONE_DEP_ASSOC_GUARD = true;
+            DEP_GUARD_WRAPPED15 = true;
+            if nil_p(m_ARAssociations15) {
+                m_ARAssociations15 = m_assoc;
+                rubun_gc_pin(m_assoc);
+            }
             id_orig_dep_assoc_guard = rb_intern(c"__rubun_orig_dep_assoc_guard".as_ptr());
             rubun_alias_once(m_assoc, id_orig_dep_assoc_guard, id_guard);
             rb_define_private_method(
@@ -3830,6 +5037,11 @@ pub unsafe fn install() {
                     let has_w12_assoc = rb_method_boundp(m_assoc, id_orig_assoc_prev, 0) != 0;
                     if has_w12_assoc || stock_method(m_assoc, id_assoc, b"/active_record/associations.rb") {
                         DONE_AR_ASSOCIATION = true;
+                        AR_ASSOC_WRAPPED15 = true;
+                        if nil_p(m_ARAssociations15) {
+                            m_ARAssociations15 = m_assoc;
+                            rubun_gc_pin(m_assoc);
+                        }
                         id_orig_ar_association = id_orig_assoc_prev;
                         if !has_w12_assoc {
                             rubun_alias_once(m_assoc, id_orig_ar_association, id_assoc);
@@ -3966,11 +5178,20 @@ pub unsafe fn install() {
                 CP15_ROOTS = rb_ary_new_capa(CP15_CAP as c_long);
                 rb_ary_store(CP15_ROOTS, (CP15_CAP - 1) as c_long, QNIL);
                 rubun_gc_pin(CP15_ROOTS);
+                AR_READER_ROOTS = rb_ary_new_capa(AR_READER_CAP as c_long);
+                rb_ary_store(AR_READER_ROOTS, (AR_READER_CAP - 1) as c_long, QNIL);
+                rubun_gc_pin(AR_READER_ROOTS);
+                if nil_p(m_ARAssociations15) {
+                    let ma = rubun_lookup_const_path(c"ActiveRecord::Associations".as_ptr());
+                    if rb_type_p(ma, RUBY_T_MODULE) {
+                        m_ARAssociations15 = ma;
+                        rubun_gc_pin(ma);
+                    }
+                }
                 rubun_aot_id_add(id_m_association15);
                 rubun_aot_id_add(id_m_dep_guard15);
                 rubun_aot_id_add(id_m_reader15);
                 rubun_aot_id_add(id_m_reset_scope15);
-                ASSOC_READER_BASE_EP = assoc_reader_guard_ep();
 
                 id_orig_builder_define_readers = rb_intern(c"__rubun_orig_builder_define_readers".as_ptr());
                 rubun_alias_once(scls, id_orig_builder_define_readers, id_dr);
@@ -4093,6 +5314,473 @@ pub unsafe fn install() {
             id_orig_ar_core_hash = rb_intern(c"__rubun_orig_ar_core_hash".as_ptr());
             rubun_alias_once(m_core, id_orig_ar_core_hash, id_h);
             rb_define_method(m_core, c"hash".as_ptr(), rubun_ar_core_hash as *const c_void, 0);
+        }
+    }
+
+    // Ensure Date, ActiveSupport::TimeWithZone, TimeZone & TZInfo period classes are cached when loaded.
+    if nil_p(c_ASTimeWithZone15) {
+        let c_twz = rubun_lookup_const_path(c"ActiveSupport::TimeWithZone".as_ptr());
+        if rb_type_p(c_twz, RUBY_T_CLASS) {
+            c_ASTimeWithZone15 = c_twz;
+            rubun_gc_pin(c_twz);
+        }
+    }
+    if nil_p(c_Date15) {
+        let cd = rubun_lookup_const_path(c"Date".as_ptr());
+        if rb_type_p(cd, RUBY_T_CLASS) {
+            c_Date15 = cd;
+            rubun_gc_pin(cd);
+        }
+    }
+    if nil_p(c_ASTimeZone15) {
+        let ctz = rubun_lookup_const_path(c"ActiveSupport::TimeZone".as_ptr());
+        if rb_type_p(ctz, RUBY_T_CLASS) {
+            c_ASTimeZone15 = ctz;
+            rubun_gc_pin(ctz);
+        }
+    }
+    if nil_p(c_TZTransPeriod15) {
+        let c_tp = rubun_lookup_const_path(c"TZInfo::TransitionsTimezonePeriod".as_ptr());
+        let c_op = rubun_lookup_const_path(c"TZInfo::OffsetTimezonePeriod".as_ptr());
+        let c_tr = rubun_lookup_const_path(c"TZInfo::TimezoneTransition".as_ptr());
+        if rb_type_p(c_tp, RUBY_T_CLASS) {
+            c_TZTransPeriod15 = c_tp;
+            rubun_gc_pin(c_tp);
+        }
+        if rb_type_p(c_op, RUBY_T_CLASS) {
+            c_TZOffsetPeriod15 = c_op;
+            rubun_gc_pin(c_op);
+        }
+        if rb_type_p(c_tr, RUBY_T_CLASS) {
+            c_TZTransition15 = c_tr;
+            rubun_gc_pin(c_tr);
+        }
+    }
+
+    // 13a. ActiveSupport::TimeWithZone#-, #to_i/#tv_sec, #to_f, #in_time_zone, #to_date
+    if !DONE_TWZ_CORE
+        && !fast_skipped("twz_fast_core")
+        && !nil_p(c_ASTimeWithZone15)
+        && !nil_p(c_ASTimeZone15)
+    {
+        let c_twz = c_ASTimeWithZone15;
+        let id_sub = id_m_twz_minus15;
+        let id_toi = rb_intern(c"to_i".as_ptr());
+        let id_tof = rb_intern(c"to_f".as_ptr());
+        let id_itz = rb_intern(c"in_time_zone".as_ptr());
+        let id_td = rb_intern(c"to_date".as_ptr());
+        if stock_method(c_twz, id_sub, b"/active_support/time_with_zone.rb")
+            && stock_method(c_twz, id_itz, b"/active_support/time_with_zone.rb")
+        {
+            DONE_TWZ_CORE = true;
+            rubun_aot_id_add(id_m_tz_aref15);
+            rubun_aot_id_add(id_m_zone15);
+            rubun_aot_id_add(id_m_twz_minus15);
+
+            id_orig_twz_minus = rb_intern(c"__rubun_orig_twz_minus".as_ptr());
+            rubun_alias_once(c_twz, id_orig_twz_minus, id_sub);
+            rubun_define_rt_method(
+                c_twz,
+                c"-".as_ptr(),
+                rubun_twz_minus as *const c_void,
+                1,
+                rubun_twz_minus as *const c_void as *mut c_void,
+                1,
+                0,
+                0,
+            );
+
+            if stock_method(c_twz, id_toi, b"/active_support/time_with_zone.rb") {
+                id_orig_twz_to_i = rb_intern(c"__rubun_orig_twz_to_i".as_ptr());
+                rubun_alias_once(c_twz, id_orig_twz_to_i, id_toi);
+                rubun_define_rt_method(
+                    c_twz,
+                    c"to_i".as_ptr(),
+                    rubun_twz_to_i as *const c_void,
+                    0,
+                    rubun_twz_to_i as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+                rubun_define_rt_method(
+                    c_twz,
+                    c"tv_sec".as_ptr(),
+                    rubun_twz_to_i as *const c_void,
+                    0,
+                    rubun_twz_to_i as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if stock_method(c_twz, id_tof, b"/active_support/time_with_zone.rb") {
+                id_orig_twz_to_f = rb_intern(c"__rubun_orig_twz_to_f".as_ptr());
+                rubun_alias_once(c_twz, id_orig_twz_to_f, id_tof);
+                rubun_define_rt_method(
+                    c_twz,
+                    c"to_f".as_ptr(),
+                    rubun_twz_to_f as *const c_void,
+                    0,
+                    rubun_twz_to_f as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+
+            id_orig_twz_in_time_zone = rb_intern(c"__rubun_orig_twz_in_time_zone".as_ptr());
+            rubun_alias_once(c_twz, id_orig_twz_in_time_zone, id_itz);
+            rubun_define_rt_method(
+                c_twz,
+                c"in_time_zone".as_ptr(),
+                rubun_twz_in_time_zone as *const c_void,
+                -1,
+                rubun_twz_in_time_zone as *const c_void as *mut c_void,
+                -1,
+                0,
+                0,
+            );
+
+            if !nil_p(c_Date15) && stock_method(c_twz, id_td, b"/active_support/time_with_zone.rb") {
+                id_orig_twz_to_date = rb_intern(c"__rubun_orig_twz_to_date".as_ptr());
+                rubun_alias_once(c_twz, id_orig_twz_to_date, id_td);
+                rubun_define_rt_method(
+                    c_twz,
+                    c"to_date".as_ptr(),
+                    rubun_twz_to_date as *const c_void,
+                    0,
+                    rubun_twz_to_date as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+
+            BASE_TZ_AREF_EP = rubun_epoch_for_id(id_m_tz_aref15);
+            TZ_AREF_STILL_STOCK = stock_method(rb_singleton_class(c_ASTimeZone15), id_m_tz_aref15, b"/active_support/values/time_zone.rb");
+            BASE_TIME_ZONE_EP = rubun_epoch_for_id(id_m_zone15);
+            TIME_ZONE_STILL_STOCK = stock_method(rb_singleton_class(rb_cTime), id_m_zone15, b"/active_support/core_ext/time/zones.rb");
+            BASE_TWZ_MINUS_EP = rubun_epoch_for_id(id_m_twz_minus15);
+            TWZ_CORE_READY = true;
+        }
+    }
+
+    // 13b. Time.current & ActiveSupport::TimeZone#now
+    if !DONE_TIME_CURRENT
+        && !fast_skipped("time_current_fast")
+        && !nil_p(c_ASTimeWithZone15)
+        && !nil_p(c_ASTimeZone15)
+    {
+        let t_scls = rb_singleton_class(rb_cTime);
+        if stock_method(t_scls, id_m_current15, b"/active_support/core_ext/time/calculations.rb")
+            && stock_method(t_scls, id_m_zone15, b"/active_support/core_ext/time/zones.rb")
+            && stock_method(c_ASTimeZone15, id_m_now15, b"/active_support/values/time_zone.rb")
+            && stock_method(c_ASTimeZone15, id_m_time_now15, b"/active_support/values/time_zone.rb")
+        {
+            DONE_TIME_CURRENT = true;
+            rubun_aot_id_add(id_m_now15);
+            rubun_aot_id_add(id_m_time_now15);
+            rubun_aot_id_add(id_m_zone15);
+            rubun_aot_id_add(id_m_current15);
+
+            id_orig_time_current = rb_intern(c"__rubun_orig_time_current".as_ptr());
+            rubun_alias_once(t_scls, id_orig_time_current, id_m_current15);
+            rubun_define_rt_method(
+                rb_cTime,
+                c"current".as_ptr(),
+                rubun_time_current as *const c_void,
+                0,
+                rubun_time_current as *const c_void as *mut c_void,
+                0,
+                1,
+                0,
+            );
+
+            id_orig_tz_now = rb_intern(c"__rubun_orig_tz_now".as_ptr());
+            rubun_alias_once(c_ASTimeZone15, id_orig_tz_now, id_m_now15);
+            rubun_define_rt_method(
+                c_ASTimeZone15,
+                c"now".as_ptr(),
+                rubun_tz_now as *const c_void,
+                0,
+                rubun_tz_now as *const c_void as *mut c_void,
+                0,
+                0,
+                0,
+            );
+
+            BASE_TIME_NOW_EP = rubun_epoch_for_id(id_m_now15);
+            TIME_NOW_STILL_C = true;
+            BASE_TZ_TIME_NOW_EP = rubun_epoch_for_id(id_m_time_now15);
+            TZ_TIME_NOW_STILL_STOCK = true;
+            BASE_TIME_ZONE_EP = rubun_epoch_for_id(id_m_zone15);
+            TIME_ZONE_STILL_STOCK = true;
+            BASE_TIME_CURRENT_EP = rubun_epoch_for_id(id_m_current15);
+            TIME_CURRENT_READY = true;
+        }
+    }
+
+    // 13c. I18n::Base#localize/#l & ActionView::Helpers::TranslationHelper#localize/#l
+    if !DONE_I18N_LOC && DONE_I18N && !fast_skipped("i18n_localize_fast") {
+        let id_loc = id_m_i18n_localize15;
+        let id_l = rb_intern(c"l".as_ptr());
+        if stock_method(m_I18nBase15, id_loc, b"/i18n.rb") {
+            DONE_I18N_LOC = true;
+            rubun_aot_id_add(id_loc);
+            id_orig_i18n_localize = rb_intern(c"__rubun_orig_i18n_localize".as_ptr());
+            rubun_alias_once(m_I18nBase15, id_orig_i18n_localize, id_loc);
+            rubun_define_rt_method(
+                m_I18nBase15,
+                c"localize".as_ptr(),
+                rubun_i18n_localize as *const c_void,
+                -1,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+            );
+            if rb_method_boundp(m_I18nBase15, id_l, 0) != 0 {
+                rubun_define_rt_method(
+                    m_I18nBase15,
+                    c"l".as_ptr(),
+                    rubun_i18n_localize as *const c_void,
+                    -1,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            BASE_I18N_LOCALIZE_EP = rubun_epoch_for_id(id_loc);
+            I18N_LOC_READY = true;
+        }
+    }
+    if !DONE_AV_LOC && DONE_I18N_LOC && !fast_skipped("i18n_localize_fast") {
+        let m_th = rubun_lookup_const_path(c"ActionView::Helpers::TranslationHelper".as_ptr());
+        let id_loc = id_m_i18n_localize15;
+        let id_l = rb_intern(c"l".as_ptr());
+        if rb_type_p(m_th, RUBY_T_MODULE)
+            && stock_method(m_th, id_loc, b"/action_view/helpers/translation_helper.rb")
+        {
+            DONE_AV_LOC = true;
+            id_orig_av_localize = rb_intern(c"__rubun_orig_av_localize".as_ptr());
+            rubun_alias_once(m_th, id_orig_av_localize, id_loc);
+            rubun_define_rt_method(
+                m_th,
+                c"localize".as_ptr(),
+                rubun_av_localize as *const c_void,
+                -1,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+            );
+            if rb_method_boundp(m_th, id_l, 0) != 0 {
+                rubun_define_rt_method(
+                    m_th,
+                    c"l".as_ptr(),
+                    rubun_av_localize as *const c_void,
+                    -1,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    // 13d. ActiveRecord::Associations::CollectionProxy loaded HasMany fastpaths
+    if !DONE_CP_FAST && !fast_skipped("cp_fast") {
+        let c_cp = if !nil_p(c_ARCollectionProxy15) {
+            c_ARCollectionProxy15
+        } else {
+            rubun_lookup_const_path(c"ActiveRecord::Associations::CollectionProxy".as_ptr())
+        };
+        let c_rel = rubun_lookup_const_path(c"ActiveRecord::Relation".as_ptr());
+        let m_del = rubun_lookup_const_path(c"ActiveRecord::Delegation".as_ptr());
+        let m_enum = rubun_lookup_const_path(c"Enumerable".as_ptr());
+        if rb_type_p(c_cp, RUBY_T_CLASS)
+            && rb_type_p(c_rel, RUBY_T_CLASS)
+            && rb_type_p(m_del, RUBY_T_MODULE)
+            && rb_type_p(m_enum, RUBY_T_MODULE)
+            && stock_method(
+                c_cp,
+                id_m_load_target15,
+                b"/active_record/associations/collection_proxy.rb",
+            )
+        {
+            DONE_CP_FAST = true;
+            if nil_p(c_ARCollectionProxy15) {
+                c_ARCollectionProxy15 = c_cp;
+                rubun_gc_pin(c_cp);
+            }
+            ensure_assoc_classes_resolved();
+            rubun_aot_id_add(id_m_load_target15);
+
+            let id_rec = rb_intern(c"records".as_ptr());
+            let id_sz = rb_intern(c"size".as_ptr());
+            let id_len = rb_intern(c"length".as_ptr());
+            let id_emp = rb_intern(c"empty?".as_ptr());
+            let id_any = rb_intern(c"any?".as_ptr());
+            let id_tary = rb_intern(c"to_ary".as_ptr());
+            let id_ta = rb_intern(c"to_a".as_ptr());
+            let id_col = rb_intern(c"collect".as_ptr());
+
+            if stock_method(c_cp, id_rec, b"/active_record/associations/collection_proxy.rb") {
+                id_orig_cp_records = rb_intern(c"__rubun_orig_cp_records".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_records, id_rec);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"records".as_ptr(),
+                    rubun_cp_records as *const c_void,
+                    0,
+                    rubun_cp_records as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            id_orig_cp_load_target = rb_intern(c"__rubun_orig_cp_load_target".as_ptr());
+            rubun_alias_once(c_cp, id_orig_cp_load_target, id_m_load_target15);
+            rubun_define_rt_method(
+                c_cp,
+                c"load_target".as_ptr(),
+                rubun_cp_load_target as *const c_void,
+                0,
+                rubun_cp_load_target as *const c_void as *mut c_void,
+                0,
+                0,
+                0,
+            );
+            if stock_method(c_cp, id_sz, b"/active_record/associations/collection_proxy.rb") {
+                id_orig_cp_size = rb_intern(c"__rubun_orig_cp_size".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_size, id_sz);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"size".as_ptr(),
+                    rubun_cp_size as *const c_void,
+                    0,
+                    rubun_cp_size as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_len, m_del) {
+                id_orig_cp_length = rb_intern(c"__rubun_orig_cp_length".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_length, id_len);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"length".as_ptr(),
+                    rubun_cp_length as *const c_void,
+                    0,
+                    rubun_cp_length as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if stock_method(c_cp, id_emp, b"/active_record/associations/collection_proxy.rb") {
+                id_orig_cp_empty_p = rb_intern(c"__rubun_orig_cp_empty_p".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_empty_p, id_emp);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"empty?".as_ptr(),
+                    rubun_cp_empty_p as *const c_void,
+                    0,
+                    rubun_cp_empty_p as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_any, c_rel) {
+                id_orig_cp_any_p = rb_intern(c"__rubun_orig_cp_any_p".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_any_p, id_any);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"any?".as_ptr(),
+                    rubun_cp_any_p as *const c_void,
+                    -1,
+                    rubun_cp_any_p_fast as *const c_void as *mut c_void,
+                    -1,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_tary, c_rel) {
+                id_orig_cp_to_ary = rb_intern(c"__rubun_orig_cp_to_ary".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_to_ary, id_tary);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"to_ary".as_ptr(),
+                    rubun_cp_to_ary as *const c_void,
+                    0,
+                    rubun_cp_to_ary as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_ta, c_rel) {
+                id_orig_cp_to_a = rb_intern(c"__rubun_orig_cp_to_a".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_to_a, id_ta);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"to_a".as_ptr(),
+                    rubun_cp_to_a as *const c_void,
+                    0,
+                    rubun_cp_to_a as *const c_void as *mut c_void,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_m_each15, m_del) {
+                id_orig_cp_each = rb_intern(c"__rubun_orig_cp_each".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_each, id_m_each15);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"each".as_ptr(),
+                    rubun_cp_each as *const c_void,
+                    -1,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_m_map15, m_enum) {
+                id_orig_cp_map = rb_intern(c"__rubun_orig_cp_map".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_map, id_m_map15);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"map".as_ptr(),
+                    rubun_cp_map as *const c_void,
+                    -1,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if method_owner_eq(c_cp, id_col, m_enum) {
+                id_orig_cp_collect = rb_intern(c"__rubun_orig_cp_collect".as_ptr());
+                rubun_alias_once(c_cp, id_orig_cp_collect, id_col);
+                rubun_define_rt_method(
+                    c_cp,
+                    c"collect".as_ptr(),
+                    rubun_cp_collect as *const c_void,
+                    -1,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            CP_LOAD_TARGET_BASE_EP = rubun_epoch_for_id(id_m_load_target15);
         }
     }
 
