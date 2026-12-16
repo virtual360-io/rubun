@@ -30,10 +30,10 @@ jobs:
       RUBY_VERSION: ${{ inputs.ruby_version }}
       RUST_VERSION: ${{ inputs.rust_version }}
       GITHUB_REF: ${{ github.ref }}
-      DEFAULT_RUST_BOOKWORM_IMAGE: "docker.io/library/rust:1.93.1-slim-bookworm@sha256:5b9332190bb3b9ece73b810cd1f1e9f06343b294ce184bcb067f0747d7d333ea"
-      DEFAULT_RUBY_BOOKWORM_IMAGE: "docker.io/library/ruby:4.0.10-slim-bookworm@sha256:5ac6b9f959a3356af5fc4f6a80a30106d99fd51785633f8a365be73cbe84e199"
-      DEFAULT_RUST_SLIM_IMAGE: "docker.io/library/rust:1.93.1-slim@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956"
-      DEFAULT_RUBY_SLIM_IMAGE: "docker.io/library/ruby:4.0.10-slim@sha256:ccc3afdcf3fdf474e7faea6b82ee071e5744c1c045bbf126cc9ecd407f8ce0df"
+      DEFAULT_RUST_BOOKWORM_IMAGE: "public.ecr.aws/docker/library/rust:1.93.1-slim-bookworm@sha256:5b9332190bb3b9ece73b810cd1f1e9f06343b294ce184bcb067f0747d7d333ea"
+      DEFAULT_RUBY_BOOKWORM_IMAGE: "public.ecr.aws/docker/library/ruby:4.0.10-slim-bookworm@sha256:5ac6b9f959a3356af5fc4f6a80a30106d99fd51785633f8a365be73cbe84e199"
+      DEFAULT_RUST_SLIM_IMAGE: "public.ecr.aws/docker/library/rust:1.93.1-slim@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956"
+      DEFAULT_RUBY_SLIM_IMAGE: "public.ecr.aws/docker/library/ruby:4.0.10-slim@sha256:ccc3afdcf3fdf474e7faea6b82ee071e5744c1c045bbf126cc9ecd407f8ce0df"
     steps:
       - name: Validate workflow inputs and branch
         id: images
@@ -53,15 +53,15 @@ jobs:
             echo "rust_bookworm=$DEFAULT_RUST_BOOKWORM_IMAGE" >> "$GITHUB_OUTPUT"
             echo "rust_slim=$DEFAULT_RUST_SLIM_IMAGE" >> "$GITHUB_OUTPUT"
           else
-            echo "rust_bookworm=docker.io/library/rust:${RUST_VERSION}-slim-bookworm" >> "$GITHUB_OUTPUT"
-            echo "rust_slim=docker.io/library/rust:${RUST_VERSION}-slim" >> "$GITHUB_OUTPUT"
+            echo "rust_bookworm=public.ecr.aws/docker/library/rust:${RUST_VERSION}-slim-bookworm" >> "$GITHUB_OUTPUT"
+            echo "rust_slim=public.ecr.aws/docker/library/rust:${RUST_VERSION}-slim" >> "$GITHUB_OUTPUT"
           fi
           if [ "$RUBY_VERSION" = "4.0.10" ]; then
             echo "ruby_bookworm=$DEFAULT_RUBY_BOOKWORM_IMAGE" >> "$GITHUB_OUTPUT"
             echo "ruby_slim=$DEFAULT_RUBY_SLIM_IMAGE" >> "$GITHUB_OUTPUT"
           else
-            echo "ruby_bookworm=docker.io/library/ruby:${RUBY_VERSION}-slim-bookworm" >> "$GITHUB_OUTPUT"
-            echo "ruby_slim=docker.io/library/ruby:${RUBY_VERSION}-slim" >> "$GITHUB_OUTPUT"
+            echo "ruby_bookworm=public.ecr.aws/docker/library/ruby:${RUBY_VERSION}-slim-bookworm" >> "$GITHUB_OUTPUT"
+            echo "ruby_slim=public.ecr.aws/docker/library/ruby:${RUBY_VERSION}-slim" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout rubun
