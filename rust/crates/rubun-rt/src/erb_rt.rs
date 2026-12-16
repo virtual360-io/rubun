@@ -28,7 +28,6 @@
 use crate::core_rt::*;
 use crate::ruby_ffi::*;
 use libc::{c_char, c_int, c_long, c_void};
-use std::cell::Cell;
 use std::ptr;
 
 #[repr(C)]
@@ -36,15 +35,6 @@ pub struct RubunErbStackLocals {
     pub keys: *const ID,
     pub vals: *const VALUE,
     pub len: usize,
-}
-
-thread_local! {
-    static RUBUN_ERB_STACK_LOCALS_PTR: Cell<*const RubunErbStackLocals> = const { Cell::new(ptr::null()) };
-}
-
-#[inline(always)]
-pub unsafe fn rubun_erb_stack_locals_ptr() -> *const RubunErbStackLocals {
-    RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.get())
 }
 
 #[inline(always)]
@@ -64,13 +54,7 @@ pub unsafe fn rubun_erb_stack_local_get_from(p: *const RubunErbStackLocals, id: 
 }
 
 #[inline(always)]
-pub unsafe fn rubun_erb_stack_local_get(id: ID) -> VALUE {
-    rubun_erb_stack_local_get_from(rubun_erb_stack_locals_ptr(), id)
-}
-
-#[inline(always)]
-pub unsafe fn rubun_erb_stack_locals_len() -> usize {
-    let p = RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.get());
+pub unsafe fn rubun_erb_stack_locals_len_from(p: *const RubunErbStackLocals) -> usize {
     if p.is_null() {
         0
     } else {
@@ -79,8 +63,7 @@ pub unsafe fn rubun_erb_stack_locals_len() -> usize {
 }
 
 #[inline(never)]
-pub unsafe fn rubun_erb_stack_locals_to_hash() -> VALUE {
-    let p = RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.get());
+pub unsafe fn rubun_erb_stack_locals_to_hash_from(p: *const RubunErbStackLocals) -> VALUE {
     if p.is_null() {
         return rb_hash_new();
     }
@@ -3357,11 +3340,12 @@ struct RubunErbCallCtx {
     locals: VALUE,
     buffer: VALUE,
     raw_buf: VALUE,
+    stack_locals: *const RubunErbStackLocals,
 }
 
 unsafe extern "C" fn rubun_erb_call_body(data: VALUE) -> VALUE {
     let c = &*(data as *const RubunErbCallCtx);
-    (c.fn_ptr)(c.view, c.locals, c.buffer, c.raw_buf)
+    (c.fn_ptr)(c.view, c.locals, c.buffer, c.raw_buf, c.stack_locals)
 }
 
 /* Ruby-callable bridge: Rubun.__erb_mtime_ok?(idx, path) -> true/false */
@@ -3434,6 +3418,7 @@ unsafe fn rubun_erb_exec_protected(
         locals,
         buffer,
         raw_buf,
+        stack_locals: ptr::null(),
     };
     let mut state: c_int = 0;
     let res = rb_protect(
@@ -3645,6 +3630,7 @@ unsafe extern "C" fn rubun_rb_erb_render_layout_from_raw(
         locals,
         buffer: ob,
         raw_buf,
+        stack_locals: ptr::null(),
     };
     let mut state: c_int = 0;
     let res = rb_protect(
@@ -3785,18 +3771,13 @@ unsafe fn rubun_erb_render_partial_into_ex(
     let tvp = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_tvp), tmpl, id_ivar_virtual_path);
     rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, tvp);
 
-    let prev_sl = RUBUN_ERB_STACK_LOCALS_PTR.with(|c| {
-        let old = c.get();
-        c.set(stack_locals);
-        old
-    });
-
     let ctx = RubunErbCallCtx {
         fn_ptr,
         view,
         locals,
         buffer: dst_ob,
         raw_buf: dst_raw,
+        stack_locals,
     };
     let mut state: c_int = 0;
     let res = rb_protect(
@@ -3805,7 +3786,6 @@ unsafe fn rubun_erb_render_partial_into_ex(
         &mut state,
     );
 
-    RUBUN_ERB_STACK_LOCALS_PTR.with(|c| c.set(prev_sl));
     rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_vp), view, id_ivar_virtual_path, old_vp);
     rubun_ivar_set_ic(ptr::addr_of_mut!(ivc_ct), view, id_ivar_current_template, old_ct);
 
@@ -4011,6 +3991,7 @@ unsafe extern "C" fn rubun_rb_erb_stream_collection(
             locals,
             buffer: ob,
             raw_buf,
+            stack_locals: ptr::null(),
         };
         let r = rb_protect(
             rubun_erb_call_body,

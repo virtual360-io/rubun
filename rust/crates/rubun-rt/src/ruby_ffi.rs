@@ -16,7 +16,7 @@ pub type RubunFn4 = unsafe extern "C" fn(VALUE, VALUE, VALUE, VALUE, VALUE) -> V
 pub type RubunFn5 = unsafe extern "C" fn(VALUE, VALUE, VALUE, VALUE, VALUE, VALUE) -> VALUE;
 pub type RubunFn6 = unsafe extern "C" fn(VALUE, VALUE, VALUE, VALUE, VALUE, VALUE, VALUE) -> VALUE;
 pub type RubunFnv = unsafe extern "C" fn(c_int, *mut VALUE, VALUE) -> VALUE;
-pub type RubunErbFn = unsafe extern "C" fn(VALUE, VALUE, VALUE, VALUE) -> VALUE;
+pub type RubunErbFn = unsafe extern "C" fn(VALUE, VALUE, VALUE, VALUE, *const crate::erb_rt::RubunErbStackLocals) -> VALUE;
 
 /* ── CRuby ABI Constants & Struct Offsets (auto-probed at build time from <ruby.h>) ── */
 include!(concat!(env!("OUT_DIR"), "/ruby_abi.rs"));

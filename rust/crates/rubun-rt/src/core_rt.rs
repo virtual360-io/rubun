@@ -447,6 +447,65 @@ unsafe fn rubun_aot_id_has(id: ID) -> bool {
     }
 }
 
+/* ── Dedicated ActiveRecord Column Watchpoint Epoch & ID Set ──────────────
+ * Kept completely separate from `rubun_aot_ids` so watching common AR column
+ * names (`id`, `name`, `title`, `status`, `slug`, ...) never pollutes AOT MRO
+ * tables or bumps global `rubun_id_epoch` buckets for non-AR classes.
+ */
+pub static mut rubun_ar_read_epoch: u64 = 1;
+
+const AR_ID_SET_CAP: usize = 1024;
+static mut rubun_ar_ids: [ID; AR_ID_SET_CAP] = [0; AR_ID_SET_CAP];
+static mut rubun_ar_ids_overflow: Option<std::collections::HashSet<ID>> = None;
+
+#[inline(always)]
+pub(crate) unsafe fn rubun_bump_ar_read_epoch() {
+    let next = rubun_ar_read_epoch.wrapping_add(1);
+    rubun_ar_read_epoch = if (next as u32) == 0 { next.wrapping_add(1) } else { next };
+}
+
+pub(crate) unsafe fn rubun_ar_id_add(id: ID) {
+    if id == 0 {
+        return;
+    }
+    let mut slot = ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (AR_ID_SET_CAP - 1);
+    for _ in 0..64 {
+        if rubun_ar_ids[slot] == id {
+            return;
+        }
+        if rubun_ar_ids[slot] == 0 {
+            rubun_ar_ids[slot] = id;
+            return;
+        }
+        slot = (slot + 1) & (AR_ID_SET_CAP - 1);
+    }
+    rubun_ar_ids_overflow
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(id);
+}
+
+unsafe fn rubun_ar_id_has(id: ID) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let mut slot = ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (AR_ID_SET_CAP - 1);
+    for _ in 0..64 {
+        let cur = rubun_ar_ids[slot];
+        if cur == id {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        slot = (slot + 1) & (AR_ID_SET_CAP - 1);
+    }
+    if let Some(ref set) = rubun_ar_ids_overflow {
+        set.contains(&id)
+    } else {
+        false
+    }
+}
+
 /* ── Open-Addressed AOT Method Table & 16384-Entry MRO Cache ────────────── */
 
 #[derive(Clone, Copy)]
@@ -678,7 +737,7 @@ unsafe extern "C" fn lookup_imeth_cb(arg: VALUE) -> VALUE {
     rb_funcallv(la.klass, id_imeth, 1, &sym)
 }
 
-unsafe fn rubun_resolve_aot_mro(klass: VALUE, id: ID) -> *mut MtEntry {
+pub(crate) unsafe fn rubun_resolve_aot_mro(klass: VALUE, id: ID) -> *mut MtEntry {
     if !rubun_aot_id_has(id) {
         return ptr::null_mut();
     }
@@ -934,6 +993,44 @@ pub unsafe fn rubun_ivar_defined_slow(ic: *mut RubunIvarCache, obj: VALUE, ivar_
     rb_ivar_defined(obj, ivar_id)
 }
 
+#[inline(never)]
+unsafe fn rubun_ivar_get_mono_slow(
+    sid_slot: *mut u32,
+    idx_slot: *mut i32,
+    obj: VALUE,
+    ivar_id: ID,
+) -> VALUE {
+    let mut tmp = RubunIvarCache::new();
+    let idx = rubun_ivar_try_cache_shape(&mut tmp, obj, ivar_id);
+    if idx >= -1 {
+        *sid_slot = tmp.sid1;
+        *idx_slot = idx;
+        return if idx >= 0 { *robject_fields(obj).offset(idx as isize) } else { QNIL };
+    }
+    rb_attr_get(obj, ivar_id)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn rubun_ivar_get_mono(
+    sid_slot: *mut u32,
+    idx_slot: *mut i32,
+    obj: VALUE,
+    ivar_id: ID,
+) -> VALUE {
+    if !special_const_p(obj) {
+        if rb_type_p(obj, RUBY_T_OBJECT) {
+            let sid = rubun_obj_shape_id(obj);
+            if sid == *sid_slot && sid != 0 {
+                let idx = *idx_slot;
+                return if idx >= 0 { *robject_fields(obj).offset(idx as isize) } else { QNIL };
+            }
+            return rubun_ivar_get_mono_slow(sid_slot, idx_slot, obj, ivar_id);
+        }
+        return rb_attr_get(obj, ivar_id);
+    }
+    QNIL
+}
+
 #[inline]
 pub unsafe fn rubun_ivar_get_ic(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> VALUE {
     if !special_const_p(obj) {
@@ -1032,7 +1129,7 @@ impl RubunConstCache {
 }
 
 #[inline]
-unsafe fn rubun_ic_epoch(rk: VALUE, id: ID) -> u64 {
+pub(crate) unsafe fn rubun_ic_epoch(rk: VALUE, id: ID) -> u64 {
     let mut ep = rubun_epoch_for_id(id);
     if id == rubun_id_new {
         ep = ep.wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(rubun_id_initialize)] as u64)
@@ -1064,7 +1161,7 @@ unsafe fn rubun_ic_populate(ic: *mut RubunIC, rk: VALUE, id: ID, f: *mut c_void,
 }
 
 #[inline]
-unsafe fn fast_class_of(v: VALUE) -> VALUE {
+pub(crate) unsafe fn fast_class_of(v: VALUE) -> VALUE {
     if !special_const_p(v) {
         rbasic_class(v)
     } else {
@@ -1137,9 +1234,6 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
-        if a == -12 {
-            return crate::fast_wave14::rubun_ic_ar_read_fast(&mut (*ic).ivc, recv, (*ic).fast_fn as VALUE, id);
-        }
         if a == -4 {
             return rb_funcallv(recv, id, 0, ptr::null());
         }
@@ -1162,9 +1256,6 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         }
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id2);
-        }
-        if a == -12 {
-            return crate::fast_wave14::rubun_ic_ar_read_fast(&mut (*ic).ivc, recv, (*ic).fast_fn2 as VALUE, id);
         }
         if a == -4 {
             return rb_funcallv(recv, id, 0, ptr::null());
@@ -1211,12 +1302,6 @@ pub unsafe fn rubun_ic_call0_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALU
             let fun: RubunFnv = std::mem::transmute((*e).fast_fn);
             return fun(0, ptr::null_mut(), recv);
         }
-    }
-    let col_str = crate::fast_wave14::rubun_resolve_ar_attr_reader(rk, recv, id);
-    if col_str != QUNDEF {
-        rubun_aot_id_add(id);
-        rubun_ic_populate(ic, rk, id, col_str as *mut c_void, -12, 0);
-        return crate::fast_wave14::rubun_ic_ar_read_fast(&mut (*ic).ivc, recv, col_str, id);
     }
     rubun_ic_populate(ic, rk, id, ptr::null_mut(), -4, 0);
     rb_funcallv(recv, id, 0, ptr::null())
@@ -2154,6 +2239,9 @@ unsafe extern "C" fn rubun_wp_mod_method(self_val: VALUE, sym: VALUE) -> VALUE {
             rubun_as_blank_sealed = 0;
         }
         rubun_wp_check_stage2_inval(self_val, id);
+        if rubun_ar_id_has(id) {
+            rubun_bump_ar_read_epoch();
+        }
         if rubun_aot_id_has(id) {
             rubun_mt_invalidate(self_val, id);
             rubun_bump_epoch_for_class_id(self_val, id);
@@ -2175,6 +2263,9 @@ unsafe fn rubun_wp_invalidate_method(owner: VALUE, name: VALUE) {
         rubun_as_blank_sealed = 0;
     }
     rubun_wp_check_stage2_inval(owner, id);
+    if rubun_ar_id_has(id) {
+        rubun_bump_ar_read_epoch();
+    }
     if rubun_aot_id_has(id) {
         rubun_mt_invalidate(owner, id);
         rubun_bump_epoch_for_class_id(owner, id);
@@ -2204,6 +2295,7 @@ unsafe extern "C" fn rubun_wp_mod_mixin(argc: c_int, argv: *mut VALUE, self_val:
     let r = rb_call_super(argc, argv as *const VALUE);
     if rubun_installing == 0 && rubun_shim_instance_singleton_p(self_val) == 0 {
         rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+        rubun_bump_ar_read_epoch();
     }
     if rubun_installing == 0 && rubun_class_was_pinned(self_val) {
         rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
@@ -2217,6 +2309,7 @@ unsafe extern "C" fn rubun_wp_mod_prepend(argc: c_int, argv: *mut VALUE, self_va
         rubun_mt_invalidate_prepended(self_val, argc, argv as *const VALUE);
         rubun_mixin_epoch = rubun_mixin_epoch.wrapping_add(1u64 << 32);
         rubun_const_epoch = rubun_const_epoch.wrapping_add(1);
+        rubun_bump_ar_read_epoch();
         if self_val == rb_cString
             || self_val == rb_cArray
             || self_val == rb_cEnumerator
@@ -2254,6 +2347,9 @@ unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> V
             let scls = rb_singleton_class(self_val);
             if id == rubun_id_blank_p || id == rubun_id_present_p {
                 rubun_as_blank_sealed = 0;
+            }
+            if rubun_ar_id_has(id) {
+                rubun_bump_ar_read_epoch();
             }
             if rubun_aot_id_has(id) {
                 rubun_mt_invalidate(scls, id);
@@ -2767,19 +2863,26 @@ pub unsafe fn rubun_interpolation_part(value: VALUE) -> VALUE {
 }
 
 pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
-    let mut small = [0u8; 128];
+    let mut small = [0u8; 512];
     let mut used = 0;
     let utf8 = rb_utf8_encindex();
+    let ascii = rb_usascii_encindex();
     let mut has_utf8 = false;
     for &part in parts {
-        let mut digits = [0; 24];
+        let mut digits = [0u8; 24];
         let bytes = if fixnum_p(part) {
             fmt_i64_bytes(fix2long(part), &mut digits)
-        } else if string_encoding_index(part) == utf8 {
-            has_utf8 = true;
-            std::slice::from_raw_parts(rstring_ptr(part), rstring_len(part) as usize)
         } else {
-            return interpolate_long_or_mixed(parts);
+            let enc = string_encoding_index(part);
+            let sl = std::slice::from_raw_parts(rstring_ptr(part), rstring_len(part) as usize);
+            if enc == utf8 {
+                has_utf8 = true;
+                sl
+            } else if enc == ascii && is_bytes_all_ascii(sl) {
+                sl
+            } else {
+                return interpolate_long_or_mixed(parts);
+            }
         };
         if bytes.len() > small.len() - used {
             return interpolate_long_or_mixed(parts);
@@ -2796,7 +2899,48 @@ pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
 
 #[inline(never)]
 unsafe fn interpolate_long_or_mixed(parts: &[VALUE]) -> VALUE {
+    let utf8 = rb_utf8_encindex();
     let ascii = rb_usascii_encindex();
+    // Fast single-allocation pass for long UTF-8 / 7-bit US-ASCII / Fixnum interpolations
+    // (eliminates intermediate Fixnum Ruby Strings and dynamic buffer reallocs).
+    let mut total: usize = 0;
+    let mut has_utf8 = false;
+    let mut all_fast = true;
+    for &part in parts {
+        if fixnum_p(part) {
+            total += 24;
+        } else {
+            let enc = string_encoding_index(part);
+            let len = rstring_len(part) as usize;
+            if enc == utf8 {
+                has_utf8 = true;
+                total += len;
+            } else if enc == ascii && is_bytes_all_ascii(std::slice::from_raw_parts(rstring_ptr(part), len)) {
+                total += len;
+            } else {
+                all_fast = false;
+                break;
+            }
+        }
+    }
+    if all_fast {
+        let out = rb_str_buf_new(total as c_long);
+        rb_enc_associate_index(out, if has_utf8 { utf8 } else { ascii });
+        for &part in parts {
+            if fixnum_p(part) {
+                let mut digits = [0u8; 24];
+                let bytes = fmt_i64_bytes(fix2long(part), &mut digits);
+                rb_str_buf_cat(out, bytes.as_ptr().cast(), bytes.len() as c_long);
+            } else {
+                let len = rstring_len(part) as c_long;
+                if len > 0 {
+                    rb_str_buf_cat(out, rstring_ptr(part).cast(), len);
+                }
+            }
+        }
+        return out;
+    }
+
     let first = parts[0];
     let first_encoding = if fixnum_p(first) { ascii } else { string_encoding_index(first) };
     let out = rb_str_buf_new(128);

@@ -534,8 +534,8 @@ Dir.mktmpdir("rubun_th_erb_edge_") do |dir|
 
   gen_rs = Dir.glob(File.join(keep_rs, "part_*.rs")).map { |f| File.read(f) }.join("\n")
   assert_true(gen_rs.include?("rubun_erb_render_static_locals_or_call"), "ERB host emits zero-Hash static partial call")
-  assert_true(gen_rs.include?("rubun_erb_stack_locals_ptr"), "ERB partial emits TLS stack-locals prologue")
-  assert_true(gen_rs.include?("rubun_erb_stack_locals_to_hash"), "ERB partial using local_assigns emits lazy Hash materializer")
+  assert_true(gen_rs.include?("_sl_ptr: *const RubunErbStackLocals"), "ERB partial emits direct-arg stack-locals ABI (zero TLS)")
+  assert_true(gen_rs.include?("rubun_erb_stack_locals_to_hash_from"), "ERB partial using local_assigns emits lazy Hash materializer")
 
   rails_env = { "BUNDLE_GEMFILE" => File.join(CI_APP, "Gemfile") }
   edge_script = <<~RUBY
@@ -565,6 +565,114 @@ Dir.mktmpdir("rubun_th_erb_edge_") do |dir|
   RUBY
   out = run_cmd("bundle", "exec", RbConfig.ruby, "-e", edge_script, env: rails_env)
   assert_true(out.include?("ERB_EDGE_OK"), "ERB strict_locals + local_assigns + nested + exception TLS cleanup")
+end
+
+# ── 6. Zero-config db/schema.rb RubunArIC + GC.compact + primary_key= + non-AR + interp ──
+puts "=== [Bonus 2] Zero-config db/schema.rb RubunArIC + GC.compact + non-AR + long interpolation ==="
+Dir.mktmpdir("rubun_schema_aric_") do |dir|
+  app_files = Dir.glob(File.join(CI_APP, "app", "**", "*.rb")).sort
+  probe_rb = File.join(dir, "aric_probe.rb")
+  File.write(probe_rb, <<~'RUBY')
+    module AricProbe
+      def self.read_cols(obj)
+        [obj.id, obj.title, obj.priority]
+      end
+
+      def self.read_title(obj)
+        obj.title
+      end
+
+      def self.long_mixed_interp(obj, ts, tail)
+        "#{obj.id}:#{ts}:#{tail}"
+      end
+    end
+  RUBY
+  keep_rs = File.join(dir, "rs")
+  so_file = File.join(dir, "ci_zero_cfg.#{DLEXT}")
+
+  # Compile WITHOUT --type-hints so db/schema.rb auto-discovery drives RubunArIC!
+  run_cmd(COMPILER, "compile", "--patch-bundle", "--rails-app-dir", CI_APP,
+          "--bundle-name", "ci_zero_cfg", "--keep-rs", keep_rs, *app_files, probe_rb, "-o", so_file)
+
+  gen_rs = Dir.glob(File.join(keep_rs, "part_*.rs")).map { |f| File.read(f) }.join("\n")
+  assert_true(gen_rs.include?("RubunArIC::new()"), "Zero-config build emits compact 64B RubunArIC from db/schema.rb")
+  assert_true(gen_rs.include?("rubun_ar_ic_call("), "Zero-config build routes schema columns via rubun_ar_ic_call")
+
+  rails_env = {
+    "BUNDLE_GEMFILE" => File.join(CI_APP, "Gemfile"),
+    "RAILS_ENV" => "test",
+    "SECRET_KEY_BASE" => "test-secret-key-base-for-rubun-schema-aric-0123456789abcdef"
+  }
+  run_cmd("bundle", "exec", "bin/rails", "db:prepare", env: rails_env, chdir: CI_APP)
+
+  verify_zero_cfg = <<~RUBY
+    require File.expand_path("config/environment", #{CI_APP.inspect})
+    require #{probe_rb.inspect}
+    require #{so_file.inspect}
+    Rubun.activate_aot!
+
+    # Populate multiple rows so IndexedRow + AR_CIDX_RING O(1) path executes across rows & GC.compact!
+    ws = Workspace.first || Workspace.create!(name: "SchemaWS", slug: "schema-ws-\#{Process.pid}")
+    board = ws.boards.first || ws.boards.create!(name: "DemoBoard", slug: "demo-board-\#{Process.pid}")
+    col = board.columns.first || board.columns.create!(name: "Todo", position: 1)
+    5.times do |i|
+      Item.find_or_create_by!(title: "SchemaIC-\#{i}", board: board, column: col) do |it|
+        it.priority = "high"
+        it.position = i + 1
+        it.author_email = "user\#{i}@example.com"
+        it.moved_at = Time.current
+      end
+    end
+
+    items = Item.where(board: board).order(:id).to_a
+    raise "expected >= 5 items" unless items.size >= 5
+
+    # Read across rows twice via AOT RubunArIC (1st fills ring + tests string equal? parity, 2nd hits casted + O(1) Fixnum)
+    first_cols = items.map { |it| AricProbe.read_cols(it) }
+    second_cols = items.map { |it| AricProbe.read_cols(it) }
+    raise "cols mismatch" unless first_cols == second_cols
+    raise "summary mismatch" unless items.map(&:to_summary_hash) == items.map(&:to_summary_hash)
+    # String memoization identity parity (ActiveRecord returns same String object on repeated reads)
+    s1 = AricProbe.read_title(items.first)
+    s2 = AricProbe.read_title(items.first)
+    raise "string equal? parity failed" unless s1.equal?(s2)
+
+    # GC.compact safety on AR_CIDX_RING & RubunArIC pinned classes!
+    GC.compact if GC.respond_to?(:compact)
+    items2 = Item.where(board: board).order(:id).to_a
+    raise "post-GC.compact mismatch" unless items2.map { |it| AricProbe.read_cols(it) } == first_cols
+
+    # Non-AR object sharing column names (:id, :title, :priority) at the SAME AOT RubunArIC callsites!
+    FakeItem = Struct.new(:id, :title, :priority)
+    fake = FakeItem.new(999, "NonAR", "high")
+    raise "non-AR RubunArIC failed" unless AricProbe.read_cols(fake) == [999, "NonAR", "high"]
+    # Real AR object still works at the exact same callsite after non-AR polymorphic hit!
+    raise "AR post-non-AR failed" unless AricProbe.read_cols(items2.first) == first_cols.first
+
+    # primary_key= mutation must invalidate RubunArIC immediately
+    orig_pk = Item.primary_key
+    begin
+      Item.primary_key = "title"
+      it_pk = Item.where(board: board).first
+      got_pk = AricProbe.read_cols(it_pk).first
+      raise "primary_key= invalidation failed: got \#{got_pk.inspect}" unless got_pk == it_pk.title
+    ensure
+      Item.primary_key = orig_pk
+    end
+    it_pk_back = Item.where(board: board).first
+    raise "primary_key restore failed" unless AricProbe.read_cols(it_pk_back).first.is_a?(Integer)
+
+    # Long (>512B) & mixed UTF-8 + US-ASCII (iso8601) string interpolation parity inside AOT method
+    ts = Time.utc(2026, 12, 15, 19, 0, 0).iso8601
+    long_utf8 = "café-" * 140
+    interp = AricProbe.long_mixed_interp(it_pk_back, ts, long_utf8)
+    raise "long mixed interp encoding" unless interp.encoding == Encoding::UTF_8
+    raise "long mixed interp content" unless interp.start_with?("\#{it_pk_back.id}:2026-12-15T19:00:00Z:café-") && interp.bytesize > 600
+
+    puts "ZERO_CFG_ARIC_OK"
+  RUBY
+  out = run_cmd("bundle", "exec", RbConfig.ruby, "--yjit", "-e", verify_zero_cfg, env: rails_env)
+  assert_true(out.include?("ZERO_CFG_ARIC_OK"), "Zero-config db/schema.rb RubunArIC + GC.compact + primary_key= + non-AR + interp")
 end
 
 puts ""
