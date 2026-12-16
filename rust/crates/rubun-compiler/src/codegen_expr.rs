@@ -3,7 +3,7 @@ use crate::ast_util::{
     resolve_const_path_str,
 };
 use crate::codegen::{Codegen, Ctx, LoopEntry};
-use crate::erb::{extract_safe_append_literal, fusable_tag_call};
+use crate::erb::{extract_safe_append_literal, fusable_tag_call, is_non_escaping_local_assigns_call};
 use crate::sema::{
     can_inline_block_call, match_chunked_caller_locations_find, match_fused_string_kernel,
     ArityKind, AryBlockPassKind, FusedStringKernel, Visibility,
@@ -2017,8 +2017,132 @@ impl<'a> Codegen<'a> {
         Some(result)
     }
 
+    fn is_plausible_ar_recv(&self, ctx: &Ctx, node: &CallNode<'a>) -> bool {
+        let Some(r) = node.receiver() else {
+            if ctx.in_erb {
+                return false;
+            }
+            return self.sema.is_likely_ar_self(&ctx.nesting_names.join("::"));
+        };
+        if r.as_self_node().is_some() {
+            if ctx.in_erb {
+                return false;
+            }
+            return self.sema.is_likely_ar_self(&ctx.nesting_names.join("::"));
+        }
+        if r.as_constant_read_node().is_some()
+            || r.as_constant_path_node().is_some()
+            || r.as_string_node().is_some()
+            || r.as_interpolated_string_node().is_some()
+            || r.as_symbol_node().is_some()
+            || r.as_integer_node().is_some()
+            || r.as_float_node().is_some()
+            || r.as_array_node().is_some()
+            || r.as_hash_node().is_some()
+            || r.as_true_node().is_some()
+            || r.as_false_node().is_some()
+            || r.as_nil_node().is_some()
+            || r.as_regular_expression_node().is_some()
+            || r.as_range_node().is_some()
+        {
+            return false;
+        }
+        if let Some(lv) = r.as_local_variable_read_node() {
+            if matches!(
+                cid_str(&lv.name()),
+                "params"
+                    | "request"
+                    | "response"
+                    | "session"
+                    | "cookies"
+                    | "headers"
+                    | "flash"
+                    | "helpers"
+                    | "view_context"
+                    | "controller"
+                    | "local_assigns"
+                    | "output_buffer"
+            ) {
+                return false;
+            }
+        }
+        if let Some(rc) = r.as_call_node() {
+            if rc.receiver().is_none()
+                && rc.arguments().is_none()
+                && matches!(
+                    cid_str(&rc.name()),
+                    "params"
+                        | "request"
+                        | "response"
+                        | "session"
+                        | "cookies"
+                        | "headers"
+                        | "flash"
+                        | "helpers"
+                        | "view_context"
+                        | "controller"
+                        | "action_name"
+                        | "controller_name"
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn try_emit_erb_local_assigns_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if !ctx.in_erb
+            || ctx.erb_uses_local_assigns
+            || ctx.in_c_block
+            || ctx.env_depth != 0
+            || !is_non_escaping_local_assigns_call(node)
+        {
+            return None;
+        }
+        let args: Vec<Node<'a>> = node.arguments()?.arguments().iter().collect();
+        let sym_node = args[0].as_symbol_node()?;
+        let sym_str = std::str::from_utf8(sym_node.unescaped()).ok()?;
+        let kid = self.intern_id(sym_str);
+        let nm = cid_str(&node.name());
+        let t = self.next_tmp();
+        match nm {
+            "[]" => {
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = if local_assigns == QUNDEF {{ let _v = rubun_erb_stack_local_get_from(_sl_ptr, {}); if _v != QUNDEF {{ _v }} else {{ QNIL }} }} else {{ rb_hash_aref(local_assigns, id2sym({})) }};",
+                    t, kid, kid
+                );
+                Some(t)
+            }
+            "key?" | "has_key?" | "include?" | "member?" => {
+                let mid = self.intern_id(nm);
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = if local_assigns == QUNDEF {{ if rubun_erb_stack_local_get_from(_sl_ptr, {}) != QUNDEF {{ QTRUE }} else {{ QFALSE }} }} else if exact_hash_p(local_assigns) {{ if rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF) != QUNDEF {{ QTRUE }} else {{ QFALSE }} }} else {{ let _k = id2sym({}); rb_funcallv(local_assigns, {}, 1, &_k) }};",
+                    t, kid, kid, kid, mid
+                );
+                Some(t)
+            }
+            "fetch" => {
+                let def_v = self.emit_expr(ctx, &args[1]);
+                let mid = self.intern_id("fetch");
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {}: VALUE = if local_assigns == QUNDEF {{ let _v = rubun_erb_stack_local_get_from(_sl_ptr, {}); if _v != QUNDEF {{ _v }} else {{ {} }} }} else if exact_hash_p(local_assigns) {{ let _v = rb_hash_lookup2(local_assigns, id2sym({}), QUNDEF); if _v != QUNDEF {{ _v }} else {{ {} }} }} else {{ let _fa: [VALUE; 2] = [id2sym({}), {}]; rb_funcallv(local_assigns, {}, 2, _fa.as_ptr()) }};",
+                    t, kid, def_v, kid, def_v, kid, def_v, mid
+                );
+                Some(t)
+            }
+            _ => None,
+        }
+    }
+
     fn emit_call_node(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> String {
         if let Some(result) = self.emit_literal_membership(ctx, node) {
+            return result;
+        }
+        if let Some(result) = self.try_emit_erb_local_assigns_call(ctx, node) {
             return result;
         }
         if ctx.in_erb && !node.is_safe_navigation() {
@@ -2338,6 +2462,10 @@ impl<'a> Codegen<'a> {
             && args.is_empty()
             && !ctx.in_erb
             && self.is_typed_ar_column_call(ctx, node, &name);
+        let allow_schema_ar_ic = !has_splat
+            && !has_kw
+            && args.is_empty()
+            && self.is_plausible_ar_recv(ctx, node);
         self.emit_ic_call(
             ctx,
             recv,
@@ -2347,6 +2475,7 @@ impl<'a> Codegen<'a> {
             has_kw,
             return_rhs,
             use_typed_ar_ic,
+            allow_schema_ar_ic,
         )
     }
 
@@ -2465,7 +2594,24 @@ impl<'a> Codegen<'a> {
                     "present?" => format!("rubun_present_p({})", recv),
                     "presence" => format!("rubun_presence({})", recv),
                     "class" => format!("rubun_obj_class({})", recv),
-                    "name" => format!("rubun_sym_name({})", recv),
+                    "name" => {
+                        if self.schema_columns.contains("name")
+                            && (self.is_typed_ar_column_call(ctx, node, "name")
+                                || self.is_plausible_ar_recv(ctx, node))
+                        {
+                            let mid = self.intern_id("name");
+                            let ic = self.next_ic();
+                            let t = self.next_tmp();
+                            let _ = writeln!(ctx.out, "    static mut {}: RubunArIC = RubunArIC::new();", ic);
+                            let _ = writeln!(
+                                ctx.out,
+                                "    let {}: VALUE = if symbol_p({}) {{ rb_sym2str({}) }} else {{ rubun_ar_ic_call(core::ptr::addr_of_mut!({}), {}, {}) }};",
+                                t, recv, recv, ic, recv, mid
+                            );
+                            return Some(t);
+                        }
+                        format!("rubun_sym_name({})", recv)
+                    }
                     "keys" => format!("rubun_hash_keys0({})", recv),
                     "values" => format!("rubun_hash_values0({})", recv),
                     "length" => format!("rubun_length({})", recv),
@@ -3025,6 +3171,7 @@ impl<'a> Codegen<'a> {
         has_kw: bool,
         return_rhs: bool,
         use_typed_ar_ic: bool,
+        allow_schema_ar_ic: bool,
     ) -> String {
         let mid = self.intern_id(name);
         let t = self.next_tmp();
@@ -3032,22 +3179,26 @@ impl<'a> Codegen<'a> {
         if !has_splat && !has_kw {
             let vals: Vec<String> = args.iter().map(|a| self.emit_expr(ctx, a)).collect();
             // Route candidate ActiveRecord column readers (auto-discovered zero-config from
-            // `db/schema.rb` or `--type-hints`) through the compact 64B `RubunArIC` + out-of-line
-            // `rubun_ar_ic_call` so generic `rubun_ic_call0` stays lean and non-column ERB calls
-            // do not bloat `.bss`/I-cache.
+            // `db/schema.rb` or `--type-hints`) through the compact 64B 2-slot `RubunArIC`.
+            // Outside ERB, preserve AOT-first `#[inline] rubun_ic_call0` for names in
+            // `aot_method_names` (unless explicitly typed as an AR column) and never hijack
+            // non-AR self-calls or obvious non-AR receivers.
             let explicit_recv = recv != ctx.self_expr;
             let ar_candidate_name = !name.ends_with('!')
                 && !name.ends_with('=')
                 && !name.ends_with('?')
                 && !crate::type_hints::is_core_non_ar_col_name(name);
+            let is_aot_name = self.sema.aot_method_names.contains(name);
             let use_schema_ar_ic = vals.is_empty()
-                && (!ctx.in_erb || explicit_recv)
+                && allow_schema_ar_ic
                 && ar_candidate_name
-                && self.schema_columns.contains(name);
+                && self.schema_columns.contains(name)
+                && (ctx.in_erb || !is_aot_name);
             let use_fallback_erb_ar_ic = ctx.in_erb
                 && self.schema_columns.is_empty()
                 && vals.is_empty()
                 && explicit_recv
+                && allow_schema_ar_ic
                 && ar_candidate_name;
             if vals.is_empty() && (use_typed_ar_ic || use_schema_ar_ic || use_fallback_erb_ar_ic) {
                 let ic = self.next_ic();
@@ -3059,7 +3210,7 @@ impl<'a> Codegen<'a> {
                 );
                 return t;
             }
-            if !self.sema.aot_method_names.contains(name) {
+            if !is_aot_name {
                 match vals.len() {
                     0 => {
                         let _ = writeln!(

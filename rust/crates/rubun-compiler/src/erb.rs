@@ -784,11 +784,67 @@ fn build_template_unit<'a>(src: &'a ErbSource) -> Option<ErbTemplateUnit<'a>> {
     })
 }
 
+/// Matches top-level non-escaping `local_assigns` reads that can read directly from
+/// `_sl_ptr: *const RubunErbStackLocals` without allocating a Ruby `Hash`:
+/// - `local_assigns[:sym]`
+/// - `local_assigns.key?(:sym)` / `.has_key?` / `.include?` / `.member?`
+/// - `local_assigns.fetch(:sym, default_expr)`
+pub fn is_non_escaping_local_assigns_call(call: &ruby_prism::CallNode<'_>) -> bool {
+    if call.is_safe_navigation() || call.block().is_some() {
+        return false;
+    }
+    let Some(recv) = call.receiver() else { return false };
+    let Some(lv) = recv.as_local_variable_read_node() else { return false };
+    if lv.name().as_slice() != b"local_assigns" {
+        return false;
+    }
+    let Some(arg_list) = call.arguments() else { return false };
+    let args: Vec<Node<'_>> = arg_list.arguments().iter().collect();
+    if args.iter().any(|a| a.as_splat_node().is_some() || a.as_keyword_hash_node().is_some()) {
+        return false;
+    }
+    let nm = cid_str(&call.name());
+    match nm {
+        "[]" | "key?" | "has_key?" | "include?" | "member?" => {
+            args.len() == 1 && args[0].as_symbol_node().is_some()
+        }
+        "fetch" => args.len() == 2 && args[0].as_symbol_node().is_some(),
+        _ => false,
+    }
+}
+
 fn uses_local_assigns_var(node: &Node<'_>) -> bool {
     struct V {
         found: bool,
+        block_depth: usize,
     }
     impl<'pr> Visit<'pr> for V {
+        fn visit_block_node(&mut self, n: &ruby_prism::BlockNode<'pr>) {
+            self.block_depth += 1;
+            ruby_prism::visit_block_node(self, n);
+            self.block_depth -= 1;
+        }
+        fn visit_lambda_node(&mut self, n: &ruby_prism::LambdaNode<'pr>) {
+            self.block_depth += 1;
+            ruby_prism::visit_lambda_node(self, n);
+            self.block_depth -= 1;
+        }
+        fn visit_def_node(&mut self, n: &ruby_prism::DefNode<'pr>) {
+            self.block_depth += 1;
+            ruby_prism::visit_def_node(self, n);
+            self.block_depth -= 1;
+        }
+        fn visit_call_node(&mut self, n: &ruby_prism::CallNode<'pr>) {
+            if self.block_depth == 0 && is_non_escaping_local_assigns_call(n) {
+                // Skip visiting receiver (`local_assigns`), but still inspect arguments
+                // (e.g. `local_assigns.fetch(:k, local_assigns)`).
+                if let Some(args) = n.arguments() {
+                    self.visit(&args.as_node());
+                }
+                return;
+            }
+            ruby_prism::visit_call_node(self, n);
+        }
         fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
             if n.name().as_slice() == b"local_assigns" {
                 self.found = true;
@@ -833,7 +889,7 @@ fn uses_local_assigns_var(node: &Node<'_>) -> bool {
             ruby_prism::visit_local_variable_and_write_node(self, n);
         }
     }
-    let mut v = V { found: false };
+    let mut v = V { found: false, block_depth: 0 };
     v.visit(node);
     v.found
 }

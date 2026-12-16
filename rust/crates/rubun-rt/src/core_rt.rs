@@ -955,6 +955,11 @@ unsafe fn rubun_ivar_try_cache_shape(ic: *mut RubunIvarCache, obj: VALUE, ivar_i
     probe.found
 }
 
+pub(crate) unsafe fn rubun_ivar_probe_shape_idx(obj: VALUE, ivar_id: ID) -> i32 {
+    let mut tmp = RubunIvarCache::new();
+    rubun_ivar_try_cache_shape(&mut tmp, obj, ivar_id)
+}
+
 #[inline(never)]
 pub unsafe fn rubun_ivar_get_slow(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> VALUE {
     let idx = rubun_ivar_try_cache_shape(ic, obj, ivar_id);
@@ -2863,8 +2868,9 @@ pub unsafe fn rubun_interpolation_part(value: VALUE) -> VALUE {
 }
 
 pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
-    let mut small = [0u8; 512];
-    let mut used = 0;
+    let mut small = std::mem::MaybeUninit::<[u8; 512]>::uninit();
+    let sptr = small.as_mut_ptr() as *mut u8;
+    let mut used = 0usize;
     let utf8 = rb_utf8_encindex();
     let ascii = rb_usascii_encindex();
     let mut has_utf8 = false;
@@ -2884,16 +2890,17 @@ pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
                 return interpolate_long_or_mixed(parts);
             }
         };
-        if bytes.len() > small.len() - used {
+        let blen = bytes.len();
+        if blen > 512 - used {
             return interpolate_long_or_mixed(parts);
         }
-        small[used..used + bytes.len()].copy_from_slice(bytes);
-        used += bytes.len();
+        ptr::copy_nonoverlapping(bytes.as_ptr(), sptr.add(used), blen);
+        used += blen;
     }
     if has_utf8 {
-        rb_utf8_str_new(small.as_ptr().cast(), used as c_long)
+        rb_utf8_str_new(sptr.cast(), used as c_long)
     } else {
-        rb_usascii_str_new(small.as_ptr().cast(), used as c_long)
+        rb_usascii_str_new(sptr.cast(), used as c_long)
     }
 }
 

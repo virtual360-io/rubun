@@ -502,6 +502,8 @@ Dir.mktmpdir("rubun_th_erb_edge_") do |dir|
       <%= render "edge/strict_box", label: @label %>
       <%= render partial: "edge/strict_box", locals: { label: @label, count: 9 } %>
       <%= render "edge/uses_la", alpha: "A", beta: 2 %>
+      <%= render "edge/static_la", flag: false, actions: nil %>
+      <%= render "edge/static_la", flag: true %>
       <%= render "edge/outer", outer_label: "OUT", inner_label: "IN" %>
     </div>
   ERB
@@ -520,6 +522,9 @@ Dir.mktmpdir("rubun_th_erb_edge_") do |dir|
   File.write(File.join(views, "_uses_la.html.erb"), <<~ERB)
     <p><%= local_assigns[:alpha] %>-<%= local_assigns[:beta] %>-<%= local_assigns.keys.sort.join(",") %></p>
   ERB
+  File.write(File.join(views, "_static_la.html.erb"), <<~ERB)
+    <div class="sla"><%= local_assigns[:flag].inspect %>|<%= local_assigns.key?(:flag) %>|<%= local_assigns.key?(:nope) %>|<%= local_assigns.fetch(:actions, true).inspect %>|<%= local_assigns.fetch(:missing_k, "D") %></div>
+  ERB
   File.write(File.join(views, "_boom.html.erb"), <<~ERB)
     <% raise RuntimeError, "BOOM:\#{msg}" %>
   ERB
@@ -535,7 +540,8 @@ Dir.mktmpdir("rubun_th_erb_edge_") do |dir|
   gen_rs = Dir.glob(File.join(keep_rs, "part_*.rs")).map { |f| File.read(f) }.join("\n")
   assert_true(gen_rs.include?("rubun_erb_render_static_locals_or_call"), "ERB host emits zero-Hash static partial call")
   assert_true(gen_rs.include?("_sl_ptr: *const RubunErbStackLocals"), "ERB partial emits direct-arg stack-locals ABI (zero TLS)")
-  assert_true(gen_rs.include?("rubun_erb_stack_locals_to_hash_from"), "ERB partial using local_assigns emits lazy Hash materializer")
+  assert_true(gen_rs.include?("rubun_erb_stack_locals_to_hash_from"), "ERB partial escaping local_assigns emits lazy Hash materializer")
+  assert_true(gen_rs.scan("rubun_erb_stack_locals_to_hash_from").size == 1, "ERB partial with static local_assigns[:sym]/key?/fetch skips Hash materialization")
 
   rails_env = { "BUNDLE_GEMFILE" => File.join(CI_APP, "Gemfile") }
   edge_script = <<~RUBY
@@ -560,6 +566,8 @@ Dir.mktmpdir("rubun_th_erb_edge_") do |dir|
     raise "strict default missing: \#{html}" unless html.include?("<p>hello:1</p>")
     raise "strict override missing: \#{html}" unless html.include?("<p>hello:9</p>")
     raise "local_assigns missing: \#{html}" unless html.include?("<p>A-2-alpha,beta</p>")
+    raise "static_la false/nil failed: \#{html}" unless html.include?('<div class="sla">false|true|false|nil|D</div>')
+    raise "static_la default failed: \#{html}" unless html.include?('<div class="sla">true|true|false|true|D</div>')
     raise "nested outer/inner stack locals corrupted: \#{html}" unless html.include?("<section>OUT:<p>IN:4</p>\\n:OUT</section>") || html.include?("<section>OUT:<p>IN:4</p>:OUT</section>")
     puts "ERB_EDGE_OK"
   RUBY
@@ -580,6 +588,14 @@ Dir.mktmpdir("rubun_schema_aric_") do |dir|
 
       def self.read_title(obj)
         obj.title
+      end
+
+      def self.read_name(obj)
+        obj.name
+      end
+
+      def self.read_id_and_ts(obj)
+        [obj.id, obj.created_at, obj.updated_at]
       end
 
       def self.long_mixed_interp(obj, ts, tail)
@@ -637,10 +653,25 @@ Dir.mktmpdir("rubun_schema_aric_") do |dir|
     s2 = AricProbe.read_title(items.first)
     raise "string equal? parity failed" unless s1.equal?(s2)
 
-    # GC.compact safety on AR_CIDX_RING & RubunArIC pinned classes!
+    # GC.compact safety on canonical schema pools & 2-slot RubunArIC pinned classes!
     GC.compact if GC.respond_to?(:compact)
     items2 = Item.where(board: board).order(:id).to_a
     raise "post-GC.compact mismatch" unless items2.map { |it| AricProbe.read_cols(it) } == first_cols
+
+    # Unprepared IN (...) query canonical cidx + 2-model polymorphic AR callsites (.name, .id, .created_at)!
+    in_items = Item.where(id: items2.map(&:id)).order(:id).to_a
+    raise "IN query mismatch" unless in_items.map { |it| AricProbe.read_cols(it) } == first_cols
+    raise "Symbol#name failed" unless AricProbe.read_name(:hello) == "hello"
+    b_reloaded = Board.find(board.id)
+    c_reloaded = Column.find(col.id)
+    3.times do
+      raise "poly AR .name Board failed" unless AricProbe.read_name(b_reloaded) == board.name
+      raise "poly AR .name Column failed" unless AricProbe.read_name(c_reloaded) == col.name
+      id_b, ca_b, ua_b = AricProbe.read_id_and_ts(b_reloaded)
+      id_i, ca_i, ua_i = AricProbe.read_id_and_ts(in_items.first)
+      raise "poly AR id/ts Board failed" unless id_b == board.id && ca_b == board.created_at && ua_b == board.updated_at
+      raise "poly AR id/ts Item failed" unless id_i == in_items.first.id && ca_i == in_items.first.created_at && ua_i == in_items.first.updated_at
+    end
 
     # Non-AR object sharing column names (:id, :title, :priority) at the SAME AOT RubunArIC callsites!
     FakeItem = Struct.new(:id, :title, :priority)

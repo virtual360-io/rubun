@@ -340,6 +340,7 @@ unsafe extern "C" fn rubun_sqlite3_perform_query(
                                     rb_obj_freeze(types_arr);
                                     rb_obj_freeze(col_idx);
                                     rb_obj_freeze(types_hash);
+                                    let col_idx = canonicalize_col_idx(cols, col_idx);
 
                                     rb_ivar_set(stmt, id_ivar_rubun_cols, cols);
                                     rb_ivar_set(stmt, id_ivar_rubun_tarr, types_arr);
@@ -677,43 +678,56 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
             if ar_instantiation_no_listeners() {
                 if let Some(meta_slot) = ar_lookup_or_verify_model(self_val) {
                     if ar_model_callbacks_empty(self_val) {
+                        let cols = rb_attr_get(result_set, id_ar_columns);
                         let mut col_idx = rb_attr_get(result_set, id_ar_column_indexes);
+                        if exact_ary_p(cols) && !is_canonical_cidx(col_idx) {
+                            let canon = canonicalize_col_idx(cols, col_idx);
+                            if exact_hash_p(canon) {
+                                col_idx = canon;
+                            }
+                        }
                         if !exact_hash_p(col_idx) {
                             col_idx = rb_funcallv(result_set, id_m_column_indexes, 0, ptr::null());
                         }
-                        if exact_hash_p(col_idx) {
+                        if exact_hash_p(col_idx) && exact_ary_p(cols) {
                             let meta_base = (meta_slot * 4) as isize;
                             let inh_col = rarray_aref(AR_MODEL_ROOTS, meta_base + 3);
                             // STI check: if inheritance_column is in result_set, fall back to Ruby STI instantiate
                             let has_sti = !nil_p(inh_col)
                                 && rb_hash_lookup2(col_idx, inh_col, QUNDEF) != QUNDEF;
                             if !has_sti {
-                                let cols = rb_attr_get(result_set, id_ar_columns);
-                                if exact_ary_p(cols) {
+                                {
                                     // Compute additional_types: EMPTY_FROZEN_HASH when all result cols are in attr_types!
                                     let attr_types_init = rarray_aref(AR_MODEL_ROOTS, meta_base + 1);
-                                    let ncols = rarray_len(cols);
                                     let mut add_types = EMPTY_FROZEN_HASH;
-                                    let mut res_ct: VALUE = QUNDEF;
-                                    let cptr = rarray_const_ptr(cols);
-                                    for ci in 0..ncols {
-                                        let col = *cptr.offset(ci);
-                                        if rb_hash_lookup2(attr_types_init, col, QUNDEF) == QUNDEF {
-                                            if res_ct == QUNDEF {
-                                                res_ct = rb_attr_get(result_set, id_ar_types_hash);
-                                                if !exact_hash_p(res_ct) {
-                                                    res_ct = rb_funcallv(result_set, id_m_column_types, 0, ptr::null());
-                                                }
-                                            }
-                                            if exact_hash_p(res_ct) {
-                                                let t = rb_hash_lookup2(res_ct, col, QUNDEF);
-                                                if t != QUNDEF {
-                                                    if add_types == EMPTY_FROZEN_HASH {
-                                                        add_types = rb_hash_new();
+                                    if !ar_schema_all_in_model_types(col_idx, attr_types_init) {
+                                        let ncols = rarray_len(cols);
+                                        let mut res_ct: VALUE = QUNDEF;
+                                        let mut all_in = true;
+                                        let cptr = rarray_const_ptr(cols);
+                                        for ci in 0..ncols {
+                                            let col = *cptr.offset(ci);
+                                            if rb_hash_lookup2(attr_types_init, col, QUNDEF) == QUNDEF {
+                                                all_in = false;
+                                                if res_ct == QUNDEF {
+                                                    res_ct = rb_attr_get(result_set, id_ar_types_hash);
+                                                    if !exact_hash_p(res_ct) {
+                                                        res_ct = rb_funcallv(result_set, id_m_column_types, 0, ptr::null());
                                                     }
-                                                    rb_hash_aset(add_types, col, t);
+                                                }
+                                                if exact_hash_p(res_ct) {
+                                                    let t = rb_hash_lookup2(res_ct, col, QUNDEF);
+                                                    if t != QUNDEF {
+                                                        if add_types == EMPTY_FROZEN_HASH {
+                                                            add_types = rb_hash_new();
+                                                        }
+                                                        rb_hash_aset(add_types, col, t);
+                                                    }
                                                 }
                                             }
+                                        }
+                                        if all_in && is_canonical_cidx(col_idx) {
+                                            let _ = lookup_or_register_ar_schema(col_idx, attr_types_init, true);
                                         }
                                     }
 
@@ -741,6 +755,15 @@ unsafe extern "C" fn rubun_ar_load_from_sql(self_val: VALUE, result_set: VALUE) 
                                         rb_ivar_set(las, id_las_default_attributes, cur_default_attrs);
                                         rb_ivar_set(las, id_las_casted_values, rb_hash_new());
                                         rb_ivar_set(las, id_las_materialized, QFALSE);
+
+                                        if i == 0 {
+                                            if IR_FAST_SID == 0 {
+                                                ensure_ir_fast_shape(idx_row);
+                                            }
+                                            if LAS_FAST_SID == 0 {
+                                                ensure_las_fast_shape(las);
+                                            }
+                                        }
 
                                         // 3. ActiveRecord::Base model (exact 24-ivar Ruby 4.0 shape!)
                                         let rec = rb_obj_alloc(self_val);
@@ -965,7 +988,7 @@ unsafe fn fast_deserialize_iso_utc_time(raw: VALUE, prec: VALUE) -> VALUE {
 }
 
 #[inline]
-unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
+unsafe fn fast_deserialize_tz_with_prec(raw: VALUE, prec: VALUE) -> VALUE {
     if nil_p(m_ActiveRecordMod)
         || nil_p(c_ASTimeWithZone)
         || nil_p(c_ASTimeZone)
@@ -973,19 +996,9 @@ unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
     {
         return QUNDEF;
     }
-    // Only handle UTC default_timezone wrapping standard ActiveRecord/ActiveModel DateTime
     if rb_attr_get(m_ActiveRecordMod, id_ivar_default_tz) != sym_utc_tz {
         return QUNDEF;
     }
-    let sub = rb_attr_get(typ, id_ivar_delegate_dc_obj);
-    if special_const_p(sub) {
-        return QUNDEF;
-    }
-    let scls = rbasic_class(sub);
-    if scls != c_TypeARDateTime && scls != c_TypeAMDateTime {
-        return QUNDEF;
-    }
-    let prec = rb_attr_get(sub, id_ivar_type_precision);
     let utc_t = fast_deserialize_iso_utc_time(raw, prec);
     if utc_t == QUNDEF {
         return QUNDEF;
@@ -1052,20 +1065,416 @@ unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
     twz
 }
 
+#[inline]
+unsafe fn fast_deserialize_tz_converter(typ: VALUE, raw: VALUE) -> VALUE {
+    let sub = rb_attr_get(typ, id_ivar_delegate_dc_obj);
+    if special_const_p(sub) {
+        return QUNDEF;
+    }
+    let scls = rbasic_class(sub);
+    if scls != c_TypeARDateTime && scls != c_TypeAMDateTime {
+        return QUNDEF;
+    }
+    let prec = rb_attr_get(sub, id_ivar_type_precision);
+    fast_deserialize_tz_with_prec(raw, prec)
+}
+
+/* ── Single-Shape LazyAttributeSet & IndexedRow Field Readers ── */
+static mut LAS_FAST_SID: u32 = 0;
+static mut LAS_IDX_ATTRS: isize = -1;
+static mut LAS_IDX_CASTED: isize = -1;
+static mut LAS_IDX_VALUES: isize = -1;
+static mut LAS_IDX_TYPES: isize = -1;
+static mut LAS_IDX_ADD_TYPES: isize = -1;
+
+static mut IR_FAST_SID: u32 = 0;
+static mut IR_IDX_CIDX: isize = -1;
+static mut IR_IDX_ROW: isize = -1;
+
+#[inline(never)]
+unsafe fn ensure_las_fast_shape(las: VALUE) {
+    if LAS_FAST_SID != 0 || special_const_p(las) || !rb_type_p(las, RUBY_T_OBJECT) {
+        return;
+    }
+    let sid = rubun_obj_shape_id(las);
+    if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+        return;
+    }
+    let i_attrs = rubun_ivar_probe_shape_idx(las, id_las_attributes);
+    let i_casted = rubun_ivar_probe_shape_idx(las, id_las_casted_values);
+    let i_values = rubun_ivar_probe_shape_idx(las, id_las_values);
+    let i_types = rubun_ivar_probe_shape_idx(las, id_las_types);
+    let i_add = rubun_ivar_probe_shape_idx(las, id_las_additional_types);
+    if i_attrs >= 0 && i_casted >= 0 && i_values >= 0 && i_types >= 0 && i_add >= 0 {
+        LAS_IDX_ATTRS = i_attrs as isize;
+        LAS_IDX_CASTED = i_casted as isize;
+        LAS_IDX_VALUES = i_values as isize;
+        LAS_IDX_TYPES = i_types as isize;
+        LAS_IDX_ADD_TYPES = i_add as isize;
+        LAS_FAST_SID = sid;
+    }
+}
+
+#[inline(never)]
+unsafe fn ensure_ir_fast_shape(ir: VALUE) {
+    if IR_FAST_SID != 0 || special_const_p(ir) || !rb_type_p(ir, RUBY_T_OBJECT) {
+        return;
+    }
+    let sid = rubun_obj_shape_id(ir);
+    if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+        return;
+    }
+    let i_cidx = rubun_ivar_probe_shape_idx(ir, id_ar_column_indexes);
+    let i_row = rubun_ivar_probe_shape_idx(ir, id_ar_row);
+    if i_cidx >= 0 && i_row >= 0 {
+        IR_IDX_CIDX = i_cidx as isize;
+        IR_IDX_ROW = i_row as isize;
+        IR_FAST_SID = sid;
+    }
+}
+
 #[inline(always)]
-pub(crate) unsafe fn rubun_lazy_attr_fetch_value_fast(self_val: VALUE, name: VALUE) -> VALUE {
+unsafe fn read_las_fields(las: VALUE) -> (VALUE, VALUE, VALUE, VALUE, VALUE) {
+    if rb_type_p(las, RUBY_T_OBJECT) && LAS_FAST_SID != 0 && rubun_obj_shape_id(las) == LAS_FAST_SID {
+        let f = robject_fields(las);
+        return (
+            *f.offset(LAS_IDX_ATTRS),
+            *f.offset(LAS_IDX_CASTED),
+            *f.offset(LAS_IDX_VALUES),
+            *f.offset(LAS_IDX_TYPES),
+            *f.offset(LAS_IDX_ADD_TYPES),
+        );
+    }
     static mut ivc_attrs: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_casted: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_values: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_types: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_add_types: RubunIvarCache = RubunIvarCache::new();
+    let attrs = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_attrs), las, id_las_attributes);
+    let casted = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_casted), las, id_las_casted_values);
+    let values = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_values), las, id_las_values);
+    let types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_types), las, id_las_types);
+    let add_types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_add_types), las, id_las_additional_types);
+    if LAS_FAST_SID == 0 && !special_const_p(values) && rbasic_class(values) == c_ARResultIndexedRow {
+        ensure_las_fast_shape(las);
+    }
+    (attrs, casted, values, types, add_types)
+}
+
+#[inline(always)]
+unsafe fn read_ir_fields(values: VALUE) -> (VALUE, VALUE) {
+    if rb_type_p(values, RUBY_T_OBJECT) && IR_FAST_SID != 0 && rubun_obj_shape_id(values) == IR_FAST_SID {
+        let f = robject_fields(values);
+        return (*f.offset(IR_IDX_CIDX), *f.offset(IR_IDX_ROW));
+    }
     static mut ivc_ir_cidx: RubunIvarCache = RubunIvarCache::new();
     static mut ivc_ir_row: RubunIvarCache = RubunIvarCache::new();
+    let cidx = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_cidx), values, id_ar_column_indexes);
+    let row = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_row), values, id_ar_row);
+    if IR_FAST_SID == 0 {
+        ensure_ir_fast_shape(values);
+    }
+    (cidx, row)
+}
 
+/* ── Permanent Canonical `column_indexes` & `(cidx, types)` Schema Pools ──
+ * Deduplicates `column_indexes` Hashes across prepared statements and unprepared
+ * `IN (...)` / `Preloader` queries by exact column-name list, so all queries on a
+ * table share ONE frozen, pinned `cidx` Hash with ZERO per-query GC root churn.
+ */
+const CANONICAL_CIDX_CAP: usize = 128;
+const CANONICAL_CIDX_BUCKETS: usize = 256;
+static mut CANONICAL_CIDX_ROOTS: VALUE = QNIL; // 2 VALUEs/slot: [cols_frozen, cidx_frozen]
+static mut CANONICAL_CIDX_HASHES: [u64; CANONICAL_CIDX_CAP] = [0; CANONICAL_CIDX_CAP];
+static mut CANONICAL_CIDX_NCOLS: [u16; CANONICAL_CIDX_CAP] = [0; CANONICAL_CIDX_CAP];
+static mut CANONICAL_CIDX_VALS: [VALUE; CANONICAL_CIDX_CAP] = [QNIL; CANONICAL_CIDX_CAP];
+static mut CANONICAL_CIDX_BUCKET: [i16; CANONICAL_CIDX_BUCKETS] = [-1; CANONICAL_CIDX_BUCKETS];
+static mut CANONICAL_CIDX_PTR_BUCKET: [i16; CANONICAL_CIDX_BUCKETS] = [-1; CANONICAL_CIDX_BUCKETS];
+static mut CANONICAL_CIDX_COUNT: usize = 0;
+
+#[inline(always)]
+fn ptr_mix64(x: u64) -> u64 {
+    let mut v = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    v ^= v >> 30;
+    v = v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    v ^ (v >> 31)
+}
+
+#[inline(always)]
+unsafe fn is_canonical_cidx(cidx: VALUE) -> bool {
+    if CANONICAL_CIDX_COUNT == 0 || !exact_hash_p(cidx) {
+        return false;
+    }
+    let mut b = (ptr_mix64(cidx as u64) as usize) & (CANONICAL_CIDX_BUCKETS - 1);
+    loop {
+        let idx = CANONICAL_CIDX_PTR_BUCKET[b];
+        if idx < 0 {
+            return false;
+        }
+        if CANONICAL_CIDX_VALS[idx as usize] == cidx {
+            return true;
+        }
+        b = (b + 1) & (CANONICAL_CIDX_BUCKETS - 1);
+    }
+}
+
+unsafe fn canonicalize_col_idx(cols: VALUE, existing_cidx: VALUE) -> VALUE {
+    if !exact_ary_p(cols) {
+        return existing_cidx;
+    }
+    let ncols = rarray_len(cols);
+    if ncols <= 0 || ncols > 512 {
+        return existing_cidx;
+    }
+    let cptr = rarray_const_ptr(cols);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (ncols as u64);
+    for i in 0..ncols {
+        let s = *cptr.offset(i);
+        if !exact_str_p(s) {
+            return existing_cidx;
+        }
+        let sb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        for &byte in sb {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if nil_p(CANONICAL_CIDX_ROOTS) {
+        CANONICAL_CIDX_ROOTS = crate::fast_wave14::new_pinned_nil_ary(CANONICAL_CIDX_CAP * 2);
+    }
+    let mut b = (h as usize) & (CANONICAL_CIDX_BUCKETS - 1);
+    loop {
+        let idx = CANONICAL_CIDX_BUCKET[b];
+        if idx < 0 {
+            break;
+        }
+        let u = idx as usize;
+        if CANONICAL_CIDX_HASHES[u] == h && (CANONICAL_CIDX_NCOLS[u] as isize) == ncols {
+            let stored_cols = rarray_aref(CANONICAL_CIDX_ROOTS, (u * 2) as isize);
+            let sptr = rarray_const_ptr(stored_cols);
+            let mut eq = true;
+            for i in 0..ncols {
+                let a = *cptr.offset(i);
+                let b_str = *sptr.offset(i);
+                if a != b_str {
+                    let al = rstring_len(a);
+                    if al != rstring_len(b_str)
+                        || libc::memcmp(
+                            rstring_ptr(a).cast(),
+                            rstring_ptr(b_str).cast(),
+                            al as usize,
+                        ) != 0
+                    {
+                        eq = false;
+                        break;
+                    }
+                }
+            }
+            if eq {
+                return CANONICAL_CIDX_VALS[u];
+            }
+        }
+        b = (b + 1) & (CANONICAL_CIDX_BUCKETS - 1);
+    }
+    if CANONICAL_CIDX_COUNT >= CANONICAL_CIDX_CAP {
+        return existing_cidx;
+    }
+
+    // Build frozen cols snapshot + frozen canonical cidx Hash (rejecting duplicate column names).
+    let frozen_cols = rb_ary_new_capa(ncols as c_long);
+    let cidx = if exact_hash_p(existing_cidx) && obj_frozen(existing_cidx) {
+        if rhash_size(existing_cidx) != ncols as usize {
+            return existing_cidx;
+        }
+        for i in 0..ncols {
+            let c = *cptr.offset(i);
+            let fc = if obj_frozen(c) { c } else { rb_str_new_frozen(c) };
+            rb_ary_push(frozen_cols, fc);
+        }
+        existing_cidx
+    } else {
+        let nh = rb_hash_new();
+        for i in 0..ncols {
+            let c = *cptr.offset(i);
+            let fc = if obj_frozen(c) { c } else { rb_str_new_frozen(c) };
+            rb_ary_push(frozen_cols, fc);
+            rb_hash_aset(nh, fc, int2fix(i as i64));
+        }
+        if rhash_size(nh) != ncols as usize {
+            return existing_cidx;
+        }
+        rb_obj_freeze(nh);
+        nh
+    };
+    rb_obj_freeze(frozen_cols);
+    rubun_gc_pin(cidx);
+
+    let slot = CANONICAL_CIDX_COUNT;
+    CANONICAL_CIDX_COUNT += 1;
+    rb_ary_store(CANONICAL_CIDX_ROOTS, (slot * 2) as c_long, frozen_cols);
+    rb_ary_store(CANONICAL_CIDX_ROOTS, (slot * 2 + 1) as c_long, cidx);
+    CANONICAL_CIDX_HASHES[slot] = h;
+    CANONICAL_CIDX_NCOLS[slot] = ncols as u16;
+    CANONICAL_CIDX_VALS[slot] = cidx;
+    CANONICAL_CIDX_BUCKET[b] = slot as i16;
+
+    let mut pb = (ptr_mix64(cidx as u64) as usize) & (CANONICAL_CIDX_BUCKETS - 1);
+    while CANONICAL_CIDX_PTR_BUCKET[pb] >= 0 {
+        pb = (pb + 1) & (CANONICAL_CIDX_BUCKETS - 1);
+    }
+    CANONICAL_CIDX_PTR_BUCKET[pb] = slot as i16;
+    cidx
+}
+
+const CANONICAL_SCHEMA_CAP: usize = 256;
+const CANONICAL_SCHEMA_BUCKETS: usize = 512;
+static mut CANONICAL_SCHEMA_ROOTS: VALUE = QNIL; // 2 VALUEs/slot: [cidx, types]
+static mut CANONICAL_SCHEMA_CIDX: [VALUE; CANONICAL_SCHEMA_CAP] = [QNIL; CANONICAL_SCHEMA_CAP];
+static mut CANONICAL_SCHEMA_TYPES: [VALUE; CANONICAL_SCHEMA_CAP] = [QNIL; CANONICAL_SCHEMA_CAP];
+static mut CANONICAL_SCHEMA_TYPES_SZ: [u32; CANONICAL_SCHEMA_CAP] = [0; CANONICAL_SCHEMA_CAP];
+static mut CANONICAL_SCHEMA_ALL_IN: [u8; CANONICAL_SCHEMA_CAP] = [0; CANONICAL_SCHEMA_CAP];
+static mut CANONICAL_SCHEMA_BUCKET: [i16; CANONICAL_SCHEMA_BUCKETS] = [-1; CANONICAL_SCHEMA_BUCKETS];
+static mut CANONICAL_SCHEMA_COUNT: usize = 0;
+
+#[inline(always)]
+fn schema_pair_bucket(cidx: VALUE, types: VALUE) -> usize {
+    (ptr_mix64((cidx as u64) ^ (types as u64).rotate_left(21)) as usize)
+        & (CANONICAL_SCHEMA_BUCKETS - 1)
+}
+
+#[inline(always)]
+unsafe fn ar_schema_all_in_model_types(cidx: VALUE, types: VALUE) -> bool {
+    if CANONICAL_SCHEMA_COUNT == 0 || !exact_hash_p(cidx) || !exact_hash_p(types) {
+        return false;
+    }
+    let mut b = schema_pair_bucket(cidx, types);
+    loop {
+        let idx = CANONICAL_SCHEMA_BUCKET[b];
+        if idx < 0 {
+            return false;
+        }
+        let u = idx as usize;
+        if CANONICAL_SCHEMA_CIDX[u] == cidx && CANONICAL_SCHEMA_TYPES[u] == types {
+            return CANONICAL_SCHEMA_ALL_IN[u] != 0
+                && CANONICAL_SCHEMA_TYPES_SZ[u] == (rhash_size(types) as u32);
+        }
+        b = (b + 1) & (CANONICAL_SCHEMA_BUCKETS - 1);
+    }
+}
+
+unsafe fn lookup_or_register_ar_schema(cidx: VALUE, types: VALUE, mark_all_in: bool) -> u16 {
+    if !is_canonical_cidx(cidx) || !exact_hash_p(types) {
+        return 0;
+    }
+    if nil_p(CANONICAL_SCHEMA_ROOTS) {
+        CANONICAL_SCHEMA_ROOTS = crate::fast_wave14::new_pinned_nil_ary(CANONICAL_SCHEMA_CAP * 2);
+    }
+    let mut b = schema_pair_bucket(cidx, types);
+    loop {
+        let idx = CANONICAL_SCHEMA_BUCKET[b];
+        if idx < 0 {
+            break;
+        }
+        let u = idx as usize;
+        if CANONICAL_SCHEMA_CIDX[u] == cidx && CANONICAL_SCHEMA_TYPES[u] == types {
+            if mark_all_in {
+                CANONICAL_SCHEMA_ALL_IN[u] = 1;
+                CANONICAL_SCHEMA_TYPES_SZ[u] = rhash_size(types) as u32;
+            }
+            return (u + 1) as u16;
+        }
+        b = (b + 1) & (CANONICAL_SCHEMA_BUCKETS - 1);
+    }
+    if CANONICAL_SCHEMA_COUNT >= CANONICAL_SCHEMA_CAP {
+        return 0;
+    }
+    rubun_gc_pin(types);
+    let slot = CANONICAL_SCHEMA_COUNT;
+    CANONICAL_SCHEMA_COUNT += 1;
+    rb_ary_store(CANONICAL_SCHEMA_ROOTS, (slot * 2) as c_long, cidx);
+    rb_ary_store(CANONICAL_SCHEMA_ROOTS, (slot * 2 + 1) as c_long, types);
+    CANONICAL_SCHEMA_CIDX[slot] = cidx;
+    CANONICAL_SCHEMA_TYPES[slot] = types;
+    CANONICAL_SCHEMA_TYPES_SZ[slot] = rhash_size(types) as u32;
+    CANONICAL_SCHEMA_ALL_IN[slot] = if mark_all_in { 1 } else { 0 };
+    CANONICAL_SCHEMA_BUCKET[b] = slot as i16;
+    (slot + 1) as u16
+}
+
+#[inline(always)]
+unsafe fn decode_ar_typed_value(typ: VALUE, raw: VALUE) -> VALUE {
+    let tcls = rbasic_class(typ);
+    let mut val: VALUE = QUNDEF;
+    if tcls == c_TypeSQLite3Int || tcls == c_TypeInt {
+        if nil_p(raw) {
+            val = QNIL;
+        } else if fixnum_p(raw) {
+            val = raw;
+        }
+    } else if tcls == c_TypeString || tcls == c_TypeText {
+        if nil_p(raw) {
+            val = QNIL;
+        } else if exact_str_p(raw) {
+            // ActiveModel::Type::String#deserialize always returns a mutable copy
+            val = rb_str_dup(raw);
+        }
+    } else if tcls == c_TypeFloat {
+        if nil_p(raw) {
+            val = QNIL;
+        } else if flonum_p(raw) || (!special_const_p(raw) && rb_type_p(raw, RUBY_T_FLOAT)) {
+            val = raw;
+        }
+    } else if tcls == c_TypeBoolean {
+        if nil_p(raw) {
+            val = QNIL;
+        } else if raw == int2fix(1) || raw == QTRUE {
+            val = QTRUE;
+        } else if raw == int2fix(0) || raw == QFALSE {
+            val = QFALSE;
+        }
+    } else if tcls == c_TypeTzConv {
+        if nil_p(raw) {
+            val = QNIL;
+        } else {
+            val = fast_deserialize_tz_converter(typ, raw);
+        }
+    } else if tcls == c_TypeARDateTime || tcls == c_TypeAMDateTime {
+        if nil_p(raw) {
+            val = QNIL;
+        } else if !nil_p(m_ActiveRecordMod)
+            && rb_attr_get(m_ActiveRecordMod, id_ivar_default_tz) == sym_utc_tz
+        {
+            val = fast_deserialize_iso_utc_time(raw, rb_attr_get(typ, id_ivar_type_precision));
+        }
+    } else if tcls == c_TypeDate {
+        if nil_p(raw) {
+            val = QNIL;
+        }
+    } else if tcls == c_TypeJson {
+        if nil_p(raw) {
+            val = QNIL;
+        } else if exact_str_p(raw) && rstring_len(raw) == 2 {
+            let b = std::slice::from_raw_parts(rstring_ptr(raw), 2);
+            if b == b"[]" {
+                val = rb_ary_new();
+            } else if b == b"{}" {
+                val = rb_hash_new();
+            }
+        }
+    }
+    if val == QUNDEF {
+        val = rb_funcallv(typ, id_m_deserialize, 1, &raw);
+    }
+    val
+}
+
+#[inline(always)]
+pub(crate) unsafe fn rubun_lazy_attr_fetch_value_fast(self_val: VALUE, name: VALUE) -> VALUE {
     if !special_const_p(self_val) && rbasic_class(self_val) == c_LazyAttrSet && exact_str_p(name) {
-        let attrs = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_attrs), self_val, id_las_attributes);
+        let (attrs, casted, values, types, add_types) = read_las_fields(self_val);
         if exact_hash_p(attrs) && (rhash_size(attrs) == 0 || rb_hash_lookup2(attrs, name, QUNDEF) == QUNDEF) {
-            let casted = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_casted), self_val, id_las_casted_values);
             if exact_hash_p(casted) {
                 if rhash_size(casted) > 0 {
                     let hit = rb_hash_lookup2(casted, name, QUNDEF);
@@ -1073,23 +1482,19 @@ pub(crate) unsafe fn rubun_lazy_attr_fetch_value_fast(self_val: VALUE, name: VAL
                         return hit;
                     }
                 }
-                let values = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_values), self_val, id_las_values);
                 let mut raw: VALUE = QUNDEF;
                 let mut present = false;
                 if !special_const_p(values) {
                     let vcls = rbasic_class(values);
                     if vcls == c_ARResultIndexedRow {
-                        let cidx = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_cidx), values, id_ar_column_indexes);
+                        let (cidx, row) = read_ir_fields(values);
                         if exact_hash_p(cidx) {
                             let idx = rb_hash_lookup2(cidx, name, QUNDEF);
-                            if fixnum_p(idx) {
-                                let row = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_row), values, id_ar_row);
-                                if exact_ary_p(row) {
-                                    let i = fix2long(idx) as isize;
-                                    if i >= 0 && i < rarray_len(row) {
-                                        raw = rarray_aref(row, i);
-                                        present = true;
-                                    }
+                            if fixnum_p(idx) && exact_ary_p(row) {
+                                let i = fix2long(idx) as isize;
+                                if i >= 0 && i < rarray_len(row) {
+                                    raw = rarray_aref(row, i);
+                                    present = true;
                                 }
                             }
                         }
@@ -1101,83 +1506,15 @@ pub(crate) unsafe fn rubun_lazy_attr_fetch_value_fast(self_val: VALUE, name: VAL
                     }
                 }
                 if present {
-                    let add_types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_add_types), self_val, id_las_additional_types);
                     let mut typ: VALUE = QUNDEF;
                     if exact_hash_p(add_types) && rhash_size(add_types) > 0 {
                         typ = rb_hash_lookup2(add_types, name, QUNDEF);
                     }
-                    if typ == QUNDEF {
-                        let types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_types), self_val, id_las_types);
-                        if exact_hash_p(types) {
-                            typ = rb_hash_lookup2(types, name, QUNDEF);
-                        }
+                    if typ == QUNDEF && exact_hash_p(types) {
+                        typ = rb_hash_lookup2(types, name, QUNDEF);
                     }
                     if typ != QUNDEF && !special_const_p(typ) {
-                        let tcls = rbasic_class(typ);
-                        let mut val: VALUE = QUNDEF;
-                        if tcls == c_TypeSQLite3Int || tcls == c_TypeInt {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else if fixnum_p(raw) {
-                                val = raw;
-                            }
-                        } else if tcls == c_TypeString || tcls == c_TypeText {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else if exact_str_p(raw) {
-                                // ActiveModel::Type::String#deserialize always returns a mutable copy
-                                val = rb_str_dup(raw);
-                            }
-                        } else if tcls == c_TypeFloat {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else if flonum_p(raw) || (!special_const_p(raw) && rb_type_p(raw, RUBY_T_FLOAT)) {
-                                val = raw;
-                            }
-                        } else if tcls == c_TypeBoolean {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else if raw == int2fix(1) || raw == QTRUE {
-                                val = QTRUE;
-                            } else if raw == int2fix(0) || raw == QFALSE {
-                                val = QFALSE;
-                            }
-                        } else if tcls == c_TypeTzConv {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else {
-                                val = fast_deserialize_tz_converter(typ, raw);
-                            }
-                        } else if tcls == c_TypeARDateTime || tcls == c_TypeAMDateTime {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else if !nil_p(m_ActiveRecordMod)
-                                && rb_attr_get(m_ActiveRecordMod, id_ivar_default_tz) == sym_utc_tz
-                            {
-                                val = fast_deserialize_iso_utc_time(raw, rb_attr_get(typ, id_ivar_type_precision));
-                            }
-                        } else if tcls == c_TypeDate {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            }
-                        } else if tcls == c_TypeJson {
-                            if nil_p(raw) {
-                                val = QNIL;
-                            } else if exact_str_p(raw) {
-                                let rlen = rstring_len(raw) as usize;
-                                if rlen == 2 {
-                                    let b = std::slice::from_raw_parts(rstring_ptr(raw), 2);
-                                    if b == b"[]" {
-                                        val = rb_ary_new();
-                                    } else if b == b"{}" {
-                                        val = rb_hash_new();
-                                    }
-                                }
-                            }
-                        }
-                        if val == QUNDEF {
-                            val = rb_funcallv(typ, id_m_deserialize, 1, &raw);
-                        }
+                        let val = decode_ar_typed_value(typ, raw);
                         rb_hash_aset(casted, name, val);
                         return val;
                     }
@@ -1188,174 +1525,170 @@ pub(crate) unsafe fn rubun_lazy_attr_fetch_value_fast(self_val: VALUE, name: VAL
     QUNDEF
 }
 
-/* ── Dedicated O(1) Indexed-Row ActiveRecord Column Reader for RubunArIC ──
- * Caches `(col_idx, type_kind, precision)` directly inside each 64B `RubunArIC`,
- * guarded by a bounded 128-slot GC-pinned ABA-safe `(column_indexes, types)`
- * ring buffer so hot loops read `row[col_idx]` with ZERO Ruby Hash lookups.
+/* ── Dedicated O(1) Indexed-Row ActiveRecord Column Reader for 2-Slot RubunArIC ──
+ * Single-shape `LazyAttributeSet`/`IndexedRow` + permanent canonical `(cidx, types)` schema ID
+ * + zero-double-work single-pass miss handler + zero-Hash `AR_TK_TZ_CONV_FAST` datetime reads.
  */
-const AR_CIDX_RING_CAP: usize = 128;
-static mut AR_CIDX_RING_INIT: bool = false;
-static mut AR_CIDX_RING_CIDX: [VALUE; AR_CIDX_RING_CAP] = [QNIL; AR_CIDX_RING_CAP];
-static mut AR_CIDX_RING_TYPES: [VALUE; AR_CIDX_RING_CAP] = [QNIL; AR_CIDX_RING_CAP];
-static mut AR_CIDX_RING_SEQ: [u32; AR_CIDX_RING_CAP] = [0; AR_CIDX_RING_CAP];
-static mut AR_CIDX_SEQ_COUNTER: u32 = 1;
-
-const AR_TK_NONE: u8 = 0;
-const AR_TK_INT: u8 = 1;
-const AR_TK_STR: u8 = 2;
-const AR_TK_FLOAT: u8 = 3;
-const AR_TK_BOOL: u8 = 4;
-const AR_TK_UTC_DT: u8 = 5;
-const AR_TK_TZ_CONV: u8 = 6;
-const AR_TK_DATE: u8 = 7;
-const AR_TK_JSON: u8 = 8;
-
-#[inline(always)]
-fn ar_cidx_slot_hash(cidx: VALUE, types: VALUE) -> usize {
-    let mut x = (cidx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (types as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((x ^ (x >> 31)) as usize) & (AR_CIDX_RING_CAP - 1)
-}
-
 #[inline(never)]
-unsafe fn rubun_ar_ic_read_las_fill(
-    ic: *mut crate::fast_wave14::RubunArIC,
-    las: VALUE,
+unsafe fn rubun_ar_ic_read_las_miss(
+    slot: *mut crate::fast_wave14::RubunArSlot,
+    casted: VALUE,
     values: VALUE,
     types: VALUE,
     add_types: VALUE,
-    casted: VALUE,
 ) -> VALUE {
-    let col_str = (*ic).col_str;
-    if !special_const_p(values)
-        && rbasic_class(values) == c_ARResultIndexedRow
-        && exact_hash_p(types)
-        && exact_hash_p(add_types)
-        && rhash_size(add_types) == 0
-    {
-        static mut ivc_ir_cidx_f: RubunIvarCache = RubunIvarCache::new();
-        let cidx = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_cidx_f), values, id_ar_column_indexes);
-        if exact_hash_p(cidx) {
-            let idx_v = rb_hash_lookup2(cidx, col_str, QUNDEF);
-            if fixnum_p(idx_v) {
-                let ci = fix2long(idx_v);
-                if ci >= 0 && ci <= i16::MAX as i64 {
-                    let typ = rb_hash_lookup2(types, col_str, QUNDEF);
-                    if typ != QUNDEF && !special_const_p(typ) {
-                        let tcls = rbasic_class(typ);
-                        let mut prec: i8 = -1;
-                        let tk = if tcls == c_TypeSQLite3Int || tcls == c_TypeInt {
-                            AR_TK_INT
-                        } else if tcls == c_TypeString || tcls == c_TypeText {
-                            AR_TK_STR
-                        } else if tcls == c_TypeFloat {
-                            AR_TK_FLOAT
-                        } else if tcls == c_TypeBoolean {
-                            AR_TK_BOOL
-                        } else if tcls == c_TypeARDateTime || tcls == c_TypeAMDateTime {
-                            let pv = rb_attr_get(typ, id_ivar_type_precision);
-                            if fixnum_p(pv) {
-                                let p = fix2long(pv);
-                                if (0..=9).contains(&p) {
-                                    prec = p as i8;
-                                }
-                            }
-                            AR_TK_UTC_DT
-                        } else if tcls == c_TypeTzConv {
-                            AR_TK_TZ_CONV
-                        } else if tcls == c_TypeDate {
-                            AR_TK_DATE
-                        } else if tcls == c_TypeJson {
-                            AR_TK_JSON
-                        } else {
-                            AR_TK_NONE
-                        };
-                        if tk != AR_TK_NONE {
-                            if !AR_CIDX_RING_INIT {
-                                AR_CIDX_RING_INIT = true;
-                                for i in 0..AR_CIDX_RING_CAP {
-                                    rb_gc_register_address(ptr::addr_of_mut!(AR_CIDX_RING_CIDX[i]));
-                                    rb_gc_register_address(ptr::addr_of_mut!(AR_CIDX_RING_TYPES[i]));
-                                }
-                            }
-                            let slot = ar_cidx_slot_hash(cidx, types);
-                            let seq = if AR_CIDX_RING_CIDX[slot] == cidx
-                                && AR_CIDX_RING_TYPES[slot] == types
-                                && AR_CIDX_RING_SEQ[slot] != 0
-                            {
-                                AR_CIDX_RING_SEQ[slot]
-                            } else {
-                                let next = AR_CIDX_SEQ_COUNTER.wrapping_add(1);
-                                AR_CIDX_SEQ_COUNTER = if next == 0 { 1 } else { next };
-                                AR_CIDX_RING_CIDX[slot] = cidx;
-                                AR_CIDX_RING_TYPES[slot] = types;
-                                AR_CIDX_RING_SEQ[slot] = AR_CIDX_SEQ_COUNTER;
-                                AR_CIDX_SEQ_COUNTER
-                            };
-                            (*ic).cidx_slot = slot as u16;
-                            (*ic).cidx_seq = seq;
-                            (*ic).col_idx = ci as i16;
-                            (*ic).type_kind = tk;
-                            (*ic).precision = prec;
+    use crate::fast_wave14::{
+        AR_TK_BOOL, AR_TK_DATE, AR_TK_FLOAT, AR_TK_INT, AR_TK_JSON, AR_TK_STR, AR_TK_TZ_CONV,
+        AR_TK_TZ_CONV_FAST, AR_TK_UNCLASSED, AR_TK_UTC_DT,
+    };
+
+    let col_str = (*slot).payload as VALUE;
+    let mut raw: VALUE = QUNDEF;
+    let mut present = false;
+    let mut ci_found: i16 = -1;
+    let mut cidx_found: VALUE = QNIL;
+
+    if !special_const_p(values) {
+        let vcls = rbasic_class(values);
+        if vcls == c_ARResultIndexedRow {
+            let (cidx, row) = read_ir_fields(values);
+            if exact_hash_p(cidx) {
+                let idx = rb_hash_lookup2(cidx, col_str, QUNDEF);
+                if fixnum_p(idx) && exact_ary_p(row) {
+                    let i = fix2long(idx);
+                    if i >= 0 && (i as isize) < rarray_len(row) {
+                        raw = rarray_aref(row, i as isize);
+                        present = true;
+                        if i <= i16::MAX as i64 {
+                            ci_found = i as i16;
+                            cidx_found = cidx;
                         }
                     }
                 }
             }
+        } else if vcls == rb_cHash {
+            raw = rb_hash_lookup2(values, col_str, QUNDEF);
+            if raw != QUNDEF {
+                present = true;
+            }
         }
     }
-    let _ = casted;
-    rubun_lazy_attr_fetch_value_fast(las, col_str)
+    if !present {
+        return QUNDEF;
+    }
+
+    let mut typ: VALUE = QUNDEF;
+    let add_empty = exact_hash_p(add_types) && rhash_size(add_types) == 0;
+    if !add_empty && exact_hash_p(add_types) {
+        typ = rb_hash_lookup2(add_types, col_str, QUNDEF);
+    }
+    if typ == QUNDEF && exact_hash_p(types) {
+        typ = rb_hash_lookup2(types, col_str, QUNDEF);
+    }
+    if typ == QUNDEF || special_const_p(typ) {
+        return QUNDEF;
+    }
+
+    // If this row uses a canonical `cidx` + clean `add_types`, latch `(schema_id, col_idx, kind, prec)`
+    // onto the RubunArSlot once so all subsequent rows & queries hit the 0-Hash fastpath!
+    if ci_found >= 0 && add_empty && exact_hash_p(types) {
+        let schema_id = lookup_or_register_ar_schema(cidx_found, types, false);
+        if schema_id != 0 {
+            let tcls = rbasic_class(typ);
+            let mut prec: i8 = -1;
+            let tk = if tcls == c_TypeSQLite3Int || tcls == c_TypeInt {
+                AR_TK_INT
+            } else if tcls == c_TypeString || tcls == c_TypeText {
+                AR_TK_STR
+            } else if tcls == c_TypeFloat {
+                AR_TK_FLOAT
+            } else if tcls == c_TypeBoolean {
+                AR_TK_BOOL
+            } else if tcls == c_TypeARDateTime || tcls == c_TypeAMDateTime {
+                let pv = rb_attr_get(typ, id_ivar_type_precision);
+                if fixnum_p(pv) {
+                    let p = fix2long(pv);
+                    if (0..=9).contains(&p) {
+                        prec = p as i8;
+                    }
+                }
+                AR_TK_UTC_DT
+            } else if tcls == c_TypeTzConv {
+                let sub = rb_attr_get(typ, id_ivar_delegate_dc_obj);
+                if !special_const_p(sub) {
+                    let scls = rbasic_class(sub);
+                    if scls == c_TypeARDateTime || scls == c_TypeAMDateTime {
+                        let pv = rb_attr_get(sub, id_ivar_type_precision);
+                        if fixnum_p(pv) {
+                            let p = fix2long(pv);
+                            if (0..=9).contains(&p) {
+                                prec = p as i8;
+                            }
+                        }
+                        AR_TK_TZ_CONV_FAST
+                    } else {
+                        AR_TK_TZ_CONV
+                    }
+                } else {
+                    AR_TK_TZ_CONV
+                }
+            } else if tcls == c_TypeDate {
+                AR_TK_DATE
+            } else if tcls == c_TypeJson {
+                AR_TK_JSON
+            } else {
+                AR_TK_UNCLASSED
+            };
+            (*slot).meta = schema_id as u32;
+            (*slot).col_idx = ci_found;
+            (*slot).kind = tk;
+            (*slot).prec = prec;
+        }
+    }
+
+    let val = decode_ar_typed_value(typ, raw);
+    rb_hash_aset(casted, col_str, val);
+    val
 }
 
 #[inline(always)]
 pub(crate) unsafe fn rubun_ar_ic_read_las(
-    ic: *mut crate::fast_wave14::RubunArIC,
+    slot: *mut crate::fast_wave14::RubunArSlot,
     las: VALUE,
 ) -> VALUE {
+    use crate::fast_wave14::{
+        AR_TK_BOOL, AR_TK_DATE, AR_TK_FLOAT, AR_TK_INT, AR_TK_JSON, AR_TK_STR, AR_TK_TZ_CONV_FAST,
+        AR_TK_UTC_DT,
+    };
+
     if special_const_p(las) || rbasic_class(las) != c_LazyAttrSet {
         return QUNDEF;
     }
-    static mut ivc_attrs_i: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_casted_i: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_values_i: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_types_i: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_add_types_i: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_ir_cidx_i: RubunIvarCache = RubunIvarCache::new();
-    static mut ivc_ir_row_i: RubunIvarCache = RubunIvarCache::new();
 
-    let col_str = (*ic).col_str;
-    let attrs = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_attrs_i), las, id_las_attributes);
+    let col_str = (*slot).payload as VALUE;
+    let (attrs, casted, values, types, add_types) = read_las_fields(las);
     if !exact_hash_p(attrs)
         || (rhash_size(attrs) != 0 && rb_hash_lookup2(attrs, col_str, QUNDEF) != QUNDEF)
     {
         return QUNDEF;
     }
 
-    let tk = (*ic).type_kind;
-    let slot = (*ic).cidx_slot as usize;
+    let tk = (*slot).kind;
+    let sid = (*slot).meta as usize;
 
     // Ultra-fast 0-Hash path for immutable/immediate columns (Int/Bool/Float):
-    // when `@attributes` has no override, read `IndexedRow[col_idx]` directly without
-    // touching `@casted_values` at all (0 Hash lookups on read #1 AND read #2..N!).
-    if (tk == AR_TK_INT || tk == AR_TK_BOOL || tk == AR_TK_FLOAT)
-        && slot < AR_CIDX_RING_CAP
-        && AR_CIDX_RING_SEQ[slot] == (*ic).cidx_seq
-    {
-        let values = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_values_i), las, id_las_values);
-        let types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_types_i), las, id_las_types);
-        let add_types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_add_types_i), las, id_las_additional_types);
-        if AR_CIDX_RING_TYPES[slot] == types
+    // 2 shape checks total (`las` + `IndexedRow`), 0 Ruby Hash lookups on read #1 AND read #2..N!
+    if (tk == AR_TK_INT || tk == AR_TK_BOOL || tk == AR_TK_FLOAT) && sid != 0 {
+        let sidx = sid - 1;
+        if CANONICAL_SCHEMA_TYPES[sidx] == types
             && !special_const_p(values)
             && rbasic_class(values) == c_ARResultIndexedRow
             && exact_hash_p(add_types)
             && rhash_size(add_types) == 0
         {
-            let cidx = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_cidx_i), values, id_ar_column_indexes);
-            if AR_CIDX_RING_CIDX[slot] == cidx {
-                let row = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_row_i), values, id_ar_row);
-                let ci = (*ic).col_idx as isize;
+            let (cidx, row) = read_ir_fields(values);
+            if CANONICAL_SCHEMA_CIDX[sidx] == cidx {
+                let ci = (*slot).col_idx as isize;
                 if exact_ary_p(row) && ci >= 0 && ci < rarray_len(row) {
                     let raw = rarray_aref(row, ci);
                     if nil_p(raw) {
@@ -1380,7 +1713,6 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
         }
     }
 
-    let casted = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_casted_i), las, id_las_casted_values);
     if !exact_hash_p(casted) {
         return QUNDEF;
     }
@@ -1391,22 +1723,19 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
         }
     }
 
-    let values = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_values_i), las, id_las_values);
-    let types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_types_i), las, id_las_types);
-    let add_types = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_add_types_i), las, id_las_additional_types);
-
-    if slot < AR_CIDX_RING_CAP
-        && AR_CIDX_RING_SEQ[slot] == (*ic).cidx_seq
-        && AR_CIDX_RING_TYPES[slot] == types
+    if sid != 0
+        && tk != AR_TK_INT
+        && tk != AR_TK_BOOL
+        && tk != AR_TK_FLOAT
+        && CANONICAL_SCHEMA_TYPES[sid - 1] == types
         && !special_const_p(values)
         && rbasic_class(values) == c_ARResultIndexedRow
         && exact_hash_p(add_types)
         && rhash_size(add_types) == 0
     {
-        let cidx = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_cidx_i), values, id_ar_column_indexes);
-        if AR_CIDX_RING_CIDX[slot] == cidx {
-            let row = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ir_row_i), values, id_ar_row);
-            let ci = (*ic).col_idx as isize;
+        let (cidx, row) = read_ir_fields(values);
+        if CANONICAL_SCHEMA_CIDX[sid - 1] == cidx {
+            let ci = (*slot).col_idx as isize;
             if exact_ary_p(row) && ci >= 0 && ci < rarray_len(row) {
                 let raw = rarray_aref(row, ci);
                 match tk {
@@ -1420,6 +1749,21 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
                             return s;
                         }
                     }
+                    AR_TK_TZ_CONV_FAST => {
+                        if nil_p(raw) {
+                            return QNIL;
+                        }
+                        let prec = if (*slot).prec >= 0 {
+                            int2fix((*slot).prec as c_long)
+                        } else {
+                            QNIL
+                        };
+                        let v = fast_deserialize_tz_with_prec(raw, prec);
+                        if v != QUNDEF {
+                            rb_hash_aset(casted, col_str, v);
+                            return v;
+                        }
+                    }
                     AR_TK_UTC_DT => {
                         if nil_p(raw) {
                             return QNIL;
@@ -1427,25 +1771,12 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
                         if !nil_p(m_ActiveRecordMod)
                             && rb_attr_get(m_ActiveRecordMod, id_ivar_default_tz) == sym_utc_tz
                         {
-                            let prec = if (*ic).precision >= 0 {
-                                int2fix((*ic).precision as c_long)
+                            let prec = if (*slot).prec >= 0 {
+                                int2fix((*slot).prec as c_long)
                             } else {
                                 QNIL
                             };
                             let v = fast_deserialize_iso_utc_time(raw, prec);
-                            if v != QUNDEF {
-                                rb_hash_aset(casted, col_str, v);
-                                return v;
-                            }
-                        }
-                    }
-                    AR_TK_TZ_CONV => {
-                        if nil_p(raw) {
-                            return QNIL;
-                        }
-                        let typ = rb_hash_lookup2(types, col_str, QUNDEF);
-                        if typ != QUNDEF && !special_const_p(typ) {
-                            let v = fast_deserialize_tz_converter(typ, raw);
                             if v != QUNDEF {
                                 rb_hash_aset(casted, col_str, v);
                                 return v;
@@ -1481,7 +1812,7 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
         }
     }
 
-    rubun_ar_ic_read_las_fill(ic, las, values, types, add_types, casted)
+    rubun_ar_ic_read_las_miss(slot, casted, values, types, add_types)
 }
 
 unsafe extern "C" fn rubun_lazy_attr_fetch_value(self_val: VALUE, name: VALUE) -> VALUE {

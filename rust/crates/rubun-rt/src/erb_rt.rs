@@ -3968,44 +3968,70 @@ unsafe extern "C" fn rubun_rb_erb_stream_collection(
         rb_hash_aset(locals, iter_sym, partial_iter);
     }
 
-    let mut state: c_int = 0;
-    let mut fell_back = false;
-    for i in 0..n {
-        let item = *rarray_const_ptr(items).offset(i);
-        rb_hash_aset(locals, as_sym, item);
-        if pass_counter {
-            rb_hash_aset(locals, counter_sym, long2fix(i as i64));
-        }
-        if pass_iter {
-            rubun_ivar_set_ic(
-                ptr::addr_of_mut!(ivc_pi_idx),
-                partial_iter,
-                id_ivar_index,
-                long2fix(i as i64),
-            );
-        }
-
-        let ctx = RubunErbCallCtx {
-            fn_ptr,
-            view,
-            locals,
-            buffer: ob,
-            raw_buf,
-            stack_locals: ptr::null(),
-        };
-        let r = rb_protect(
-            rubun_erb_call_body,
-            &ctx as *const RubunErbCallCtx as VALUE,
-            &mut state,
-        );
-        if state != 0 {
-            break;
-        }
-        if r == QUNDEF {
-            fell_back = true;
-            break;
-        }
+    #[repr(C)]
+    struct RubunErbStreamLoopCtx {
+        fn_ptr: RubunErbFn,
+        view: VALUE,
+        locals: VALUE,
+        ob: VALUE,
+        raw_buf: VALUE,
+        items: VALUE,
+        as_sym: VALUE,
+        counter_sym: VALUE,
+        partial_iter: VALUE,
+        n: isize,
+        pass_counter: bool,
+        pass_iter: bool,
+        ivc_pi_idx: *mut RubunIvarCache,
+        id_ivar_index: ID,
     }
+    unsafe extern "C" fn rubun_erb_stream_loop_body(arg: VALUE) -> VALUE {
+        let c = &*(arg as *const RubunErbStreamLoopCtx);
+        for i in 0..c.n {
+            let item = *rarray_const_ptr(c.items).offset(i);
+            rb_hash_aset(c.locals, c.as_sym, item);
+            if c.pass_counter {
+                rb_hash_aset(c.locals, c.counter_sym, long2fix(i as i64));
+            }
+            if c.pass_iter {
+                rubun_ivar_set_ic(
+                    c.ivc_pi_idx,
+                    c.partial_iter,
+                    c.id_ivar_index,
+                    long2fix(i as i64),
+                );
+            }
+            let r = (c.fn_ptr)(c.view, c.locals, c.ob, c.raw_buf, ptr::null());
+            if r == QUNDEF {
+                return QUNDEF;
+            }
+        }
+        QTRUE
+    }
+
+    let mut state: c_int = 0;
+    let lctx = RubunErbStreamLoopCtx {
+        fn_ptr,
+        view,
+        locals,
+        ob,
+        raw_buf,
+        items,
+        as_sym,
+        counter_sym,
+        partial_iter,
+        n,
+        pass_counter,
+        pass_iter,
+        ivc_pi_idx: ptr::addr_of_mut!(ivc_pi_idx),
+        id_ivar_index,
+    };
+    let r = rb_protect(
+        rubun_erb_stream_loop_body,
+        &lctx as *const RubunErbStreamLoopCtx as VALUE,
+        &mut state,
+    );
+    let fell_back = state == 0 && r == QUNDEF;
 
     rubun_ivar_set_ic(
         ptr::addr_of_mut!(ivc_ob),
