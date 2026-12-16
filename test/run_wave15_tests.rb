@@ -212,6 +212,48 @@ File.write(dummy_rb, <<~'RUBY')
     def self.w23_sub(a, b)
       a - b
     end
+
+    # Wave 24 Data.define / Struct.new fast slot reader helpers
+    W24DataEntry = Data.define(:w24_tag, :w24_sec, :w24_count)
+    W24StructEntry = Struct.new(:w24_tag, :w24_sec, :w24_count)
+
+    def self.w24_read_fields(obj)
+      out = nil
+      1.times { out = [obj.w24_tag, obj.w24_sec, obj.w24_count] }
+      out
+    end
+
+    def self.w24_map_sec(ary)
+      res = nil
+      1.times { res = ary.map(&:w24_sec) }
+      res
+    end
+
+    def self.w24_read_val_ic(ary)
+      out = []
+      i = 0
+      while i < ary.length
+        out << ary[i].val
+        i += 1
+      end
+      out
+    end
+
+    def self.w24_map_val_ic(ary)
+      res = nil
+      1.times { res = ary.map(&:val) }
+      res
+    end
+
+    def self.w24_sum_counts(ary)
+      total = 0
+      i = 0
+      while i < ary.length
+        total += ary[i].w24_count
+        i += 1
+      end
+      total
+    end
   end
 
   class RubunW23Item
@@ -811,12 +853,73 @@ begin
   c_loaded.w15_parent_id = p2.id
   assert_eq("Beta", c_loaded.w15_parent.title, "fast assoc reader reloads when FK changes")
   # Verify hooks actually installed (catches Wave 12/14/15 install collisions!)
-  # Wave 23: GeneratedAssociationMethods readers stay in Ruby for YJIT inlining (Section 12a removed).
-  assert_true(!W15Child.instance_method(:w15_parent).source_location.nil?, "GeneratedAssociationMethods belongs_to stays Ruby for YJIT")
-  assert_true(!W15Parent.instance_method(:w15_children).source_location.nil?, "GeneratedAssociationMethods has_many stays Ruby for YJIT")
+  # Wave 24: Upgraded Section 12a installs 1-call C loaded readers on GeneratedAssociationMethods!
+  assert_eq(nil, W15Child.instance_method(:w15_parent).source_location, "GeneratedAssociationMethods belongs_to installed as C")
+  assert_eq(nil, W15Parent.instance_method(:w15_children).source_location, "GeneratedAssociationMethods has_many installed as C")
   assert_eq(nil, ActiveRecord::Core.instance_method(:hash).source_location, "ActiveRecord::Core#hash installed as C")
   assert_eq(nil, ActiveModel::Type::Value.instance_method(:hash).source_location, "ActiveModel::Type::Value#hash installed as C")
   assert_eq(nil, ActiveRecord::AttributeMethods::Read.instance_method(:read_attribute).source_location, "ActiveRecord::AttributeMethods::Read#read_attribute installed as C")
+
+  # Wave 24: HasManyThrough fast reader (preloaded has_many :through + belongs_to :through stale FK invalidation!)
+  ActiveRecord::Base.connection.create_table :w24_tags, force: true do |t|
+    t.string :name
+  end
+  ActiveRecord::Base.connection.create_table :w24_taggings, force: true do |t|
+    t.integer :w15_parent_id
+    t.integer :w24_tag_id
+  end
+  class W24Tag < ActiveRecord::Base
+    self.table_name = "w24_tags"
+  end
+  class W24Tagging < ActiveRecord::Base
+    self.table_name = "w24_taggings"
+    belongs_to :w15_parent, class_name: "W15Parent"
+    belongs_to :w24_tag, class_name: "W24Tag"
+  end
+  W15Parent.has_many :w24_taggings, class_name: "W24Tagging", foreign_key: :w15_parent_id
+  W15Parent.has_many :w24_tags, through: :w24_taggings, source: :w24_tag
+  W15Child.has_many :parent_tags, through: :w15_parent, source: :w24_tags
+  t1 = W24Tag.create!(name: "red")
+  t2 = W24Tag.create!(name: "blue")
+  t3 = W24Tag.create!(name: "green")
+  W24Tagging.create!(w15_parent: p1, w24_tag: t1)
+  W24Tagging.create!(w15_parent: p1, w24_tag: t2)
+  W24Tagging.create!(w15_parent: p2, w24_tag: t3)
+  assert_eq(nil, W15Parent.instance_method(:w24_tags).source_location, "W24 has_many :through reader installed as C")
+  p_inc = W15Parent.includes(:w24_tags).order(:id).to_a
+  assert_eq(["blue", "red"], p_inc[0].w24_tags.map(&:name).sort, "W24 has_many :through first read (nil @proxy -> C create)")
+  assert_eq(["blue", "red"], p_inc[0].w24_tags.map(&:name).sort, "W24 has_many :through repeat read (cached @proxy)")
+  assert_eq(["green"], p_inc[1].w24_tags.map(&:name), "W24 has_many :through p2")
+  # Through belongs_to must reload when owner's FK changes!
+  c_th = W15Child.includes(:parent_tags).find_by!(label: "c1")
+  assert_eq(["blue", "red"], c_th.parent_tags.map(&:name).sort, "W24 has_many through belongs_to initial")
+  c_th.w15_parent_id = p2.id
+  assert_eq(["green"], c_th.parent_tags.map(&:name), "W24 has_many through belongs_to reloads on FK change")
+
+  # Pure-C first-read CollectionProxy edge cases: :extend module, scoped association, default_scope, and Model.scoping!
+  W24ExtMod = Module.new { def w24_ext_marker; :extended_ok; end }
+  W15Parent.has_many :w24_ext_kids, class_name: "W15Child", foreign_key: :w15_parent_id, extend: W24ExtMod
+  p_ext = W15Parent.includes(:w24_ext_kids).find(p1.id)
+  assert_eq(:extended_ok, p_ext.w24_ext_kids.w24_ext_marker, "W24 CollectionProxy :extend module preserved on 1st read")
+  assert_eq(:extended_ok, p_ext.w24_ext_kids.w24_ext_marker, "W24 CollectionProxy :extend module preserved on repeat read")
+
+  W15Parent.has_many :w24_scoped_kids, -> { where(label: "c2") }, class_name: "W15Child", foreign_key: :w15_parent_id
+  p_sc = W15Parent.find(p1.id)
+  assert_eq(["c2"], p_sc.w24_scoped_kids.map(&:label), "W24 scoped has_many honors scope lambda")
+
+  W24DefScopeMod = Module.new { def w24_def_ext; :from_def_scope; end }
+  class W24ScopedChild < ActiveRecord::Base
+    self.table_name = "w15_children"
+    default_scope { extending(W24DefScopeMod) }
+  end
+  W15Parent.has_many :w24_def_scoped_kids, class_name: "W24ScopedChild", foreign_key: :w15_parent_id
+  p_ds = W15Parent.includes(:w24_def_scoped_kids).find(p1.id)
+  assert_eq(:from_def_scope, p_ds.w24_def_scoped_kids.w24_def_ext, "W24 default_scope extending preserved on 1st read")
+
+  p_cs = W15Parent.find(p1.id)
+  W15Child.where(label: "c2").scoping(all_queries: true) do
+    assert_eq(["c2"], p_cs.w15_children.map(&:label), "W24 active Model.scoping(all_queries: true) preserved on 1st read")
+  end
 end
 
 # 10d. ActiveSupport::Inflector#apply_inflections cache + encoding + invalidation
@@ -1109,7 +1212,93 @@ begin
   assert_eq(t_a - Time.utc(2025, 1, 1, 0, 0, 0, 123_456), RubunW15Dummy.w23_sub(t_a, Time.utc(2025, 1, 1, 0, 0, 0, 123_456)), "W23 AOT long-span Time - Time")
 end
 
-# 10g. GC.compact stress across all Wave 15 / 23 caches!
+# 10h. Wave 24: Data.define & Struct.new direct slot readers (RubunArIC & RubunIC) + Tier-1 trailing-glob Journey parity
+begin
+  unless defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?
+    assert_eq(nil, RubyVM::InstructionSequence.of(RubunW15Dummy.method(:w24_read_fields)), "W24 w24_read_fields compiled to AOT")
+    assert_eq(nil, RubyVM::InstructionSequence.of(RubunW15Dummy.method(:w24_map_sec)), "W24 w24_map_sec compiled to AOT")
+    assert_eq(nil, RubyVM::InstructionSequence.of(RubunW15Dummy.method(:w24_read_val_ic)), "W24 w24_read_val_ic compiled to AOT")
+    assert_eq(nil, RubyVM::InstructionSequence.of(RubunW15Dummy.method(:w24_map_val_ic)), "W24 w24_map_val_ic compiled to AOT")
+    assert_eq(nil, RubyVM::InstructionSequence.of(RubunW15Dummy.method(:w24_sum_counts)), "W24 w24_sum_counts compiled to AOT")
+  end
+  assert_eq(nil, RubyVM::InstructionSequence.of(RubunW15Dummy.method(:w23_daily_group)), "W23/W24 NativeKernelMethod compiled to AOT even under YJIT")
+
+  d1 = RubunW15Dummy::W24DataEntry.new(w24_tag: "alpha", w24_sec: 12.5, w24_count: 3)
+  d2 = RubunW15Dummy::W24DataEntry.new(w24_tag: "beta", w24_sec: 7.25, w24_count: 5)
+  s1 = RubunW15Dummy::W24StructEntry.new("gamma", 4.0, 9)
+  s2 = RubunW15Dummy::W24StructEntry.new("delta", 2.0, 11)
+  assert_eq(["alpha", 12.5, 3], RubunW15Dummy.w24_read_fields(d1), "W24 Data.define RubunArIC cold")
+  assert_eq(["beta", 7.25, 5], RubunW15Dummy.w24_read_fields(d2), "W24 Data.define RubunArIC warm")
+  assert_eq(["gamma", 4.0, 9], RubunW15Dummy.w24_read_fields(s1), "W24 Struct.new RubunArIC polymorphic")
+  assert_eq([12.5, 7.25], RubunW15Dummy.w24_map_sec([d1, d2]), "W24 Data.define map(&:sym) RubunArIC")
+  assert_eq([4.0, 2.0], RubunW15Dummy.w24_map_sec([s1, s2]), "W24 Struct.new map(&:sym) RubunArIC")
+  assert_eq(28, RubunW15Dummy.w24_sum_counts([d1, d2, s1, s2]), "W24 polymorphic Data+Struct loop")
+
+  # RubunIC (a == -5) path: `:val` is in aot_method_names (from RubunW23Item), NOT struct_member_names!
+  W24ValData = Data.define(:val)
+  W24ValStruct = Struct.new(:val)
+  vd = W24ValData.new(val: 101)
+  vs = W24ValStruct.new(202)
+  assert_eq([101, 202], RubunW15Dummy.w24_read_val_ic([vd, vs]), "W24 RubunIC a=-5 polymorphic Data+Struct")
+  assert_eq([101, 202], RubunW15Dummy.w24_map_val_ic([vd, vs]), "W24 RubunIC public a=-5 map(&:val)")
+  W24ValData.define_method(:val) { 909 }
+  assert_eq([909, 202], RubunW15Dummy.w24_read_val_ic([vd, vs]), "W24 RubunIC a=-5 define_method deopt")
+  assert_eq([909, 202], RubunW15Dummy.w24_map_val_ic([vd, vs]), "W24 RubunIC public a=-5 define_method deopt")
+
+  # Edge cases: alias_method, private, singleton method override, subclass override, dynamic monkey-patch & prepend deopt!
+  w24_aliased = Data.define(:w24_tag, :w24_sec, :w24_count) { alias_method :w24_sec, :w24_tag }
+  assert_eq(["x", "x", 1], RubunW15Dummy.w24_read_fields(w24_aliased.new(w24_tag: "x", w24_sec: 99, w24_count: 1)), "W24 Data alias_method honored")
+
+  w24_priv = Data.define(:w24_tag, :w24_sec, :w24_count) { private :w24_sec }
+  priv_raised = false
+  begin
+    RubunW15Dummy.w24_map_sec([w24_priv.new(w24_tag: "p", w24_sec: 1, w24_count: 2)])
+  rescue NoMethodError
+    priv_raised = true
+  end
+  assert_true(priv_raised, "W24 Data private member raises NoMethodError under public &:sym")
+
+  s_sing = RubunW15Dummy::W24StructEntry.new("orig", 1.0, 2)
+  def s_sing.w24_sec; 777.0; end
+  assert_eq([777.0], RubunW15Dummy.w24_map_sec([s_sing]), "W24 Struct singleton override honored")
+
+  # Dynamic monkey-patch on a warm Data class must invalidate RubunArIC via rubun_struct_method_epoch!
+  W24Patchable = Data.define(:w24_tag, :w24_sec, :w24_count)
+  dp = W24Patchable.new(w24_tag: "k", w24_sec: 10, w24_count: 1)
+  assert_eq([10], RubunW15Dummy.w24_map_sec([dp]), "W24 patchable Data warm")
+  W24Patchable.define_method(:w24_sec) { 999 }
+  assert_eq([999], RubunW15Dummy.w24_map_sec([dp]), "W24 patchable Data define_method deopt")
+
+  W24Prependable = Data.define(:w24_tag, :w24_sec, :w24_count)
+  dpr = W24Prependable.new(w24_tag: "k", w24_sec: 11, w24_count: 2)
+  assert_eq(["k", 11, 2], RubunW15Dummy.w24_read_fields(dpr), "W24 prependable Data warm")
+  W24Prependable.prepend(Module.new { def w24_sec; 888; end })
+  assert_eq(["k", 888, 2], RubunW15Dummy.w24_read_fields(dpr), "W24 prependable Data prepend deopt")
+
+  # Tier-1 zero-regex trailing-glob Journey routing parity vs original Journey
+  rs_glob = ActionDispatch::Routing::RouteSet.new
+  rs_glob.draw do
+    get "*legacy_path", to: proc { [302, {}, ["redir"]] }, format: false
+    get "up", to: proc { [200, {}, ["ok"]] }
+    get "pre/:id/*rest", to: proc { [200, {}, ["pre"]] }, format: false
+    get "withfmt/*glob", to: proc { [200, {}, ["wf"]] }
+  end
+  [
+    "/", "/up", "/a/b", "/a/b/", "/a.json", "/a%20b/c%2Fd",
+    "/pre/42/x/y", "/pre/42/x/y/", "/pre/42/", "/pre/42",
+    "/pre/4.2/x", "/pre/42/file.tar.gz", "/withfmt/a/b.json",
+  ].each do |path|
+    req_fast = ActionDispatch::Request.new(Rack::MockRequest.env_for(path, method: "GET"))
+    req_orig = ActionDispatch::Request.new(Rack::MockRequest.env_for(path, method: "GET"))
+    fast_m = []
+    orig_m = []
+    rs_glob.router.send(:recognize, req_fast) { |r, p| fast_m << [r.path.spec.to_s, p] }
+    rs_glob.router.send(:_rubun_orig_journey_recognize, req_orig) { |r, p| orig_m << [r.path.spec.to_s, p] }
+    assert_eq(orig_m.uniq, fast_m, "W24 Journey Tier-1 trailing-glob parity: #{path}")
+  end
+end
+
+# 10g. GC.compact stress across all Wave 15 / 23 / 24 caches!
 if GC.respond_to?(:verify_compaction_references)
   GC.verify_compaction_references(expand_heap: true, toward: :empty)
   assert_eq("cards", "card".pluralize, "Inflector survives GC.compact")

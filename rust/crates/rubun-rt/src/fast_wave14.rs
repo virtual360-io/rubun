@@ -1661,9 +1661,9 @@ static mut CP_STOCK_EPOCHS: [u64; CLS_CACHE_CAP] = [u64::MAX; CLS_CACHE_CAP];
 static mut CP_STOCK_OK: [bool; CLS_CACHE_CAP] = [false; CLS_CACHE_CAP];
 static mut CP_STOCK_ROOTS: VALUE = QNIL;
 
-// 256-slot direct-mapped GC-pinned cache for RubunArIC ActiveRecord column reader resolution
+// 512-slot direct-mapped GC-pinned cache for RubunArIC ActiveRecord column reader resolution
 // (enables zero-rb_funcallv O(1) indexed-row AR column reads even under +YJIT!)
-const AR_IC_CACHE_CAP: usize = 256;
+const AR_IC_CACHE_CAP: usize = 512;
 static mut AR_IC_READ_READY: bool = false;
 static mut c_ARBase14: VALUE = QNIL;
 static mut m_ARPrimaryKey14: VALUE = QNIL;
@@ -1696,6 +1696,7 @@ const AR_SLOT_NON_AR_AOT0: u8 = 32;
 const AR_SLOT_NON_AR_IVAR: u8 = 33;
 const AR_SLOT_NON_AR_AOTV: u8 = 34;
 const AR_SLOT_NON_AR_FUNCALLV: u8 = 35;
+const AR_SLOT_STRUCT_GET: u8 = 36;
 
 const AR_IC_FLAG_IS_PK: u8 = 1 << 0;
 const AR_IC_FLAG_HAS_AR: u8 = 1 << 1;
@@ -2057,6 +2058,7 @@ unsafe fn rubun_ar_ic_call_slow_inner<const PUBLIC_ONLY: bool>(
     let e = rubun_resolve_aot_mro(rk, id);
     let mut slot_kind: u8 = AR_SLOT_NON_AR_FUNCALLV;
     let mut payload: u64 = 0;
+    let mut struct_idx: i16 = -1;
     if !e.is_null() && (!PUBLIC_ONLY || ((*e).visibility == 0 && pub_ok)) {
         let a = (*e).fast_arity;
         if a == 0 {
@@ -2070,6 +2072,16 @@ unsafe fn rubun_ar_ic_call_slow_inner<const PUBLIC_ONLY: bool>(
             payload = (*e).fast_fn as u64;
         }
     }
+    if slot_kind == AR_SLOT_NON_AR_FUNCALLV
+        && !special_const_p(recv)
+        && rb_type_p(recv, RUBY_T_STRUCT)
+    {
+        let sidx = rubun_resolve_struct_member_idx(rk, recv, id, PUBLIC_ONLY);
+        if sidx >= 0 {
+            slot_kind = AR_SLOT_STRUCT_GET;
+            struct_idx = sidx as i16;
+        }
+    }
     if rubun_is_permanent_class(rk) {
         rubun_gc_pin_class(rk);
         let slot: *mut RubunArSlot = if slot_idx == 0 {
@@ -2081,10 +2093,12 @@ unsafe fn rubun_ar_ic_call_slow_inner<const PUBLIC_ONLY: bool>(
         (*slot).payload = payload;
         (*slot).meta = if slot_kind == AR_SLOT_NON_AR_FUNCALLV {
             0
+        } else if slot_kind == AR_SLOT_STRUCT_GET {
+            rubun_struct_method_epoch as u32
         } else {
             ar_ic_epoch32(rubun_ic_epoch(rk, id))
         };
-        (*slot).col_idx = -1;
+        (*slot).col_idx = struct_idx;
         (*slot).kind = slot_kind;
         (*slot).prec = -1;
         ar_ic_sync_has_ar_flag(ic);
@@ -2097,6 +2111,9 @@ unsafe fn rubun_ar_ic_call_slow_inner<const PUBLIC_ONLY: bool>(
             (*ic).s1 = RubunArSlot::empty();
             ar_ic_sync_has_ar_flag(ic);
         }
+    }
+    if slot_kind == AR_SLOT_STRUCT_GET {
+        return rstruct_get(recv, struct_idx as isize);
     }
     if slot_kind == AR_SLOT_NON_AR_AOT0 {
         let fun: RubunFn0 = std::mem::transmute(payload as *mut c_void);
@@ -2157,6 +2174,12 @@ unsafe fn rubun_ar_ic_call_inner<const PUBLIC_ONLY: bool>(
             } else {
                 rb_funcallv(recv, id, 0, ptr::null())
             };
+        }
+        return rubun_ar_ic_call_slow_inner::<PUBLIC_ONLY>(ic, recv, id);
+    }
+    if k == AR_SLOT_STRUCT_GET {
+        if is_heap && (*slot).meta == (rubun_struct_method_epoch as u32) {
+            return rstruct_get(recv, (*slot).col_idx as isize);
         }
         return rubun_ar_ic_call_slow_inner::<PUBLIC_ONLY>(ic, recv, id);
     }
