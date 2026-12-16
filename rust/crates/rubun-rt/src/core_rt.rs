@@ -2449,6 +2449,22 @@ static mut id_wp_civil: ID = 0;
 static mut id_wp_utc_p: ID = 0;
 static mut id_wp_utc_offset: ID = 0;
 static mut id_wp_period_for_utc: ID = 0;
+static mut id_wp_current: ID = 0;
+static mut id_wp_now: ID = 0;
+static mut id_wp_time_now: ID = 0;
+static mut id_wp_zone_default: ID = 0;
+static mut id_wp_ago: ID = 0;
+static mut id_wp_since: ID = 0;
+static mut id_wp_until: ID = 0;
+static mut id_wp_before: ID = 0;
+static mut id_wp_after: ID = 0;
+static mut id_wp_from_now: ID = 0;
+static mut id_wp_sum: ID = 0;
+static mut id_wp_abbreviation: ID = 0;
+static mut id_wp_cmp: ID = 0;
+static mut id_wp_seconds: ID = 0;
+static mut id_wp_minutes: ID = 0;
+static mut id_wp_hours: ID = 0;
 static mut id_wp_l: ID = 0;
 static mut id_wp_localize: ID = 0;
 static mut id_wp_trans_loc_fmt: ID = 0;
@@ -2504,7 +2520,28 @@ unsafe fn rubun_wp_check_wave23_inval(id: ID) {
         || id == id_wp_utc_p
         || id == id_wp_utc_offset
         || id == id_wp_period_for_utc
+        || id == id_wp_current
+        || id == id_wp_now
+        || id == id_wp_time_now
+        || id == id_wp_zone_default
+        || id == id_wp_ago
+        || id == id_wp_since
+        || id == id_wp_until
+        || id == id_wp_before
+        || id == id_wp_after
+        || id == id_wp_from_now
+        || id == id_wp_sum
+        || id == id_wp_abbreviation
+        || id == id_wp_cmp
+        || id == id_wp_seconds
+        || id == id_wp_minutes
+        || id == id_wp_hours
+        || id == rubun_id_plus
         || id == rubun_id_minus
+        || id == rubun_id_lt
+        || id == rubun_id_le
+        || id == rubun_id_gt
+        || id == rubun_id_ge
     {
         rubun_wave23_tz_epoch = rubun_wave23_tz_epoch.wrapping_add(1);
     }
@@ -2774,6 +2811,22 @@ pub unsafe fn rubun_install_watchpoints() {
         id_wp_utc_p = rb_intern(c"utc?".as_ptr());
         id_wp_utc_offset = rb_intern(c"utc_offset".as_ptr());
         id_wp_period_for_utc = rb_intern(c"period_for_utc".as_ptr());
+        id_wp_current = rb_intern(c"current".as_ptr());
+        id_wp_now = rb_intern(c"now".as_ptr());
+        id_wp_time_now = rb_intern(c"time_now".as_ptr());
+        id_wp_zone_default = rb_intern(c"zone_default".as_ptr());
+        id_wp_ago = rb_intern(c"ago".as_ptr());
+        id_wp_since = rb_intern(c"since".as_ptr());
+        id_wp_until = rb_intern(c"until".as_ptr());
+        id_wp_before = rb_intern(c"before".as_ptr());
+        id_wp_after = rb_intern(c"after".as_ptr());
+        id_wp_from_now = rb_intern(c"from_now".as_ptr());
+        id_wp_sum = rb_intern(c"sum".as_ptr());
+        id_wp_abbreviation = rb_intern(c"abbreviation".as_ptr());
+        id_wp_cmp = rb_intern(c"<=>".as_ptr());
+        id_wp_seconds = rb_intern(c"seconds".as_ptr());
+        id_wp_minutes = rb_intern(c"minutes".as_ptr());
+        id_wp_hours = rb_intern(c"hours".as_ptr());
         id_wp_l = rb_intern(c"l".as_ptr());
         id_wp_localize = rb_intern(c"localize".as_ptr());
         id_wp_trans_loc_fmt = rb_intern(c"translate_localization_format".as_ptr());
@@ -3036,6 +3089,15 @@ pub unsafe fn rubun_check_as_blank_sealed() {
 
 /* ── Fast Inline Operators & Sealed Built-ins ───────────────────────────── */
 
+#[inline(never)]
+unsafe fn rubun_add_slow(a: VALUE, b: VALUE) -> VALUE {
+    let v = crate::fast_wave15::rubun_aot_twz_duration_add(a, b, 1);
+    if v != QUNDEF {
+        return v;
+    }
+    rb_funcallv(a, rubun_id_plus, 1, &b)
+}
+
 #[inline]
 pub unsafe fn rubun_add(a: VALUE, b: VALUE) -> VALUE {
     if fixnum_p(a) && fixnum_p(b) {
@@ -3053,7 +3115,7 @@ pub unsafe fn rubun_add(a: VALUE, b: VALUE) -> VALUE {
     if exact_str_p(a) && exact_str_p(b) {
         return rb_str_plus(a, b);
     }
-    rb_funcallv(a, rubun_id_plus, 1, &b)
+    rubun_add_slow(a, b)
 }
 
 #[inline(never)]
@@ -3061,6 +3123,10 @@ unsafe fn rubun_sub_slow(a: VALUE, b: VALUE) -> VALUE {
     let v = crate::fast_wave15::rubun_aot_twz_sub(a, b);
     if v != QUNDEF {
         return v;
+    }
+    let vd = crate::fast_wave15::rubun_aot_twz_duration_add(a, b, -1);
+    if vd != QUNDEF {
+        return vd;
     }
     rb_funcallv(a, rubun_id_minus, 1, &b)
 }
@@ -3141,6 +3207,27 @@ pub unsafe fn rubun_mod(a: VALUE, b: VALUE) -> VALUE {
     rb_funcallv(a, rubun_id_mod, 1, &b)
 }
 
+#[inline(never)]
+unsafe fn rubun_cmp_slow<const OP: u8>(a: VALUE, b: VALUE) -> VALUE {
+    let c = crate::fast_wave15::rubun_aot_twz_cmp(a, b);
+    if c != -2 {
+        let ok = match OP {
+            0 => c < 0,
+            1 => c <= 0,
+            2 => c > 0,
+            _ => c >= 0,
+        };
+        return if ok { QTRUE } else { QFALSE };
+    }
+    let mid = match OP {
+        0 => rubun_id_lt,
+        1 => rubun_id_le,
+        2 => rubun_id_gt,
+        _ => rubun_id_ge,
+    };
+    rb_funcallv(a, mid, 1, &b)
+}
+
 #[inline]
 pub unsafe fn rubun_lt(a: VALUE, b: VALUE) -> VALUE {
     if fixnum_p(a) && fixnum_p(b) {
@@ -3149,7 +3236,7 @@ pub unsafe fn rubun_lt(a: VALUE, b: VALUE) -> VALUE {
     if rb_float_type_p(a) && rb_float_type_p(b) {
         return if rfloat_value(a) < rfloat_value(b) { QTRUE } else { QFALSE };
     }
-    rb_funcallv(a, rubun_id_lt, 1, &b)
+    rubun_cmp_slow::<0>(a, b)
 }
 
 #[inline]
@@ -3160,7 +3247,7 @@ pub unsafe fn rubun_le(a: VALUE, b: VALUE) -> VALUE {
     if rb_float_type_p(a) && rb_float_type_p(b) {
         return if rfloat_value(a) <= rfloat_value(b) { QTRUE } else { QFALSE };
     }
-    rb_funcallv(a, rubun_id_le, 1, &b)
+    rubun_cmp_slow::<1>(a, b)
 }
 
 #[inline]
@@ -3171,7 +3258,7 @@ pub unsafe fn rubun_gt(a: VALUE, b: VALUE) -> VALUE {
     if rb_float_type_p(a) && rb_float_type_p(b) {
         return if rfloat_value(a) > rfloat_value(b) { QTRUE } else { QFALSE };
     }
-    rb_funcallv(a, rubun_id_gt, 1, &b)
+    rubun_cmp_slow::<2>(a, b)
 }
 
 #[inline]
@@ -3182,7 +3269,7 @@ pub unsafe fn rubun_ge(a: VALUE, b: VALUE) -> VALUE {
     if rb_float_type_p(a) && rb_float_type_p(b) {
         return if rfloat_value(a) >= rfloat_value(b) { QTRUE } else { QFALSE };
     }
-    rb_funcallv(a, rubun_id_ge, 1, &b)
+    rubun_cmp_slow::<3>(a, b)
 }
 
 #[inline]
@@ -4310,6 +4397,12 @@ pub unsafe fn rubun_to_i(v: VALUE) -> VALUE {
     if fixnum_p(v) {
         return v;
     }
+    if rb_float_type_p(v) && rb_method_basic_definition_p(rb_cFloat, rubun_id_to_i) != 0 {
+        let d = rfloat_value(v);
+        if d >= -4_500_000_000_000_000_000.0 && d <= 4_500_000_000_000_000_000.0 {
+            return long2fix(d as i64);
+        }
+    }
     if nil_p(v) {
         return int2fix(0);
     }
@@ -4811,6 +4904,12 @@ pub unsafe fn rubun_clear0(v: VALUE) -> VALUE {
 pub unsafe fn rubun_thread_current(recv: VALUE) -> VALUE {
     if recv == rb_cThread {
         return rb_thread_current();
+    }
+    if recv == rb_cTime {
+        let v = crate::fast_wave15::rubun_aot_time_current();
+        if v != QUNDEF {
+            return v;
+        }
     }
     static mut id_cur: ID = 0;
     if id_cur == 0 {
