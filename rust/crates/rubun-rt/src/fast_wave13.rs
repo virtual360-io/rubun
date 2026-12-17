@@ -193,13 +193,22 @@ static mut c_ARStructuredEventSub: VALUE = QNIL;
 static mut c_ASBroadcastLogger: VALUE = QNIL;
 static mut c_ASLogger: VALUE = QNIL;
 static mut m_ASLoggerThreadSafeLevel: VALUE = QNIL;
+static mut c_ASEvent: VALUE = QNIL;
+static mut m_GCModule: VALUE = QNIL;
+static mut EMPTY_FROZEN_ARY: VALUE = QNIL;
+static mut EMPTY_TC_PROC: VALUE = QNIL;
 static mut VERIFIED_LG_CLASS: VALUE = QNIL;
 static mut VERIFIED_LG_EPOCH: u64 = u64::MAX;
+static mut CACHED_AR_LOGGER: VALUE = QNIL;
+static mut CACHED_AR_LOGGER_EPOCH: u64 = u64::MAX;
+static mut CACHED_AR_LOGGER_HOOKED: bool = false;
+static mut id_orig_ar_class_attr_logger_eq: ID = 0;
 static mut id_m_level: ID = 0;
 
 static mut id_ivar_raw_connection: ID = 0;
 static mut id_ivar_lock: ID = 0;
 static mut id_ivar_tx_manager: ID = 0;
+static mut id_ivar_tx_stack: ID = 0;
 static mut id_ivar_has_unmat_tx: ID = 0;
 static mut id_ivar_query_transformers: ID = 0;
 static mut id_ivar_pinned: ID = 0;
@@ -215,8 +224,10 @@ static mut id_ivar_qa_vbtc: ID = 0;
 static mut id_ivar_qa_vfd: ID = 0;
 static mut id_ivar_type_limit: ID = 0;
 static mut id_ivar_inst_notifier: ID = 0;
+static mut id_ivar_inst_id: ID = 0;
 static mut id_ivar_sub_delegate: ID = 0;
 static mut id_ivar_sub_silenceable: ID = 0;
+static mut id_ivar_sub_can_publish_event: ID = 0;
 static mut id_ivar_event_reporter: ID = 0;
 static mut id_ivar_er_subscribers: ID = 0;
 static mut id_ivar_broadcasts: ID = 0;
@@ -226,12 +237,39 @@ static mut id_ivar_rr_sql_runtime: ID = 0;
 static mut id_ivar_rr_queries_count: ID = 0;
 static mut id_ivar_rr_cached_queries_count: ID = 0;
 
+// Exact 11 ivars of ActiveSupport::Notifications::Event (Ruby 4.0 shape order)
+static mut id_ev_name: ID = 0;
+static mut id_ev_payload: ID = 0;
+static mut id_ev_time: ID = 0;
+static mut id_ev_transaction_id: ID = 0;
+static mut id_ev_end: ID = 0;
+static mut id_ev_cpu_start: ID = 0;
+static mut id_ev_cpu_finish: ID = 0;
+static mut id_ev_alloc_start: ID = 0;
+static mut id_ev_alloc_finish: ID = 0;
+static mut id_ev_gc_start: ID = 0;
+static mut id_ev_gc_finish: ID = 0;
+
+static mut sym_sql_k: VALUE = QNIL;
+static mut sym_name_k: VALUE = QNIL;
+static mut sym_binds_k: VALUE = QNIL;
+static mut sym_tc_binds_k: VALUE = QNIL;
+static mut sym_connection_k: VALUE = QNIL;
+static mut sym_transaction_k: VALUE = QNIL;
+static mut sym_cached_k: VALUE = QNIL;
+static mut sym_total_allocated_objects: VALUE = QNIL;
+
 static mut id_m_mon_enter: ID = 0;
 static mut id_m_mon_exit: ID = 0;
 static mut id_m_silenced_p: ID = 0;
 static mut id_m_logger: ID = 0;
 static mut id_m_stats: ID = 0;
 static mut id_m_dup: ID = 0;
+static mut id_m_call: ID = 0;
+static mut id_m_total_time: ID = 0;
+static mut id_m_instrumenter: ID = 0;
+static mut id_m_instrument: ID = 0;
+static mut id_m_cache_notif_info_result: ID = 0;
 static mut id_m_source_location: ID = 0;
 static mut id_m_perform_query: ID = 0;
 static mut id_m_raw_execute: ID = 0;
@@ -252,10 +290,43 @@ static mut SQLITE3_FUSED_VALID: bool = false;
 static mut SQLITE3_QC_CHECKED_EPOCH: u64 = u64::MAX;
 static mut SQLITE3_QC_VALID: bool = false;
 
-const UNPREP_CACHE_LIMIT: usize = 256;
+const UNPREP_CACHE_LIMIT: usize = 96;
 const SQL_NOTIF_NONE: u8 = 0;
 const SQL_NOTIF_RR_ONLY: u8 = 1;
-const SQL_NOTIF_OTHER: u8 = 2;
+const SQL_NOTIF_EVENT_OBJ: u8 = 2;
+const SQL_NOTIF_OTHER: u8 = 3;
+
+#[inline(always)]
+unsafe fn thread_cpu_ms() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
+    (ts.tv_sec as f64) * 1000.0 + (ts.tv_nsec as f64) * 1e-6
+}
+
+unsafe extern "C" fn empty_tc_proc_cb(
+    _yielded: VALUE,
+    _cb_arg: VALUE,
+    _argc: c_int,
+    _argv: *const VALUE,
+    _blockarg: VALUE,
+) -> VALUE {
+    rb_ary_new()
+}
+
+unsafe extern "C" fn lazy_tc_binds_proc_cb(
+    _yielded: VALUE,
+    cb_arg: VALUE,
+    _argc: c_int,
+    _argv: *const VALUE,
+    _blockarg: VALUE,
+) -> VALUE {
+    let adapter = rarray_aref(cb_arg, 0);
+    let binds = rarray_aref(cb_arg, 1);
+    rb_funcallv(adapter, id_m_type_casted_binds, 1, &binds)
+}
 
 #[inline]
 unsafe fn cached_monotonic_float(now: f64) -> VALUE {
@@ -685,24 +756,11 @@ unsafe extern "C" fn rubun_sqlite3_perform_query(
     )
 }
 
-/* ── Wave 27: Fused SQLite3Adapter#select / #internal_exec_query & QueryCache#cache_sql ── */
+/* ── Wave 27/28: Fused SQLite3Adapter#select / #internal_exec_query & QueryCache#cache_sql ── */
 
 #[inline]
 unsafe fn sqlite3_fused_epoch_now() -> u64 {
-    rubun_mixin_epoch
-        .wrapping_add(rubun_epoch_for_id(id_m_perform_query))
-        .wrapping_add(rubun_epoch_for_id(id_m_raw_execute))
-        .wrapping_add(rubun_epoch_for_id(id_m_preprocess_query))
-        .wrapping_add(rubun_epoch_for_id(id_m_handle_warnings))
-        .wrapping_add(rubun_epoch_for_id(id_m_log))
-        .wrapping_add(rubun_epoch_for_id(id_m_with_raw_connection))
-        .wrapping_add(rubun_epoch_for_id(id_m_cast_result))
-        .wrapping_add(rubun_epoch_for_id(id_m_write_query_p))
-        .wrapping_add(rubun_epoch_for_id(id_m_type_cast))
-        .wrapping_add(rubun_epoch_for_id(id_m_type_casted_binds))
-        .wrapping_add(rubun_epoch_for_id(id_m_reset_bang))
-        .wrapping_add(rubun_epoch_for_id(id_m_bind_param))
-        .wrapping_add(rubun_epoch_for_id(id_m_step))
+    rubun_mixin_epoch.wrapping_add(rubun_rt_guard_epoch)
 }
 
 #[inline(never)]
@@ -755,10 +813,7 @@ unsafe fn sqlite3_fused_fast_ok() -> bool {
 
 #[inline]
 unsafe fn sqlite3_qc_epoch_now() -> u64 {
-    rubun_mixin_epoch
-        .wrapping_add(rubun_epoch_for_id(id_m_query_cache))
-        .wrapping_add(rubun_epoch_for_id(id_m_compute_if_absent))
-        .wrapping_add(rubun_epoch_for_id(id_m_initialize_copy))
+    rubun_mixin_epoch.wrapping_add(rubun_rt_guard_epoch)
 }
 
 #[inline(never)]
@@ -795,7 +850,7 @@ unsafe fn as_logger_silenced_debug(lg: VALUE) -> bool {
     if raw_cls != c_ASLogger && rb_obj_class(lg) != c_ASLogger {
         return false;
     }
-    let ep = rubun_mixin_epoch.wrapping_add(rubun_epoch_for_id(id_m_level));
+    let ep = rubun_mixin_epoch.wrapping_add(rubun_rt_guard_epoch);
     if VERIFIED_LG_CLASS != raw_cls || VERIFIED_LG_EPOCH != ep {
         if nil_p(m_ASLoggerThreadSafeLevel)
             || resolved_method_owner(raw_cls, id_m_level) != m_ASLoggerThreadSafeLevel
@@ -816,13 +871,31 @@ unsafe fn as_logger_silenced_debug(lg: VALUE) -> bool {
     fixnum_p(lvl) && fix2long(lvl) > 0
 }
 
+unsafe extern "C" fn rubun_ar_class_attr_logger_eq(self_val: VALUE, val: VALUE) -> VALUE {
+    if self_val == c_ARBase {
+        CACHED_AR_LOGGER = QNIL;
+        CACHED_AR_LOGGER_EPOCH = u64::MAX;
+    }
+    rb_funcallv(self_val, id_orig_ar_class_attr_logger_eq, 1, &val)
+}
+
 #[inline]
 unsafe fn ar_log_subscriber_silenced_fast() -> i8 {
     // Returns: 1 = definitely silenced, 0 = definitely active, -1 = unknown (call silenced?)
     if nil_p(c_ARBase) {
         return -1;
     }
-    let lg = rb_funcallv(c_ARBase, id_m_logger, 0, ptr::null());
+    let ep = rubun_mixin_epoch.wrapping_add(rubun_rt_guard_epoch);
+    let lg = if CACHED_AR_LOGGER_HOOKED && CACHED_AR_LOGGER_EPOCH == ep {
+        CACHED_AR_LOGGER
+    } else {
+        let v = rb_funcallv(c_ARBase, id_m_logger, 0, ptr::null());
+        if CACHED_AR_LOGGER_HOOKED {
+            CACHED_AR_LOGGER = v;
+            CACHED_AR_LOGGER_EPOCH = ep;
+        }
+        v
+    };
     if nil_p(lg) {
         return 1;
     }
@@ -849,8 +922,21 @@ unsafe fn ar_log_subscriber_silenced_fast() -> i8 {
     -1
 }
 
+struct SqlNotifPlan {
+    mode: u8,
+    has_rr: bool,
+    ev_cnt: usize,
+    ev_delegates: [VALUE; 4],
+    inst: VALUE,
+}
+
 #[inline]
-unsafe fn sql_notif_fast_mode() -> u8 {
+unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
+    plan.mode = SQL_NOTIF_OTHER;
+    plan.has_rr = false;
+    plan.ev_cnt = 0;
+    plan.inst = QNIL;
+
     if nil_p(m_ASNotifications) || nil_p(c_NotifFanout) {
         return SQL_NOTIF_OTHER;
     }
@@ -867,6 +953,7 @@ unsafe fn sql_notif_fast_mode() -> u8 {
         {
             return SQL_NOTIF_OTHER;
         }
+        plan.inst = inst;
     }
     let other = rb_attr_get(notif, id_ivar_notif_other_subs);
     if !exact_ary_p(other) || rarray_len(other) != 0 {
@@ -885,6 +972,7 @@ unsafe fn sql_notif_fast_mode() -> u8 {
     }
     let subs = rb_hash_lookup2(sb, fstr_sql_event, QUNDEF);
     if subs == QUNDEF || nil_p(subs) {
+        plan.mode = SQL_NOTIF_NONE;
         return SQL_NOTIF_NONE;
     }
     if !exact_ary_p(subs) {
@@ -892,9 +980,9 @@ unsafe fn sql_notif_fast_mode() -> u8 {
     }
     let n = rarray_len(subs);
     if n == 0 {
+        plan.mode = SQL_NOTIF_NONE;
         return SQL_NOTIF_NONE;
     }
-    let mut has_rr = false;
     for i in 0..n {
         let s = rarray_aref(subs, i);
         if special_const_p(s) {
@@ -918,45 +1006,105 @@ unsafe fn sql_notif_fast_mode() -> u8 {
                 }
             }
             if !nil_p(m_ARRuntimeRegistry) && !nil_p(c_ARRuntimeStats) && del == m_ARRuntimeRegistry {
-                has_rr = true;
+                plan.has_rr = true;
                 continue;
             }
             return SQL_NOTIF_OTHER;
         }
-        if scls == c_NotifSubEventObject && rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+        if scls == c_NotifSubEventObject {
+            let silenceable = rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE;
             let del = rb_attr_get(s, id_ivar_sub_delegate);
-            if !special_const_p(del) {
-                let dcls = rbasic_class(del);
-                if dcls == c_ARStructuredEventSub && !nil_p(m_ActiveSupportMod) {
-                    let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
-                    if !special_const_p(er) {
-                        let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
-                        if exact_ary_p(er_subs) && rarray_len(er_subs) == 0 {
+            if silenceable {
+                if !special_const_p(del) {
+                    let dcls = rbasic_class(del);
+                    if dcls == c_ARStructuredEventSub && !nil_p(m_ActiveSupportMod) {
+                        let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
+                        if !special_const_p(er) {
+                            let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
+                            if exact_ary_p(er_subs) && rarray_len(er_subs) == 0 {
+                                continue;
+                            }
+                        }
+                    } else if dcls == c_ARLogSubscriber {
+                        let ls = ar_log_subscriber_silenced_fast();
+                        if ls == 1 {
                             continue;
                         }
-                    }
-                } else if dcls == c_ARLogSubscriber {
-                    let ls = ar_log_subscriber_silenced_fast();
-                    if ls == 1 {
-                        continue;
-                    }
-                    if ls == 0 {
-                        return SQL_NOTIF_OTHER;
+                        if ls == 0 {
+                            return SQL_NOTIF_OTHER;
+                        }
                     }
                 }
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+                    continue;
+                }
+                return SQL_NOTIF_OTHER;
             }
-            if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+            // Wave 28: Non-silenceable EventObject subscriber (e.g. APM / request timing block subscriber)
+            if !nil_p(c_ASEvent)
+                && !nil_p(m_GCModule)
+                && !special_const_p(del)
+                && rb_attr_get(s, id_ivar_sub_can_publish_event) == QFALSE
+                && plan.ev_cnt < plan.ev_delegates.len()
+            {
+                plan.ev_delegates[plan.ev_cnt] = del;
+                plan.ev_cnt += 1;
                 continue;
             }
             return SQL_NOTIF_OTHER;
         }
         return SQL_NOTIF_OTHER;
     }
-    if has_rr {
+    plan.mode = if plan.ev_cnt > 0 {
+        SQL_NOTIF_EVENT_OBJ
+    } else if plan.has_rr {
         SQL_NOTIF_RR_ONLY
     } else {
         SQL_NOTIF_NONE
+    };
+    plan.mode
+}
+
+#[inline]
+unsafe fn resolve_instrumenter_tid(inst_hint: VALUE) -> VALUE {
+    let inst = if !nil_p(inst_hint) {
+        inst_hint
+    } else {
+        rb_funcallv(m_ASNotifications, id_m_instrumenter, 0, ptr::null())
+    };
+    if !special_const_p(inst) && rbasic_class(inst) == c_ASInstrumenter {
+        rb_attr_get(inst, id_ivar_inst_id)
+    } else {
+        QNIL
     }
+}
+
+#[inline]
+unsafe fn build_as_notif_event(
+    payload: VALUE,
+    tid: VALUE,
+    t0_ms: f64,
+    t1_ms: f64,
+    cpu0_ms: f64,
+    cpu1_ms: f64,
+    alloc0: usize,
+    alloc1: usize,
+    gc0: VALUE,
+    gc1: VALUE,
+) -> VALUE {
+    let ev = rb_obj_alloc(c_ASEvent);
+    rb_ivar_set(ev, id_ev_name, fstr_sql_event);
+    rb_ivar_set(ev, id_ev_payload, payload);
+    rb_ivar_set(ev, id_ev_time, rb_float_new(t0_ms));
+    rb_ivar_set(ev, id_ev_transaction_id, tid);
+    rb_ivar_set(ev, id_ev_end, rb_float_new(t1_ms));
+    rb_ivar_set(ev, id_ev_cpu_start, rb_float_new(cpu0_ms));
+    rb_ivar_set(ev, id_ev_cpu_finish, rb_float_new(cpu1_ms));
+    rb_ivar_set(ev, id_ev_alloc_start, int2fix(alloc0 as i64));
+    rb_ivar_set(ev, id_ev_alloc_finish, int2fix(alloc1 as i64));
+    rb_ivar_set(ev, id_ev_gc_start, gc0);
+    rb_ivar_set(ev, id_ev_gc_finish, gc1);
+    ev
 }
 
 #[inline]
@@ -1145,6 +1293,7 @@ unsafe fn sqlite3_fused_exec_select(
     name: VALUE,
     binds: VALUE,
     prepare: bool,
+    allow_retry: VALUE,
     materialize_transactions: bool,
 ) -> VALUE {
     if rbasic_class(self_val) != c_SQLite3Adapter
@@ -1162,8 +1311,8 @@ unsafe fn sqlite3_fused_exec_select(
     if nil_p(raw_conn) || rb_attr_get(self_val, id_ivar_verified) != QTRUE {
         return QUNDEF;
     }
+    let tx_mgr = rb_attr_get(self_val, id_ivar_tx_manager);
     if materialize_transactions {
-        let tx_mgr = rb_attr_get(self_val, id_ivar_tx_manager);
         if special_const_p(tx_mgr) || rtest(rb_attr_get(tx_mgr, id_ivar_has_unmat_tx)) {
             return QUNDEF;
         }
@@ -1178,6 +1327,29 @@ unsafe fn sqlite3_fused_exec_select(
     } else {
         return QUNDEF;
     };
+
+    // Wave 28: Classify notifications BEFORE casting binds so unsupported subscribers exit immediately!
+    let mut plan = SqlNotifPlan {
+        mode: SQL_NOTIF_OTHER,
+        has_rr: false,
+        ev_cnt: 0,
+        ev_delegates: [QNIL; 4],
+        inst: QNIL,
+    };
+    let notif_mode = sql_notif_classify(&mut plan);
+    if notif_mode == SQL_NOTIF_OTHER {
+        return QUNDEF;
+    }
+    // For EventObject subscribers, require empty transaction stack so payload[:transaction] == nil is exact
+    if notif_mode == SQL_NOTIF_EVENT_OBJ {
+        if special_const_p(tx_mgr) {
+            return QUNDEF;
+        }
+        let stack = rb_attr_get(tx_mgr, id_ivar_tx_stack);
+        if !exact_ary_p(stack) || rarray_len(stack) != 0 {
+            return QUNDEF;
+        }
+    }
 
     let mut tc_buf: [VALUE; 32] = [QNIL; 32];
     let mut nbinds: usize = 0;
@@ -1202,15 +1374,16 @@ unsafe fn sqlite3_fused_exec_select(
         }
     }
 
-    let notif_mode = sql_notif_fast_mode();
-    if notif_mode == SQL_NOTIF_OTHER {
-        return QUNDEF;
-    }
-
-    let t0 = if notif_mode == SQL_NOTIF_RR_ONLY {
-        monotonic_secs()
+    let need_time = notif_mode == SQL_NOTIF_RR_ONLY || notif_mode == SQL_NOTIF_EVENT_OBJ;
+    let t0 = if need_time { monotonic_secs() } else { 0.0 };
+    let (cpu0, alloc0, gc0) = if notif_mode == SQL_NOTIF_EVENT_OBJ {
+        (
+            thread_cpu_ms(),
+            rb_gc_stat(sym_total_allocated_objects),
+            rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null()),
+        )
     } else {
-        0.0
+        (0.0, 0, int2fix(0))
     };
 
     if use_mon {
@@ -1242,8 +1415,55 @@ unsafe fn sqlite3_fused_exec_select(
     if res == QUNDEF {
         return QUNDEF;
     }
-    if notif_mode == SQL_NOTIF_RR_ONLY {
+    if plan.has_rr {
         rr_record_sql(name, (ctx.t1 - t0) * 1000.0, false);
+    }
+    if notif_mode == SQL_NOTIF_EVENT_OBJ {
+        let cpu1 = thread_cpu_ms();
+        let alloc1 = rb_gc_stat(sym_total_allocated_objects);
+        let gc1 = rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null());
+        let rows = rb_attr_get(res, id_ar_rows);
+        let row_cnt = if exact_ary_p(rows) {
+            int2fix(rarray_len(rows) as i64)
+        } else {
+            int2fix(0)
+        };
+        let tc_ary = if nbinds == 0 {
+            EMPTY_FROZEN_ARY
+        } else {
+            let a = rb_ary_new_capa(nbinds as c_long);
+            for i in 0..nbinds {
+                rb_ary_push(a, tc_buf[i]);
+            }
+            a
+        };
+        let payload = rb_hash_new_capa(10);
+        rb_hash_aset(payload, sym_sql_k, sql);
+        rb_hash_aset(payload, sym_name_k, name);
+        rb_hash_aset(payload, sym_binds_k, if nil_p(binds) { EMPTY_FROZEN_ARY } else { binds });
+        rb_hash_aset(payload, sym_tc_binds_k, tc_ary);
+        rb_hash_aset(payload, sym_async, QFALSE);
+        rb_hash_aset(payload, sym_allow_retry, allow_retry);
+        rb_hash_aset(payload, sym_connection_k, self_val);
+        rb_hash_aset(payload, sym_transaction_k, QNIL);
+        rb_hash_aset(payload, sym_affected_rows, int2fix(0));
+        rb_hash_aset(payload, sym_row_count, row_cnt);
+        let tid = resolve_instrumenter_tid(plan.inst);
+        let ev = build_as_notif_event(
+            payload,
+            tid,
+            t0 * 1000.0,
+            ctx.t1 * 1000.0,
+            cpu0,
+            cpu1,
+            alloc0,
+            alloc1,
+            gc0,
+            gc1,
+        );
+        for i in 0..plan.ev_cnt {
+            rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+        }
     }
     res
 }
@@ -1259,6 +1479,7 @@ unsafe extern "C" fn rubun_sqlite3_select(
         if pos >= 1 && pos <= 3 {
             let mut ok = true;
             let mut prepare = false;
+            let mut allow_retry = QFALSE;
             if has_kw {
                 let kw = *argv.add(pos as usize);
                 if exact_hash_p(kw) {
@@ -1278,6 +1499,7 @@ unsafe extern "C" fn rubun_sqlite3_select(
                     }
                     let r_v = rb_hash_lookup2(kw, sym_allow_retry, QUNDEF);
                     if r_v != QUNDEF {
+                        allow_retry = r_v;
                         seen += 1;
                     }
                     if seen != sz {
@@ -1291,7 +1513,8 @@ unsafe extern "C" fn rubun_sqlite3_select(
                 let sql = *argv;
                 let name = if pos >= 2 { *argv.add(1) } else { QNIL };
                 let binds = if pos >= 3 { *argv.add(2) } else { QNIL };
-                let res = sqlite3_fused_exec_select(self_val, sql, name, binds, prepare, true);
+                let res =
+                    sqlite3_fused_exec_select(self_val, sql, name, binds, prepare, allow_retry, true);
                 if res != QUNDEF {
                     return res;
                 }
@@ -1318,6 +1541,7 @@ unsafe extern "C" fn rubun_sqlite3_internal_exec_query(
         if pos >= 1 && pos <= 3 {
             let mut ok = true;
             let mut prepare = false;
+            let mut allow_retry = QFALSE;
             let mut mat_tx = true;
             if has_kw {
                 let kw = *argv.add(pos as usize);
@@ -1338,6 +1562,7 @@ unsafe extern "C" fn rubun_sqlite3_internal_exec_query(
                     }
                     let r_v = rb_hash_lookup2(kw, sym_allow_retry, QUNDEF);
                     if r_v != QUNDEF {
+                        allow_retry = r_v;
                         seen += 1;
                     }
                     let m_v = rb_hash_lookup2(kw, sym_materialize_transactions, QUNDEF);
@@ -1356,7 +1581,15 @@ unsafe extern "C" fn rubun_sqlite3_internal_exec_query(
                 let sql = *argv;
                 let name = if pos >= 2 { *argv.add(1) } else { fstr_sql_default_name };
                 let binds = if pos >= 3 { *argv.add(2) } else { QNIL };
-                let res = sqlite3_fused_exec_select(self_val, sql, name, binds, prepare, mat_tx);
+                let res = sqlite3_fused_exec_select(
+                    self_val,
+                    sql,
+                    name,
+                    binds,
+                    prepare,
+                    allow_retry,
+                    mat_tx,
+                );
                 if res != QUNDEF {
                     return res;
                 }
@@ -1375,7 +1608,8 @@ unsafe extern "C" fn rubun_sqlite3_internal_exec_query(
 struct QcRunCtx {
     qc: VALUE,
     map: VALUE,
-    key: VALUE,
+    sql: VALUE,
+    binds: VALUE,
     ver_val: VALUE,
     hit: bool,
 }
@@ -1391,28 +1625,111 @@ unsafe extern "C" fn qc_run_cb(arg: VALUE) -> VALUE {
         ctx.hit = false;
         return rb_yield(QNIL);
     }
-    let entry = rb_hash_lookup2(ctx.map, ctx.key, QUNDEF);
-    if entry != QUNDEF && rtest(entry) {
-        if rtest(rb_attr_get(ctx.qc, id_ivar_qc_max_size)) {
-            rb_hash_delete(ctx.map, ctx.key);
-            rb_hash_aset(ctx.map, ctx.key, entry);
+    let binds_empty = rarray_len(ctx.binds) == 0;
+    let map_sz = rhash_size(ctx.map);
+    let mut key: VALUE = QUNDEF;
+    if map_sz > 0 {
+        key = if binds_empty {
+            ctx.sql
+        } else {
+            let a = rb_ary_new_capa(2);
+            rb_ary_push(a, ctx.sql);
+            rb_ary_push(a, ctx.binds);
+            a
+        };
+        let entry = rb_hash_lookup2(ctx.map, key, QUNDEF);
+        if entry != QUNDEF && rtest(entry) {
+            if rtest(rb_attr_get(ctx.qc, id_ivar_qc_max_size)) {
+                rb_hash_delete(ctx.map, key);
+                rb_hash_aset(ctx.map, key, entry);
+            }
+            ctx.hit = true;
+            return entry;
         }
-        ctx.hit = true;
-        return entry;
     }
     ctx.hit = false;
     let res = rb_yield(QNIL);
-    let existing = rb_hash_lookup2(ctx.map, ctx.key, QUNDEF);
+    if key == QUNDEF {
+        key = if binds_empty {
+            ctx.sql
+        } else {
+            let a = rb_ary_new_capa(2);
+            rb_ary_push(a, ctx.sql);
+            rb_ary_push(a, ctx.binds);
+            a
+        };
+    }
+    let existing = rb_hash_lookup2(ctx.map, key, QUNDEF);
     if existing == QUNDEF || !rtest(existing) {
         let max_sz = rb_attr_get(ctx.qc, id_ivar_qc_max_size);
         if fixnum_p(max_sz) && (rhash_size(ctx.map) as i64) >= fix2long(max_sz) {
             rb_funcallv(ctx.map, id_m_shift, 0, ptr::null());
         }
-        rb_hash_aset(ctx.map, ctx.key, res);
+        rb_hash_aset(ctx.map, key, res);
         res
     } else {
         existing
     }
+}
+
+#[inline(never)]
+unsafe fn qc_notify_hit_cold(
+    self_val: VALUE,
+    sql: VALUE,
+    name: VALUE,
+    binds: VALUE,
+    res: VALUE,
+    plan: &SqlNotifPlan,
+) {
+    if plan.mode == SQL_NOTIF_EVENT_OBJ {
+        let tx_mgr = rb_attr_get(self_val, id_ivar_tx_manager);
+        let stack_empty = !special_const_p(tx_mgr) && {
+            let st = rb_attr_get(tx_mgr, id_ivar_tx_stack);
+            exact_ary_p(st) && rarray_len(st) == 0
+        };
+        if stack_empty {
+            let t_ms = monotonic_secs() * 1000.0;
+            let cpu_ms = thread_cpu_ms();
+            let allocs = rb_gc_stat(sym_total_allocated_objects);
+            let gc_t = rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null());
+            let rows = rb_attr_get(res, id_ar_rows);
+            let row_cnt = if exact_ary_p(rows) {
+                int2fix(rarray_len(rows) as i64)
+            } else {
+                int2fix(0)
+            };
+            let tc_proc = if rarray_len(binds) == 0 {
+                EMPTY_TC_PROC
+            } else {
+                let pair = rb_ary_new_capa(2);
+                rb_ary_push(pair, self_val);
+                rb_ary_push(pair, binds);
+                rb_proc_new(lazy_tc_binds_proc_cb, pair)
+            };
+            let payload = rb_hash_new_capa(8);
+            rb_hash_aset(payload, sym_sql_k, sql);
+            rb_hash_aset(payload, sym_binds_k, binds);
+            rb_hash_aset(payload, sym_tc_binds_k, tc_proc);
+            rb_hash_aset(payload, sym_name_k, name);
+            rb_hash_aset(payload, sym_connection_k, self_val);
+            rb_hash_aset(payload, sym_transaction_k, QNIL);
+            rb_hash_aset(payload, sym_cached_k, QTRUE);
+            rb_hash_aset(payload, sym_row_count, row_cnt);
+            let tid = resolve_instrumenter_tid(plan.inst);
+            let ev = build_as_notif_event(
+                payload, tid, t_ms, t_ms, cpu_ms, cpu_ms, allocs, allocs, gc_t, gc_t,
+            );
+            for i in 0..plan.ev_cnt {
+                rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+            }
+            return;
+        }
+    }
+    // Exotic subscriber (e.g. Timed/Evented) or open transaction: delegate notification cleanly to Rails
+    let info_args = [sql, name, binds, res];
+    let payload = rb_funcallv(self_val, id_m_cache_notif_info_result, 4, info_args.as_ptr());
+    let inst_args = [fstr_sql_event, payload];
+    rb_funcallv(m_ASNotifications, id_m_instrument, 2, inst_args.as_ptr());
 }
 
 unsafe extern "C" fn rubun_ar_cache_sql(
@@ -1449,44 +1766,52 @@ unsafe extern "C" fn rubun_ar_cache_sql(
             {
                 let ver_val = rb_attr_get(ver_obj, id_ivar_atomic_value);
                 if fixnum_p(ver_val) {
-                    let notif_mode = sql_notif_fast_mode();
-                    if notif_mode != SQL_NOTIF_OTHER {
-                        let key = if rarray_len(binds) == 0 {
-                            sql
-                        } else {
-                            let a = rb_ary_new_capa(2);
-                            rb_ary_push(a, sql);
-                            rb_ary_push(a, binds);
-                            a
-                        };
-                        let mut ctx = QcRunCtx {
-                            qc,
-                            map,
-                            key,
-                            ver_val,
-                            hit: false,
-                        };
-                        let res = if lock_mode == 1 {
-                            rb_funcallv(lock, id_m_mon_enter, 0, ptr::null());
-                            let mut state: c_int = 0;
-                            let r = rb_protect(
-                                qc_run_cb,
-                                &mut ctx as *mut QcRunCtx as VALUE,
-                                &mut state,
-                            );
-                            rb_funcallv(lock, id_m_mon_exit, 0, ptr::null());
-                            if state != 0 {
-                                rb_jump_tag(state);
-                            }
-                            r
-                        } else {
-                            qc_run_cb(&mut ctx as *mut QcRunCtx as VALUE)
-                        };
-                        if ctx.hit && notif_mode == SQL_NOTIF_RR_ONLY {
-                            rr_record_sql(name, 0.0, true);
+                    let mut ctx = QcRunCtx {
+                        qc,
+                        map,
+                        sql,
+                        binds,
+                        ver_val,
+                        hit: false,
+                    };
+                    let res = if lock_mode == 1 {
+                        rb_funcallv(lock, id_m_mon_enter, 0, ptr::null());
+                        let mut state: c_int = 0;
+                        let r = rb_protect(
+                            qc_run_cb,
+                            &mut ctx as *mut QcRunCtx as VALUE,
+                            &mut state,
+                        );
+                        rb_funcallv(lock, id_m_mon_exit, 0, ptr::null());
+                        if state != 0 {
+                            rb_jump_tag(state);
                         }
-                        return fast_dup_ar_result(res);
+                        r
+                    } else {
+                        qc_run_cb(&mut ctx as *mut QcRunCtx as VALUE)
+                    };
+                    // Wave 28: ONLY classify/emit sql.active_record notifications on cache HIT!
+                    if ctx.hit {
+                        let mut plan = SqlNotifPlan {
+                            mode: SQL_NOTIF_OTHER,
+                            has_rr: false,
+                            ev_cnt: 0,
+                            ev_delegates: [QNIL; 4],
+                            inst: QNIL,
+                        };
+                        let mode = sql_notif_classify(&mut plan);
+                        if mode == SQL_NOTIF_RR_ONLY {
+                            rr_record_sql(name, 0.0, true);
+                        } else if mode == SQL_NOTIF_EVENT_OBJ {
+                            if plan.has_rr {
+                                rr_record_sql(name, 0.0, true);
+                            }
+                            qc_notify_hit_cold(self_val, sql, name, binds, res, &plan);
+                        } else if mode == SQL_NOTIF_OTHER {
+                            qc_notify_hit_cold(self_val, sql, name, binds, res, &plan);
+                        }
                     }
+                    return fast_dup_ar_result(res);
                 }
             }
         }
@@ -4072,8 +4397,13 @@ pub unsafe fn install() {
         ERB_STACK_LOCALS_ENABLED = !fast_skipped("erb_stack_locals");
         EMPTY_FROZEN_HASH = rb_obj_freeze(rb_hash_new());
         rubun_gc_pin(EMPTY_FROZEN_HASH);
+        EMPTY_FROZEN_ARY = rb_obj_freeze(rb_ary_new());
+        rubun_gc_pin(EMPTY_FROZEN_ARY);
+        EMPTY_TC_PROC = rb_proc_new(empty_tc_proc_cb, QNIL);
+        rubun_gc_pin(EMPTY_TC_PROC);
         rb_gc_register_address(ptr::addr_of_mut!(LAST_ACT_VAL));
         rb_gc_register_address(ptr::addr_of_mut!(VERIFIED_LG_CLASS));
+        rb_gc_register_address(ptr::addr_of_mut!(CACHED_AR_LOGGER));
         ASCII8BIT_ENC_IDX = rb_ascii8bit_encindex();
         UTF8_ENC_IDX = rb_utf8_encindex();
         USASCII_ENC_IDX = rb_usascii_encindex();
@@ -4133,6 +4463,14 @@ pub unsafe fn install() {
         sym_row_count = id2sym(rb_intern(c"row_count".as_ptr()));
         sym_ar_runtime = id2sym(rb_intern(c"active_record_runtime".as_ptr()));
         sym_ar_instrumenter = id2sym(rb_intern(c"active_record_instrumenter".as_ptr()));
+        sym_sql_k = id2sym(rb_intern(c"sql".as_ptr()));
+        sym_name_k = id2sym(rb_intern(c"name".as_ptr()));
+        sym_binds_k = id2sym(rb_intern(c"binds".as_ptr()));
+        sym_tc_binds_k = id2sym(rb_intern(c"type_casted_binds".as_ptr()));
+        sym_connection_k = id2sym(rb_intern(c"connection".as_ptr()));
+        sym_transaction_k = id2sym(rb_intern(c"transaction".as_ptr()));
+        sym_cached_k = id2sym(rb_intern(c"cached".as_ptr()));
+        sym_total_allocated_objects = id2sym(rb_intern(c"total_allocated_objects".as_ptr()));
         fstr_sql_event = pin_fstr(c"sql.active_record");
         fstr_sql_default_name = pin_fstr(c"SQL");
 
@@ -4142,6 +4480,7 @@ pub unsafe fn install() {
         id_ivar_raw_connection = rb_intern(c"@raw_connection".as_ptr());
         id_ivar_lock = rb_intern(c"@lock".as_ptr());
         id_ivar_tx_manager = rb_intern(c"@transaction_manager".as_ptr());
+        id_ivar_tx_stack = rb_intern(c"@stack".as_ptr());
         id_ivar_has_unmat_tx = rb_intern(c"@has_unmaterialized_transactions".as_ptr());
         id_ivar_query_transformers = rb_intern(c"@query_transformers".as_ptr());
         id_ivar_pinned = rb_intern(c"@pinned".as_ptr());
@@ -4157,8 +4496,10 @@ pub unsafe fn install() {
         id_ivar_qa_vfd = rb_intern(c"@value_for_database".as_ptr());
         id_ivar_type_limit = rb_intern(c"@limit".as_ptr());
         id_ivar_inst_notifier = rb_intern(c"@notifier".as_ptr());
+        id_ivar_inst_id = rb_intern(c"@id".as_ptr());
         id_ivar_sub_delegate = rb_intern(c"@delegate".as_ptr());
         id_ivar_sub_silenceable = rb_intern(c"@silenceable".as_ptr());
+        id_ivar_sub_can_publish_event = rb_intern(c"@can_publish_event".as_ptr());
         id_ivar_event_reporter = rb_intern(c"@event_reporter".as_ptr());
         id_ivar_er_subscribers = rb_intern(c"@subscribers".as_ptr());
         id_ivar_broadcasts = rb_intern(c"@broadcasts".as_ptr());
@@ -4168,14 +4509,32 @@ pub unsafe fn install() {
         id_ivar_rr_queries_count = rb_intern(c"@queries_count".as_ptr());
         id_ivar_rr_cached_queries_count = rb_intern(c"@cached_queries_count".as_ptr());
 
+        id_ev_name = rb_intern(c"@name".as_ptr());
+        id_ev_payload = rb_intern(c"@payload".as_ptr());
+        id_ev_time = rb_intern(c"@time".as_ptr());
+        id_ev_transaction_id = rb_intern(c"@transaction_id".as_ptr());
+        id_ev_end = rb_intern(c"@end".as_ptr());
+        id_ev_cpu_start = rb_intern(c"@cpu_time_start".as_ptr());
+        id_ev_cpu_finish = rb_intern(c"@cpu_time_finish".as_ptr());
+        id_ev_alloc_start = rb_intern(c"@allocation_count_start".as_ptr());
+        id_ev_alloc_finish = rb_intern(c"@allocation_count_finish".as_ptr());
+        id_ev_gc_start = rb_intern(c"@gc_time_start".as_ptr());
+        id_ev_gc_finish = rb_intern(c"@gc_time_finish".as_ptr());
+
         id_m_mon_enter = rb_intern(c"mon_enter".as_ptr());
         id_m_mon_exit = rb_intern(c"mon_exit".as_ptr());
         id_m_silenced_p = rb_intern(c"silenced?".as_ptr());
         id_m_logger = rb_intern(c"logger".as_ptr());
         id_m_level = rb_intern(c"level".as_ptr());
-        rubun_aot_id_add(id_m_level);
+        rubun_guard_id_add(id_m_logger);
+        rubun_guard_id_add(id_m_level);
         id_m_stats = rb_intern(c"stats".as_ptr());
         id_m_dup = rb_intern(c"dup".as_ptr());
+        id_m_call = rb_intern(c"call".as_ptr());
+        id_m_total_time = rb_intern(c"total_time".as_ptr());
+        id_m_instrumenter = rb_intern(c"instrumenter".as_ptr());
+        id_m_instrument = rb_intern(c"instrument".as_ptr());
+        id_m_cache_notif_info_result = rb_intern(c"cache_notification_info_result".as_ptr());
         id_m_source_location = rb_intern(c"source_location".as_ptr());
         id_m_perform_query = rb_intern(c"perform_query".as_ptr());
         id_m_raw_execute = rb_intern(c"raw_execute".as_ptr());
@@ -4385,6 +4744,19 @@ pub unsafe fn install() {
         let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Instrumenter".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) { c_ASInstrumenter = v; rubun_gc_pin(v); }
     }
+    if nil_p(c_ASEvent) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Event".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS)
+            && stock_method(v, rb_intern(c"initialize".as_ptr()), b"/notifications/instrumenter.rb")
+        {
+            c_ASEvent = v;
+            rubun_gc_pin(v);
+        }
+    }
+    if nil_p(m_GCModule) {
+        let v = rubun_lookup_const_path(c"GC".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_GCModule = v; rubun_gc_pin(v); }
+    }
     if nil_p(c_NotifSubMonotonicTimed) {
         let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::MonotonicTimed".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) { c_NotifSubMonotonicTimed = v; rubun_gc_pin(v); }
@@ -4545,7 +4917,7 @@ pub unsafe fn install() {
                 id_m_bind_param,
                 id_m_step,
             ] {
-                rubun_aot_id_add(mid);
+                rubun_guard_id_add(mid);
             }
             id_orig_ar_select = rb_intern(c"__rubun_orig_ar_select".as_ptr());
             rubun_alias_once(m_dbs, id_orig_ar_select, mid_sel);
@@ -4563,6 +4935,33 @@ pub unsafe fn install() {
                 rubun_sqlite3_internal_exec_query as *const c_void,
                 -1,
             );
+            if !CACHED_AR_LOGGER_HOOKED && !nil_p(c_ARBase) {
+                let s_arb = rb_singleton_class(c_ARBase);
+                let mid_lg_eq = rb_intern(c"logger=".as_ptr());
+                let mid_cal = rb_intern(c"__class_attr_logger".as_ptr());
+                let mid_cal_eq = rb_intern(c"__class_attr_logger=".as_ptr());
+                if rb_method_boundp(s_arb, mid_cal_eq, 0) != 0
+                    && stock_method(s_arb, id_m_logger, b"/active_record/core.rb")
+                    && stock_method(s_arb, mid_lg_eq, b"/active_record/core.rb")
+                {
+                    rubun_guard_id_add(id_m_logger);
+                    rubun_guard_id_add(mid_lg_eq);
+                    rubun_guard_id_add(mid_cal);
+                    rubun_guard_id_add(mid_cal_eq);
+                    id_orig_ar_class_attr_logger_eq =
+                        rb_intern(c"__rubun_orig_ar_class_attr_logger_eq".as_ptr());
+                    rubun_alias_once(s_arb, id_orig_ar_class_attr_logger_eq, mid_cal_eq);
+                    rb_define_private_method(
+                        s_arb,
+                        c"__class_attr_logger=".as_ptr(),
+                        rubun_ar_class_attr_logger_eq as *const c_void,
+                        1,
+                    );
+                    CACHED_AR_LOGGER_HOOKED = true;
+                    CACHED_AR_LOGGER = QNIL;
+                    CACHED_AR_LOGGER_EPOCH = u64::MAX;
+                }
+            }
             SQLITE3_FUSED_CHECKED_EPOCH = u64::MAX;
         }
     }
@@ -4590,9 +4989,9 @@ pub unsafe fn install() {
             c_ARQueryCacheStore = c_qcs;
             rubun_gc_pin(m_qc);
             rubun_gc_pin(c_qcs);
-            rubun_aot_id_add(id_m_query_cache);
-            rubun_aot_id_add(id_m_compute_if_absent);
-            rubun_aot_id_add(id_m_initialize_copy);
+            rubun_guard_id_add(id_m_query_cache);
+            rubun_guard_id_add(id_m_compute_if_absent);
+            rubun_guard_id_add(id_m_initialize_copy);
             id_orig_ar_cache_sql = rb_intern(c"__rubun_orig_ar_cache_sql".as_ptr());
             rubun_alias_once(m_qc, id_orig_ar_cache_sql, mid_cs);
             let sym_orig_cs = id2sym(id_orig_ar_cache_sql);

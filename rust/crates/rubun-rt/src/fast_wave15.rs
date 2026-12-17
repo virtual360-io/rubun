@@ -839,36 +839,36 @@ fn put_4d(buf: &mut [u8], pos: usize, v: u32) {
 }
 
 #[inline]
-unsafe fn format_iso8601_str(
+unsafe fn format_iso8601_into_buf(
     utc_sec: i64,
     nsec: i64,
     offset_sec: i32,
     use_z_for_zero: bool,
     prec: i32,
-) -> VALUE {
+    buf: &mut [u8; 40],
+) -> usize {
     let local_sec = utc_sec + (offset_sec as i64);
     let days = local_sec.div_euclid(86400);
     let rem = local_sec.rem_euclid(86400) as u32;
     let (year, mon, day) = civil_from_days(days);
     if !(0..=9999).contains(&year) {
-        return QUNDEF;
+        return 0;
     }
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
 
-    let mut buf = [0u8; 40];
-    put_4d(&mut buf, 0, year as u32);
+    put_4d(buf, 0, year as u32);
     buf[4] = b'-';
-    put_2d(&mut buf, 5, mon);
+    put_2d(buf, 5, mon);
     buf[7] = b'-';
-    put_2d(&mut buf, 8, day);
+    put_2d(buf, 8, day);
     buf[10] = b'T';
-    put_2d(&mut buf, 11, hour);
+    put_2d(buf, 11, hour);
     buf[13] = b':';
-    put_2d(&mut buf, 14, min);
+    put_2d(buf, 14, min);
     buf[16] = b':';
-    put_2d(&mut buf, 17, sec);
+    put_2d(buf, 17, sec);
     let mut pos = 19usize;
 
     if prec > 0 {
@@ -894,16 +894,77 @@ unsafe fn format_iso8601_str(
         let oh = abs_m / 60;
         let om = abs_m % 60;
         if oh > 99 {
-            return QUNDEF;
+            return 0;
         }
         buf[pos] = sign;
-        put_2d(&mut buf, pos + 1, oh);
+        put_2d(buf, pos + 1, oh);
         buf[pos + 3] = b':';
-        put_2d(&mut buf, pos + 4, om);
+        put_2d(buf, pos + 4, om);
         pos += 6;
     }
+    pos
+}
 
+#[inline]
+unsafe fn format_iso8601_str(
+    utc_sec: i64,
+    nsec: i64,
+    offset_sec: i32,
+    use_z_for_zero: bool,
+    prec: i32,
+) -> VALUE {
+    let mut buf = [0u8; 40];
+    let pos = format_iso8601_into_buf(utc_sec, nsec, offset_sec, use_z_for_zero, prec, &mut buf);
+    if pos == 0 {
+        return QUNDEF;
+    }
     rb_usascii_str_new(buf.as_ptr() as *const c_char, pos as c_long)
+}
+
+/// Wave 28: Zero-allocation ISO-8601 formatter for TimeWithZone & Time into a caller stack buffer.
+/// Returns byte length (20..=25) on success, or 0 on fallback.
+pub(crate) unsafe fn rubun_format_iso8601_buf(val: VALUE, buf: &mut [u8; 40]) -> usize {
+    if special_const_p(val) {
+        return 0;
+    }
+    let cls = rbasic_class(val);
+    if !nil_p(c_ASTimeWithZone15) && cls == c_ASTimeWithZone15 {
+        static mut ivc_twz_utc_b: RubunIvarCache = RubunIvarCache::new();
+        static mut ivc_twz_is_utc_b: RubunIvarCache = RubunIvarCache::new();
+        let utc_t = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_utc_b), val, id_ivar_twz15_utc);
+        if !special_const_p(utc_t) && rbasic_class(utc_t) == rb_cTime {
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            rubun_shim_time_timespec(utc_t, &mut sec, &mut nsec);
+            let is_utc =
+                rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_twz_is_utc_b), val, id_ivar_twz15_is_utc);
+            if is_utc == QTRUE {
+                return format_iso8601_into_buf(sec, nsec, 0, true, 0, buf);
+            }
+            if let Some(off) = twz_offset_for_utc_fast(val, utc_t, sec) {
+                if off % 60 == 0 {
+                    return format_iso8601_into_buf(sec, nsec, off, true, 0, buf);
+                }
+            }
+        }
+        return 0;
+    }
+    if cls == rb_cTime && id_m_utc_p15 != 0 && id_m_utc_offset15 != 0 {
+        let mut sec: i64 = 0;
+        let mut nsec: i64 = 0;
+        rubun_shim_time_timespec(val, &mut sec, &mut nsec);
+        if rb_funcallv(val, id_m_utc_p15, 0, ptr::null()) == QTRUE {
+            return format_iso8601_into_buf(sec, nsec, 0, true, 0, buf);
+        }
+        let off_v = rb_funcallv(val, id_m_utc_offset15, 0, ptr::null());
+        if fixnum_p(off_v) {
+            let off = fix2long(off_v) as i32;
+            if off % 60 == 0 {
+                return format_iso8601_into_buf(sec, nsec, off, false, 0, buf);
+            }
+        }
+    }
+    0
 }
 
 #[inline(always)]

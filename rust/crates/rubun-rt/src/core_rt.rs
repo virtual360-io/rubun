@@ -510,6 +510,69 @@ unsafe fn rubun_ar_id_has(id: ID) -> bool {
     }
 }
 
+/* ── Dedicated Runtime Guard Watchpoint Epoch & ID Set (Wave 28) ──────────
+ * Kept completely separate from `rubun_aot_ids` so guarding Rails runtime
+ * fastpaths (`url_options`, `option_value_selected?`, `log`, `level`, `step`,
+ * `controller`, `routes`, `logger`, ...) NEVER pollutes AOT MRO tables or
+ * triggers `rubun_resolve_aot_mro` on unrelated AOT callsites.
+ */
+pub static mut rubun_rt_guard_epoch: u64 = 1;
+
+const GUARD_ID_SET_CAP: usize = 256;
+static mut rubun_guard_ids: [ID; GUARD_ID_SET_CAP] = [0; GUARD_ID_SET_CAP];
+static mut rubun_guard_ids_overflow: Option<std::collections::HashSet<ID>> = None;
+
+#[inline(always)]
+pub(crate) unsafe fn rubun_bump_rt_guard_epoch() {
+    let next = rubun_rt_guard_epoch.wrapping_add(1);
+    rubun_rt_guard_epoch = if next == 0 { 1 } else { next };
+}
+
+pub(crate) unsafe fn rubun_guard_id_add(id: ID) {
+    if id == 0 {
+        return;
+    }
+    let mut slot =
+        ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (GUARD_ID_SET_CAP - 1);
+    for _ in 0..32 {
+        if rubun_guard_ids[slot] == id {
+            return;
+        }
+        if rubun_guard_ids[slot] == 0 {
+            rubun_guard_ids[slot] = id;
+            return;
+        }
+        slot = (slot + 1) & (GUARD_ID_SET_CAP - 1);
+    }
+    rubun_guard_ids_overflow
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(id);
+}
+
+#[inline]
+unsafe fn rubun_guard_id_has(id: ID) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let mut slot =
+        ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (GUARD_ID_SET_CAP - 1);
+    for _ in 0..32 {
+        let cur = rubun_guard_ids[slot];
+        if cur == id {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        slot = (slot + 1) & (GUARD_ID_SET_CAP - 1);
+    }
+    if let Some(ref set) = rubun_guard_ids_overflow {
+        set.contains(&id)
+    } else {
+        false
+    }
+}
+
 /* ── Open-Addressed AOT Method Table & 16384-Entry MRO Cache ────────────── */
 
 #[derive(Clone, Copy)]
@@ -2362,6 +2425,9 @@ unsafe extern "C" fn rubun_hook_method_event(_self: VALUE, mod_val: VALUE, sym: 
     }
     if symbol_p(sym) {
         let id = sym2id(sym);
+        if rubun_guard_id_has(id) {
+            rubun_bump_rt_guard_epoch();
+        }
         if rubun_aot_id_has(id) {
             rubun_mt_invalidate(mod_val, id);
             rubun_bump_id_epoch(id);
@@ -2376,6 +2442,9 @@ unsafe extern "C" fn rubun_hook_singleton_event(_self: VALUE, obj: VALUE, sym: V
     }
     if symbol_p(sym) {
         let id = sym2id(sym);
+        if rubun_guard_id_has(id) {
+            rubun_bump_rt_guard_epoch();
+        }
         if rubun_aot_id_has(id) {
             let sc = rb_singleton_class(obj);
             rubun_mt_invalidate(sc, id);
@@ -2627,6 +2696,9 @@ unsafe extern "C" fn rubun_wp_mod_method(self_val: VALUE, sym: VALUE) -> VALUE {
         if rubun_ar_id_has(id) {
             rubun_bump_ar_read_epoch();
         }
+        if rubun_guard_id_has(id) {
+            rubun_bump_rt_guard_epoch();
+        }
         if rubun_aot_id_has(id) {
             rubun_mt_invalidate(self_val, id);
             rubun_bump_epoch_for_class_id(self_val, id);
@@ -2650,6 +2722,9 @@ unsafe fn rubun_wp_invalidate_method(owner: VALUE, name: VALUE) {
     rubun_wp_check_stage2_inval(owner, id);
     if rubun_ar_id_has(id) {
         rubun_bump_ar_read_epoch();
+    }
+    if rubun_guard_id_has(id) {
+        rubun_bump_rt_guard_epoch();
     }
     if rubun_aot_id_has(id) {
         rubun_mt_invalidate(owner, id);
@@ -2738,6 +2813,9 @@ unsafe extern "C" fn rubun_wp_singleton_method(self_val: VALUE, sym: VALUE) -> V
             }
             if rubun_ar_id_has(id) {
                 rubun_bump_ar_read_epoch();
+            }
+            if rubun_guard_id_has(id) {
+                rubun_bump_rt_guard_epoch();
             }
             if rubun_aot_id_has(id) {
                 rubun_mt_invalidate(scls, id);
