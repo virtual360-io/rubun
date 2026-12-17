@@ -31,9 +31,9 @@
 
 use crate::core_rt::*;
 use crate::erb_rt::{
-    RubunErbStackLocals, rubun_erb_lookup_index_by_identifier, rubun_erb_render_partial_direct,
+    RubunErbStackLocals, erb_rails_logger_silent_debug, erb_render_listener_quiet_kind,
+    rubun_erb_lookup_index_by_identifier, rubun_erb_render_partial_direct,
     rubun_erb_render_partial_into, rubun_erb_render_partial_into_stack, rubun_erb_uses_yield_idx,
-    rubun_notif_has_no_subscribers,
 };
 use crate::fast_rails::{fast_skipped, rails_version_814, stock_method};
 use crate::patch_rt::rubun_lookup_const_path;
@@ -187,6 +187,7 @@ static mut c_Monitor: VALUE = QNIL;
 static mut c_ASLoadInterlockMonitor: VALUE = QNIL;
 static mut c_ASInstrumenter: VALUE = QNIL;
 static mut c_NotifSubMonotonicTimed: VALUE = QNIL;
+static mut c_NotifSubTimed: VALUE = QNIL;
 static mut c_NotifSubEventObject: VALUE = QNIL;
 static mut c_ARLogSubscriber: VALUE = QNIL;
 static mut c_ARStructuredEventSub: VALUE = QNIL;
@@ -258,10 +259,18 @@ static mut sym_connection_k: VALUE = QNIL;
 static mut sym_transaction_k: VALUE = QNIL;
 static mut sym_cached_k: VALUE = QNIL;
 static mut sym_total_allocated_objects: VALUE = QNIL;
+static mut sym_as_notif_registry: VALUE = QNIL;
+static mut sym_identifier_k: VALUE = QNIL;
+static mut sym_layout_k: VALUE = QNIL;
+static mut sym_cache_hit_k: VALUE = QNIL;
+static mut sym_exception_k: VALUE = QNIL;
+static mut sym_exception_object_k: VALUE = QNIL;
 
 static mut id_m_mon_enter: ID = 0;
 static mut id_m_mon_exit: ID = 0;
 static mut id_m_silenced_p: ID = 0;
+static mut id_m_all_listeners_for: ID = 0;
+static mut id_m_message: ID = 0;
 static mut id_m_logger: ID = 0;
 static mut id_m_stats: ID = 0;
 static mut id_m_dup: ID = 0;
@@ -290,11 +299,21 @@ static mut SQLITE3_FUSED_VALID: bool = false;
 static mut SQLITE3_QC_CHECKED_EPOCH: u64 = u64::MAX;
 static mut SQLITE3_QC_VALID: bool = false;
 
-const UNPREP_CACHE_LIMIT: usize = 96;
+const UNPREP_CACHE_LIMIT: usize = 256;
 const SQL_NOTIF_NONE: u8 = 0;
 const SQL_NOTIF_RR_ONLY: u8 = 1;
-const SQL_NOTIF_EVENT_OBJ: u8 = 2;
+const SQL_NOTIF_FAST_SUBS: u8 = 2;
 const SQL_NOTIF_OTHER: u8 = 3;
+
+#[inline(always)]
+unsafe fn realtime_timespec() -> libc::timespec {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+    ts
+}
 
 #[inline(always)]
 unsafe fn thread_cpu_ms() -> f64 {
@@ -927,15 +946,68 @@ struct SqlNotifPlan {
     has_rr: bool,
     ev_cnt: usize,
     ev_delegates: [VALUE; 4],
+    timed_cnt: usize,
+    timed_delegates: [VALUE; 4],
+    mono_cnt: usize,
+    mono_delegates: [VALUE; 4],
     inst: VALUE,
+    notif: VALUE,
 }
 
 #[inline]
+unsafe fn fanout_lookup_listeners(notif: VALUE, event_name: VALUE) -> VALUE {
+    let alf = rb_attr_get(notif, id_ivar_notif_all_listeners);
+    if !special_const_p(alf) {
+        let mut backend = rb_attr_get(alf, id_ivar_cm_backend);
+        if !exact_hash_p(backend) && !special_const_p(backend) {
+            backend = rb_attr_get(backend, id_ivar_cm_backend);
+        }
+        if exact_hash_p(backend) {
+            let ls = rb_hash_lookup2(backend, event_name, QUNDEF);
+            if ls != QUNDEF {
+                return ls;
+            }
+        }
+    }
+    rb_funcallv(notif, id_m_all_listeners_for, 1, &event_name)
+}
+
+// 1-slot Fanout#@all_listeners_for["sql.active_record"] classification cache.
+// Fanout#all_listeners_for allocates a fresh immutable Array on every subscribe/unsubscribe
+// (clear_cache deletes the entry), so exact Array VALUE identity guarantees identical listeners.
+static mut CACHED_SQL_SUBS: VALUE = QNIL;
+static mut CACHED_SQL_HAS_RR: bool = false;
+static mut CACHED_SQL_HAS_AR_LS: bool = false;
+static mut CACHED_SQL_HAS_AR_SES: bool = false;
+static mut CACHED_SQL_EV_CNT: usize = 0;
+static mut CACHED_SQL_EV_IDX: [u8; 4] = [0; 4];
+static mut CACHED_SQL_TIMED_CNT: usize = 0;
+static mut CACHED_SQL_TIMED_IDX: [u8; 4] = [0; 4];
+static mut CACHED_SQL_MONO_CNT: usize = 0;
+static mut CACHED_SQL_MONO_IDX: [u8; 4] = [0; 4];
+
+#[inline]
+unsafe fn as_event_reporter_empty() -> bool {
+    if nil_p(m_ActiveSupportMod) {
+        return false;
+    }
+    let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
+    if special_const_p(er) {
+        return false;
+    }
+    let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
+    exact_ary_p(er_subs) && rarray_len(er_subs) == 0
+}
+
+#[inline(never)]
 unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
     plan.mode = SQL_NOTIF_OTHER;
     plan.has_rr = false;
     plan.ev_cnt = 0;
+    plan.timed_cnt = 0;
+    plan.mono_cnt = 0;
     plan.inst = QNIL;
+    plan.notif = QNIL;
 
     if nil_p(m_ASNotifications) || nil_p(c_NotifFanout) {
         return SQL_NOTIF_OTHER;
@@ -944,6 +1016,7 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
     if special_const_p(notif) || rbasic_class(notif) != c_NotifFanout {
         return SQL_NOTIF_OTHER;
     }
+    plan.notif = notif;
     // Reject if IsolatedExecutionState[:active_record_instrumenter] uses a custom instrumenter/notifier
     let inst = crate::rails_rt::rubun_ies_lookup_raw(sym_ar_instrumenter);
     if inst != QUNDEF && !nil_p(inst) {
@@ -955,22 +1028,9 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
         }
         plan.inst = inst;
     }
-    let other = rb_attr_get(notif, id_ivar_notif_other_subs);
-    if !exact_ary_p(other) || rarray_len(other) != 0 {
-        return SQL_NOTIF_OTHER;
-    }
-    let ssubs = rb_attr_get(notif, id_ivar_notif_str_subs);
-    if special_const_p(ssubs) {
-        return SQL_NOTIF_OTHER;
-    }
-    let mut sb = rb_attr_get(ssubs, id_ivar_cm_backend);
-    if !exact_hash_p(sb) && !special_const_p(sb) {
-        sb = rb_attr_get(sb, id_ivar_cm_backend);
-    }
-    if !exact_hash_p(sb) {
-        return SQL_NOTIF_OTHER;
-    }
-    let subs = rb_hash_lookup2(sb, fstr_sql_event, QUNDEF);
+    // Wave 29: Read Fanout#@all_listeners_for["sql.active_record"] directly so unrelated regex
+    // subscribers in @other_subscribers (e.g. render_template/layout regexes) do not disable us!
+    let subs = fanout_lookup_listeners(notif, fstr_sql_event);
     if subs == QUNDEF || nil_p(subs) {
         plan.mode = SQL_NOTIF_NONE;
         return SQL_NOTIF_NONE;
@@ -978,11 +1038,50 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
     if !exact_ary_p(subs) {
         return SQL_NOTIF_OTHER;
     }
+    // O(1) fast hit when the immutable Fanout listener array is unchanged
+    if subs == CACHED_SQL_SUBS {
+        if CACHED_SQL_HAS_AR_LS && ar_log_subscriber_silenced_fast() != 1 {
+            return SQL_NOTIF_OTHER;
+        }
+        if CACHED_SQL_HAS_AR_SES && !as_event_reporter_empty() {
+            return SQL_NOTIF_OTHER;
+        }
+        plan.has_rr = CACHED_SQL_HAS_RR;
+        plan.ev_cnt = CACHED_SQL_EV_CNT;
+        for j in 0..plan.ev_cnt {
+            let s = rarray_aref(subs, CACHED_SQL_EV_IDX[j] as isize);
+            plan.ev_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.timed_cnt = CACHED_SQL_TIMED_CNT;
+        for j in 0..plan.timed_cnt {
+            let s = rarray_aref(subs, CACHED_SQL_TIMED_IDX[j] as isize);
+            plan.timed_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.mono_cnt = CACHED_SQL_MONO_CNT;
+        for j in 0..plan.mono_cnt {
+            let s = rarray_aref(subs, CACHED_SQL_MONO_IDX[j] as isize);
+            plan.mono_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 || plan.mono_cnt > 0 {
+            SQL_NOTIF_FAST_SUBS
+        } else if plan.has_rr {
+            SQL_NOTIF_RR_ONLY
+        } else {
+            SQL_NOTIF_NONE
+        };
+        return plan.mode;
+    }
     let n = rarray_len(subs);
     if n == 0 {
         plan.mode = SQL_NOTIF_NONE;
         return SQL_NOTIF_NONE;
     }
+    let mut cacheable = n <= 16;
+    let mut has_ar_ls = false;
+    let mut has_ar_ses = false;
+    let mut ev_idx = [0u8; 4];
+    let mut timed_idx = [0u8; 4];
+    let mut mono_idx = [0u8; 4];
     for i in 0..n {
         let s = rarray_aref(subs, i);
         if special_const_p(s) {
@@ -990,6 +1089,12 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
         }
         let scls = rbasic_class(s);
         if scls == c_NotifSubMonotonicTimed {
+            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+                    continue;
+                }
+            }
             let del = rb_attr_get(s, id_ivar_sub_delegate);
             if nil_p(m_ARRuntimeRegistry) {
                 let v = rubun_lookup_const_path(c"ActiveRecord::RuntimeRegistry".as_ptr());
@@ -1009,6 +1114,28 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                 plan.has_rr = true;
                 continue;
             }
+            if !special_const_p(del) && plan.mono_cnt < plan.mono_delegates.len() {
+                mono_idx[plan.mono_cnt] = i as u8;
+                plan.mono_delegates[plan.mono_cnt] = del;
+                plan.mono_cnt += 1;
+                continue;
+            }
+            return SQL_NOTIF_OTHER;
+        }
+        if !nil_p(c_NotifSubTimed) && scls == c_NotifSubTimed {
+            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+                    continue;
+                }
+            }
+            let del = rb_attr_get(s, id_ivar_sub_delegate);
+            if !special_const_p(del) && plan.timed_cnt < plan.timed_delegates.len() {
+                timed_idx[plan.timed_cnt] = i as u8;
+                plan.timed_delegates[plan.timed_cnt] = del;
+                plan.timed_cnt += 1;
+                continue;
+            }
             return SQL_NOTIF_OTHER;
         }
         if scls == c_NotifSubEventObject {
@@ -1018,16 +1145,14 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                 if !special_const_p(del) {
                     let dcls = rbasic_class(del);
                     if dcls == c_ARStructuredEventSub && !nil_p(m_ActiveSupportMod) {
-                        let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
-                        if !special_const_p(er) {
-                            let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
-                            if exact_ary_p(er_subs) && rarray_len(er_subs) == 0 {
-                                continue;
-                            }
+                        if as_event_reporter_empty() {
+                            has_ar_ses = true;
+                            continue;
                         }
                     } else if dcls == c_ARLogSubscriber {
                         let ls = ar_log_subscriber_silenced_fast();
                         if ls == 1 {
+                            has_ar_ls = true;
                             continue;
                         }
                         if ls == 0 {
@@ -1035,18 +1160,20 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                         }
                     }
                 }
+                cacheable = false;
                 if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
                     continue;
                 }
                 return SQL_NOTIF_OTHER;
             }
-            // Wave 28: Non-silenceable EventObject subscriber (e.g. APM / request timing block subscriber)
+            // Non-silenceable EventObject subscriber (e.g. APM / request timing block subscriber)
             if !nil_p(c_ASEvent)
                 && !nil_p(m_GCModule)
                 && !special_const_p(del)
                 && rb_attr_get(s, id_ivar_sub_can_publish_event) == QFALSE
                 && plan.ev_cnt < plan.ev_delegates.len()
             {
+                ev_idx[plan.ev_cnt] = i as u8;
                 plan.ev_delegates[plan.ev_cnt] = del;
                 plan.ev_cnt += 1;
                 continue;
@@ -1055,8 +1182,20 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
         }
         return SQL_NOTIF_OTHER;
     }
-    plan.mode = if plan.ev_cnt > 0 {
-        SQL_NOTIF_EVENT_OBJ
+    if cacheable {
+        CACHED_SQL_SUBS = subs;
+        CACHED_SQL_HAS_RR = plan.has_rr;
+        CACHED_SQL_HAS_AR_LS = has_ar_ls;
+        CACHED_SQL_HAS_AR_SES = has_ar_ses;
+        CACHED_SQL_EV_CNT = plan.ev_cnt;
+        CACHED_SQL_EV_IDX = ev_idx;
+        CACHED_SQL_TIMED_CNT = plan.timed_cnt;
+        CACHED_SQL_TIMED_IDX = timed_idx;
+        CACHED_SQL_MONO_CNT = plan.mono_cnt;
+        CACHED_SQL_MONO_IDX = mono_idx;
+    }
+    plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 || plan.mono_cnt > 0 {
+        SQL_NOTIF_FAST_SUBS
     } else if plan.has_rr {
         SQL_NOTIF_RR_ONLY
     } else {
@@ -1066,12 +1205,20 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
 }
 
 #[inline]
-unsafe fn resolve_instrumenter_tid(inst_hint: VALUE) -> VALUE {
-    let inst = if !nil_p(inst_hint) {
-        inst_hint
-    } else {
-        rb_funcallv(m_ASNotifications, id_m_instrumenter, 0, ptr::null())
-    };
+unsafe fn resolve_instrumenter_tid(inst_hint: VALUE, notif: VALUE) -> VALUE {
+    let mut inst = inst_hint;
+    if nil_p(inst) && !nil_p(notif) {
+        let reg = crate::rails_rt::rubun_ies_lookup_raw(sym_as_notif_registry);
+        if exact_hash_p(reg) {
+            let v = rb_hash_lookup2(reg, notif, QUNDEF);
+            if v != QUNDEF && !nil_p(v) {
+                inst = v;
+            }
+        }
+    }
+    if nil_p(inst) {
+        inst = rb_funcallv(m_ASNotifications, id_m_instrumenter, 0, ptr::null());
+    }
     if !special_const_p(inst) && rbasic_class(inst) == c_ASInstrumenter {
         rb_attr_get(inst, id_ivar_inst_id)
     } else {
@@ -1081,6 +1228,7 @@ unsafe fn resolve_instrumenter_tid(inst_hint: VALUE) -> VALUE {
 
 #[inline]
 unsafe fn build_as_notif_event(
+    ev_name: VALUE,
     payload: VALUE,
     tid: VALUE,
     t0_ms: f64,
@@ -1093,7 +1241,7 @@ unsafe fn build_as_notif_event(
     gc1: VALUE,
 ) -> VALUE {
     let ev = rb_obj_alloc(c_ASEvent);
-    rb_ivar_set(ev, id_ev_name, fstr_sql_event);
+    rb_ivar_set(ev, id_ev_name, ev_name);
     rb_ivar_set(ev, id_ev_payload, payload);
     rb_ivar_set(ev, id_ev_time, rb_float_new(t0_ms));
     rb_ivar_set(ev, id_ev_transaction_id, tid);
@@ -1328,20 +1476,25 @@ unsafe fn sqlite3_fused_exec_select(
         return QUNDEF;
     };
 
-    // Wave 28: Classify notifications BEFORE casting binds so unsupported subscribers exit immediately!
+    // Wave 28/29: Classify notifications BEFORE casting binds so unsupported subscribers exit immediately!
     let mut plan = SqlNotifPlan {
         mode: SQL_NOTIF_OTHER,
         has_rr: false,
         ev_cnt: 0,
         ev_delegates: [QNIL; 4],
+        timed_cnt: 0,
+        timed_delegates: [QNIL; 4],
+        mono_cnt: 0,
+        mono_delegates: [QNIL; 4],
         inst: QNIL,
+        notif: QNIL,
     };
     let notif_mode = sql_notif_classify(&mut plan);
     if notif_mode == SQL_NOTIF_OTHER {
         return QUNDEF;
     }
-    // For EventObject subscribers, require empty transaction stack so payload[:transaction] == nil is exact
-    if notif_mode == SQL_NOTIF_EVENT_OBJ {
+    // For active subscribers, require empty transaction stack so payload[:transaction] == nil is exact
+    if notif_mode == SQL_NOTIF_FAST_SUBS {
         if special_const_p(tx_mgr) {
             return QUNDEF;
         }
@@ -1374,9 +1527,14 @@ unsafe fn sqlite3_fused_exec_select(
         }
     }
 
-    let need_time = notif_mode == SQL_NOTIF_RR_ONLY || notif_mode == SQL_NOTIF_EVENT_OBJ;
-    let t0 = if need_time { monotonic_secs() } else { 0.0 };
-    let (cpu0, alloc0, gc0) = if notif_mode == SQL_NOTIF_EVENT_OBJ {
+    let need_mono = plan.has_rr || plan.ev_cnt > 0 || plan.mono_cnt > 0;
+    let t0 = if need_mono { monotonic_secs() } else { 0.0 };
+    let t0_rt = if plan.timed_cnt > 0 {
+        realtime_timespec()
+    } else {
+        libc::timespec { tv_sec: 0, tv_nsec: 0 }
+    };
+    let (cpu0, alloc0, gc0) = if plan.ev_cnt > 0 {
         (
             thread_cpu_ms(),
             rb_gc_stat(sym_total_allocated_objects),
@@ -1418,10 +1576,21 @@ unsafe fn sqlite3_fused_exec_select(
     if plan.has_rr {
         rr_record_sql(name, (ctx.t1 - t0) * 1000.0, false);
     }
-    if notif_mode == SQL_NOTIF_EVENT_OBJ {
-        let cpu1 = thread_cpu_ms();
-        let alloc1 = rb_gc_stat(sym_total_allocated_objects);
-        let gc1 = rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null());
+    if notif_mode == SQL_NOTIF_FAST_SUBS {
+        let t1_rt = if plan.timed_cnt > 0 {
+            realtime_timespec()
+        } else {
+            libc::timespec { tv_sec: 0, tv_nsec: 0 }
+        };
+        let (cpu1, alloc1, gc1) = if plan.ev_cnt > 0 {
+            (
+                thread_cpu_ms(),
+                rb_gc_stat(sym_total_allocated_objects),
+                rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null()),
+            )
+        } else {
+            (0.0, 0, int2fix(0))
+        };
         let rows = rb_attr_get(res, id_ar_rows);
         let row_cnt = if exact_ary_p(rows) {
             int2fix(rarray_len(rows) as i64)
@@ -1448,21 +1617,40 @@ unsafe fn sqlite3_fused_exec_select(
         rb_hash_aset(payload, sym_transaction_k, QNIL);
         rb_hash_aset(payload, sym_affected_rows, int2fix(0));
         rb_hash_aset(payload, sym_row_count, row_cnt);
-        let tid = resolve_instrumenter_tid(plan.inst);
-        let ev = build_as_notif_event(
-            payload,
-            tid,
-            t0 * 1000.0,
-            ctx.t1 * 1000.0,
-            cpu0,
-            cpu1,
-            alloc0,
-            alloc1,
-            gc0,
-            gc1,
-        );
-        for i in 0..plan.ev_cnt {
-            rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+        let tid = resolve_instrumenter_tid(plan.inst, plan.notif);
+        if plan.ev_cnt > 0 {
+            let ev = build_as_notif_event(
+                fstr_sql_event,
+                payload,
+                tid,
+                t0 * 1000.0,
+                ctx.t1 * 1000.0,
+                cpu0,
+                cpu1,
+                alloc0,
+                alloc1,
+                gc0,
+                gc1,
+            );
+            for i in 0..plan.ev_cnt {
+                rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+            }
+        }
+        if plan.timed_cnt > 0 {
+            let t0_v = rb_time_timespec_new(&t0_rt, c_int::MAX);
+            let t1_v = rb_time_timespec_new(&t1_rt, c_int::MAX);
+            let targs = [fstr_sql_event, t0_v, t1_v, tid, payload];
+            for i in 0..plan.timed_cnt {
+                rb_funcallv(plan.timed_delegates[i], id_m_call, 5, targs.as_ptr());
+            }
+        }
+        if plan.mono_cnt > 0 {
+            let m0_v = rb_float_new(t0);
+            let m1_v = rb_float_new(ctx.t1);
+            let margs = [fstr_sql_event, m0_v, m1_v, tid, payload];
+            for i in 0..plan.mono_cnt {
+                rb_funcallv(plan.mono_delegates[i], id_m_call, 5, margs.as_ptr());
+            }
         }
     }
     res
@@ -1681,17 +1869,13 @@ unsafe fn qc_notify_hit_cold(
     res: VALUE,
     plan: &SqlNotifPlan,
 ) {
-    if plan.mode == SQL_NOTIF_EVENT_OBJ {
+    if plan.mode == SQL_NOTIF_FAST_SUBS {
         let tx_mgr = rb_attr_get(self_val, id_ivar_tx_manager);
         let stack_empty = !special_const_p(tx_mgr) && {
             let st = rb_attr_get(tx_mgr, id_ivar_tx_stack);
             exact_ary_p(st) && rarray_len(st) == 0
         };
         if stack_empty {
-            let t_ms = monotonic_secs() * 1000.0;
-            let cpu_ms = thread_cpu_ms();
-            let allocs = rb_gc_stat(sym_total_allocated_objects);
-            let gc_t = rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null());
             let rows = rb_attr_get(res, id_ar_rows);
             let row_cnt = if exact_ary_p(rows) {
                 int2fix(rarray_len(rows) as i64)
@@ -1715,12 +1899,48 @@ unsafe fn qc_notify_hit_cold(
             rb_hash_aset(payload, sym_transaction_k, QNIL);
             rb_hash_aset(payload, sym_cached_k, QTRUE);
             rb_hash_aset(payload, sym_row_count, row_cnt);
-            let tid = resolve_instrumenter_tid(plan.inst);
-            let ev = build_as_notif_event(
-                payload, tid, t_ms, t_ms, cpu_ms, cpu_ms, allocs, allocs, gc_t, gc_t,
-            );
-            for i in 0..plan.ev_cnt {
-                rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+            let tid = resolve_instrumenter_tid(plan.inst, plan.notif);
+            let t_mono = if plan.ev_cnt > 0 || plan.mono_cnt > 0 {
+                monotonic_secs()
+            } else {
+                0.0
+            };
+            if plan.ev_cnt > 0 {
+                let t_ms = t_mono * 1000.0;
+                let cpu_ms = thread_cpu_ms();
+                let allocs = rb_gc_stat(sym_total_allocated_objects);
+                let gc_t = rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null());
+                let ev = build_as_notif_event(
+                    fstr_sql_event,
+                    payload,
+                    tid,
+                    t_ms,
+                    t_ms,
+                    cpu_ms,
+                    cpu_ms,
+                    allocs,
+                    allocs,
+                    gc_t,
+                    gc_t,
+                );
+                for i in 0..plan.ev_cnt {
+                    rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+                }
+            }
+            if plan.timed_cnt > 0 {
+                let ts = realtime_timespec();
+                let t_v = rb_time_timespec_new(&ts, c_int::MAX);
+                let targs = [fstr_sql_event, t_v, t_v, tid, payload];
+                for i in 0..plan.timed_cnt {
+                    rb_funcallv(plan.timed_delegates[i], id_m_call, 5, targs.as_ptr());
+                }
+            }
+            if plan.mono_cnt > 0 {
+                let m_v = rb_float_new(t_mono);
+                let margs = [fstr_sql_event, m_v, m_v, tid, payload];
+                for i in 0..plan.mono_cnt {
+                    rb_funcallv(plan.mono_delegates[i], id_m_call, 5, margs.as_ptr());
+                }
             }
             return;
         }
@@ -1790,19 +2010,24 @@ unsafe extern "C" fn rubun_ar_cache_sql(
                     } else {
                         qc_run_cb(&mut ctx as *mut QcRunCtx as VALUE)
                     };
-                    // Wave 28: ONLY classify/emit sql.active_record notifications on cache HIT!
+                    // Wave 28/29: ONLY classify/emit sql.active_record notifications on cache HIT!
                     if ctx.hit {
                         let mut plan = SqlNotifPlan {
                             mode: SQL_NOTIF_OTHER,
                             has_rr: false,
                             ev_cnt: 0,
                             ev_delegates: [QNIL; 4],
+                            timed_cnt: 0,
+                            timed_delegates: [QNIL; 4],
+                            mono_cnt: 0,
+                            mono_delegates: [QNIL; 4],
                             inst: QNIL,
+                            notif: QNIL,
                         };
                         let mode = sql_notif_classify(&mut plan);
                         if mode == SQL_NOTIF_RR_ONLY {
                             rr_record_sql(name, 0.0, true);
-                        } else if mode == SQL_NOTIF_EVENT_OBJ {
+                        } else if mode == SQL_NOTIF_FAST_SUBS {
                             if plan.has_rr {
                                 rr_record_sql(name, 0.0, true);
                             }
@@ -3825,8 +4050,310 @@ struct PartialCacheEntry {
 }
 
 static mut PARTIAL_CACHE: Option<Vec<PartialCacheEntry>> = None;
-// GC-pinned Ruby Array storing 3 VALUEs per slot: [view_paths, details_key, tmpl]
+// GC-pinned Ruby Array storing 4 VALUEs per slot: [view_paths, details_key, tmpl, ident]
 static mut PARTIAL_TMPL_ROOTS: VALUE = QNIL;
+
+const PARTIAL_NOTIF_NONE: u8 = 0;
+const PARTIAL_NOTIF_FAST_SUBS: u8 = 1;
+const PARTIAL_NOTIF_OTHER: u8 = 2;
+
+struct PartialNotifPlan {
+    mode: u8,
+    ev_cnt: usize,
+    ev_delegates: [VALUE; 4],
+    timed_cnt: usize,
+    timed_delegates: [VALUE; 4],
+    notif: VALUE,
+}
+
+static mut CACHED_PARTIAL_SUBS: VALUE = QNIL;
+static mut CACHED_PARTIAL_HAS_AV_LS: bool = false;
+static mut CACHED_PARTIAL_HAS_AV_SES: bool = false;
+static mut CACHED_PARTIAL_EV_CNT: usize = 0;
+static mut CACHED_PARTIAL_EV_IDX: [u8; 4] = [0; 4];
+static mut CACHED_PARTIAL_TIMED_CNT: usize = 0;
+static mut CACHED_PARTIAL_TIMED_IDX: [u8; 4] = [0; 4];
+
+#[inline(never)]
+unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
+    plan.mode = PARTIAL_NOTIF_OTHER;
+    plan.ev_cnt = 0;
+    plan.timed_cnt = 0;
+    plan.notif = QNIL;
+
+    if nil_p(m_ASNotifications) || nil_p(c_NotifFanout) {
+        return PARTIAL_NOTIF_OTHER;
+    }
+    let notif = rb_attr_get(m_ASNotifications, id_ivar_notif_notifier);
+    if special_const_p(notif) || rbasic_class(notif) != c_NotifFanout {
+        return PARTIAL_NOTIF_OTHER;
+    }
+    plan.notif = notif;
+    let subs = fanout_lookup_listeners(notif, fstr_render_partial_event);
+    if subs == QUNDEF || nil_p(subs) {
+        plan.mode = PARTIAL_NOTIF_NONE;
+        return PARTIAL_NOTIF_NONE;
+    }
+    if !exact_ary_p(subs) {
+        return PARTIAL_NOTIF_OTHER;
+    }
+    // O(1) fast hit when the immutable Fanout listener array is unchanged
+    if subs == CACHED_PARTIAL_SUBS {
+        if CACHED_PARTIAL_HAS_AV_LS && !erb_rails_logger_silent_debug() {
+            return PARTIAL_NOTIF_OTHER;
+        }
+        if CACHED_PARTIAL_HAS_AV_SES && !as_event_reporter_empty() {
+            return PARTIAL_NOTIF_OTHER;
+        }
+        plan.ev_cnt = CACHED_PARTIAL_EV_CNT;
+        for j in 0..plan.ev_cnt {
+            let s = rarray_aref(subs, CACHED_PARTIAL_EV_IDX[j] as isize);
+            plan.ev_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.timed_cnt = CACHED_PARTIAL_TIMED_CNT;
+        for j in 0..plan.timed_cnt {
+            let s = rarray_aref(subs, CACHED_PARTIAL_TIMED_IDX[j] as isize);
+            plan.timed_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 {
+            PARTIAL_NOTIF_FAST_SUBS
+        } else {
+            PARTIAL_NOTIF_NONE
+        };
+        return plan.mode;
+    }
+    let n = rarray_len(subs);
+    if n == 0 {
+        plan.mode = PARTIAL_NOTIF_NONE;
+        return PARTIAL_NOTIF_NONE;
+    }
+    if n > 8 {
+        return PARTIAL_NOTIF_OTHER;
+    }
+    let mut cacheable = true;
+    let mut has_av_ls = false;
+    let mut has_av_ses = false;
+    let mut ev_idx = [0u8; 4];
+    let mut timed_idx = [0u8; 4];
+    for i in 0..n {
+        let s = rarray_aref(subs, i);
+        if special_const_p(s) {
+            return PARTIAL_NOTIF_OTHER;
+        }
+        // Quiet ActionView::LogSubscriber (at INFO+) or empty StructuredEventSubscriber
+        let qk = erb_render_listener_quiet_kind(s, 0);
+        if qk == 1 {
+            has_av_ls = true;
+            continue;
+        }
+        if qk == 2 {
+            has_av_ses = true;
+            continue;
+        }
+        let scls = rbasic_class(s);
+        if !nil_p(c_NotifSubTimed) && scls == c_NotifSubTimed {
+            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_render_partial_event)) {
+                    continue;
+                }
+            }
+            let del = rb_attr_get(s, id_ivar_sub_delegate);
+            if !special_const_p(del) && plan.timed_cnt < plan.timed_delegates.len() {
+                timed_idx[plan.timed_cnt] = i as u8;
+                plan.timed_delegates[plan.timed_cnt] = del;
+                plan.timed_cnt += 1;
+                continue;
+            }
+            return PARTIAL_NOTIF_OTHER;
+        }
+        if !nil_p(c_NotifSubEventObject) && scls == c_NotifSubEventObject {
+            let silenceable = rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE;
+            if silenceable {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_render_partial_event)) {
+                    continue;
+                }
+                return PARTIAL_NOTIF_OTHER;
+            }
+            let del = rb_attr_get(s, id_ivar_sub_delegate);
+            if !nil_p(c_ASEvent)
+                && !nil_p(m_GCModule)
+                && !special_const_p(del)
+                && rb_attr_get(s, id_ivar_sub_can_publish_event) == QFALSE
+                && plan.ev_cnt < plan.ev_delegates.len()
+            {
+                ev_idx[plan.ev_cnt] = i as u8;
+                plan.ev_delegates[plan.ev_cnt] = del;
+                plan.ev_cnt += 1;
+                continue;
+            }
+            return PARTIAL_NOTIF_OTHER;
+        }
+        return PARTIAL_NOTIF_OTHER;
+    }
+    if cacheable {
+        CACHED_PARTIAL_SUBS = subs;
+        CACHED_PARTIAL_HAS_AV_LS = has_av_ls;
+        CACHED_PARTIAL_HAS_AV_SES = has_av_ses;
+        CACHED_PARTIAL_EV_CNT = plan.ev_cnt;
+        CACHED_PARTIAL_EV_IDX = ev_idx;
+        CACHED_PARTIAL_TIMED_CNT = plan.timed_cnt;
+        CACHED_PARTIAL_TIMED_IDX = timed_idx;
+    }
+    plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 {
+        PARTIAL_NOTIF_FAST_SUBS
+    } else {
+        PARTIAL_NOTIF_NONE
+    };
+    plan.mode
+}
+
+struct PartialRunCtx {
+    aot_idx: c_int,
+    view: VALUE,
+    tmpl: VALUE,
+    locals: VALUE,
+    dst_ob: VALUE,
+    dst_raw: VALUE,
+    stack_locals: *const RubunErbStackLocals,
+}
+
+unsafe extern "C" fn partial_run_cb(arg: VALUE) -> VALUE {
+    let ctx = &*(arg as *const PartialRunCtx);
+    if !ctx.stack_locals.is_null() {
+        rubun_erb_render_partial_into_stack(
+            ctx.aot_idx,
+            ctx.view,
+            ctx.tmpl,
+            ctx.stack_locals,
+            ctx.dst_ob,
+            ctx.dst_raw,
+        )
+    } else if !nil_p(ctx.dst_raw) {
+        rubun_erb_render_partial_into(
+            ctx.aot_idx,
+            ctx.view,
+            ctx.tmpl,
+            ctx.locals,
+            ctx.dst_ob,
+            ctx.dst_raw,
+        )
+    } else {
+        rubun_erb_render_partial_direct(ctx.aot_idx, ctx.view, ctx.tmpl, ctx.locals)
+    }
+}
+
+#[inline(never)]
+unsafe fn invoke_partial_with_notif(
+    ctx: &PartialRunCtx,
+    tmpl_ident: VALUE,
+    plan: &PartialNotifPlan,
+) -> VALUE {
+    let t0_rt = if plan.timed_cnt > 0 {
+        realtime_timespec()
+    } else {
+        libc::timespec { tv_sec: 0, tv_nsec: 0 }
+    };
+    let (t0_mono, cpu0, alloc0, gc0) = if plan.ev_cnt > 0 {
+        (
+            monotonic_secs(),
+            thread_cpu_ms(),
+            rb_gc_stat(sym_total_allocated_objects),
+            rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null()),
+        )
+    } else {
+        (0.0, 0.0, 0, int2fix(0))
+    };
+
+    let mut state: c_int = 0;
+    let res = rb_protect(partial_run_cb, ctx as *const PartialRunCtx as VALUE, &mut state);
+
+    if state == 0 && res == QUNDEF {
+        return QUNDEF;
+    }
+
+    let t1_rt = if plan.timed_cnt > 0 {
+        realtime_timespec()
+    } else {
+        libc::timespec { tv_sec: 0, tv_nsec: 0 }
+    };
+    let (t1_mono, cpu1, alloc1, gc1) = if plan.ev_cnt > 0 {
+        (
+            monotonic_secs(),
+            thread_cpu_ms(),
+            rb_gc_stat(sym_total_allocated_objects),
+            rb_funcallv(m_GCModule, id_m_total_time, 0, ptr::null()),
+        )
+    } else {
+        (0.0, 0.0, 0, int2fix(0))
+    };
+
+    let locals_val = if !ctx.stack_locals.is_null() {
+        let sl = &*ctx.stack_locals;
+        if sl.len == 0 {
+            EMPTY_FROZEN_HASH
+        } else {
+            let h = rb_hash_new_capa(sl.len as c_long);
+            for i in 0..sl.len {
+                rb_hash_aset(h, id2sym(*sl.keys.add(i)), *sl.vals.add(i));
+            }
+            h
+        }
+    } else {
+        ctx.locals
+    };
+
+    let payload = rb_hash_new_capa(if state != 0 { 6 } else { 4 });
+    rb_hash_aset(payload, sym_identifier_k, tmpl_ident);
+    rb_hash_aset(payload, sym_layout_k, QNIL);
+    rb_hash_aset(payload, sym_locals, locals_val);
+    if state != 0 {
+        let exc = rb_errinfo();
+        if !nil_p(exc) {
+            let exc_pair = rb_ary_new_capa(2);
+            rb_ary_push(exc_pair, rb_class_name(rb_obj_class(exc)));
+            rb_ary_push(exc_pair, rb_funcallv(exc, id_m_message, 0, ptr::null()));
+            rb_hash_aset(payload, sym_exception_k, exc_pair);
+            rb_hash_aset(payload, sym_exception_object_k, exc);
+        }
+    } else {
+        rb_hash_aset(payload, sym_cache_hit_k, QNIL);
+    }
+
+    let tid = resolve_instrumenter_tid(QNIL, plan.notif);
+    if plan.ev_cnt > 0 {
+        let ev = build_as_notif_event(
+            fstr_render_partial_event,
+            payload,
+            tid,
+            t0_mono * 1000.0,
+            t1_mono * 1000.0,
+            cpu0,
+            cpu1,
+            alloc0,
+            alloc1,
+            gc0,
+            gc1,
+        );
+        for i in 0..plan.ev_cnt {
+            rb_funcallv(plan.ev_delegates[i], id_m_call, 1, &ev);
+        }
+    }
+    if plan.timed_cnt > 0 {
+        let t0_v = rb_time_timespec_new(&t0_rt, c_int::MAX);
+        let t1_v = rb_time_timespec_new(&t1_rt, c_int::MAX);
+        let targs = [fstr_render_partial_event, t0_v, t1_v, tid, payload];
+        for i in 0..plan.timed_cnt {
+            rb_funcallv(plan.timed_delegates[i], id_m_call, 5, targs.as_ptr());
+        }
+    }
+
+    if state != 0 {
+        rb_jump_tag(state);
+    }
+    res
+}
 
 static mut m_AVRenderingHelper: VALUE = QNIL;
 static mut c_AVLookupContext: VALUE = QNIL;
@@ -3986,7 +4513,15 @@ unsafe fn rubun_av_render_try(
             }
         }
 
-        if partial != QUNDEF && rubun_notif_has_no_subscribers(fstr_render_partial_event) != 0 {
+        let mut pplan = PartialNotifPlan {
+            mode: PARTIAL_NOTIF_OTHER,
+            ev_cnt: 0,
+            ev_delegates: [QNIL; 4],
+            timed_cnt: 0,
+            timed_delegates: [QNIL; 4],
+            notif: QNIL,
+        };
+        if partial != QUNDEF && partial_notif_classify(&mut pplan) != PARTIAL_NOTIF_OTHER {
             static mut ivc_lc: RubunIvarCache = RubunIvarCache::new();
             static mut ivc_lc_cache: RubunIvarCache = RubunIvarCache::new();
             static mut ivc_lc_dk: RubunIvarCache = RubunIvarCache::new();
@@ -4025,15 +4560,16 @@ unsafe fn rubun_av_render_try(
                                 let slot = (h as usize) & (PARTIAL_CACHE_SIZE - 1);
 
                                 let mut tmpl = QUNDEF;
+                                let mut tmpl_ident = QNIL;
                                 let mut aot_idx: c_int = -2;
                                 if let Some(ref cache) = PARTIAL_CACHE {
                                     let e = &cache[slot];
-                                    let rbase = (slot * 3) as isize;
+                                    let rbase = (slot * 4) as isize;
                                     if e.valid
                                         && e.hash == h
                                         && e.epoch == ep
                                         && exact_ary_p(PARTIAL_TMPL_ROOTS)
-                                        && rarray_len(PARTIAL_TMPL_ROOTS) > rbase + 2
+                                        && rarray_len(PARTIAL_TMPL_ROOTS) > rbase + 3
                                         && rarray_aref(PARTIAL_TMPL_ROOTS, rbase) == vp
                                         && rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 1) == dk
                                         && e.partial_name.len() == plen
@@ -4041,6 +4577,7 @@ unsafe fn rubun_av_render_try(
                                         && e.prefix_key.as_slice() == pfx_slice
                                     {
                                         tmpl = rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 2);
+                                        tmpl_ident = rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 3);
                                         aot_idx = e.aot_idx;
                                     }
                                 }
@@ -4074,10 +4611,11 @@ unsafe fn rubun_av_render_try(
                                             e.aot_idx = -1;
                                             e.valid = true;
                                             if exact_ary_p(PARTIAL_TMPL_ROOTS) {
-                                                let rb = (slot * 3) as c_long;
+                                                let rb = (slot * 4) as c_long;
                                                 rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
                                                 rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
                                                 rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, QNIL);
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 3, QNIL);
                                             }
                                         }
                                     } else if !special_const_p(found) {
@@ -4089,6 +4627,7 @@ unsafe fn rubun_av_render_try(
                                             -1
                                         };
                                         tmpl = found;
+                                        tmpl_ident = ident;
                                         aot_idx = usable_idx;
                                         if let Some(ref mut cache) = PARTIAL_CACHE {
                                             let e = &mut cache[slot];
@@ -4101,20 +4640,34 @@ unsafe fn rubun_av_render_try(
                                             e.aot_idx = usable_idx;
                                             e.valid = true;
                                             if exact_ary_p(PARTIAL_TMPL_ROOTS) {
-                                                let rb = (slot * 3) as c_long;
+                                                let rb = (slot * 4) as c_long;
                                                 rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
                                                 rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
                                                 rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, found);
+                                                rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 3, ident);
                                             }
                                         }
                                     }
                                 }
 
                                 if aot_idx >= 0 && tmpl != QUNDEF {
-                                    let res = if !nil_p(dst_raw) {
-                                        rubun_erb_render_partial_into(aot_idx, self_val, tmpl, locals, dst_ob, dst_raw)
+                                    let res = if pplan.mode == PARTIAL_NOTIF_NONE {
+                                        if !nil_p(dst_raw) {
+                                            rubun_erb_render_partial_into(aot_idx, self_val, tmpl, locals, dst_ob, dst_raw)
+                                        } else {
+                                            rubun_erb_render_partial_direct(aot_idx, self_val, tmpl, locals)
+                                        }
                                     } else {
-                                        rubun_erb_render_partial_direct(aot_idx, self_val, tmpl, locals)
+                                        let pctx = PartialRunCtx {
+                                            aot_idx,
+                                            view: self_val,
+                                            tmpl,
+                                            locals,
+                                            dst_ob,
+                                            dst_raw,
+                                            stack_locals: ptr::null(),
+                                        };
+                                        invoke_partial_with_notif(&pctx, tmpl_ident, &pplan)
                                     };
                                     if res != QUNDEF {
                                         return res;
@@ -4168,11 +4721,19 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
     vals: *const VALUE,
     explicit_partial_hash: c_int,
 ) -> VALUE {
+    let mut pplan = PartialNotifPlan {
+        mode: PARTIAL_NOTIF_OTHER,
+        ev_cnt: 0,
+        ev_delegates: [QNIL; 4],
+        timed_cnt: 0,
+        timed_delegates: [QNIL; 4],
+        notif: QNIL,
+    };
     if !nil_p(dst_raw)
         && exact_str_p(partial)
         && ERB_STACK_LOCALS_ENABLED
         && av_render_unoverridden(view)
-        && rubun_notif_has_no_subscribers(fstr_render_partial_event) != 0
+        && partial_notif_classify(&mut pplan) != PARTIAL_NOTIF_OTHER
     {
         static mut ivc_lc_s: RubunIvarCache = RubunIvarCache::new();
         static mut ivc_lc_cache_s: RubunIvarCache = RubunIvarCache::new();
@@ -4212,15 +4773,16 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
                             let slot = (h as usize) & (PARTIAL_CACHE_SIZE - 1);
 
                             let mut tmpl = QUNDEF;
+                            let mut tmpl_ident = QNIL;
                             let mut aot_idx: c_int = -2;
                             if let Some(ref cache) = PARTIAL_CACHE {
                                 let e = &cache[slot];
-                                let rbase = (slot * 3) as isize;
+                                let rbase = (slot * 4) as isize;
                                 if e.valid
                                     && e.hash == h
                                     && e.epoch == ep
                                     && exact_ary_p(PARTIAL_TMPL_ROOTS)
-                                    && rarray_len(PARTIAL_TMPL_ROOTS) > rbase + 2
+                                    && rarray_len(PARTIAL_TMPL_ROOTS) > rbase + 3
                                     && rarray_aref(PARTIAL_TMPL_ROOTS, rbase) == vp
                                     && rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 1) == dk
                                     && e.partial_name.len() == plen
@@ -4228,6 +4790,7 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
                                     && e.prefix_key.as_slice() == pfx_slice
                                 {
                                     tmpl = rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 2);
+                                    tmpl_ident = rarray_aref(PARTIAL_TMPL_ROOTS, rbase + 3);
                                     aot_idx = e.aot_idx;
                                 }
                             }
@@ -4261,10 +4824,11 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
                                         e.aot_idx = -1;
                                         e.valid = true;
                                         if exact_ary_p(PARTIAL_TMPL_ROOTS) {
-                                            let rb = (slot * 3) as c_long;
+                                            let rb = (slot * 4) as c_long;
                                             rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
                                             rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
                                             rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, QNIL);
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 3, QNIL);
                                         }
                                     }
                                 } else if !special_const_p(found) {
@@ -4276,6 +4840,7 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
                                         -1
                                     };
                                     tmpl = found;
+                                    tmpl_ident = ident;
                                     aot_idx = usable_idx;
                                     if let Some(ref mut cache) = PARTIAL_CACHE {
                                         let e = &mut cache[slot];
@@ -4288,10 +4853,11 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
                                         e.aot_idx = usable_idx;
                                         e.valid = true;
                                         if exact_ary_p(PARTIAL_TMPL_ROOTS) {
-                                            let rb = (slot * 3) as c_long;
+                                            let rb = (slot * 4) as c_long;
                                             rb_ary_store(PARTIAL_TMPL_ROOTS, rb, vp);
                                             rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 1, dk);
                                             rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 2, found);
+                                            rb_ary_store(PARTIAL_TMPL_ROOTS, rb + 3, ident);
                                         }
                                     }
                                 }
@@ -4303,14 +4869,27 @@ pub unsafe fn rubun_erb_render_static_locals_or_call(
                                     vals,
                                     len: n_locals as usize,
                                 };
-                                let res = rubun_erb_render_partial_into_stack(
-                                    aot_idx,
-                                    view,
-                                    tmpl,
-                                    &sl as *const RubunErbStackLocals,
-                                    dst_ob,
-                                    dst_raw,
-                                );
+                                let res = if pplan.mode == PARTIAL_NOTIF_NONE {
+                                    rubun_erb_render_partial_into_stack(
+                                        aot_idx,
+                                        view,
+                                        tmpl,
+                                        &sl as *const RubunErbStackLocals,
+                                        dst_ob,
+                                        dst_raw,
+                                    )
+                                } else {
+                                    let pctx = PartialRunCtx {
+                                        aot_idx,
+                                        view,
+                                        tmpl,
+                                        locals: EMPTY_FROZEN_HASH,
+                                        dst_ob,
+                                        dst_raw,
+                                        stack_locals: &sl as *const RubunErbStackLocals,
+                                    };
+                                    invoke_partial_with_notif(&pctx, tmpl_ident, &pplan)
+                                };
                                 if res != QUNDEF {
                                     return res;
                                 }
@@ -4404,6 +4983,8 @@ pub unsafe fn install() {
         rb_gc_register_address(ptr::addr_of_mut!(LAST_ACT_VAL));
         rb_gc_register_address(ptr::addr_of_mut!(VERIFIED_LG_CLASS));
         rb_gc_register_address(ptr::addr_of_mut!(CACHED_AR_LOGGER));
+        rb_gc_register_address(ptr::addr_of_mut!(CACHED_SQL_SUBS));
+        rb_gc_register_address(ptr::addr_of_mut!(CACHED_PARTIAL_SUBS));
         ASCII8BIT_ENC_IDX = rb_ascii8bit_encindex();
         UTF8_ENC_IDX = rb_utf8_encindex();
         USASCII_ENC_IDX = rb_usascii_encindex();
@@ -4471,6 +5052,12 @@ pub unsafe fn install() {
         sym_transaction_k = id2sym(rb_intern(c"transaction".as_ptr()));
         sym_cached_k = id2sym(rb_intern(c"cached".as_ptr()));
         sym_total_allocated_objects = id2sym(rb_intern(c"total_allocated_objects".as_ptr()));
+        sym_as_notif_registry = id2sym(rb_intern(c"active_support_notifications_registry".as_ptr()));
+        sym_identifier_k = id2sym(rb_intern(c"identifier".as_ptr()));
+        sym_layout_k = id2sym(rb_intern(c"layout".as_ptr()));
+        sym_cache_hit_k = id2sym(rb_intern(c"cache_hit".as_ptr()));
+        sym_exception_k = id2sym(rb_intern(c"exception".as_ptr()));
+        sym_exception_object_k = id2sym(rb_intern(c"exception_object".as_ptr()));
         fstr_sql_event = pin_fstr(c"sql.active_record");
         fstr_sql_default_name = pin_fstr(c"SQL");
 
@@ -4524,6 +5111,8 @@ pub unsafe fn install() {
         id_m_mon_enter = rb_intern(c"mon_enter".as_ptr());
         id_m_mon_exit = rb_intern(c"mon_exit".as_ptr());
         id_m_silenced_p = rb_intern(c"silenced?".as_ptr());
+        id_m_all_listeners_for = rb_intern(c"all_listeners_for".as_ptr());
+        id_m_message = rb_intern(c"message".as_ptr());
         id_m_logger = rb_intern(c"logger".as_ptr());
         id_m_level = rb_intern(c"level".as_ptr());
         rubun_guard_id_add(id_m_logger);
@@ -4760,6 +5349,10 @@ pub unsafe fn install() {
     if nil_p(c_NotifSubMonotonicTimed) {
         let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::MonotonicTimed".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) { c_NotifSubMonotonicTimed = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_NotifSubTimed) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::Timed".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_NotifSubTimed = v; rubun_gc_pin(v); }
     }
     if nil_p(c_NotifSubEventObject) {
         let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::EventObject".as_ptr());
@@ -5177,7 +5770,7 @@ pub unsafe fn install() {
                 });
             }
             PARTIAL_CACHE = Some(v);
-            PARTIAL_TMPL_ROOTS = rb_ary_new_capa((PARTIAL_CACHE_SIZE * 3) as c_long);
+            PARTIAL_TMPL_ROOTS = rb_ary_new_capa((PARTIAL_CACHE_SIZE * 4) as c_long);
             rubun_gc_pin(PARTIAL_TMPL_ROOTS);
             id_orig_av_render = rb_intern(c"__rubun_orig_av_render".as_ptr());
             rubun_aot_id_add(id_m_render);

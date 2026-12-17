@@ -5633,12 +5633,29 @@ unsafe fn erb_logger_silent_above(logger: VALUE, min_level: c_long) -> bool {
     check_one(logger)
 }
 
+pub(crate) unsafe fn erb_rails_logger_silent_debug() -> bool {
+    static mut id_rails_logger: ID = 0;
+    static mut m_rails: VALUE = QNIL;
+    if id_rails_logger == 0 {
+        id_rails_logger = rb_intern(c"@logger".as_ptr());
+    }
+    if nil_p(m_rails) {
+        m_rails = crate::patch_rt::rubun_lookup_const_path(c"Rails".as_ptr());
+        if !nil_p(m_rails) { rubun_gc_pin(m_rails); }
+    }
+    if nil_p(m_rails) {
+        return false;
+    }
+    let lg = rb_attr_get(m_rails, id_rails_logger);
+    erb_logger_silent_above(lg, 0)
+}
+
 /// Checks if a single ActiveSupport::Notifications listener is a known production no-op
 /// for ActionView render events:
 ///   1. ActionView::LogSubscriber when Rails.logger.level > min_log_level
 ///      (DEBUG=0 for render_partial/render_collection; INFO=1 for render_template/render_layout)
 ///   2. ActionView::StructuredEventSubscriber when ActiveSupport.event_reporter.subscribers is empty
-unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -> bool {
+pub(crate) unsafe fn erb_render_listener_quiet_kind(listener: VALUE, min_log_level: c_long) -> u8 {
     static mut INIT: bool = false;
     static mut id_delegate: ID = 0;
     static mut id_rails_logger: ID = 0;
@@ -5673,19 +5690,21 @@ unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -
         if !nil_p(c_av_ses) { rubun_gc_pin(c_av_ses); }
     }
     if special_const_p(listener) {
-        return false;
+        return 0;
     }
     let del = rb_attr_get(listener, id_delegate);
     if special_const_p(del) {
-        return false;
+        return 0;
     }
     let dcls = rbasic_class(del);
     if !nil_p(c_av_ls) && dcls == c_av_ls {
         if !nil_p(m_rails) {
             let lg = rb_attr_get(m_rails, id_rails_logger);
-            return erb_logger_silent_above(lg, min_log_level);
+            if erb_logger_silent_above(lg, min_log_level) {
+                return 1;
+            }
         }
-        return false;
+        return 0;
     }
     if !nil_p(c_av_ses) && dcls == c_av_ses {
         if !nil_p(m_as) {
@@ -5693,13 +5712,17 @@ unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -
             if !special_const_p(ev) {
                 let subs = rb_attr_get(ev, id_ev_subs);
                 if exact_ary_p(subs) && rarray_len(subs) == 0 {
-                    return true;
+                    return 2;
                 }
             }
         }
-        return false;
+        return 0;
     }
-    false
+    0
+}
+
+pub(crate) unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -> bool {
+    erb_render_listener_quiet_kind(listener, min_log_level) != 0
 }
 
 pub unsafe fn rubun_notif_has_no_subscribers(event_name: VALUE) -> c_int {
