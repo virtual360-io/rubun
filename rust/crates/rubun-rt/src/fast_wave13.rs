@@ -31,9 +31,9 @@
 
 use crate::core_rt::*;
 use crate::erb_rt::{
-    RubunErbStackLocals, erb_render_listener_is_quiet, rubun_erb_lookup_index_by_identifier,
-    rubun_erb_render_partial_direct, rubun_erb_render_partial_into,
-    rubun_erb_render_partial_into_stack, rubun_erb_uses_yield_idx,
+    RubunErbStackLocals, erb_rails_logger_silent_debug, erb_render_listener_quiet_kind,
+    rubun_erb_lookup_index_by_identifier, rubun_erb_render_partial_direct,
+    rubun_erb_render_partial_into, rubun_erb_render_partial_into_stack, rubun_erb_uses_yield_idx,
 };
 use crate::fast_rails::{fast_skipped, rails_version_814, stock_method};
 use crate::patch_rt::rubun_lookup_const_path;
@@ -972,7 +972,34 @@ unsafe fn fanout_lookup_listeners(notif: VALUE, event_name: VALUE) -> VALUE {
     rb_funcallv(notif, id_m_all_listeners_for, 1, &event_name)
 }
 
+// 1-slot Fanout#@all_listeners_for["sql.active_record"] classification cache.
+// Fanout#all_listeners_for allocates a fresh immutable Array on every subscribe/unsubscribe
+// (clear_cache deletes the entry), so exact Array VALUE identity guarantees identical listeners.
+static mut CACHED_SQL_SUBS: VALUE = QNIL;
+static mut CACHED_SQL_HAS_RR: bool = false;
+static mut CACHED_SQL_HAS_AR_LS: bool = false;
+static mut CACHED_SQL_HAS_AR_SES: bool = false;
+static mut CACHED_SQL_EV_CNT: usize = 0;
+static mut CACHED_SQL_EV_IDX: [u8; 4] = [0; 4];
+static mut CACHED_SQL_TIMED_CNT: usize = 0;
+static mut CACHED_SQL_TIMED_IDX: [u8; 4] = [0; 4];
+static mut CACHED_SQL_MONO_CNT: usize = 0;
+static mut CACHED_SQL_MONO_IDX: [u8; 4] = [0; 4];
+
 #[inline]
+unsafe fn as_event_reporter_empty() -> bool {
+    if nil_p(m_ActiveSupportMod) {
+        return false;
+    }
+    let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
+    if special_const_p(er) {
+        return false;
+    }
+    let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
+    exact_ary_p(er_subs) && rarray_len(er_subs) == 0
+}
+
+#[inline(never)]
 unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
     plan.mode = SQL_NOTIF_OTHER;
     plan.has_rr = false;
@@ -1011,11 +1038,50 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
     if !exact_ary_p(subs) {
         return SQL_NOTIF_OTHER;
     }
+    // O(1) fast hit when the immutable Fanout listener array is unchanged
+    if subs == CACHED_SQL_SUBS {
+        if CACHED_SQL_HAS_AR_LS && ar_log_subscriber_silenced_fast() != 1 {
+            return SQL_NOTIF_OTHER;
+        }
+        if CACHED_SQL_HAS_AR_SES && !as_event_reporter_empty() {
+            return SQL_NOTIF_OTHER;
+        }
+        plan.has_rr = CACHED_SQL_HAS_RR;
+        plan.ev_cnt = CACHED_SQL_EV_CNT;
+        for j in 0..plan.ev_cnt {
+            let s = rarray_aref(subs, CACHED_SQL_EV_IDX[j] as isize);
+            plan.ev_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.timed_cnt = CACHED_SQL_TIMED_CNT;
+        for j in 0..plan.timed_cnt {
+            let s = rarray_aref(subs, CACHED_SQL_TIMED_IDX[j] as isize);
+            plan.timed_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.mono_cnt = CACHED_SQL_MONO_CNT;
+        for j in 0..plan.mono_cnt {
+            let s = rarray_aref(subs, CACHED_SQL_MONO_IDX[j] as isize);
+            plan.mono_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 || plan.mono_cnt > 0 {
+            SQL_NOTIF_FAST_SUBS
+        } else if plan.has_rr {
+            SQL_NOTIF_RR_ONLY
+        } else {
+            SQL_NOTIF_NONE
+        };
+        return plan.mode;
+    }
     let n = rarray_len(subs);
     if n == 0 {
         plan.mode = SQL_NOTIF_NONE;
         return SQL_NOTIF_NONE;
     }
+    let mut cacheable = n <= 16;
+    let mut has_ar_ls = false;
+    let mut has_ar_ses = false;
+    let mut ev_idx = [0u8; 4];
+    let mut timed_idx = [0u8; 4];
+    let mut mono_idx = [0u8; 4];
     for i in 0..n {
         let s = rarray_aref(subs, i);
         if special_const_p(s) {
@@ -1023,10 +1089,11 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
         }
         let scls = rbasic_class(s);
         if scls == c_NotifSubMonotonicTimed {
-            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE
-                && rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event))
-            {
-                continue;
+            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+                    continue;
+                }
             }
             let del = rb_attr_get(s, id_ivar_sub_delegate);
             if nil_p(m_ARRuntimeRegistry) {
@@ -1048,6 +1115,7 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                 continue;
             }
             if !special_const_p(del) && plan.mono_cnt < plan.mono_delegates.len() {
+                mono_idx[plan.mono_cnt] = i as u8;
                 plan.mono_delegates[plan.mono_cnt] = del;
                 plan.mono_cnt += 1;
                 continue;
@@ -1055,13 +1123,15 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
             return SQL_NOTIF_OTHER;
         }
         if !nil_p(c_NotifSubTimed) && scls == c_NotifSubTimed {
-            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE
-                && rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event))
-            {
-                continue;
+            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+                    continue;
+                }
             }
             let del = rb_attr_get(s, id_ivar_sub_delegate);
             if !special_const_p(del) && plan.timed_cnt < plan.timed_delegates.len() {
+                timed_idx[plan.timed_cnt] = i as u8;
                 plan.timed_delegates[plan.timed_cnt] = del;
                 plan.timed_cnt += 1;
                 continue;
@@ -1075,16 +1145,14 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                 if !special_const_p(del) {
                     let dcls = rbasic_class(del);
                     if dcls == c_ARStructuredEventSub && !nil_p(m_ActiveSupportMod) {
-                        let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
-                        if !special_const_p(er) {
-                            let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
-                            if exact_ary_p(er_subs) && rarray_len(er_subs) == 0 {
-                                continue;
-                            }
+                        if as_event_reporter_empty() {
+                            has_ar_ses = true;
+                            continue;
                         }
                     } else if dcls == c_ARLogSubscriber {
                         let ls = ar_log_subscriber_silenced_fast();
                         if ls == 1 {
+                            has_ar_ls = true;
                             continue;
                         }
                         if ls == 0 {
@@ -1092,6 +1160,7 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                         }
                     }
                 }
+                cacheable = false;
                 if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
                     continue;
                 }
@@ -1104,6 +1173,7 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
                 && rb_attr_get(s, id_ivar_sub_can_publish_event) == QFALSE
                 && plan.ev_cnt < plan.ev_delegates.len()
             {
+                ev_idx[plan.ev_cnt] = i as u8;
                 plan.ev_delegates[plan.ev_cnt] = del;
                 plan.ev_cnt += 1;
                 continue;
@@ -1111,6 +1181,18 @@ unsafe fn sql_notif_classify(plan: &mut SqlNotifPlan) -> u8 {
             return SQL_NOTIF_OTHER;
         }
         return SQL_NOTIF_OTHER;
+    }
+    if cacheable {
+        CACHED_SQL_SUBS = subs;
+        CACHED_SQL_HAS_RR = plan.has_rr;
+        CACHED_SQL_HAS_AR_LS = has_ar_ls;
+        CACHED_SQL_HAS_AR_SES = has_ar_ses;
+        CACHED_SQL_EV_CNT = plan.ev_cnt;
+        CACHED_SQL_EV_IDX = ev_idx;
+        CACHED_SQL_TIMED_CNT = plan.timed_cnt;
+        CACHED_SQL_TIMED_IDX = timed_idx;
+        CACHED_SQL_MONO_CNT = plan.mono_cnt;
+        CACHED_SQL_MONO_IDX = mono_idx;
     }
     plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 || plan.mono_cnt > 0 {
         SQL_NOTIF_FAST_SUBS
@@ -3984,7 +4066,15 @@ struct PartialNotifPlan {
     notif: VALUE,
 }
 
-#[inline]
+static mut CACHED_PARTIAL_SUBS: VALUE = QNIL;
+static mut CACHED_PARTIAL_HAS_AV_LS: bool = false;
+static mut CACHED_PARTIAL_HAS_AV_SES: bool = false;
+static mut CACHED_PARTIAL_EV_CNT: usize = 0;
+static mut CACHED_PARTIAL_EV_IDX: [u8; 4] = [0; 4];
+static mut CACHED_PARTIAL_TIMED_CNT: usize = 0;
+static mut CACHED_PARTIAL_TIMED_IDX: [u8; 4] = [0; 4];
+
+#[inline(never)]
 unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
     plan.mode = PARTIAL_NOTIF_OTHER;
     plan.ev_cnt = 0;
@@ -4007,6 +4097,31 @@ unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
     if !exact_ary_p(subs) {
         return PARTIAL_NOTIF_OTHER;
     }
+    // O(1) fast hit when the immutable Fanout listener array is unchanged
+    if subs == CACHED_PARTIAL_SUBS {
+        if CACHED_PARTIAL_HAS_AV_LS && !erb_rails_logger_silent_debug() {
+            return PARTIAL_NOTIF_OTHER;
+        }
+        if CACHED_PARTIAL_HAS_AV_SES && !as_event_reporter_empty() {
+            return PARTIAL_NOTIF_OTHER;
+        }
+        plan.ev_cnt = CACHED_PARTIAL_EV_CNT;
+        for j in 0..plan.ev_cnt {
+            let s = rarray_aref(subs, CACHED_PARTIAL_EV_IDX[j] as isize);
+            plan.ev_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.timed_cnt = CACHED_PARTIAL_TIMED_CNT;
+        for j in 0..plan.timed_cnt {
+            let s = rarray_aref(subs, CACHED_PARTIAL_TIMED_IDX[j] as isize);
+            plan.timed_delegates[j] = rb_attr_get(s, id_ivar_sub_delegate);
+        }
+        plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 {
+            PARTIAL_NOTIF_FAST_SUBS
+        } else {
+            PARTIAL_NOTIF_NONE
+        };
+        return plan.mode;
+    }
     let n = rarray_len(subs);
     if n == 0 {
         plan.mode = PARTIAL_NOTIF_NONE;
@@ -4015,24 +4130,37 @@ unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
     if n > 8 {
         return PARTIAL_NOTIF_OTHER;
     }
+    let mut cacheable = true;
+    let mut has_av_ls = false;
+    let mut has_av_ses = false;
+    let mut ev_idx = [0u8; 4];
+    let mut timed_idx = [0u8; 4];
     for i in 0..n {
         let s = rarray_aref(subs, i);
         if special_const_p(s) {
             return PARTIAL_NOTIF_OTHER;
         }
         // Quiet ActionView::LogSubscriber (at INFO+) or empty StructuredEventSubscriber
-        if erb_render_listener_is_quiet(s, 0) {
+        let qk = erb_render_listener_quiet_kind(s, 0);
+        if qk == 1 {
+            has_av_ls = true;
+            continue;
+        }
+        if qk == 2 {
+            has_av_ses = true;
             continue;
         }
         let scls = rbasic_class(s);
         if !nil_p(c_NotifSubTimed) && scls == c_NotifSubTimed {
-            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE
-                && rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_render_partial_event))
-            {
-                continue;
+            if rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+                cacheable = false;
+                if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_render_partial_event)) {
+                    continue;
+                }
             }
             let del = rb_attr_get(s, id_ivar_sub_delegate);
             if !special_const_p(del) && plan.timed_cnt < plan.timed_delegates.len() {
+                timed_idx[plan.timed_cnt] = i as u8;
                 plan.timed_delegates[plan.timed_cnt] = del;
                 plan.timed_cnt += 1;
                 continue;
@@ -4042,6 +4170,7 @@ unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
         if !nil_p(c_NotifSubEventObject) && scls == c_NotifSubEventObject {
             let silenceable = rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE;
             if silenceable {
+                cacheable = false;
                 if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_render_partial_event)) {
                     continue;
                 }
@@ -4054,6 +4183,7 @@ unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
                 && rb_attr_get(s, id_ivar_sub_can_publish_event) == QFALSE
                 && plan.ev_cnt < plan.ev_delegates.len()
             {
+                ev_idx[plan.ev_cnt] = i as u8;
                 plan.ev_delegates[plan.ev_cnt] = del;
                 plan.ev_cnt += 1;
                 continue;
@@ -4061,6 +4191,15 @@ unsafe fn partial_notif_classify(plan: &mut PartialNotifPlan) -> u8 {
             return PARTIAL_NOTIF_OTHER;
         }
         return PARTIAL_NOTIF_OTHER;
+    }
+    if cacheable {
+        CACHED_PARTIAL_SUBS = subs;
+        CACHED_PARTIAL_HAS_AV_LS = has_av_ls;
+        CACHED_PARTIAL_HAS_AV_SES = has_av_ses;
+        CACHED_PARTIAL_EV_CNT = plan.ev_cnt;
+        CACHED_PARTIAL_EV_IDX = ev_idx;
+        CACHED_PARTIAL_TIMED_CNT = plan.timed_cnt;
+        CACHED_PARTIAL_TIMED_IDX = timed_idx;
     }
     plan.mode = if plan.ev_cnt > 0 || plan.timed_cnt > 0 {
         PARTIAL_NOTIF_FAST_SUBS
@@ -4844,6 +4983,8 @@ pub unsafe fn install() {
         rb_gc_register_address(ptr::addr_of_mut!(LAST_ACT_VAL));
         rb_gc_register_address(ptr::addr_of_mut!(VERIFIED_LG_CLASS));
         rb_gc_register_address(ptr::addr_of_mut!(CACHED_AR_LOGGER));
+        rb_gc_register_address(ptr::addr_of_mut!(CACHED_SQL_SUBS));
+        rb_gc_register_address(ptr::addr_of_mut!(CACHED_PARTIAL_SUBS));
         ASCII8BIT_ENC_IDX = rb_ascii8bit_encindex();
         UTF8_ENC_IDX = rb_utf8_encindex();
         USASCII_ENC_IDX = rb_usascii_encindex();
