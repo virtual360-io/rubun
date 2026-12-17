@@ -17,6 +17,7 @@ require "time"
 require "active_support"
 require "active_support/all"
 require "active_record"
+require "active_record/log_subscriber"
 require "action_dispatch"
 require "action_controller"
 require "action_view"
@@ -1749,13 +1750,39 @@ rescue ActionController::UrlGenerationError
 end
 assert_true(w27_bad_id, "W27 kwarg constrained route rejects invalid digits constraint")
 
-# 12b. ActionView::Helpers::TagHelper::TagBuilder#tag_string
-assert_eq(nil, ActionView::Helpers::TagHelper::TagBuilder.instance_method(:tag_string).source_location, "W27 TagBuilder#tag_string installed as C")
+# 12b. ActionView::Helpers::TagHelper::TagBuilder (YJIT-inlined tag_string -> C content_tag_string) + Wave 28 time_tag & truncate
 assert_eq(%(<div class="card">hello</div>), w26_vc.tag.div("hello", class: "card"), "W27 tag.div content + class")
 assert_eq(%(<span id="s1">&lt;b&gt;x&lt;/b&gt;</span>), w26_vc.tag.span("<b>x</b>", id: "s1"), "W27 tag.span escapes content")
 assert_eq(%(<div><b>raw</b></div>), w26_vc.tag.div("<b>raw</b>", escape: false), "W27 tag.div escape: false")
 assert_eq(%(<div class="box">inner</div>), w26_vc.tag.div(class: "box") { "inner" }, "W27 tag.div block fallback")
 assert_eq(%(<div class="empty"></div>), w26_vc.tag.div(class: "empty"), "W27 tag.div nil content")
+
+# 12b2. Wave 28: DateHelper#time_tag & TextHelper#truncate & dom_id negative cache
+assert_eq(nil, ActionView::Helpers::DateHelper.instance_method(:time_tag).source_location, "W28 DateHelper#time_tag installed as C")
+assert_eq(nil, ActionView::Helpers::TextHelper.instance_method(:truncate).source_location, "W28 TextHelper#truncate installed as C")
+w28_utc = Time.utc(2026, 12, 16, 15, 30, 45)
+w28_twz = ActiveSupport::TimeZone["America/Sao_Paulo"].local(2026, 12, 16, 12, 30, 45)
+assert_eq(%(<time datetime="2026-12-16T15:30:45Z">now</time>), w26_vc.time_tag(w28_utc, "now"), "W28 time_tag UTC Time")
+assert_eq(%(<time datetime="2026-12-16T12:30:45-03:00" title="ts">&lt;2m&gt;</time>), w26_vc.time_tag(w28_twz, "<2m>", title: "ts"), "W28 time_tag TWZ + attrs order + escape")
+assert_eq(%(<time datetime="2026-12-16T15:30:45Z" class="t"><b>ok</b></time>), w26_vc.time_tag(w28_utc, "<b>ok</b>".html_safe, class: "t"), "W28 time_tag html_safe body")
+assert_eq(%(<time datetime="custom">now</time>), w26_vc.time_tag(w28_utc, "now", datetime: "custom"), "W28 time_tag custom datetime fallback")
+assert_eq(%(<time datetime="2026-12-16T15:30:45Z">blk</time>), I18n.with_locale(:en) { w26_vc.time_tag(w28_utc) { "blk" } }, "W28 time_tag block fallback")
+
+assert_eq(nil, w26_vc.truncate(nil), "W28 truncate nil")
+assert_eq("hello &lt;b&gt;", w26_vc.truncate("hello <b>", length: 20), "W28 truncate short ASCII escapes")
+assert_eq("hello <b>", w26_vc.truncate("hello <b>", length: 20, escape: false), "W28 truncate short ASCII escape:false")
+assert_eq("hello w...", w26_vc.truncate("hello world long text", length: 10), "W28 truncate long ASCII")
+assert_eq("a&amp;b--", w26_vc.truncate("a&bdefgh", length: 5, omission: "--"), "W28 truncate custom omission + escape")
+assert_eq("Ação...", w26_vc.truncate("Ação rápida de teste", length: 7), "W28 truncate UTF-8 multibyte")
+assert_eq("Ação rápida", w26_vc.truncate("Ação rápida", length: 20), "W28 truncate short UTF-8")
+assert_eq("hello...", w26_vc.truncate("hello world again", length: 10, separator: " "), "W28 truncate separator fallback")
+assert_eq("hello w...more", w26_vc.truncate("hello world long", length: 10) { "more" }, "W28 truncate block fallback")
+W28Poro = Struct.new(:id) do
+  extend ActiveModel::Naming
+  include ActiveModel::Conversion
+  def persisted?; true; end
+end
+2.times { assert_eq("w28_poro_7", w26_vc.dom_id(W28Poro.new(7)), "W28 dom_id PORO negative cache parity") }
 
 # 12c. Fused SQLite3Adapter#select / #internal_exec_query & QueryCache#cache_sql + AR_TK_DATE / AR_TK_JSON
 ActiveRecord::Base.connection.create_table :w27_records, force: true do |t|
@@ -1813,9 +1840,39 @@ assert_true(w27_stats.queries_count >= 5, "W27 RuntimeRegistry queries_count inc
 assert_true(w27_stats.cached_queries_count >= 1, "W27 RuntimeRegistry cached_queries_count incremented (#{w27_stats.cached_queries_count})")
 assert_true(w27_stats.sql_runtime > 0.0, "W27 RuntimeRegistry sql_runtime positive")
 
-# Verify custom sql.active_record subscriber receives both uncached and cached events!
+# Verify 1-arg EventObject sql.active_record subscriber (Wave 28 SQL_NOTIF_EVENT_OBJ fastpath!)
+w28_ev_list = []
+w28_ev_sub = ActiveSupport::Notifications.subscribe("sql.active_record") { |ev| w28_ev_list << ev }
+w28_tp_leaks = 0
+w28_tp = TracePoint.new(:call) do |t|
+  k = "#{t.defined_class}##{t.method_id}"
+  w28_tp_leaks += 1 if k.include?("AbstractAdapter#log") || k.include?("with_raw_connection") || k.include?("QueryCache::Store#compute_if_absent")
+end
+begin
+  W27Record.where(name: "alpha").to_a # ensure statement prepared
+  w28_ev_list.clear
+  w28_tp.enable do
+    ActiveRecord::Base.cache do
+      W27Record.where(name: "alpha").to_a
+      W27Record.where(name: "alpha").to_a
+    end
+  end
+ensure
+  ActiveSupport::Notifications.unsubscribe(w28_ev_sub)
+end
+assert_eq(0, w28_tp_leaks, "W28 EventObject sql.active_record hits fused C path with 0 Rails log/QC Ruby calls")
+assert_eq(2, w28_ev_list.size, "W28 EventObject subscriber receives miss + cached hit")
+assert_eq("sql.active_record", w28_ev_list[0].name, "W28 EventObject event.name")
+assert_true(w28_ev_list[0].duration >= 0.0 && w28_ev_list[0].cpu_time >= 0.0, "W28 EventObject duration & cpu_time")
+assert_true(w28_ev_list[0].allocations >= 0 && w28_ev_list[0].gc_time >= 0.0, "W28 EventObject allocations & gc_time")
+assert_eq(1, w28_ev_list[0].payload[:row_count], "W28 EventObject miss row_count")
+assert_eq(true, w28_ev_list[1].payload[:cached], "W28 EventObject hit cached flag")
+assert_eq(1, w28_ev_list[1].payload[:row_count], "W28 EventObject hit row_count")
+assert_eq(["alpha"], w28_ev_list[1].payload[:type_casted_binds].call, "W28 EventObject hit lazy type_casted_binds proc")
+
+# Verify legacy 5-arg sql.active_record subscriber (SQL_NOTIF_OTHER fallback) receives both miss and cached hit!
 w27_sub_events = []
-w27_sub = ActiveSupport::Notifications.subscribe("sql.active_record") { |*a| w27_sub_events << ActiveSupport::Notifications::Event.new(*a) }
+w27_sub = ActiveSupport::Notifications.subscribe("sql.active_record") { |n, s, f, id, p| w27_sub_events << [n, p[:cached]] }
 begin
   ActiveRecord::Base.cache do
     W27Record.where(name: "alpha").to_a
@@ -1824,8 +1881,8 @@ begin
 ensure
   ActiveSupport::Notifications.unsubscribe(w27_sub)
 end
-assert_eq(2, w27_sub_events.size, "W27 custom sql.active_record subscriber receives miss + cached hit")
-assert_eq(true, w27_sub_events[1].payload[:cached], "W27 custom sql.active_record subscriber cached flag")
+assert_eq(2, w27_sub_events.size, "W27 legacy 5-arg sql.active_record subscriber receives miss + cached hit")
+assert_eq(true, w27_sub_events[1][1], "W27 legacy 5-arg sql.active_record subscriber cached flag")
 
 # Verify SQL syntax error raises ActiveRecord::StatementInvalid cleanly (falls back to Rails error translation)
 w27_sql_err = false
@@ -1867,8 +1924,48 @@ if GC.respond_to?(:verify_compaction_references)
   assert_eq("<option selected=\"selected\" value=\"a\">a</option>", w26_vc.options_for_select(["a"], "a"), "W26 options_for_select survives GC.compact")
   assert_eq(true, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome100), versions: :modern).blocked?, "W26 BrowserBlocker cache survives GC.compact")
   assert_eq("/slugs/alpha-1/items/42", w26_vc.w26_constrained_item_path(slug: "alpha-1", id: 42), "W27 kwarg route survives GC.compact")
-  assert_eq(%(<div class="card">ok</div>), w26_vc.tag.div("ok", class: "card"), "W27 tag_string survives GC.compact")
+  assert_eq(%(<div class="card">ok</div>), w26_vc.tag.div("ok", class: "card"), "W27 tag.div survives GC.compact")
+  assert_eq(%(<time datetime="2026-12-16T15:30:45Z">ok</time>), w26_vc.time_tag(w28_utc, "ok"), "W28 time_tag survives GC.compact")
+  assert_eq("Ação...", w26_vc.truncate("Ação rápida de teste", length: 7), "W28 truncate survives GC.compact")
   assert_eq(Date.new(2024, 2, 29), W27Record.find_by!(name: "alpha").due_on, "W27 fused select + AR_TK_DATE survive GC.compact")
+end
+
+# Wave 28 CACHED_AR_LOGGER watchpoint deopt:
+# 1) INFO logger must hit fused C path (0 AbstractAdapter#log calls & 0 SQL log lines)
+# 2) ActiveRecord::Base.logger= DEBUG must invalidate CACHED_AR_LOGGER and log SQL
+# 3) Switching back to INFO must resume fused C path!
+w28_prev_logger = ActiveRecord::Base.logger
+w28_info_io = StringIO.new
+w28_dbg_io = StringIO.new
+begin
+  w28_info = ActiveSupport::Logger.new(w28_info_io)
+  w28_info.level = Logger::INFO
+  ActiveRecord::Base.logger = w28_info
+  W27Record.where(name: "alpha").to_a # warm CACHED_AR_LOGGER
+  w28_log_calls = 0
+  w28_tp2 = TracePoint.new(:call) do |t|
+    k = "#{t.defined_class}##{t.method_id}"
+    w28_log_calls += 1 if k.include?("AbstractAdapter#log") || k.include?("ActiveRecord::Base.logger")
+  end
+  w28_tp2.enable { W27Record.where(name: "alpha").to_a }
+  assert_eq(0, w28_log_calls, "W28 INFO logger hits fused C path with 0 AbstractAdapter#log calls")
+  assert_eq("", w28_info_io.string, "W28 INFO logger emits 0 SQL debug lines")
+
+  w28_dbg = ActiveSupport::Logger.new(w28_dbg_io)
+  w28_dbg.level = Logger::DEBUG
+  ActiveRecord::Base.logger = w28_dbg
+  W27Record.where(name: "alpha").to_a
+  assert_true(w28_dbg_io.string.include?("w27_records"), "W28 ActiveRecord::Base.logger= DEBUG invalidates CACHED_AR_LOGGER and logs SQL")
+
+  ActiveRecord::Base.logger = w28_info
+  w28_log_calls2 = 0
+  w28_tp3 = TracePoint.new(:call) do |t|
+    w28_log_calls2 += 1 if "#{t.defined_class}##{t.method_id}".include?("AbstractAdapter#log")
+  end
+  w28_tp3.enable { W27Record.where(name: "alpha").to_a }
+  assert_eq(0, w28_log_calls2, "W28 restoring INFO logger resumes fused C path")
+ensure
+  ActiveRecord::Base.logger = w28_prev_logger
 end
 
 # Wave 26 watchpoint deopt: monkey-patch option_value_selected? -> must deopt cleanly!
