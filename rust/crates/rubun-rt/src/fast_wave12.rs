@@ -1821,11 +1821,21 @@ unsafe extern "C" fn rubun_bb_blocked_p(self_val: VALUE) -> VALUE {
                         if ualen == 0 {
                             return QFALSE;
                         }
+                        let uab = std::slice::from_raw_parts(rstring_ptr(ua), ualen);
+                        let mut all_ws = true;
+                        for &b in uab {
+                            if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                                all_ws = false;
+                                break;
+                            }
+                        }
+                        if all_ws {
+                            return QFALSE;
+                        }
                         if ualen <= 320 {
-                            let uab = std::slice::from_raw_parts(rstring_ptr(ua), ualen);
                             let h = fnv1a_bytes(uab) ^ ver_sig;
                             let idx = (h as usize) & (BB_CACHE_LEN - 1);
-                            let epoch = rubun_const_epoch;
+                            let epoch = rubun_mixin_epoch;
                             let slot = &BB_CACHE[idx];
                             if slot.valid
                                 && slot.hash == h

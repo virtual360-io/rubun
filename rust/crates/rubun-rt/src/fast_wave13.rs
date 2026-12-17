@@ -118,6 +118,8 @@ static mut id_ar_row: ID = 0;
 
 static mut id_m_reset_bang: ID = 0;
 static mut id_m_bind_params: ID = 0;
+static mut id_m_bind_param: ID = 0;
+static mut id_m_step: ID = 0;
 static mut id_m_column_count: ID = 0;
 static mut id_m_columns: ID = 0;
 static mut id_m_types: ID = 0;
@@ -136,14 +138,153 @@ static mut id_m_clear: ID = 0;
 static mut id_orig_sp_clear: ID = 0;
 
 static mut sym_prepare: VALUE = QNIL;
+static mut sym_async: VALUE = QNIL;
+static mut sym_allow_retry: VALUE = QNIL;
+static mut sym_materialize_transactions: VALUE = QNIL;
 static mut sym_notif_payload: VALUE = QNIL;
 static mut sym_batch: VALUE = QNIL;
 static mut sym_affected_rows: VALUE = QNIL;
 static mut sym_row_count: VALUE = QNIL;
+static mut sym_ar_runtime: VALUE = QNIL;
+static mut sym_ar_instrumenter: VALUE = QNIL;
+
+static mut fstr_sql_event: VALUE = QNIL;
+static mut fstr_sql_default_name: VALUE = QNIL;
 
 static mut id_orig_sqlite3_perform_query: ID = 0;
+static mut id_orig_ar_select: ID = 0;
+static mut id_orig_ar_internal_exec_query: ID = 0;
+static mut id_orig_ar_cache_sql: ID = 0;
+
+static mut LAST_ACT_TS: f64 = 0.0;
+static mut LAST_ACT_VAL: VALUE = QNIL;
+static mut SQLITE3_C_STEP_OK: bool = false;
+static mut ASCII8BIT_ENC_IDX: c_int = -1;
+static mut UTF8_ENC_IDX: c_int = -1;
+static mut USASCII_ENC_IDX: c_int = -1;
+
+// Wave 27: Fused SQLite3Adapter#select / #internal_exec_query / QueryCache#cache_sql state
+static mut m_ActiveSupportMod: VALUE = QNIL;
+static mut c_DateClass: VALUE = QNIL;
+static mut DATE_CIVIL_C_OK: bool = false;
+static mut id_m_civil: ID = 0;
+static mut id_cvar_parse_json_times: ID = 0;
+
+static mut c_ARBase: VALUE = QNIL;
+static mut m_ARDBStmts: VALUE = QNIL;
+static mut c_ARAbstractAdapter: VALUE = QNIL;
+static mut m_ARSQLite3DBStmts: VALUE = QNIL;
+static mut m_ARSQLite3Quoting: VALUE = QNIL;
+static mut m_ARQuoting: VALUE = QNIL;
+static mut m_ARQueryCacheMod: VALUE = QNIL;
+static mut c_ARQueryCacheStore: VALUE = QNIL;
+static mut c_ConcurrentAtomicFixnum: VALUE = QNIL;
+static mut c_ARQueryAttribute: VALUE = QNIL;
+static mut m_ARRuntimeRegistry: VALUE = QNIL;
+static mut c_ARRuntimeStats: VALUE = QNIL;
+static mut m_ASNullLock: VALUE = QNIL;
+static mut c_Monitor: VALUE = QNIL;
+static mut c_ASLoadInterlockMonitor: VALUE = QNIL;
+static mut c_ASInstrumenter: VALUE = QNIL;
+static mut c_NotifSubMonotonicTimed: VALUE = QNIL;
+static mut c_NotifSubEventObject: VALUE = QNIL;
+static mut c_ARLogSubscriber: VALUE = QNIL;
+static mut c_ARStructuredEventSub: VALUE = QNIL;
+static mut c_ASBroadcastLogger: VALUE = QNIL;
+static mut c_ASLogger: VALUE = QNIL;
+static mut m_ASLoggerThreadSafeLevel: VALUE = QNIL;
+static mut VERIFIED_LG_CLASS: VALUE = QNIL;
+static mut VERIFIED_LG_EPOCH: u64 = u64::MAX;
+static mut id_m_level: ID = 0;
+
+static mut id_ivar_raw_connection: ID = 0;
+static mut id_ivar_lock: ID = 0;
+static mut id_ivar_tx_manager: ID = 0;
+static mut id_ivar_has_unmat_tx: ID = 0;
+static mut id_ivar_query_transformers: ID = 0;
+static mut id_ivar_pinned: ID = 0;
+static mut id_ivar_query_cache: ID = 0;
+static mut id_ivar_qc_version: ID = 0;
+static mut id_ivar_qc_current_version: ID = 0;
+static mut id_ivar_qc_map: ID = 0;
+static mut id_ivar_qc_max_size: ID = 0;
+static mut id_ivar_qc_enabled: ID = 0;
+static mut id_ivar_atomic_value: ID = 0;
+static mut id_ivar_qa_type: ID = 0;
+static mut id_ivar_qa_vbtc: ID = 0;
+static mut id_ivar_qa_vfd: ID = 0;
+static mut id_ivar_type_limit: ID = 0;
+static mut id_ivar_inst_notifier: ID = 0;
+static mut id_ivar_sub_delegate: ID = 0;
+static mut id_ivar_sub_silenceable: ID = 0;
+static mut id_ivar_event_reporter: ID = 0;
+static mut id_ivar_er_subscribers: ID = 0;
+static mut id_ivar_broadcasts: ID = 0;
+static mut id_ivar_level: ID = 0;
+static mut id_ivar_local_level_key: ID = 0;
+static mut id_ivar_rr_sql_runtime: ID = 0;
+static mut id_ivar_rr_queries_count: ID = 0;
+static mut id_ivar_rr_cached_queries_count: ID = 0;
+
+static mut id_m_mon_enter: ID = 0;
+static mut id_m_mon_exit: ID = 0;
+static mut id_m_silenced_p: ID = 0;
+static mut id_m_logger: ID = 0;
+static mut id_m_stats: ID = 0;
+static mut id_m_dup: ID = 0;
+static mut id_m_source_location: ID = 0;
+static mut id_m_perform_query: ID = 0;
+static mut id_m_raw_execute: ID = 0;
+static mut id_m_preprocess_query: ID = 0;
+static mut id_m_handle_warnings: ID = 0;
+static mut id_m_log: ID = 0;
+static mut id_m_with_raw_connection: ID = 0;
+static mut id_m_cast_result: ID = 0;
+static mut id_m_write_query_p: ID = 0;
+static mut id_m_type_cast: ID = 0;
+static mut id_m_type_casted_binds: ID = 0;
+static mut id_m_query_cache: ID = 0;
+static mut id_m_compute_if_absent: ID = 0;
+static mut id_m_initialize_copy: ID = 0;
+
+static mut SQLITE3_FUSED_CHECKED_EPOCH: u64 = u64::MAX;
+static mut SQLITE3_FUSED_VALID: bool = false;
+static mut SQLITE3_QC_CHECKED_EPOCH: u64 = u64::MAX;
+static mut SQLITE3_QC_VALID: bool = false;
 
 const UNPREP_CACHE_LIMIT: usize = 256;
+const SQL_NOTIF_NONE: u8 = 0;
+const SQL_NOTIF_RR_ONLY: u8 = 1;
+const SQL_NOTIF_OTHER: u8 = 2;
+
+#[inline]
+unsafe fn cached_monotonic_float(now: f64) -> VALUE {
+    if nil_p(LAST_ACT_VAL) || (now - LAST_ACT_TS) >= 0.05 || now < LAST_ACT_TS {
+        LAST_ACT_TS = now;
+        LAST_ACT_VAL = rb_float_new(now);
+    }
+    LAST_ACT_VAL
+}
+
+unsafe fn c_method_owned_p(klass: VALUE, mid: ID) -> bool {
+    if rb_method_boundp(klass, mid, 0) == 0 {
+        return false;
+    }
+    let sym = id2sym(mid);
+    let um = rb_funcallv(klass, id_m_instance_method, 1, &sym);
+    rb_funcallv(um, id_m_owner, 0, ptr::null()) == klass
+        && nil_p(rb_funcallv(um, id_m_source_location, 0, ptr::null()))
+}
+
+#[inline]
+unsafe fn resolved_method_owner(klass: VALUE, mid: ID) -> VALUE {
+    if rb_method_boundp(klass, mid, 0) == 0 {
+        return QNIL;
+    }
+    let sym = id2sym(mid);
+    let um = rb_funcallv(klass, id_m_instance_method, 1, &sym);
+    rb_funcallv(um, id_m_owner, 0, ptr::null())
+}
 
 #[inline(always)]
 unsafe fn sql_is_pure_select(sql: VALUE) -> bool {
@@ -223,6 +364,246 @@ unsafe extern "C" fn rubun_sp_clear(self_val: VALUE) -> VALUE {
     rb_funcallv(self_val, id_orig_sp_clear, 0, ptr::null())
 }
 
+#[inline]
+unsafe fn sqlite3_lookup_or_prepare_stmt(
+    adapter: VALUE,
+    raw_conn: VALUE,
+    sql: VALUE,
+    prepare: bool,
+) -> VALUE {
+    let stmts = rb_attr_get(adapter, id_ivar_statements);
+    if special_const_p(stmts) || rbasic_class(stmts) != c_SQLite3StmtPool {
+        return QUNDEF;
+    }
+    let pid_v = int2fix(libc::getpid() as i64);
+    if prepare {
+        let cache = rb_attr_get(stmts, id_ivar_pool_cache);
+        if exact_hash_p(cache) {
+            let pid_cache = rb_hash_lookup2(cache, pid_v, QUNDEF);
+            if exact_hash_p(pid_cache) {
+                let stmt = rb_hash_lookup2(pid_cache, sql, QUNDEF);
+                if !special_const_p(stmt) && rbasic_class(stmt) == c_SQLite3Stmt {
+                    return stmt;
+                }
+            }
+        }
+        return QUNDEF;
+    }
+    if rb_attr_get(adapter, id_ivar_prepared_stmts) == QTRUE && sql_is_cacheable_read_select(sql) {
+        let mut unprep = rb_attr_get(stmts, id_ivar_pool_unprep);
+        if !exact_hash_p(unprep) {
+            unprep = rb_hash_new();
+            rb_ivar_set(stmts, id_ivar_pool_unprep, unprep);
+        }
+        let mut ucache = rb_hash_lookup2(unprep, pid_v, QUNDEF);
+        if !exact_hash_p(ucache) {
+            ucache = rb_hash_new();
+            rb_hash_aset(unprep, pid_v, ucache);
+        }
+        let stmt = rb_hash_lookup2(ucache, sql, QUNDEF);
+        if !special_const_p(stmt) && rbasic_class(stmt) == c_SQLite3Stmt {
+            return stmt;
+        }
+        let prepared = rb_funcallv(raw_conn, id_m_prepare, 1, &sql);
+        if !special_const_p(prepared) && rbasic_class(prepared) == c_SQLite3Stmt {
+            while (rhash_size(ucache) as usize) >= UNPREP_CACHE_LIMIT {
+                let pair = rb_funcallv(ucache, id_m_shift, 0, ptr::null());
+                if exact_ary_p(pair) && rarray_len(pair) >= 2 {
+                    let old = rarray_aref(pair, 1);
+                    if !special_const_p(old)
+                        && rbasic_class(old) == c_SQLite3Stmt
+                        && !rtest(rb_funcallv(old, id_m_closed_p, 0, ptr::null()))
+                    {
+                        let _ = rb_funcallv(old, id_m_close, 0, ptr::null());
+                    }
+                } else {
+                    break;
+                }
+            }
+            let fsql = rb_str_new_frozen(sql);
+            rb_hash_aset(ucache, fsql, prepared);
+            return prepared;
+        }
+    }
+    QUNDEF
+}
+
+#[inline(never)]
+unsafe fn sqlite3_build_stmt_meta(stmt: VALUE, cur_tm: VALUE) -> bool {
+    let cc_v = rb_funcallv(stmt, id_m_column_count, 0, ptr::null());
+    if !fixnum_p(cc_v) || fix2long(cc_v) <= 0 {
+        rb_ivar_set(stmt, id_ivar_rubun_cc, int2fix(0));
+        rb_ivar_set(stmt, id_ivar_rubun_tm, cur_tm);
+        return false;
+    }
+    let raw_cols = rb_funcallv(stmt, id_m_columns, 0, ptr::null());
+    let raw_types = rb_funcallv(stmt, id_m_types, 0, ptr::null());
+    if !exact_ary_p(raw_cols) || !exact_ary_p(raw_types) {
+        return false;
+    }
+    let ncols = rarray_len(raw_cols);
+    let ntypes = rarray_len(raw_types);
+    let cols = rb_ary_new_capa(ncols as c_long);
+    let types_arr = rb_ary_new_capa(ntypes as c_long);
+    let col_idx = rb_hash_new();
+    let types_hash = rb_hash_new();
+    for i in 0..ncols {
+        let c = rarray_aref(raw_cols, i);
+        let fc = if exact_str_p(c) {
+            rb_str_new_frozen(c)
+        } else {
+            c
+        };
+        rb_ary_push(cols, fc);
+        rb_hash_aset(col_idx, fc, int2fix(i as i64));
+    }
+    for i in 0..ntypes {
+        let t = rarray_aref(raw_types, i);
+        let lt = rb_funcallv(cur_tm, id_m_lookup, 1, &t);
+        rb_ary_push(types_arr, lt);
+    }
+    for i in 0..ncols {
+        let fc = rarray_aref(cols, i);
+        let lt = if i < ntypes {
+            let v = rarray_aref(types_arr, i);
+            if rtest(v) { v } else { v_ARTypeDefaultVal }
+        } else {
+            v_ARTypeDefaultVal
+        };
+        rb_hash_aset(types_hash, fc, lt);
+        rb_hash_aset(types_hash, int2fix(i as i64), lt);
+    }
+    rb_obj_freeze(cols);
+    rb_obj_freeze(types_arr);
+    rb_obj_freeze(col_idx);
+    rb_obj_freeze(types_hash);
+    let col_idx = canonicalize_col_idx(cols, col_idx);
+
+    rb_ivar_set(stmt, id_ivar_rubun_cols, cols);
+    rb_ivar_set(stmt, id_ivar_rubun_tarr, types_arr);
+    rb_ivar_set(stmt, id_ivar_rubun_thash, types_hash);
+    rb_ivar_set(stmt, id_ivar_rubun_cidx, col_idx);
+    rb_ivar_set(stmt, id_ivar_rubun_cc, cc_v);
+    rb_ivar_set(stmt, id_ivar_rubun_tm, cur_tm);
+    true
+}
+
+#[inline]
+unsafe fn sqlite3_ensure_stmt_meta(adapter: VALUE, stmt: VALUE) -> bool {
+    let mut cur_tm = rb_attr_get(adapter, id_ivar_type_map);
+    if nil_p(cur_tm) {
+        cur_tm = rb_funcallv(adapter, id_m_type_map, 0, ptr::null());
+    }
+    if special_const_p(cur_tm) {
+        return false;
+    }
+    let cached_tm = rb_attr_get(stmt, id_ivar_rubun_tm);
+    let cached_cc = rb_attr_get(stmt, id_ivar_rubun_cc);
+    if cached_tm == cur_tm && fixnum_p(cached_cc) {
+        return fix2long(cached_cc) > 0;
+    }
+    sqlite3_build_stmt_meta(stmt, cur_tm)
+}
+
+#[inline]
+unsafe fn sqlite3_is_direct_bind_scalar(v: VALUE) -> bool {
+    nil_p(v)
+        || fixnum_p(v)
+        || flonum_p(v)
+        || exact_str_p(v)
+        || rb_type_p(v, RUBY_T_FLOAT)
+        || rb_type_p(v, RUBY_T_BIGNUM)
+}
+
+#[inline]
+unsafe fn sqlite3_bind_and_step(
+    stmt: VALUE,
+    tc_ptr: *const VALUE,
+    tc_len: usize,
+    fallback_tc_ary: VALUE,
+) -> VALUE {
+    rb_funcallv(stmt, id_m_reset_bang, 0, ptr::null());
+    if tc_len > 0 {
+        let mut all_scalar = SQLITE3_C_STEP_OK;
+        if all_scalar {
+            for i in 0..tc_len {
+                if !sqlite3_is_direct_bind_scalar(*tc_ptr.add(i)) {
+                    all_scalar = false;
+                    break;
+                }
+            }
+        }
+        if all_scalar {
+            for i in 0..tc_len {
+                let args = [int2fix((i + 1) as i64), *tc_ptr.add(i)];
+                rb_funcallv(stmt, id_m_bind_param, 2, args.as_ptr());
+            }
+        } else {
+            let ary = if exact_ary_p(fallback_tc_ary) {
+                fallback_tc_ary
+            } else {
+                let a = rb_ary_new_capa(tc_len as c_long);
+                for i in 0..tc_len {
+                    rb_ary_push(a, *tc_ptr.add(i));
+                }
+                a
+            };
+            rb_funcallv(stmt, id_m_bind_params, 1, &ary);
+        }
+    }
+    if SQLITE3_C_STEP_OK {
+        let rows = rb_ary_new();
+        loop {
+            let row = rb_funcallv(stmt, id_m_step, 0, ptr::null());
+            if nil_p(row) {
+                break;
+            }
+            rb_ary_push(rows, row);
+        }
+        rows
+    } else {
+        rb_funcallv(stmt, id_m_to_a, 0, ptr::null())
+    }
+}
+
+#[inline]
+unsafe fn sqlite3_alloc_ar_result(stmt: VALUE, rows: VALUE, affected: VALUE) -> VALUE {
+    let cols = rb_attr_get(stmt, id_ivar_rubun_cols);
+    let tarr = rb_attr_get(stmt, id_ivar_rubun_tarr);
+    let thash = rb_attr_get(stmt, id_ivar_rubun_thash);
+    let cidx = rb_attr_get(stmt, id_ivar_rubun_cidx);
+
+    // Exact 7-ivar Ruby 4.0 shape order for ActiveRecord::Result
+    let res = rb_obj_alloc(c_ARResult);
+    rb_ivar_set(res, id_ar_columns, cols);
+    rb_ivar_set(res, id_ar_rows, rows);
+    rb_ivar_set(res, id_ar_hash_rows, QNIL);
+    rb_ivar_set(res, id_ar_column_types, tarr);
+    rb_ivar_set(res, id_ar_types_hash, thash);
+    rb_ivar_set(res, id_ar_column_indexes, cidx);
+    rb_ivar_set(res, id_ar_affected_rows, affected);
+    res
+}
+
+#[inline]
+unsafe fn fast_dup_ar_result(orig: VALUE) -> VALUE {
+    if !special_const_p(orig) && rbasic_class(orig) == c_ARResult && rb_ivar_count(orig) == 7 {
+        let rows = rb_attr_get(orig, id_ar_rows);
+        if exact_ary_p(rows) {
+            let res = rb_obj_alloc(c_ARResult);
+            rb_ivar_set(res, id_ar_columns, rb_attr_get(orig, id_ar_columns));
+            rb_ivar_set(res, id_ar_rows, rb_ary_dup(rows));
+            rb_ivar_set(res, id_ar_hash_rows, QNIL);
+            rb_ivar_set(res, id_ar_column_types, rb_attr_get(orig, id_ar_column_types));
+            rb_ivar_set(res, id_ar_types_hash, rb_attr_get(orig, id_ar_types_hash));
+            rb_ivar_set(res, id_ar_column_indexes, rb_attr_get(orig, id_ar_column_indexes));
+            rb_ivar_set(res, id_ar_affected_rows, rb_attr_get(orig, id_ar_affected_rows));
+            return res;
+        }
+    }
+    rb_funcallv(orig, id_m_dup, 0, ptr::null())
+}
+
 unsafe extern "C" fn rubun_sqlite3_perform_query(
     argc: c_int,
     argv: *mut VALUE,
@@ -242,194 +623,55 @@ unsafe extern "C" fn rubun_sqlite3_perform_query(
             let batch = rb_hash_lookup2(kw, sym_batch, QFALSE);
             let payload = rb_hash_lookup2(kw, sym_notif_payload, QNIL);
             if (batch == QFALSE || nil_p(batch)) && exact_hash_p(payload) {
-                let stmts = rb_attr_get(self_val, id_ivar_statements);
-                if !special_const_p(stmts) && rbasic_class(stmts) == c_SQLite3StmtPool {
-                    let pid_v = int2fix(libc::getpid() as i64);
-                    let mut stmt: VALUE = QUNDEF;
-
-                    if prepare == QTRUE {
-                        let cache = rb_attr_get(stmts, id_ivar_pool_cache);
-                        if exact_hash_p(cache) {
-                            let pid_cache = rb_hash_lookup2(cache, pid_v, QUNDEF);
-                            if exact_hash_p(pid_cache) {
-                                stmt = rb_hash_lookup2(pid_cache, sql, QUNDEF);
-                            }
+                let stmt = sqlite3_lookup_or_prepare_stmt(
+                    self_val,
+                    raw_conn,
+                    sql,
+                    prepare == QTRUE,
+                );
+                if stmt != QUNDEF && sqlite3_ensure_stmt_meta(self_val, stmt) {
+                    let is_pure_sel = sql_is_pure_select(sql);
+                    let tc_before = if is_pure_sel {
+                        QNIL
+                    } else {
+                        rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null())
+                    };
+                    let has_binds = !nil_p(binds) && !(exact_ary_p(binds) && rarray_len(binds) == 0);
+                    let rows = if has_binds && exact_ary_p(tc_binds) {
+                        let tc_len = rarray_len(tc_binds) as usize;
+                        sqlite3_bind_and_step(stmt, rarray_const_ptr(tc_binds), tc_len, tc_binds)
+                    } else if has_binds {
+                        rb_funcallv(stmt, id_m_reset_bang, 0, ptr::null());
+                        rb_funcallv(stmt, id_m_bind_params, 1, &tc_binds);
+                        sqlite3_bind_and_step(stmt, ptr::null(), 0, QNIL)
+                    } else {
+                        sqlite3_bind_and_step(stmt, ptr::null(), 0, QNIL)
+                    };
+                    let affected = if is_pure_sel {
+                        int2fix(0)
+                    } else {
+                        let tc_after = rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null());
+                        if tc_after != tc_before {
+                            rb_funcallv(raw_conn, id_m_changes, 0, ptr::null())
+                        } else {
+                            int2fix(0)
                         }
-                    } else if (prepare == QFALSE || nil_p(prepare))
-                        && rb_attr_get(self_val, id_ivar_prepared_stmts) == QTRUE
-                        && sql_is_cacheable_read_select(sql)
-                    {
-                        let mut unprep = rb_attr_get(stmts, id_ivar_pool_unprep);
-                        if !exact_hash_p(unprep) {
-                            unprep = rb_hash_new();
-                            rb_ivar_set(stmts, id_ivar_pool_unprep, unprep);
-                        }
-                        let mut ucache = rb_hash_lookup2(unprep, pid_v, QUNDEF);
-                        if !exact_hash_p(ucache) {
-                            ucache = rb_hash_new();
-                            rb_hash_aset(unprep, pid_v, ucache);
-                        }
-                        stmt = rb_hash_lookup2(ucache, sql, QUNDEF);
-                        if stmt == QUNDEF {
-                            let prepared = rb_funcallv(raw_conn, id_m_prepare, 1, &sql);
-                            if !special_const_p(prepared) && rbasic_class(prepared) == c_SQLite3Stmt {
-                                while (rhash_size(ucache) as usize) >= UNPREP_CACHE_LIMIT {
-                                    let pair = rb_funcallv(ucache, id_m_shift, 0, ptr::null());
-                                    if exact_ary_p(pair) && rarray_len(pair) >= 2 {
-                                        let old = rarray_aref(pair, 1);
-                                        if !special_const_p(old)
-                                            && rbasic_class(old) == c_SQLite3Stmt
-                                            && !rtest(rb_funcallv(old, id_m_closed_p, 0, ptr::null()))
-                                        {
-                                            let _ = rb_funcallv(old, id_m_close, 0, ptr::null());
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                let fsql = rb_str_new_frozen(sql);
-                                rb_hash_aset(ucache, fsql, prepared);
-                                stmt = prepared;
-                            }
-                        }
-                    }
+                    };
 
-                    if !special_const_p(stmt) && rbasic_class(stmt) == c_SQLite3Stmt {
-                        let mut cur_tm = rb_attr_get(self_val, id_ivar_type_map);
-                        if nil_p(cur_tm) {
-                            cur_tm = rb_funcallv(self_val, id_m_type_map, 0, ptr::null());
-                        }
-                        if !special_const_p(cur_tm) {
-                                let mut cached_tm = rb_attr_get(stmt, id_ivar_rubun_tm);
-                                let mut cached_cc = rb_attr_get(stmt, id_ivar_rubun_cc);
+                    let res = sqlite3_alloc_ar_result(stmt, rows, affected);
 
-                                if cached_tm != cur_tm || nil_p(cached_tm) || !fixnum_p(cached_cc) {
-                                    let cc_v = rb_funcallv(stmt, id_m_column_count, 0, ptr::null());
-                                    if !fixnum_p(cc_v) || fix2long(cc_v) <= 0 {
-                                        rb_ivar_set(stmt, id_ivar_rubun_cc, int2fix(0));
-                                        rb_ivar_set(stmt, id_ivar_rubun_tm, cur_tm);
-                                        return rb_funcallv_kw(
-                                            self_val,
-                                            id_orig_sqlite3_perform_query,
-                                            argc,
-                                            argv,
-                                            rb_pass_called_keywords(),
-                                        );
-                                    }
-                                    let raw_cols = rb_funcallv(stmt, id_m_columns, 0, ptr::null());
-                                    let raw_types = rb_funcallv(stmt, id_m_types, 0, ptr::null());
-                                    if !exact_ary_p(raw_cols) || !exact_ary_p(raw_types) {
-                                        return rb_funcallv_kw(
-                                            self_val,
-                                            id_orig_sqlite3_perform_query,
-                                            argc,
-                                            argv,
-                                            rb_pass_called_keywords(),
-                                        );
-                                    }
-                                    let ncols = rarray_len(raw_cols);
-                                    let ntypes = rarray_len(raw_types);
-                                    let cols = rb_ary_new_capa(ncols as c_long);
-                                    let types_arr = rb_ary_new_capa(ntypes as c_long);
-                                    let col_idx = rb_hash_new();
-                                    let types_hash = rb_hash_new();
-                                    for i in 0..ncols {
-                                        let c = rarray_aref(raw_cols, i);
-                                        let fc = if exact_str_p(c) {
-                                            rb_str_new_frozen(c)
-                                        } else {
-                                            c
-                                        };
-                                        rb_ary_push(cols, fc);
-                                        rb_hash_aset(col_idx, fc, int2fix(i as i64));
-                                    }
-                                    for i in 0..ntypes {
-                                        let t = rarray_aref(raw_types, i);
-                                        let lt = rb_funcallv(cur_tm, id_m_lookup, 1, &t);
-                                        rb_ary_push(types_arr, lt);
-                                    }
-                                    for i in 0..ncols {
-                                        let fc = rarray_aref(cols, i);
-                                        let lt = if i < ntypes {
-                                            let v = rarray_aref(types_arr, i);
-                                            if rtest(v) { v } else { v_ARTypeDefaultVal }
-                                        } else {
-                                            v_ARTypeDefaultVal
-                                        };
-                                        rb_hash_aset(types_hash, fc, lt);
-                                        rb_hash_aset(types_hash, int2fix(i as i64), lt);
-                                    }
-                                    rb_obj_freeze(cols);
-                                    rb_obj_freeze(types_arr);
-                                    rb_obj_freeze(col_idx);
-                                    rb_obj_freeze(types_hash);
-                                    let col_idx = canonicalize_col_idx(cols, col_idx);
+                    // verified!
+                    rb_ivar_set(self_val, id_ivar_last_activity, cached_monotonic_float(monotonic_secs()));
+                    rb_ivar_set(self_val, id_ivar_verified, QTRUE);
 
-                                    rb_ivar_set(stmt, id_ivar_rubun_cols, cols);
-                                    rb_ivar_set(stmt, id_ivar_rubun_tarr, types_arr);
-                                    rb_ivar_set(stmt, id_ivar_rubun_thash, types_hash);
-                                    rb_ivar_set(stmt, id_ivar_rubun_cidx, col_idx);
-                                    rb_ivar_set(stmt, id_ivar_rubun_cc, cc_v);
-                                    rb_ivar_set(stmt, id_ivar_rubun_tm, cur_tm);
-                                    cached_tm = cur_tm;
-                                    cached_cc = cc_v;
-                                }
-
-                                if fixnum_p(cached_cc) && fix2long(cached_cc) > 0 && cached_tm == cur_tm {
-                                    // Pure single-statement SELECT cannot modify rows in SQLite3:
-                                    // skip 2x raw_conn.total_changes C-ext roundtrips per query!
-                                    let is_pure_sel = sql_is_pure_select(sql);
-                                    let tc_before = if is_pure_sel {
-                                        QNIL
-                                    } else {
-                                        rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null())
-                                    };
-                                    rb_funcallv(stmt, id_m_reset_bang, 0, ptr::null());
-                                    if !nil_p(binds) && !(exact_ary_p(binds) && rarray_len(binds) == 0) {
-                                        rb_funcallv(stmt, id_m_bind_params, 1, &tc_binds);
-                                    }
-                                    let rows = rb_funcallv(stmt, id_m_to_a, 0, ptr::null());
-                                    let affected = if is_pure_sel {
-                                        int2fix(0)
-                                    } else {
-                                        let tc_after = rb_funcallv(raw_conn, id_m_total_changes, 0, ptr::null());
-                                        if tc_after != tc_before {
-                                            rb_funcallv(raw_conn, id_m_changes, 0, ptr::null())
-                                        } else {
-                                            int2fix(0)
-                                        }
-                                    };
-
-                                    let cols = rb_attr_get(stmt, id_ivar_rubun_cols);
-                                    let tarr = rb_attr_get(stmt, id_ivar_rubun_tarr);
-                                    let thash = rb_attr_get(stmt, id_ivar_rubun_thash);
-                                    let cidx = rb_attr_get(stmt, id_ivar_rubun_cidx);
-
-                                    // Exact 7-ivar Ruby 4.0 shape order for ActiveRecord::Result
-                                    let res = rb_obj_alloc(c_ARResult);
-                                    rb_ivar_set(res, id_ar_columns, cols);
-                                    rb_ivar_set(res, id_ar_rows, rows);
-                                    rb_ivar_set(res, id_ar_hash_rows, QNIL);
-                                    rb_ivar_set(res, id_ar_column_types, tarr);
-                                    rb_ivar_set(res, id_ar_types_hash, thash);
-                                    rb_ivar_set(res, id_ar_column_indexes, cidx);
-                                    rb_ivar_set(res, id_ar_affected_rows, affected);
-
-                                    // verified!
-                                    rb_ivar_set(self_val, id_ivar_last_activity, rb_float_new(monotonic_secs()));
-                                    rb_ivar_set(self_val, id_ivar_verified, QTRUE);
-
-                                    let row_cnt = if exact_ary_p(rows) {
-                                        int2fix(rarray_len(rows) as i64)
-                                    } else {
-                                        int2fix(0)
-                                    };
-                                    rb_hash_aset(payload, sym_affected_rows, affected);
-                                    rb_hash_aset(payload, sym_row_count, row_cnt);
-                                    return res;
-                                }
-                        }
-                    }
+                    let row_cnt = if exact_ary_p(rows) {
+                        int2fix(rarray_len(rows) as i64)
+                    } else {
+                        int2fix(0)
+                    };
+                    rb_hash_aset(payload, sym_affected_rows, affected);
+                    rb_hash_aset(payload, sym_row_count, row_cnt);
+                    return res;
                 }
             }
         }
@@ -441,6 +683,816 @@ unsafe extern "C" fn rubun_sqlite3_perform_query(
         argv,
         rb_pass_called_keywords(),
     )
+}
+
+/* ── Wave 27: Fused SQLite3Adapter#select / #internal_exec_query & QueryCache#cache_sql ── */
+
+#[inline]
+unsafe fn sqlite3_fused_epoch_now() -> u64 {
+    rubun_mixin_epoch
+        .wrapping_add(rubun_epoch_for_id(id_m_perform_query))
+        .wrapping_add(rubun_epoch_for_id(id_m_raw_execute))
+        .wrapping_add(rubun_epoch_for_id(id_m_preprocess_query))
+        .wrapping_add(rubun_epoch_for_id(id_m_handle_warnings))
+        .wrapping_add(rubun_epoch_for_id(id_m_log))
+        .wrapping_add(rubun_epoch_for_id(id_m_with_raw_connection))
+        .wrapping_add(rubun_epoch_for_id(id_m_cast_result))
+        .wrapping_add(rubun_epoch_for_id(id_m_write_query_p))
+        .wrapping_add(rubun_epoch_for_id(id_m_type_cast))
+        .wrapping_add(rubun_epoch_for_id(id_m_type_casted_binds))
+        .wrapping_add(rubun_epoch_for_id(id_m_reset_bang))
+        .wrapping_add(rubun_epoch_for_id(id_m_bind_param))
+        .wrapping_add(rubun_epoch_for_id(id_m_step))
+}
+
+#[inline(never)]
+unsafe fn sqlite3_fused_reverify(cur_ep: u64) -> bool {
+    let ok = !nil_p(c_SQLite3Adapter)
+        && !nil_p(m_ARDBStmts)
+        && !nil_p(c_ARAbstractAdapter)
+        && !nil_p(m_ARSQLite3DBStmts)
+        && !nil_p(m_ARSQLite3Quoting)
+        && !nil_p(m_ARQuoting)
+        && resolved_method_owner(c_SQLite3Adapter, id_m_raw_execute) == m_ARDBStmts
+        && resolved_method_owner(c_SQLite3Adapter, id_m_preprocess_query) == m_ARDBStmts
+        && resolved_method_owner(c_SQLite3Adapter, id_m_handle_warnings) == m_ARDBStmts
+        && resolved_method_owner(c_SQLite3Adapter, id_m_log) == c_ARAbstractAdapter
+        && resolved_method_owner(c_SQLite3Adapter, id_m_with_raw_connection) == c_ARAbstractAdapter
+        && resolved_method_owner(c_SQLite3Adapter, id_m_cast_result) == m_ARSQLite3DBStmts
+        && resolved_method_owner(c_SQLite3Adapter, id_m_write_query_p) == m_ARSQLite3DBStmts
+        && resolved_method_owner(c_SQLite3Adapter, id_m_type_cast) == m_ARSQLite3Quoting
+        && resolved_method_owner(c_SQLite3Adapter, id_m_type_casted_binds) == m_ARQuoting
+        && resolved_method_owner(c_SQLite3Adapter, id_m_perform_query) == m_ARSQLite3DBStmts
+        && c_method_owned_p(m_ARSQLite3DBStmts, id_m_perform_query)
+        && stock_method(m_ARDBStmts, id_m_raw_execute, b"/abstract/database_statements.rb")
+        && stock_method(m_ARDBStmts, id_m_preprocess_query, b"/abstract/database_statements.rb")
+        && stock_method(m_ARDBStmts, id_m_handle_warnings, b"/abstract/database_statements.rb")
+        && stock_method(c_ARAbstractAdapter, id_m_log, b"/abstract_adapter.rb")
+        && stock_method(c_ARAbstractAdapter, id_m_with_raw_connection, b"/abstract_adapter.rb")
+        && stock_method(m_ARSQLite3DBStmts, id_m_cast_result, b"/sqlite3/database_statements.rb")
+        && stock_method(m_ARSQLite3DBStmts, id_m_write_query_p, b"/sqlite3/database_statements.rb")
+        && (stock_method(m_ARSQLite3Quoting, id_m_type_cast, b"/sqlite3/quoting.rb")
+            || c_method_owned_p(m_ARSQLite3Quoting, id_m_type_cast))
+        && stock_method(m_ARQuoting, id_m_type_casted_binds, b"/abstract/quoting.rb")
+        && c_method_owned_p(c_SQLite3Stmt, id_m_reset_bang)
+        && c_method_owned_p(c_SQLite3Stmt, id_m_bind_param)
+        && c_method_owned_p(c_SQLite3Stmt, id_m_step);
+    SQLITE3_C_STEP_OK = ok;
+    SQLITE3_FUSED_VALID = ok;
+    SQLITE3_FUSED_CHECKED_EPOCH = cur_ep;
+    ok
+}
+
+#[inline]
+unsafe fn sqlite3_fused_fast_ok() -> bool {
+    let ep = sqlite3_fused_epoch_now();
+    if ep == SQLITE3_FUSED_CHECKED_EPOCH {
+        SQLITE3_FUSED_VALID
+    } else {
+        sqlite3_fused_reverify(ep)
+    }
+}
+
+#[inline]
+unsafe fn sqlite3_qc_epoch_now() -> u64 {
+    rubun_mixin_epoch
+        .wrapping_add(rubun_epoch_for_id(id_m_query_cache))
+        .wrapping_add(rubun_epoch_for_id(id_m_compute_if_absent))
+        .wrapping_add(rubun_epoch_for_id(id_m_initialize_copy))
+}
+
+#[inline(never)]
+unsafe fn sqlite3_qc_reverify(cur_ep: u64) -> bool {
+    let ok = !nil_p(c_SQLite3Adapter)
+        && !nil_p(m_ARQueryCacheMod)
+        && !nil_p(c_ARQueryCacheStore)
+        && !nil_p(c_ConcurrentAtomicFixnum)
+        && resolved_method_owner(c_SQLite3Adapter, id_m_query_cache) == m_ARQueryCacheMod
+        && stock_method(m_ARQueryCacheMod, id_m_query_cache, b"/abstract/query_cache.rb")
+        && stock_method(c_ARQueryCacheStore, id_m_compute_if_absent, b"/abstract/query_cache.rb")
+        && stock_method(c_ARResult, id_m_initialize_copy, b"/active_record/result.rb");
+    SQLITE3_QC_VALID = ok;
+    SQLITE3_QC_CHECKED_EPOCH = cur_ep;
+    ok
+}
+
+#[inline]
+unsafe fn sqlite3_qc_fast_ok() -> bool {
+    let ep = sqlite3_qc_epoch_now();
+    if ep == SQLITE3_QC_CHECKED_EPOCH {
+        SQLITE3_QC_VALID
+    } else {
+        sqlite3_qc_reverify(ep)
+    }
+}
+
+#[inline]
+unsafe fn as_logger_silenced_debug(lg: VALUE) -> bool {
+    if special_const_p(lg) || nil_p(c_ASLogger) {
+        return false;
+    }
+    let raw_cls = rbasic_class(lg);
+    if raw_cls != c_ASLogger && rb_obj_class(lg) != c_ASLogger {
+        return false;
+    }
+    let ep = rubun_mixin_epoch.wrapping_add(rubun_epoch_for_id(id_m_level));
+    if VERIFIED_LG_CLASS != raw_cls || VERIFIED_LG_EPOCH != ep {
+        if nil_p(m_ASLoggerThreadSafeLevel)
+            || resolved_method_owner(raw_cls, id_m_level) != m_ASLoggerThreadSafeLevel
+        {
+            return false;
+        }
+        VERIFIED_LG_CLASS = raw_cls;
+        VERIFIED_LG_EPOCH = ep;
+    }
+    let llk = rb_attr_get(lg, id_ivar_local_level_key);
+    if !nil_p(llk) {
+        let local_lvl = crate::rails_rt::rubun_ies_lookup_raw(llk);
+        if local_lvl != QUNDEF && !nil_p(local_lvl) {
+            return fixnum_p(local_lvl) && fix2long(local_lvl) > 0;
+        }
+    }
+    let lvl = rb_attr_get(lg, id_ivar_level);
+    fixnum_p(lvl) && fix2long(lvl) > 0
+}
+
+#[inline]
+unsafe fn ar_log_subscriber_silenced_fast() -> i8 {
+    // Returns: 1 = definitely silenced, 0 = definitely active, -1 = unknown (call silenced?)
+    if nil_p(c_ARBase) {
+        return -1;
+    }
+    let lg = rb_funcallv(c_ARBase, id_m_logger, 0, ptr::null());
+    if nil_p(lg) {
+        return 1;
+    }
+    if special_const_p(lg) {
+        return -1;
+    }
+    let lcls = rb_obj_class(lg);
+    if lcls == c_ASLogger {
+        return if as_logger_silenced_debug(lg) { 1 } else { 0 };
+    }
+    if lcls == c_ASBroadcastLogger {
+        let bcasts = rb_attr_get(lg, id_ivar_broadcasts);
+        if !exact_ary_p(bcasts) {
+            return -1;
+        }
+        let n = rarray_len(bcasts);
+        for i in 0..n {
+            if !as_logger_silenced_debug(rarray_aref(bcasts, i)) {
+                return -1;
+            }
+        }
+        return 1;
+    }
+    -1
+}
+
+#[inline]
+unsafe fn sql_notif_fast_mode() -> u8 {
+    if nil_p(m_ASNotifications) || nil_p(c_NotifFanout) {
+        return SQL_NOTIF_OTHER;
+    }
+    let notif = rb_attr_get(m_ASNotifications, id_ivar_notif_notifier);
+    if special_const_p(notif) || rbasic_class(notif) != c_NotifFanout {
+        return SQL_NOTIF_OTHER;
+    }
+    // Reject if IsolatedExecutionState[:active_record_instrumenter] uses a custom instrumenter/notifier
+    let inst = crate::rails_rt::rubun_ies_lookup_raw(sym_ar_instrumenter);
+    if inst != QUNDEF && !nil_p(inst) {
+        if special_const_p(inst)
+            || rbasic_class(inst) != c_ASInstrumenter
+            || rb_attr_get(inst, id_ivar_inst_notifier) != notif
+        {
+            return SQL_NOTIF_OTHER;
+        }
+    }
+    let other = rb_attr_get(notif, id_ivar_notif_other_subs);
+    if !exact_ary_p(other) || rarray_len(other) != 0 {
+        return SQL_NOTIF_OTHER;
+    }
+    let ssubs = rb_attr_get(notif, id_ivar_notif_str_subs);
+    if special_const_p(ssubs) {
+        return SQL_NOTIF_OTHER;
+    }
+    let mut sb = rb_attr_get(ssubs, id_ivar_cm_backend);
+    if !exact_hash_p(sb) && !special_const_p(sb) {
+        sb = rb_attr_get(sb, id_ivar_cm_backend);
+    }
+    if !exact_hash_p(sb) {
+        return SQL_NOTIF_OTHER;
+    }
+    let subs = rb_hash_lookup2(sb, fstr_sql_event, QUNDEF);
+    if subs == QUNDEF || nil_p(subs) {
+        return SQL_NOTIF_NONE;
+    }
+    if !exact_ary_p(subs) {
+        return SQL_NOTIF_OTHER;
+    }
+    let n = rarray_len(subs);
+    if n == 0 {
+        return SQL_NOTIF_NONE;
+    }
+    let mut has_rr = false;
+    for i in 0..n {
+        let s = rarray_aref(subs, i);
+        if special_const_p(s) {
+            return SQL_NOTIF_OTHER;
+        }
+        let scls = rbasic_class(s);
+        if scls == c_NotifSubMonotonicTimed {
+            let del = rb_attr_get(s, id_ivar_sub_delegate);
+            if nil_p(m_ARRuntimeRegistry) {
+                let v = rubun_lookup_const_path(c"ActiveRecord::RuntimeRegistry".as_ptr());
+                if rb_type_p(v, RUBY_T_MODULE) {
+                    m_ARRuntimeRegistry = v;
+                    rubun_gc_pin(v);
+                }
+            }
+            if nil_p(c_ARRuntimeStats) && !nil_p(m_ARRuntimeRegistry) {
+                let v = rubun_lookup_const_path(c"ActiveRecord::RuntimeRegistry::Stats".as_ptr());
+                if rb_type_p(v, RUBY_T_CLASS) {
+                    c_ARRuntimeStats = v;
+                    rubun_gc_pin(v);
+                }
+            }
+            if !nil_p(m_ARRuntimeRegistry) && !nil_p(c_ARRuntimeStats) && del == m_ARRuntimeRegistry {
+                has_rr = true;
+                continue;
+            }
+            return SQL_NOTIF_OTHER;
+        }
+        if scls == c_NotifSubEventObject && rb_attr_get(s, id_ivar_sub_silenceable) == QTRUE {
+            let del = rb_attr_get(s, id_ivar_sub_delegate);
+            if !special_const_p(del) {
+                let dcls = rbasic_class(del);
+                if dcls == c_ARStructuredEventSub && !nil_p(m_ActiveSupportMod) {
+                    let er = rb_attr_get(m_ActiveSupportMod, id_ivar_event_reporter);
+                    if !special_const_p(er) {
+                        let er_subs = rb_attr_get(er, id_ivar_er_subscribers);
+                        if exact_ary_p(er_subs) && rarray_len(er_subs) == 0 {
+                            continue;
+                        }
+                    }
+                } else if dcls == c_ARLogSubscriber {
+                    let ls = ar_log_subscriber_silenced_fast();
+                    if ls == 1 {
+                        continue;
+                    }
+                    if ls == 0 {
+                        return SQL_NOTIF_OTHER;
+                    }
+                }
+            }
+            if rtest(rb_funcallv(s, id_m_silenced_p, 1, &fstr_sql_event)) {
+                continue;
+            }
+            return SQL_NOTIF_OTHER;
+        }
+        return SQL_NOTIF_OTHER;
+    }
+    if has_rr {
+        SQL_NOTIF_RR_ONLY
+    } else {
+        SQL_NOTIF_NONE
+    }
+}
+
+#[inline]
+unsafe fn rr_record_sql(name: VALUE, dt_ms: f64, cached: bool) {
+    let mut stats = crate::rails_rt::rubun_ies_lookup_raw(sym_ar_runtime);
+    if stats == QUNDEF || nil_p(stats) || special_const_p(stats) || rbasic_class(stats) != c_ARRuntimeStats {
+        stats = rb_funcallv(m_ARRuntimeRegistry, id_m_stats, 0, ptr::null());
+        if special_const_p(stats) || rbasic_class(stats) != c_ARRuntimeStats {
+            return;
+        }
+    }
+    let mut skip_count = false;
+    if exact_str_p(name) {
+        let len = rstring_len(name) as usize;
+        if len == 11 {
+            let b = std::slice::from_raw_parts(rstring_ptr(name), 11);
+            if b == b"TRANSACTION" {
+                skip_count = true;
+            }
+        } else if len == 6 {
+            let b = std::slice::from_raw_parts(rstring_ptr(name), 6);
+            if b == b"SCHEMA" {
+                skip_count = true;
+            }
+        }
+    }
+    if !skip_count {
+        let qc = rb_attr_get(stats, id_ivar_rr_queries_count);
+        if fixnum_p(qc) {
+            rb_ivar_set(stats, id_ivar_rr_queries_count, int2fix(fix2long(qc) + 1));
+        }
+        if cached {
+            let cqc = rb_attr_get(stats, id_ivar_rr_cached_queries_count);
+            if fixnum_p(cqc) {
+                rb_ivar_set(stats, id_ivar_rr_cached_queries_count, int2fix(fix2long(cqc) + 1));
+            }
+        }
+    }
+    let sr = rb_attr_get(stats, id_ivar_rr_sql_runtime);
+    if rb_float_type_p(sr) {
+        let next = rb_float_value(sr) + dt_ms;
+        rb_ivar_set(stats, id_ivar_rr_sql_runtime, rb_float_new(next));
+    }
+}
+
+#[inline]
+unsafe fn sqlite3_type_cast_scalar(v: VALUE) -> VALUE {
+    if nil_p(v)
+        || fixnum_p(v)
+        || flonum_p(v)
+        || rb_type_p(v, RUBY_T_FLOAT)
+        || rb_type_p(v, RUBY_T_BIGNUM)
+    {
+        return v;
+    }
+    if v == QTRUE {
+        return int2fix(1);
+    }
+    if v == QFALSE {
+        return int2fix(0);
+    }
+    if exact_str_p(v) {
+        if rb_enc_get_index(v) != ASCII8BIT_ENC_IDX {
+            return v;
+        }
+        return QUNDEF;
+    }
+    if symbol_p(v) {
+        let s = rb_sym2str(v);
+        if exact_str_p(s) && rb_enc_get_index(s) != ASCII8BIT_ENC_IDX {
+            return s;
+        }
+        return QUNDEF;
+    }
+    QUNDEF
+}
+
+#[inline]
+unsafe fn sqlite3_fast_type_cast_bind(b: VALUE) -> VALUE {
+    let sc = sqlite3_type_cast_scalar(b);
+    if sc != QUNDEF {
+        return sc;
+    }
+    if !special_const_p(b) {
+        if nil_p(c_ARQueryAttribute) {
+            let v = rubun_lookup_const_path(c"ActiveRecord::Relation::QueryAttribute".as_ptr());
+            if rb_type_p(v, RUBY_T_CLASS) {
+                c_ARQueryAttribute = v;
+                rubun_gc_pin(v);
+            }
+        }
+    }
+    if !special_const_p(b) && !nil_p(c_ARQueryAttribute) && rbasic_class(b) == c_ARQueryAttribute {
+        if rtest(rb_ivar_defined(b, id_ivar_qa_vfd)) {
+            return sqlite3_type_cast_scalar(rb_attr_get(b, id_ivar_qa_vfd));
+        }
+        let typ = rb_attr_get(b, id_ivar_qa_type);
+        let vbtc = rb_attr_get(b, id_ivar_qa_vbtc);
+        if special_const_p(typ) {
+            return QUNDEF;
+        }
+        let tcls = rbasic_class(typ);
+        if tcls == c_TypeSQLite3Int || tcls == c_TypeInt {
+            if nil_p(vbtc) {
+                return QNIL;
+            }
+            if fixnum_p(vbtc) {
+                let lim = rb_attr_get(typ, id_ivar_type_limit);
+                if nil_p(lim) || (fixnum_p(lim) && fix2long(lim) >= 8) {
+                    return vbtc;
+                }
+                if fixnum_p(lim) && fix2long(lim) == 4 {
+                    let n = fix2long(vbtc);
+                    if (-2_147_483_648..=2_147_483_647).contains(&n) {
+                        return vbtc;
+                    }
+                }
+            }
+            return QUNDEF;
+        }
+        if tcls == c_TypeString || tcls == c_TypeText {
+            if nil_p(vbtc) {
+                return QNIL;
+            }
+            if exact_str_p(vbtc) && rb_enc_get_index(vbtc) != ASCII8BIT_ENC_IDX {
+                return vbtc;
+            }
+            return QUNDEF;
+        }
+        if tcls == c_TypeBoolean {
+            if nil_p(vbtc) {
+                return QNIL;
+            }
+            if vbtc == QTRUE {
+                return int2fix(1);
+            }
+            if vbtc == QFALSE {
+                return int2fix(0);
+            }
+            return QUNDEF;
+        }
+        if tcls == c_TypeFloat {
+            if nil_p(vbtc) {
+                return QNIL;
+            }
+            if flonum_p(vbtc) || rb_type_p(vbtc, RUBY_T_FLOAT) {
+                return vbtc;
+            }
+            return QUNDEF;
+        }
+    }
+    QUNDEF
+}
+
+struct FusedSqlite3Ctx {
+    adapter: VALUE,
+    raw_conn: VALUE,
+    sql: VALUE,
+    tc_ptr: *const VALUE,
+    tc_len: usize,
+    prepare: bool,
+    t1: f64,
+}
+
+unsafe extern "C" fn fused_sqlite3_run_cb(arg: VALUE) -> VALUE {
+    let ctx = &mut *(arg as *mut FusedSqlite3Ctx);
+    let stmt = sqlite3_lookup_or_prepare_stmt(ctx.adapter, ctx.raw_conn, ctx.sql, ctx.prepare);
+    if stmt == QUNDEF {
+        return QUNDEF;
+    }
+    if !sqlite3_ensure_stmt_meta(ctx.adapter, stmt) {
+        return QUNDEF;
+    }
+    let rows = sqlite3_bind_and_step(stmt, ctx.tc_ptr, ctx.tc_len, QNIL);
+    let res = sqlite3_alloc_ar_result(stmt, rows, int2fix(0));
+    let now = monotonic_secs();
+    ctx.t1 = now;
+    rb_ivar_set(ctx.adapter, id_ivar_last_activity, cached_monotonic_float(now));
+    rb_ivar_set(ctx.adapter, id_ivar_verified, QTRUE);
+    res
+}
+
+unsafe fn sqlite3_fused_exec_select(
+    self_val: VALUE,
+    sql: VALUE,
+    name: VALUE,
+    binds: VALUE,
+    prepare: bool,
+    materialize_transactions: bool,
+) -> VALUE {
+    if rbasic_class(self_val) != c_SQLite3Adapter
+        || !exact_str_p(sql)
+        || !sql_is_pure_select(sql)
+        || !sqlite3_fused_fast_ok()
+    {
+        return QUNDEF;
+    }
+    let qt = rb_attr_get(m_ActiveRecordMod, id_ivar_query_transformers);
+    if !exact_ary_p(qt) || rarray_len(qt) != 0 {
+        return QUNDEF;
+    }
+    let raw_conn = rb_attr_get(self_val, id_ivar_raw_connection);
+    if nil_p(raw_conn) || rb_attr_get(self_val, id_ivar_verified) != QTRUE {
+        return QUNDEF;
+    }
+    if materialize_transactions {
+        let tx_mgr = rb_attr_get(self_val, id_ivar_tx_manager);
+        if special_const_p(tx_mgr) || rtest(rb_attr_get(tx_mgr, id_ivar_has_unmat_tx)) {
+            return QUNDEF;
+        }
+    }
+    let lock = rb_attr_get(self_val, id_ivar_lock);
+    let use_mon = if lock == m_ASNullLock {
+        false
+    } else if !special_const_p(lock)
+        && (rbasic_class(lock) == c_Monitor || rbasic_class(lock) == c_ASLoadInterlockMonitor)
+    {
+        true
+    } else {
+        return QUNDEF;
+    };
+
+    let mut tc_buf: [VALUE; 32] = [QNIL; 32];
+    let mut nbinds: usize = 0;
+    if !nil_p(binds) {
+        if !exact_ary_p(binds) {
+            return QUNDEF;
+        }
+        let len = rarray_len(binds) as usize;
+        if len > tc_buf.len() {
+            return QUNDEF;
+        }
+        if len > 0 {
+            let ptr = rarray_const_ptr(binds);
+            for i in 0..len {
+                let cv = sqlite3_fast_type_cast_bind(*ptr.add(i));
+                if cv == QUNDEF {
+                    return QUNDEF;
+                }
+                tc_buf[i] = cv;
+            }
+            nbinds = len;
+        }
+    }
+
+    let notif_mode = sql_notif_fast_mode();
+    if notif_mode == SQL_NOTIF_OTHER {
+        return QUNDEF;
+    }
+
+    let t0 = if notif_mode == SQL_NOTIF_RR_ONLY {
+        monotonic_secs()
+    } else {
+        0.0
+    };
+
+    if use_mon {
+        rb_funcallv(lock, id_m_mon_enter, 0, ptr::null());
+    }
+    let mut ctx = FusedSqlite3Ctx {
+        adapter: self_val,
+        raw_conn,
+        sql,
+        tc_ptr: tc_buf.as_ptr(),
+        tc_len: nbinds,
+        prepare,
+        t1: t0,
+    };
+    let mut state: c_int = 0;
+    let res = rb_protect(
+        fused_sqlite3_run_cb,
+        &mut ctx as *mut FusedSqlite3Ctx as VALUE,
+        &mut state,
+    );
+    if use_mon {
+        rb_funcallv(lock, id_m_mon_exit, 0, ptr::null());
+    }
+    if state != 0 {
+        // Pure read-only SELECT: clear error and fall back to Rails for retries & StatementInvalid#set_query
+        rb_set_errinfo(QNIL);
+        return QUNDEF;
+    }
+    if res == QUNDEF {
+        return QUNDEF;
+    }
+    if notif_mode == SQL_NOTIF_RR_ONLY {
+        rr_record_sql(name, (ctx.t1 - t0) * 1000.0, false);
+    }
+    res
+}
+
+unsafe extern "C" fn rubun_sqlite3_select(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if argc >= 1 && argc <= 4 && rbasic_class(self_val) == c_SQLite3Adapter {
+        let has_kw = rb_keyword_given_p() != 0;
+        let pos = if has_kw { argc - 1 } else { argc };
+        if pos >= 1 && pos <= 3 {
+            let mut ok = true;
+            let mut prepare = false;
+            if has_kw {
+                let kw = *argv.add(pos as usize);
+                if exact_hash_p(kw) {
+                    let sz = rhash_size(kw);
+                    let mut seen = 0usize;
+                    let p_v = rb_hash_lookup2(kw, sym_prepare, QUNDEF);
+                    if p_v != QUNDEF {
+                        prepare = rtest(p_v);
+                        seen += 1;
+                    }
+                    let a_v = rb_hash_lookup2(kw, sym_async, QUNDEF);
+                    if a_v != QUNDEF {
+                        if rtest(a_v) {
+                            ok = false;
+                        }
+                        seen += 1;
+                    }
+                    let r_v = rb_hash_lookup2(kw, sym_allow_retry, QUNDEF);
+                    if r_v != QUNDEF {
+                        seen += 1;
+                    }
+                    if seen != sz {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                let sql = *argv;
+                let name = if pos >= 2 { *argv.add(1) } else { QNIL };
+                let binds = if pos >= 3 { *argv.add(2) } else { QNIL };
+                let res = sqlite3_fused_exec_select(self_val, sql, name, binds, prepare, true);
+                if res != QUNDEF {
+                    return res;
+                }
+            }
+        }
+    }
+    rb_funcallv_kw(
+        self_val,
+        id_orig_ar_select,
+        argc,
+        argv,
+        rb_pass_called_keywords(),
+    )
+}
+
+unsafe extern "C" fn rubun_sqlite3_internal_exec_query(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if rb_block_given_p() == 0 && argc >= 1 && argc <= 4 && rbasic_class(self_val) == c_SQLite3Adapter {
+        let has_kw = rb_keyword_given_p() != 0;
+        let pos = if has_kw { argc - 1 } else { argc };
+        if pos >= 1 && pos <= 3 {
+            let mut ok = true;
+            let mut prepare = false;
+            let mut mat_tx = true;
+            if has_kw {
+                let kw = *argv.add(pos as usize);
+                if exact_hash_p(kw) {
+                    let sz = rhash_size(kw);
+                    let mut seen = 0usize;
+                    let p_v = rb_hash_lookup2(kw, sym_prepare, QUNDEF);
+                    if p_v != QUNDEF {
+                        prepare = rtest(p_v);
+                        seen += 1;
+                    }
+                    let a_v = rb_hash_lookup2(kw, sym_async, QUNDEF);
+                    if a_v != QUNDEF {
+                        if rtest(a_v) {
+                            ok = false;
+                        }
+                        seen += 1;
+                    }
+                    let r_v = rb_hash_lookup2(kw, sym_allow_retry, QUNDEF);
+                    if r_v != QUNDEF {
+                        seen += 1;
+                    }
+                    let m_v = rb_hash_lookup2(kw, sym_materialize_transactions, QUNDEF);
+                    if m_v != QUNDEF {
+                        mat_tx = rtest(m_v);
+                        seen += 1;
+                    }
+                    if seen != sz {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                let sql = *argv;
+                let name = if pos >= 2 { *argv.add(1) } else { fstr_sql_default_name };
+                let binds = if pos >= 3 { *argv.add(2) } else { QNIL };
+                let res = sqlite3_fused_exec_select(self_val, sql, name, binds, prepare, mat_tx);
+                if res != QUNDEF {
+                    return res;
+                }
+            }
+        }
+    }
+    rb_funcall_passing_block_kw(
+        self_val,
+        id_orig_ar_internal_exec_query,
+        argc,
+        argv,
+        rb_pass_called_keywords(),
+    )
+}
+
+struct QcRunCtx {
+    qc: VALUE,
+    map: VALUE,
+    key: VALUE,
+    ver_val: VALUE,
+    hit: bool,
+}
+
+unsafe extern "C" fn qc_run_cb(arg: VALUE) -> VALUE {
+    let ctx = &mut *(arg as *mut QcRunCtx);
+    let cur_ver = rb_attr_get(ctx.qc, id_ivar_qc_current_version);
+    if cur_ver != ctx.ver_val {
+        rb_hash_clear(ctx.map);
+        rb_ivar_set(ctx.qc, id_ivar_qc_current_version, ctx.ver_val);
+    }
+    if !rtest(rb_attr_get(ctx.qc, id_ivar_qc_enabled)) {
+        ctx.hit = false;
+        return rb_yield(QNIL);
+    }
+    let entry = rb_hash_lookup2(ctx.map, ctx.key, QUNDEF);
+    if entry != QUNDEF && rtest(entry) {
+        if rtest(rb_attr_get(ctx.qc, id_ivar_qc_max_size)) {
+            rb_hash_delete(ctx.map, ctx.key);
+            rb_hash_aset(ctx.map, ctx.key, entry);
+        }
+        ctx.hit = true;
+        return entry;
+    }
+    ctx.hit = false;
+    let res = rb_yield(QNIL);
+    let existing = rb_hash_lookup2(ctx.map, ctx.key, QUNDEF);
+    if existing == QUNDEF || !rtest(existing) {
+        let max_sz = rb_attr_get(ctx.qc, id_ivar_qc_max_size);
+        if fixnum_p(max_sz) && (rhash_size(ctx.map) as i64) >= fix2long(max_sz) {
+            rb_funcallv(ctx.map, id_m_shift, 0, ptr::null());
+        }
+        rb_hash_aset(ctx.map, ctx.key, res);
+        res
+    } else {
+        existing
+    }
+}
+
+unsafe extern "C" fn rubun_ar_cache_sql(
+    self_val: VALUE,
+    sql: VALUE,
+    name: VALUE,
+    binds: VALUE,
+) -> VALUE {
+    if rb_block_given_p() != 0
+        && rbasic_class(self_val) == c_SQLite3Adapter
+        && exact_ary_p(binds)
+        && !rtest(rb_attr_get(self_val, id_ivar_pinned))
+        && sqlite3_qc_fast_ok()
+    {
+        let qc = rb_attr_get(self_val, id_ivar_query_cache);
+        if !special_const_p(qc) && rbasic_class(qc) == c_ARQueryCacheStore {
+            let ver_obj = rb_attr_get(qc, id_ivar_qc_version);
+            let map = rb_attr_get(qc, id_ivar_qc_map);
+            let lock = rb_attr_get(self_val, id_ivar_lock);
+            let lock_mode: i8 = if lock == m_ASNullLock {
+                0
+            } else if !special_const_p(lock)
+                && (rbasic_class(lock) == c_Monitor
+                    || rbasic_class(lock) == c_ASLoadInterlockMonitor)
+            {
+                1
+            } else {
+                -1
+            };
+            if lock_mode >= 0
+                && !special_const_p(ver_obj)
+                && rbasic_class(ver_obj) == c_ConcurrentAtomicFixnum
+                && exact_hash_p(map)
+            {
+                let ver_val = rb_attr_get(ver_obj, id_ivar_atomic_value);
+                if fixnum_p(ver_val) {
+                    let notif_mode = sql_notif_fast_mode();
+                    if notif_mode != SQL_NOTIF_OTHER {
+                        let key = if rarray_len(binds) == 0 {
+                            sql
+                        } else {
+                            let a = rb_ary_new_capa(2);
+                            rb_ary_push(a, sql);
+                            rb_ary_push(a, binds);
+                            a
+                        };
+                        let mut ctx = QcRunCtx {
+                            qc,
+                            map,
+                            key,
+                            ver_val,
+                            hit: false,
+                        };
+                        let res = if lock_mode == 1 {
+                            rb_funcallv(lock, id_m_mon_enter, 0, ptr::null());
+                            let mut state: c_int = 0;
+                            let r = rb_protect(
+                                qc_run_cb,
+                                &mut ctx as *mut QcRunCtx as VALUE,
+                                &mut state,
+                            );
+                            rb_funcallv(lock, id_m_mon_exit, 0, ptr::null());
+                            if state != 0 {
+                                rb_jump_tag(state);
+                            }
+                            r
+                        } else {
+                            qc_run_cb(&mut ctx as *mut QcRunCtx as VALUE)
+                        };
+                        if ctx.hit && notif_mode == SQL_NOTIF_RR_ONLY {
+                            rr_record_sql(name, 0.0, true);
+                        }
+                        return fast_dup_ar_result(res);
+                    }
+                }
+            }
+        }
+    }
+    let args = [sql, name, binds];
+    rb_funcall_passing_block(self_val, id_orig_ar_cache_sql, 3, args.as_ptr())
 }
 
 /* ============================================================================
@@ -1519,6 +2571,131 @@ unsafe fn lookup_or_register_ar_schema(cidx: VALUE, types: VALUE, mark_all_in: b
     (slot + 1) as u16
 }
 
+#[inline]
+unsafe fn fast_deserialize_iso_date(raw: VALUE) -> VALUE {
+    if !DATE_CIVIL_C_OK || nil_p(c_DateClass) || !exact_str_p(raw) || rstring_len(raw) != 10 {
+        return QUNDEF;
+    }
+    let b = std::slice::from_raw_parts(rstring_ptr(raw), 10);
+    if b[4] != b'-' || b[7] != b'-' {
+        return QUNDEF;
+    }
+    let year = match parse_4digits(b, 0) {
+        Some(v) if v >= 1 => v,
+        _ => return QUNDEF,
+    };
+    let mon = match parse_2digits(b, 5) {
+        Some(v) if (1..=12).contains(&v) => v,
+        _ => return QUNDEF,
+    };
+    let day = match parse_2digits(b, 8) {
+        Some(v) if v >= 1 => v,
+        _ => return QUNDEF,
+    };
+    let max_day: u32 = match mon {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        _ => return QUNDEF,
+    };
+    if day > max_day {
+        return QUNDEF;
+    }
+    let args = [int2fix(year), int2fix(mon as i64), int2fix(day as i64)];
+    rb_funcallv(c_DateClass, id_m_civil, 3, args.as_ptr())
+}
+
+#[inline]
+unsafe fn fast_deserialize_simple_json(raw: VALUE) -> VALUE {
+    if !exact_str_p(raw) {
+        return QUNDEF;
+    }
+    let len = rstring_len(raw) as usize;
+    if len < 2 || len > 4096 {
+        return QUNDEF;
+    }
+    let ptr = rstring_ptr(raw);
+    let b = std::slice::from_raw_parts(ptr, len);
+    if len == 2 {
+        if b == b"[]" {
+            return rb_ary_new();
+        }
+        if b == b"{}" {
+            return rb_hash_new();
+        }
+        return QUNDEF;
+    }
+    if b[0] != b'[' || b[len - 1] != b']' {
+        return QUNDEF;
+    }
+    if !nil_p(m_ActiveSupportMod)
+        && rtest(rb_cvar_defined(m_ActiveSupportMod, id_cvar_parse_json_times))
+        && rtest(rb_cvar_get(m_ActiveSupportMod, id_cvar_parse_json_times))
+    {
+        return QUNDEF;
+    }
+    let enc = rb_enc_get_index(raw);
+    if enc != UTF8_ENC_IDX && enc != USASCII_ENC_IDX {
+        return QUNDEF;
+    }
+    // Single-pass pure-Rust parse for plain UTF-8 JSON string arrays: ["a", "b", ...]
+    let mut slices: [(usize, usize); 64] = [(0, 0); 64];
+    let mut count = 0usize;
+    let mut i = 1usize;
+    let end = len - 1;
+    while i < end && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i == end {
+        return rb_ary_new();
+    }
+    loop {
+        if i >= end || b[i] != b'"' || count >= slices.len() {
+            return QUNDEF;
+        }
+        i += 1;
+        let s_start = i;
+        while i < end {
+            let c = b[i];
+            if c == b'"' {
+                break;
+            }
+            if c == b'\\' || c < 0x20 {
+                return QUNDEF;
+            }
+            i += 1;
+        }
+        if i >= end || b[i] != b'"' {
+            return QUNDEF;
+        }
+        let s_end = i;
+        if std::str::from_utf8(&b[s_start..s_end]).is_err() {
+            return QUNDEF;
+        }
+        slices[count] = (s_start, s_end);
+        count += 1;
+        i += 1;
+        while i < end && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i == end {
+            break;
+        }
+        if b[i] != b',' {
+            return QUNDEF;
+        }
+        i += 1;
+        while i < end && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+    }
+    let ary = rb_ary_new_capa(count as c_long);
+    for &(s, e) in &slices[..count] {
+        rb_ary_push(ary, rb_utf8_str_new(ptr.add(s) as *const c_char, (e - s) as c_long));
+    }
+    ary
+}
+
 #[inline(always)]
 unsafe fn decode_ar_typed_value(typ: VALUE, raw: VALUE) -> VALUE {
     let tcls = rbasic_class(typ);
@@ -1567,17 +2744,14 @@ unsafe fn decode_ar_typed_value(typ: VALUE, raw: VALUE) -> VALUE {
     } else if tcls == c_TypeDate {
         if nil_p(raw) {
             val = QNIL;
+        } else {
+            val = fast_deserialize_iso_date(raw);
         }
     } else if tcls == c_TypeJson {
         if nil_p(raw) {
             val = QNIL;
-        } else if exact_str_p(raw) && rstring_len(raw) == 2 {
-            let b = std::slice::from_raw_parts(rstring_ptr(raw), 2);
-            if b == b"[]" {
-                val = rb_ary_new();
-            } else if b == b"{}" {
-                val = rb_hash_new();
-            }
+        } else {
+            val = fast_deserialize_simple_json(raw);
         }
     }
     if val == QUNDEF {
@@ -1944,23 +3118,20 @@ pub(crate) unsafe fn rubun_ar_ic_read_las(
                         if nil_p(raw) {
                             return QNIL;
                         }
+                        let v = fast_deserialize_iso_date(raw);
+                        if v != QUNDEF {
+                            rb_hash_aset(casted, col_str, v);
+                            return v;
+                        }
                     }
                     AR_TK_JSON => {
                         if nil_p(raw) {
                             return QNIL;
                         }
-                        if exact_str_p(raw) && rstring_len(raw) == 2 {
-                            let b = std::slice::from_raw_parts(rstring_ptr(raw), 2);
-                            if b == b"[]" {
-                                let a = rb_ary_new();
-                                rb_hash_aset(casted, col_str, a);
-                                return a;
-                            }
-                            if b == b"{}" {
-                                let h = rb_hash_new();
-                                rb_hash_aset(casted, col_str, h);
-                                return h;
-                            }
+                        let v = fast_deserialize_simple_json(raw);
+                        if v != QUNDEF {
+                            rb_hash_aset(casted, col_str, v);
+                            return v;
                         }
                     }
                     _ => {}
@@ -2884,6 +4055,8 @@ unsafe extern "C" fn rubun_av_render(
 pub unsafe fn install() {
     static mut INIT_COMMON: bool = false;
     static mut DONE_SQLITE3: bool = false;
+    static mut DONE_SQLITE3_FUSED: bool = false;
+    static mut DONE_AR_QC: bool = false;
     static mut DONE_LOAD_SQL: bool = false;
     static mut DONE_LAZY_FETCH: bool = false;
     static mut DONE_AR_ENC: bool = false;
@@ -2899,6 +4072,11 @@ pub unsafe fn install() {
         ERB_STACK_LOCALS_ENABLED = !fast_skipped("erb_stack_locals");
         EMPTY_FROZEN_HASH = rb_obj_freeze(rb_hash_new());
         rubun_gc_pin(EMPTY_FROZEN_HASH);
+        rb_gc_register_address(ptr::addr_of_mut!(LAST_ACT_VAL));
+        rb_gc_register_address(ptr::addr_of_mut!(VERIFIED_LG_CLASS));
+        ASCII8BIT_ENC_IDX = rb_ascii8bit_encindex();
+        UTF8_ENC_IDX = rb_utf8_encindex();
+        USASCII_ENC_IDX = rb_usascii_encindex();
 
         id_ivar_statements = rb_intern(c"@statements".as_ptr());
         id_ivar_pool_cache = rb_intern(c"@cache".as_ptr());
@@ -2926,6 +4104,8 @@ pub unsafe fn install() {
 
         id_m_reset_bang = rb_intern(c"reset!".as_ptr());
         id_m_bind_params = rb_intern(c"bind_params".as_ptr());
+        id_m_bind_param = rb_intern(c"bind_param".as_ptr());
+        id_m_step = rb_intern(c"step".as_ptr());
         id_m_column_count = rb_intern(c"column_count".as_ptr());
         id_m_columns = rb_intern(c"columns".as_ptr());
         id_m_types = rb_intern(c"types".as_ptr());
@@ -2944,10 +4124,72 @@ pub unsafe fn install() {
         id_m_render = rb_intern(c"render".as_ptr());
 
         sym_prepare = id2sym(rb_intern(c"prepare".as_ptr()));
+        sym_async = id2sym(rb_intern(c"async".as_ptr()));
+        sym_allow_retry = id2sym(rb_intern(c"allow_retry".as_ptr()));
+        sym_materialize_transactions = id2sym(rb_intern(c"materialize_transactions".as_ptr()));
         sym_notif_payload = id2sym(rb_intern(c"notification_payload".as_ptr()));
         sym_batch = id2sym(rb_intern(c"batch".as_ptr()));
         sym_affected_rows = id2sym(rb_intern(c"affected_rows".as_ptr()));
         sym_row_count = id2sym(rb_intern(c"row_count".as_ptr()));
+        sym_ar_runtime = id2sym(rb_intern(c"active_record_runtime".as_ptr()));
+        sym_ar_instrumenter = id2sym(rb_intern(c"active_record_instrumenter".as_ptr()));
+        fstr_sql_event = pin_fstr(c"sql.active_record");
+        fstr_sql_default_name = pin_fstr(c"SQL");
+
+        id_m_civil = rb_intern(c"civil".as_ptr());
+        id_cvar_parse_json_times = rb_intern(c"@@parse_json_times".as_ptr());
+
+        id_ivar_raw_connection = rb_intern(c"@raw_connection".as_ptr());
+        id_ivar_lock = rb_intern(c"@lock".as_ptr());
+        id_ivar_tx_manager = rb_intern(c"@transaction_manager".as_ptr());
+        id_ivar_has_unmat_tx = rb_intern(c"@has_unmaterialized_transactions".as_ptr());
+        id_ivar_query_transformers = rb_intern(c"@query_transformers".as_ptr());
+        id_ivar_pinned = rb_intern(c"@pinned".as_ptr());
+        id_ivar_query_cache = rb_intern(c"@query_cache".as_ptr());
+        id_ivar_qc_version = rb_intern(c"@version".as_ptr());
+        id_ivar_qc_current_version = rb_intern(c"@current_version".as_ptr());
+        id_ivar_qc_map = rb_intern(c"@map".as_ptr());
+        id_ivar_qc_max_size = rb_intern(c"@max_size".as_ptr());
+        id_ivar_qc_enabled = rb_intern(c"@enabled".as_ptr());
+        id_ivar_atomic_value = rb_intern(c"@value".as_ptr());
+        id_ivar_qa_type = rb_intern(c"@type".as_ptr());
+        id_ivar_qa_vbtc = rb_intern(c"@value_before_type_cast".as_ptr());
+        id_ivar_qa_vfd = rb_intern(c"@value_for_database".as_ptr());
+        id_ivar_type_limit = rb_intern(c"@limit".as_ptr());
+        id_ivar_inst_notifier = rb_intern(c"@notifier".as_ptr());
+        id_ivar_sub_delegate = rb_intern(c"@delegate".as_ptr());
+        id_ivar_sub_silenceable = rb_intern(c"@silenceable".as_ptr());
+        id_ivar_event_reporter = rb_intern(c"@event_reporter".as_ptr());
+        id_ivar_er_subscribers = rb_intern(c"@subscribers".as_ptr());
+        id_ivar_broadcasts = rb_intern(c"@broadcasts".as_ptr());
+        id_ivar_level = rb_intern(c"@level".as_ptr());
+        id_ivar_local_level_key = rb_intern(c"@local_level_key".as_ptr());
+        id_ivar_rr_sql_runtime = rb_intern(c"@sql_runtime".as_ptr());
+        id_ivar_rr_queries_count = rb_intern(c"@queries_count".as_ptr());
+        id_ivar_rr_cached_queries_count = rb_intern(c"@cached_queries_count".as_ptr());
+
+        id_m_mon_enter = rb_intern(c"mon_enter".as_ptr());
+        id_m_mon_exit = rb_intern(c"mon_exit".as_ptr());
+        id_m_silenced_p = rb_intern(c"silenced?".as_ptr());
+        id_m_logger = rb_intern(c"logger".as_ptr());
+        id_m_level = rb_intern(c"level".as_ptr());
+        rubun_aot_id_add(id_m_level);
+        id_m_stats = rb_intern(c"stats".as_ptr());
+        id_m_dup = rb_intern(c"dup".as_ptr());
+        id_m_source_location = rb_intern(c"source_location".as_ptr());
+        id_m_perform_query = rb_intern(c"perform_query".as_ptr());
+        id_m_raw_execute = rb_intern(c"raw_execute".as_ptr());
+        id_m_preprocess_query = rb_intern(c"preprocess_query".as_ptr());
+        id_m_handle_warnings = rb_intern(c"handle_warnings".as_ptr());
+        id_m_log = rb_intern(c"log".as_ptr());
+        id_m_with_raw_connection = rb_intern(c"with_raw_connection".as_ptr());
+        id_m_cast_result = rb_intern(c"cast_result".as_ptr());
+        id_m_write_query_p = rb_intern(c"write_query?".as_ptr());
+        id_m_type_cast = rb_intern(c"type_cast".as_ptr());
+        id_m_type_casted_binds = rb_intern(c"type_casted_binds".as_ptr());
+        id_m_query_cache = rb_intern(c"query_cache".as_ptr());
+        id_m_compute_if_absent = rb_intern(c"compute_if_absent".as_ptr());
+        id_m_initialize_copy = rb_intern(c"initialize_copy".as_ptr());
 
         id_m_init_with_attributes = rb_intern(c"init_with_attributes".as_ptr());
         id_m_init_internals = rb_intern(c"init_internals".as_ptr());
@@ -3115,9 +4357,93 @@ pub unsafe fn install() {
         let v = rubun_lookup_const_path(c"ActiveRecord".as_ptr());
         if rb_type_p(v, RUBY_T_MODULE) { m_ActiveRecordMod = v; rubun_gc_pin(v); }
     }
+    if nil_p(m_ActiveSupportMod) {
+        let v = rubun_lookup_const_path(c"ActiveSupport".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ActiveSupportMod = v; rubun_gc_pin(v); }
+    }
     if nil_p(c_TimeClass) {
         let v = rubun_lookup_const_path(c"Time".as_ptr());
         if rb_type_p(v, RUBY_T_CLASS) { c_TimeClass = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_DateClass) {
+        let v = rubun_lookup_const_path(c"Date".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) {
+            c_DateClass = v;
+            rubun_gc_pin(v);
+            DATE_CIVIL_C_OK = c_method_owned_p(rb_singleton_class(v), id_m_civil);
+        }
+    }
+    if nil_p(m_ASNotifications) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ASNotifications = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_NotifFanout) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_NotifFanout = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ASInstrumenter) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Instrumenter".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ASInstrumenter = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_NotifSubMonotonicTimed) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::MonotonicTimed".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_NotifSubMonotonicTimed = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_NotifSubEventObject) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::EventObject".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_NotifSubEventObject = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARLogSubscriber) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::LogSubscriber".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARLogSubscriber = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARStructuredEventSub) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::StructuredEventSubscriber".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARStructuredEventSub = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ASBroadcastLogger) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::BroadcastLogger".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ASBroadcastLogger = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ASLogger) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Logger".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ASLogger = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ASLoggerThreadSafeLevel) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::LoggerThreadSafeLevel".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ASLoggerThreadSafeLevel = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARBase) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Base".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARBase = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ARRuntimeRegistry) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::RuntimeRegistry".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ARRuntimeRegistry = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARRuntimeStats) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::RuntimeRegistry::Stats".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARRuntimeStats = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ARQueryAttribute) {
+        let v = rubun_lookup_const_path(c"ActiveRecord::Relation::QueryAttribute".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ARQueryAttribute = v; rubun_gc_pin(v); }
+    }
+    if nil_p(m_ASNullLock) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Concurrency::NullLock".as_ptr());
+        if rb_type_p(v, RUBY_T_MODULE) { m_ASNullLock = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_Monitor) {
+        let v = rubun_lookup_const_path(c"Monitor".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_Monitor = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ASLoadInterlockMonitor) {
+        let v = rubun_lookup_const_path(c"ActiveSupport::Concurrency::LoadInterlockAwareMonitor".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ASLoadInterlockMonitor = v; rubun_gc_pin(v); }
+    }
+    if nil_p(c_ConcurrentAtomicFixnum) {
+        let v = rubun_lookup_const_path(c"Concurrent::AtomicFixnum".as_ptr());
+        if rb_type_p(v, RUBY_T_CLASS) { c_ConcurrentAtomicFixnum = v; rubun_gc_pin(v); }
     }
 
     let prev = rubun_installing;
@@ -3143,9 +4469,14 @@ pub unsafe fn install() {
             c_SQLite3Adapter = c_adp;
             c_SQLite3Stmt = c_stmt;
             c_SQLite3StmtPool = c_pool;
+            m_ARSQLite3DBStmts = m_ds;
             rubun_gc_pin(c_adp);
             rubun_gc_pin(c_stmt);
             rubun_gc_pin(c_pool);
+            rubun_gc_pin(m_ds);
+            SQLITE3_C_STEP_OK = c_method_owned_p(c_stmt, id_m_reset_bang)
+                && c_method_owned_p(c_stmt, id_m_bind_param)
+                && c_method_owned_p(c_stmt, id_m_step);
             id_orig_sqlite3_perform_query = rb_intern(c"__rubun_orig_sqlite3_perform_query".as_ptr());
             rubun_alias_once(m_ds, id_orig_sqlite3_perform_query, mid);
             rb_define_private_method(
@@ -3158,6 +4489,121 @@ pub unsafe fn install() {
             rubun_alias_once(c_pool, id_orig_sp_clear, id_m_clear);
             rb_define_method(c_pool, c"clear".as_ptr(), rubun_sp_clear as *const c_void, 0);
             rb_define_method(c_pool, c"reset".as_ptr(), rubun_sp_clear as *const c_void, 0);
+        }
+    }
+
+    // 1b. Wave 27: Fused SQLite3Adapter#select & #internal_exec_query
+    if !DONE_SQLITE3_FUSED
+        && DONE_SQLITE3
+        && !fast_skipped("sqlite3_fused_select")
+        && !nil_p(m_ActiveRecordMod)
+    {
+        let m_dbs = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::DatabaseStatements".as_ptr());
+        let c_abs = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::AbstractAdapter".as_ptr());
+        let m_s3q = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::SQLite3::Quoting".as_ptr());
+        let m_q = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::Quoting".as_ptr());
+        let mid_sel = rb_intern(c"select".as_ptr());
+        let mid_ieq = rb_intern(c"internal_exec_query".as_ptr());
+        if rb_type_p(m_dbs, RUBY_T_MODULE)
+            && rb_type_p(c_abs, RUBY_T_CLASS)
+            && rb_type_p(m_s3q, RUBY_T_MODULE)
+            && rb_type_p(m_q, RUBY_T_MODULE)
+            && rails_version_814(m_ActiveRecordMod)
+            && stock_method(m_dbs, mid_sel, b"/abstract/database_statements.rb")
+            && stock_method(m_dbs, mid_ieq, b"/abstract/database_statements.rb")
+            && stock_method(m_dbs, id_m_raw_execute, b"/abstract/database_statements.rb")
+            && stock_method(m_dbs, id_m_preprocess_query, b"/abstract/database_statements.rb")
+            && stock_method(m_dbs, id_m_handle_warnings, b"/abstract/database_statements.rb")
+            && stock_method(c_abs, id_m_log, b"/abstract_adapter.rb")
+            && stock_method(c_abs, id_m_with_raw_connection, b"/abstract_adapter.rb")
+            && stock_method(m_ARSQLite3DBStmts, id_m_cast_result, b"/sqlite3/database_statements.rb")
+            && stock_method(m_ARSQLite3DBStmts, id_m_write_query_p, b"/sqlite3/database_statements.rb")
+            && (stock_method(m_s3q, id_m_type_cast, b"/sqlite3/quoting.rb")
+                || c_method_owned_p(m_s3q, id_m_type_cast))
+            && stock_method(m_q, id_m_type_casted_binds, b"/abstract/quoting.rb")
+        {
+            DONE_SQLITE3_FUSED = true;
+            m_ARDBStmts = m_dbs;
+            c_ARAbstractAdapter = c_abs;
+            m_ARSQLite3Quoting = m_s3q;
+            m_ARQuoting = m_q;
+            for &v in &[m_dbs, c_abs, m_s3q, m_q] {
+                rubun_gc_pin(v);
+            }
+            for &mid in &[
+                id_m_perform_query,
+                id_m_raw_execute,
+                id_m_preprocess_query,
+                id_m_handle_warnings,
+                id_m_log,
+                id_m_with_raw_connection,
+                id_m_cast_result,
+                id_m_write_query_p,
+                id_m_type_cast,
+                id_m_type_casted_binds,
+                id_m_reset_bang,
+                id_m_bind_param,
+                id_m_step,
+            ] {
+                rubun_aot_id_add(mid);
+            }
+            id_orig_ar_select = rb_intern(c"__rubun_orig_ar_select".as_ptr());
+            rubun_alias_once(m_dbs, id_orig_ar_select, mid_sel);
+            rb_define_private_method(
+                m_dbs,
+                c"select".as_ptr(),
+                rubun_sqlite3_select as *const c_void,
+                -1,
+            );
+            id_orig_ar_internal_exec_query = rb_intern(c"__rubun_orig_ar_internal_exec_query".as_ptr());
+            rubun_alias_once(m_dbs, id_orig_ar_internal_exec_query, mid_ieq);
+            rb_define_method(
+                m_dbs,
+                c"internal_exec_query".as_ptr(),
+                rubun_sqlite3_internal_exec_query as *const c_void,
+                -1,
+            );
+            SQLITE3_FUSED_CHECKED_EPOCH = u64::MAX;
+        }
+    }
+
+    // 1c. Wave 27: Fast ActiveRecord::ConnectionAdapters::QueryCache#cache_sql
+    if !DONE_AR_QC
+        && DONE_SQLITE3
+        && !fast_skipped("sqlite3_query_cache")
+        && !nil_p(m_ActiveRecordMod)
+        && !nil_p(c_ConcurrentAtomicFixnum)
+    {
+        let m_qc = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::QueryCache".as_ptr());
+        let c_qcs = rubun_lookup_const_path(c"ActiveRecord::ConnectionAdapters::QueryCache::Store".as_ptr());
+        let mid_cs = rb_intern(c"cache_sql".as_ptr());
+        if rb_type_p(m_qc, RUBY_T_MODULE)
+            && rb_type_p(c_qcs, RUBY_T_CLASS)
+            && rails_version_814(m_ActiveRecordMod)
+            && stock_method(m_qc, mid_cs, b"/abstract/query_cache.rb")
+            && stock_method(m_qc, id_m_query_cache, b"/abstract/query_cache.rb")
+            && stock_method(c_qcs, id_m_compute_if_absent, b"/abstract/query_cache.rb")
+            && stock_method(c_ARResult, id_m_initialize_copy, b"/active_record/result.rb")
+        {
+            DONE_AR_QC = true;
+            m_ARQueryCacheMod = m_qc;
+            c_ARQueryCacheStore = c_qcs;
+            rubun_gc_pin(m_qc);
+            rubun_gc_pin(c_qcs);
+            rubun_aot_id_add(id_m_query_cache);
+            rubun_aot_id_add(id_m_compute_if_absent);
+            rubun_aot_id_add(id_m_initialize_copy);
+            id_orig_ar_cache_sql = rb_intern(c"__rubun_orig_ar_cache_sql".as_ptr());
+            rubun_alias_once(m_qc, id_orig_ar_cache_sql, mid_cs);
+            let sym_orig_cs = id2sym(id_orig_ar_cache_sql);
+            rb_funcallv(m_qc, rb_intern(c"public".as_ptr()), 1, &sym_orig_cs);
+            rb_define_private_method(
+                m_qc,
+                c"cache_sql".as_ptr(),
+                rubun_ar_cache_sql as *const c_void,
+                3,
+            );
+            SQLITE3_QC_CHECKED_EPOCH = u64::MAX;
         }
     }
 

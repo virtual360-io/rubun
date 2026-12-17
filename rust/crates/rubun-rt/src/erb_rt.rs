@@ -303,7 +303,10 @@ static mut id_orig_erb_unwrapped: ID = 0;
 static mut id_orig_xml_name_esc: ID = 0;
 static mut id_orig_tag_options: ID = 0;
 static mut id_orig_content_tag_string: ID = 0;
+static mut id_orig_tag_string: ID = 0;
 static mut id_orig_self_closing_tag_string: ID = 0;
+static mut id_m_source_rx: ID = 0;
+static mut sym_escape: VALUE = QNIL;
 static mut id_orig_dom_id: ID = 0;
 static mut id_orig_safe_join: ID = 0;
 static mut id_orig_token_list: ID = 0;
@@ -2032,6 +2035,46 @@ unsafe extern "C" fn rubun_tb_content_tag_string(
     sb
 }
 
+unsafe extern "C" fn rubun_tb_tag_string(
+    argc: c_int,
+    argv: *mut VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if rb_block_given_p() == 0 && !nil_p(rubun_cSafeBuffer) {
+        let kw = rb_keyword_given_p();
+        if kw == 0 && (argc == 2 || argc == 3) {
+            let mut a4 = [
+                *argv.offset(0),
+                if argc == 3 { *argv.offset(1) } else { QNIL },
+                if argc == 3 { *argv.offset(2) } else { *argv.offset(1) },
+                QTRUE,
+            ];
+            return rubun_tb_content_tag_string(4, a4.as_mut_ptr(), self_val);
+        } else if kw != 0 && (argc == 3 || argc == 4) {
+            let kwh = *argv.offset((argc - 1) as isize);
+            if exact_hash_p(kwh) && rhash_size(kwh) == 1 {
+                let esc = rb_hash_lookup2(kwh, sym_escape, QUNDEF);
+                if esc != QUNDEF {
+                    let mut a4 = [
+                        *argv.offset(0),
+                        if argc == 4 { *argv.offset(1) } else { QNIL },
+                        if argc == 4 { *argv.offset(2) } else { *argv.offset(1) },
+                        esc,
+                    ];
+                    return rubun_tb_content_tag_string(4, a4.as_mut_ptr(), self_val);
+                }
+            }
+        }
+    }
+    rb_funcall_passing_block_kw(
+        self_val,
+        id_orig_tag_string,
+        argc,
+        argv as *const VALUE,
+        rb_pass_called_keywords(),
+    )
+}
+
 unsafe extern "C" fn rubun_tb_self_closing_tag_string(
     argc: c_int,
     argv: *mut VALUE,
@@ -3099,10 +3142,11 @@ unsafe fn rubun_dom_id_lookup(cls: VALUE) -> *mut RubunDomIdCache {
         (((cls as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (DOM_ID_CACHE_CAP - 1);
     let e = ptr::addr_of_mut!(rubun_dom_id_cache[slot]);
     let ep = rubun_mixin_epoch
-        .wrapping_add(rubun_wave26_url_epoch)
         .wrapping_add(rubun_ar_read_epoch)
-        .wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id_to_model)] as u64)
-        .wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id_to_key)] as u64);
+        .wrapping_add(rubun_epoch_for_id(id_to_model))
+        .wrapping_add(rubun_epoch_for_id(id_to_key))
+        .wrapping_add(rubun_epoch_for_id(id_m_id_erb))
+        .wrapping_add(rubun_epoch_for_id(id__read_attribute_erb));
     if (*e).klass == cls && (*e).epoch == ep {
         return e;
     }
@@ -3168,7 +3212,6 @@ unsafe fn rubun_dom_id_lookup(cls: VALUE) -> *mut RubunDomIdCache {
     ptr::null_mut()
 }
 
-#[inline(always)]
 unsafe fn rubun_dom_id_format_fixnum(
     idv: VALUE,
     pk: VALUE,
@@ -3222,7 +3265,6 @@ unsafe fn rubun_dom_id_format_fixnum(
     out
 }
 
-#[inline(always)]
 unsafe fn rubun_dom_id_format_new(
     pk: VALUE,
     pklen: isize,
@@ -3336,10 +3378,17 @@ unsafe fn rubun_av_options_for_select_ok(view: VALUE) -> bool {
     if nil_p(rubun_mFormOptionsHelper) || nil_p(rubun_cTagBuilder) || special_const_p(view) {
         return false;
     }
+    if id_tag_builder_m == 0 {
+        id_tag_builder_m = rb_intern(c"tag_builder".as_ptr());
+    }
     let cls = rbasic_class(view);
-    let ep = rubun_const_epoch
-        .wrapping_add(rubun_mixin_epoch)
-        .wrapping_add(rubun_wave26_url_epoch);
+    let ep = rubun_mixin_epoch
+        .wrapping_add(rubun_epoch_for_id(id_option_text_and_value))
+        .wrapping_add(rubun_epoch_for_id(id_option_html_attributes))
+        .wrapping_add(rubun_epoch_for_id(id_option_value_selected_p))
+        .wrapping_add(rubun_epoch_for_id(id_extract_selected_and_disabled))
+        .wrapping_add(rubun_epoch_for_id(id_tag_builder_m))
+        .wrapping_add(rubun_epoch_for_id(id_m_option));
     let slot =
         (((cls as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize & (OPT_SEL_OK_CAP - 1);
     let ce = ptr::addr_of_mut!(rubun_opt_sel_ok_cache[slot]);
@@ -3349,9 +3398,6 @@ unsafe fn rubun_av_options_for_select_ok(view: VALUE) -> bool {
         && (*ce).epoch == ep
     {
         return (*ce).ok != 0;
-    }
-    if id_tag_builder_m == 0 {
-        id_tag_builder_m = rb_intern(c"tag_builder".as_ptr());
     }
     let ok = inherited_stock_method(
         cls,
@@ -3755,18 +3801,28 @@ unsafe extern "C" fn rubun_utils_escape_fragment(_self: VALUE, frag: VALUE) -> V
 const ROUTE_PLAN_CAP: usize = 4096;
 const ROUTE_PLAN_MAX_SEGS: usize = 8;
 
+const REQ_KIND_NONE: u8 = 0;
+const REQ_KIND_DIGITS: u8 = 1;     /* \d+ (or [0-9]+) */
+const REQ_KIND_DNS_SLUG: u8 = 2;   /* [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])? */
+const REQ_KIND_SLUG_US: u8 = 3;    /* [a-z0-9_-]+ */
+const REQ_KIND_SLUG_DASH: u8 = 4;  /* [a-z0-9-]+ */
+const REQ_KIND_NO_SLASH: u8 = 5;   /* [^/]+ */
+const REQ_KIND_REGEXP: u8 = 6;     /* fallback Regexp in dense rubun_route_plan_rx_pool */
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct RubunRoutePlan {
     helper_obj: VALUE,
     eligible: c_int, /* 1 = fast-path eligible, -1 = ineligible */
-    has_reqs: c_int, /* 1 if route.path.requirements has Regexps in rubun_route_plan_reqs */
-    slot: c_int,
+    has_reqs: c_int, /* 1 if any segment has a constraint check */
     n_args: c_int,   /* required_parts.size */
     n_segs: c_int,   /* literal segments count (n_args + 1) */
     segs: [*mut c_char; ROUTE_PLAN_MAX_SEGS],
     seg_lens: [c_long; ROUTE_PLAN_MAX_SEGS],
-    arg_map: [c_int; ROUTE_PLAN_MAX_SEGS], /* maps positional parameter slot -> args[idx] */
+    arg_map: [c_int; ROUTE_PLAN_MAX_SEGS], /* maps segment i -> required_parts index */
+    req_syms: [VALUE; ROUTE_PLAN_MAX_SEGS], /* static Symbol for segment i (e.g. :slug, :id) */
+    req_kind: [u8; ROUTE_PLAN_MAX_SEGS],
+    req_rx_idx: [u16; ROUTE_PLAN_MAX_SEGS],
     static_len: c_long,
 }
 
@@ -3774,18 +3830,171 @@ const EMPTY_ROUTE_PLAN: RubunRoutePlan = RubunRoutePlan {
     helper_obj: 0,
     eligible: 0,
     has_reqs: 0,
-    slot: 0,
     n_args: 0,
     n_segs: 0,
     segs: [ptr::null_mut(); ROUTE_PLAN_MAX_SEGS],
     seg_lens: [0; ROUTE_PLAN_MAX_SEGS],
     arg_map: [0; ROUTE_PLAN_MAX_SEGS],
+    req_syms: [QNIL; ROUTE_PLAN_MAX_SEGS],
+    req_kind: [REQ_KIND_NONE; ROUTE_PLAN_MAX_SEGS],
+    req_rx_idx: [0; ROUTE_PLAN_MAX_SEGS],
     static_len: 0,
 };
 
 static mut rubun_route_plans: [RubunRoutePlan; ROUTE_PLAN_CAP] = [EMPTY_ROUTE_PLAN; ROUTE_PLAN_CAP];
 static mut rubun_route_plan_helpers: VALUE = QNIL;
-static mut rubun_route_plan_reqs: VALUE = QNIL;
+static mut rubun_route_plan_rx_pool: VALUE = QNIL;
+
+unsafe fn classify_route_req_rx(rx: VALUE) -> u8 {
+    if nil_p(rx) || !rb_type_p(rx, RUBY_T_REGEXP) {
+        return REQ_KIND_NONE;
+    }
+    let src = rb_funcallv(rx, id_m_source_rx, 0, ptr::null());
+    if !exact_str_p(src) {
+        return REQ_KIND_REGEXP;
+    }
+    let b = std::slice::from_raw_parts(rstring_ptr(src), rstring_len(src) as usize);
+    /* Journey wraps requirements in /\A(?-mix:<pat>)\Z/ or /\A<pat>\Z/ */
+    let inner = if b.starts_with(b"\\A(?-mix:") && b.ends_with(b")\\Z") && b.len() > 12 {
+        &b[9..b.len() - 3]
+    } else if b.starts_with(b"\\A") && (b.ends_with(b"\\Z") || b.ends_with(b"\\z")) && b.len() > 4 {
+        &b[2..b.len() - 2]
+    } else {
+        return REQ_KIND_REGEXP;
+    };
+    match inner {
+        b"\\d+" | b"[0-9]+" => REQ_KIND_DIGITS,
+        b"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?" => REQ_KIND_DNS_SLUG,
+        b"[a-z0-9_-]+" | b"[a-z0-9\\-_]+" => REQ_KIND_SLUG_US,
+        b"[a-z0-9-]+" | b"[a-z0-9\\-]+" => REQ_KIND_SLUG_DASH,
+        b"[^/]+" => REQ_KIND_NO_SLASH,
+        _ => REQ_KIND_REGEXP,
+    }
+}
+
+#[inline]
+unsafe fn route_req_matches(kind: u8, rx_idx: u16, pv: VALUE) -> bool {
+    match kind {
+        REQ_KIND_NONE => true,
+        REQ_KIND_DIGITS => {
+            if fixnum_p(pv) {
+                return fix2long(pv) >= 0;
+            }
+            if exact_str_p(pv) {
+                let len = rstring_len(pv) as usize;
+                if len == 0 {
+                    return false;
+                }
+                let bs = std::slice::from_raw_parts(rstring_ptr(pv), len);
+                return bs.iter().all(|&c| c >= b'0' && c <= b'9');
+            }
+            false
+        }
+        REQ_KIND_DNS_SLUG => {
+            if fixnum_p(pv) {
+                return fix2long(pv) >= 0;
+            }
+            if exact_str_p(pv) {
+                let len = rstring_len(pv) as usize;
+                if len == 0 || len > 63 {
+                    return false;
+                }
+                let bs = std::slice::from_raw_parts(rstring_ptr(pv), len);
+                let is_alnum = |c: u8| (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9');
+                if !is_alnum(bs[0]) || !is_alnum(bs[len - 1]) {
+                    return false;
+                }
+                return bs.iter().all(|&c| is_alnum(c) || c == b'-');
+            }
+            false
+        }
+        REQ_KIND_SLUG_US => {
+            if fixnum_p(pv) {
+                return fix2long(pv) >= 0;
+            }
+            if exact_str_p(pv) {
+                let len = rstring_len(pv) as usize;
+                if len == 0 {
+                    return false;
+                }
+                let bs = std::slice::from_raw_parts(rstring_ptr(pv), len);
+                return bs
+                    .iter()
+                    .all(|&c| (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-');
+            }
+            false
+        }
+        REQ_KIND_SLUG_DASH => {
+            if fixnum_p(pv) {
+                return fix2long(pv) >= 0;
+            }
+            if exact_str_p(pv) {
+                let len = rstring_len(pv) as usize;
+                if len == 0 {
+                    return false;
+                }
+                let bs = std::slice::from_raw_parts(rstring_ptr(pv), len);
+                return bs
+                    .iter()
+                    .all(|&c| (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-');
+            }
+            false
+        }
+        REQ_KIND_NO_SLASH => {
+            if fixnum_p(pv) {
+                return true;
+            }
+            if exact_str_p(pv) {
+                let len = rstring_len(pv) as usize;
+                if len == 0 {
+                    return false;
+                }
+                let bs = std::slice::from_raw_parts(rstring_ptr(pv), len);
+                return !bs.contains(&b'/') && !bs.contains(&b'\n');
+            }
+            false
+        }
+        REQ_KIND_REGEXP => {
+            if nil_p(rubun_route_plan_rx_pool)
+                || (rx_idx as isize) >= rarray_len(rubun_route_plan_rx_pool)
+            {
+                return false;
+            }
+            let rx = rarray_aref(rubun_route_plan_rx_pool, rx_idx as isize);
+            let pstr = if fixnum_p(pv) {
+                let mut nb = [0u8; 32];
+                let n = fix2long(pv);
+                let neg = n < 0;
+                let mut u: u64 = if neg {
+                    (-(n + 1)) as u64 + 1
+                } else {
+                    n as u64
+                };
+                let mut idx = nb.len();
+                loop {
+                    idx -= 1;
+                    nb[idx] = b'0' + (u % 10) as u8;
+                    u /= 10;
+                    if u == 0 {
+                        break;
+                    }
+                }
+                if neg {
+                    idx -= 1;
+                    nb[idx] = b'-';
+                }
+                rb_usascii_str_new(
+                    nb.as_ptr().add(idx) as *const c_char,
+                    (nb.len() - idx) as c_long,
+                )
+            } else {
+                pv
+            };
+            rtest(rb_funcallv(rx, id_match_p, 1, &pstr))
+        }
+        _ => false,
+    }
+}
 
 unsafe fn rubun_route_plan_fail(plan: *mut RubunRoutePlan) -> *mut RubunRoutePlan {
     for i in 0..ROUTE_PLAN_MAX_SEGS {
@@ -3826,7 +4035,6 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
     rb_ary_store(rubun_route_plan_helpers, slot as c_long, helper);
     *plan = EMPTY_ROUTE_PLAN;
     (*plan).helper_obj = helper;
-    (*plan).slot = slot as c_int;
     (*plan).eligible = -1;
 
     let route = rb_attr_get(helper, id_ivar_route);
@@ -3896,7 +4104,7 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
         }
     }
 
-    /* Inspect route.path.requirements (constrained routes -> cache anchored Regexps per slot!) */
+    /* Inspect route.path.requirements: classify common patterns in pure C, store exotic Regexps densely! */
     let mut tests_hash = QNIL;
     let mut has_reqs: c_int = 0;
     let rpath = rb_attr_get(route, id_ivar_path);
@@ -3921,7 +4129,6 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
                 matched_reqs += 1;
             }
         }
-        /* Reject if any requirement targets a non-required part (e.g. :format or custom key) */
         if matched_reqs != n_reqs {
             return plan;
         }
@@ -3943,6 +4150,7 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
     let mut cur_len: usize = 0;
     let mut seg_i: usize = 0;
     let mut seg_rxs = [QNIL; ROUTE_PLAN_MAX_SEGS];
+    let mut seg_syms = [QNIL; ROUTE_PLAN_MAX_SEGS];
     let nparts = rarray_len(parts);
     for i in 0..nparts {
         let item = *rarray_const_ptr(parts).offset(i);
@@ -3955,13 +4163,15 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             cur_len += ilen;
         } else if !nil_p(rubun_cJourneyParam) && rtest(rb_obj_is_kind_of(item, rubun_cJourneyParam))
         {
-            /* Reject glob segments (ESCAPE_PATH) — safe before and after eager_load! */
             if !nil_p(rubun_journey_escape_segment)
                 && rstruct_get(item, 1) != rubun_journey_escape_segment
             {
                 return rubun_route_plan_fail(plan);
             }
-            let pname = rstruct_get(item, 0); /* Parameter = Struct.new(:name, :escaper) */
+            let pname = rstruct_get(item, 0);
+            if !static_sym_p(pname) {
+                return rubun_route_plan_fail(plan);
+            }
             let mut matched: c_int = -1;
             let req_len = rarray_len(req_parts);
             for k in 0..(n_args as isize) {
@@ -3973,6 +4183,7 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             if matched < 0 || (seg_i as c_int) >= n_args {
                 return rubun_route_plan_fail(plan);
             }
+            seg_syms[seg_i] = pname;
             if has_reqs != 0 {
                 seg_rxs[seg_i] = rb_hash_lookup2(tests_hash, pname, QNIL);
             }
@@ -3989,7 +4200,6 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             seg_i += 1;
             cur_len = 0;
         } else if !nil_p(rubun_cJourneyFmt) && rtest(rb_obj_is_kind_of(item, rubun_cJourneyFmt)) {
-            /* Child Format: only allow if it's purely optional (.:format) which evaluates to "" */
             let cparts = rb_attr_get(item, id_ivar_parts);
             if !rb_type_p(cparts, RUBY_T_ARRAY) || rarray_len(cparts) != 2 {
                 return rubun_route_plan_fail(plan);
@@ -4001,7 +4211,6 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             if rstruct_get(cp1, 0) != sym_format {
                 return rubun_route_plan_fail(plan);
             }
-            /* Safe to skip optional (.:format) since :format is not in @options or args! */
         } else {
             return rubun_route_plan_fail(plan);
         }
@@ -4021,15 +4230,36 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
     (*plan).n_args = n_args;
     (*plan).n_segs = (seg_i + 1) as c_int;
     (*plan).has_reqs = has_reqs;
-    if has_reqs != 0 {
-        if nil_p(rubun_route_plan_reqs) {
-            rubun_route_plan_reqs =
-                rb_ary_new_capa((ROUTE_PLAN_CAP * ROUTE_PLAN_MAX_SEGS) as c_long);
-            rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_reqs));
-        }
-        let base_idx = slot * ROUTE_PLAN_MAX_SEGS;
-        for si in 0..(n_args as usize) {
-            rb_ary_store(rubun_route_plan_reqs, (base_idx + si) as c_long, seg_rxs[si]);
+    for si in 0..(n_args as usize) {
+        (*plan).req_syms[si] = seg_syms[si];
+        if has_reqs != 0 && !nil_p(seg_rxs[si]) {
+            let kind = classify_route_req_rx(seg_rxs[si]);
+            (*plan).req_kind[si] = kind;
+            if kind == REQ_KIND_REGEXP {
+                if nil_p(rubun_route_plan_rx_pool) {
+                    rubun_route_plan_rx_pool = rb_ary_new_capa(16);
+                    rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_rx_pool));
+                }
+                let pool_len = rarray_len(rubun_route_plan_rx_pool) as usize;
+                let mut found_idx: Option<usize> = None;
+                for pi in 0..pool_len {
+                    if rarray_aref(rubun_route_plan_rx_pool, pi as isize) == seg_rxs[si] {
+                        found_idx = Some(pi);
+                        break;
+                    }
+                }
+                let idx = match found_idx {
+                    Some(pi) => pi,
+                    None => {
+                        if pool_len >= 4096 {
+                            return rubun_route_plan_fail(plan);
+                        }
+                        rb_ary_push(rubun_route_plan_rx_pool, seg_rxs[si]);
+                        pool_len
+                    }
+                };
+                (*plan).req_rx_idx[si] = idx as u16;
+            }
         }
     }
     (*plan).eligible = 1;
@@ -4092,9 +4322,16 @@ unsafe fn url_ctx_can_skip_url_options(t: VALUE) -> bool {
     }
     let req_cls = rbasic_class(req);
 
-    let ep = rubun_const_epoch
-        .wrapping_add(rubun_mixin_epoch)
-        .wrapping_add(rubun_wave26_url_epoch);
+    let ep = rubun_mixin_epoch
+        .wrapping_add(rubun_epoch_for_id(id_url_options))
+        .wrapping_add(rubun_epoch_for_id(id_optimize_routes_p))
+        .wrapping_add(rubun_epoch_for_id(id__routes))
+        .wrapping_add(rubun_epoch_for_id(id_default_url_options))
+        .wrapping_add(rubun_epoch_for_id(id_m_controller))
+        .wrapping_add(rubun_epoch_for_id(id_m_routes))
+        .wrapping_add(rubun_epoch_for_id(id_m_script_name))
+        .wrapping_add(rubun_epoch_for_id(id_m_original_script_name))
+        .wrapping_add(rubun_epoch_for_id(id_m_engine_script_name));
     let hash = ((t_cls as u64) >> 4)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ ((ctrl_cls as u64) >> 4).wrapping_mul(0x517c_c1b7_2722_0a95)
@@ -4398,6 +4635,10 @@ fn append_www_form_bytes(buf: &mut [u8; 512], pos: &mut usize, src: &[u8]) -> bo
 const MAX_URL_QUERY_KVS: usize = 8;
 
 struct MultiQueryCollector {
+    plan: *const RubunRoutePlan,
+    kw_mode: bool,
+    kw_vals: [VALUE; ROUTE_PLAN_MAX_SEGS],
+    kw_found_mask: u32,
     keys: [VALUE; MAX_URL_QUERY_KVS],
     vals: [VALUE; MAX_URL_QUERY_KVS],
     count: usize,
@@ -4411,6 +4652,39 @@ unsafe extern "C" fn multi_query_kv_cb(k: VALUE, v: VALUE, arg: VALUE) -> c_int 
     if !symbol_p(k) && !exact_str_p(k) {
         ctx.ok = false;
         return ST_STOP;
+    }
+    if ctx.kw_mode {
+        let plan = &*ctx.plan;
+        let n_args = plan.n_args as usize;
+        let mut matched_seg: Option<usize> = None;
+        if static_sym_p(k) {
+            for si in 0..n_args {
+                if plan.req_syms[si] == k {
+                    matched_seg = Some(si);
+                    break;
+                }
+            }
+        } else if exact_str_p(k) {
+            let kb = std::slice::from_raw_parts(rstring_ptr(k), rstring_len(k) as usize);
+            for si in 0..n_args {
+                let rs = rb_sym2str(plan.req_syms[si]);
+                let rb = std::slice::from_raw_parts(rstring_ptr(rs), rstring_len(rs) as usize);
+                if kb == rb {
+                    matched_seg = Some(si);
+                    break;
+                }
+            }
+        }
+        if let Some(si) = matched_seg {
+            let bit = 1u32 << si;
+            if (ctx.kw_found_mask & bit) != 0 {
+                ctx.ok = false;
+                return ST_STOP;
+            }
+            ctx.kw_found_mask |= bit;
+            ctx.kw_vals[si] = v;
+            return ST_CONTINUE;
+        }
     }
     let ks = if symbol_p(k) { rb_sym2str(k) } else { k };
     let kbytes = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
@@ -4449,7 +4723,6 @@ unsafe extern "C" fn multi_query_kv_cb(k: VALUE, v: VALUE, arg: VALUE) -> c_int 
     ST_CONTINUE
 }
 
-#[inline(always)]
 unsafe fn rubun_url_helper_call_impl(
     self_val: VALUE,
     t: VALUE,
@@ -4461,21 +4734,30 @@ unsafe fn rubun_url_helper_call_impl(
 ) -> VALUE {
     let has_opts = !nil_p(inner_options)
         && exact_hash_p(inner_options)
-        && (rhash_size(inner_options) as usize) <= MAX_URL_QUERY_KVS;
+        && (rhash_size(inner_options) as usize) <= (MAX_URL_QUERY_KVS + ROUTE_PLAN_MAX_SEGS);
     if (nil_p(inner_options) || has_opts)
         && url_strategy == rubun_rs_PATH
         && rb_type_p(args, RUBY_T_ARRAY)
     {
         let plan = rubun_route_plan_for(self_val);
-        if (*plan).eligible == 1 && rarray_len(args) == ((*plan).n_args as isize) {
+        let n_args = (*plan).n_args as usize;
+        let args_len = rarray_len(args) as usize;
+        let pos_mode = args_len == n_args;
+        let kw_mode = !pos_mode && args_len == 0 && n_args > 0 && has_opts;
+        if (*plan).eligible == 1 && (pos_mode || kw_mode) {
             let mut q_kstrs = [QNIL; MAX_URL_QUERY_KVS];
             let mut q_vals = [QNIL; MAX_URL_QUERY_KVS];
             let mut q_cnt: usize = 0;
+            let mut kw_vals = [QNIL; ROUTE_PLAN_MAX_SEGS];
             let mut anchor_val = QNIL;
             let mut query_ok = !has_opts;
 
             if has_opts {
                 let mut col = MultiQueryCollector {
+                    plan,
+                    kw_mode,
+                    kw_vals: [QNIL; ROUTE_PLAN_MAX_SEGS],
+                    kw_found_mask: 0,
                     keys: [QNIL; MAX_URL_QUERY_KVS],
                     vals: [QNIL; MAX_URL_QUERY_KVS],
                     count: 0,
@@ -4488,84 +4770,93 @@ unsafe fn rubun_url_helper_call_impl(
                     multi_query_kv_cb,
                     &mut col as *mut MultiQueryCollector as VALUE,
                 );
-                if col.ok {
-                    let route = rb_attr_get(self_val, id_ivar_route);
-                    let rparts = if !nil_p(route) {
-                        rb_attr_get(route, id_ivar_parts)
-                    } else {
-                        QNIL
-                    };
-                    let rdefaults = if !nil_p(route) {
-                        rb_attr_get(route, id_ivar_defaults)
-                    } else {
-                        QNIL
-                    };
-                    let mut all_ok = exact_ary_p(rparts);
-                    let plen = if all_ok { rarray_len(rparts) } else { 0 };
-                    let mut seen_kstrs = [QNIL; MAX_URL_QUERY_KVS];
-                    let mut seen_cnt: usize = 0;
-
-                    for ci in 0..col.count {
-                        if !all_ok {
-                            break;
-                        }
-                        let k = col.keys[ci];
-                        let ks = if symbol_p(k) { rb_sym2str(k) } else { k };
-                        let kbytes =
-                            std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
-                        /* Reject duplicate String+Symbol key for the same name */
-                        for sj in 0..seen_cnt {
-                            let sk = seen_kstrs[sj];
-                            let sbytes = std::slice::from_raw_parts(
-                                rstring_ptr(sk),
-                                rstring_len(sk) as usize,
-                            );
-                            if sbytes == kbytes {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        if !all_ok {
-                            break;
-                        }
-                        seen_kstrs[seen_cnt] = ks;
-                        seen_cnt += 1;
-
-                        let ksym = if symbol_p(k) {
-                            k
-                        } else {
-                            id2sym(rb_intern2(
-                                rstring_ptr(ks) as *const c_char,
-                                rstring_len(ks) as c_long,
-                            ))
-                        };
-                        for pi in 0..plen {
-                            if rarray_aref(rparts, pi) == ksym {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        if all_ok
-                            && exact_hash_p(rdefaults)
-                            && rb_hash_lookup2(rdefaults, ksym, QUNDEF) != QUNDEF
-                        {
-                            all_ok = false;
-                        }
-                        if all_ok && !nil_p(col.vals[ci]) {
-                            q_kstrs[q_cnt] = ks;
-                            q_vals[q_cnt] = col.vals[ci];
-                            q_cnt += 1;
-                        }
-                    }
-                    if all_ok {
+                let kw_complete = !kw_mode || col.kw_found_mask == ((1u32 << n_args) - 1);
+                if col.ok && kw_complete {
+                    if col.count == 0 {
+                        kw_vals = col.kw_vals;
                         anchor_val = col.anchor_val;
                         query_ok = true;
+                    } else {
+                        let route = rb_attr_get(self_val, id_ivar_route);
+                        let rparts = if !nil_p(route) {
+                            rb_attr_get(route, id_ivar_parts)
+                        } else {
+                            QNIL
+                        };
+                        let rdefaults = if !nil_p(route) {
+                            rb_attr_get(route, id_ivar_defaults)
+                        } else {
+                            QNIL
+                        };
+                        let mut all_ok = exact_ary_p(rparts);
+                        let plen = if all_ok { rarray_len(rparts) } else { 0 };
+                        let mut seen_kstrs = [QNIL; MAX_URL_QUERY_KVS];
+                        let mut seen_cnt: usize = 0;
+
+                        for ci in 0..col.count {
+                            if !all_ok {
+                                break;
+                            }
+                            let k = col.keys[ci];
+                            let ks = if symbol_p(k) { rb_sym2str(k) } else { k };
+                            let kbytes = std::slice::from_raw_parts(
+                                rstring_ptr(ks),
+                                rstring_len(ks) as usize,
+                            );
+                            for sj in 0..seen_cnt {
+                                let sk = seen_kstrs[sj];
+                                let sbytes = std::slice::from_raw_parts(
+                                    rstring_ptr(sk),
+                                    rstring_len(sk) as usize,
+                                );
+                                if sbytes == kbytes {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if !all_ok {
+                                break;
+                            }
+                            seen_kstrs[seen_cnt] = ks;
+                            seen_cnt += 1;
+
+                            let ksym = if symbol_p(k) {
+                                k
+                            } else {
+                                id2sym(rb_intern2(
+                                    rstring_ptr(ks) as *const c_char,
+                                    rstring_len(ks) as c_long,
+                                ))
+                            };
+                            for pi in 0..plen {
+                                if rarray_aref(rparts, pi) == ksym {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if all_ok
+                                && exact_hash_p(rdefaults)
+                                && rb_hash_lookup2(rdefaults, ksym, QUNDEF) != QUNDEF
+                            {
+                                all_ok = false;
+                            }
+                            if all_ok && !nil_p(col.vals[ci]) {
+                                q_kstrs[q_cnt] = ks;
+                                q_vals[q_cnt] = col.vals[ci];
+                                q_cnt += 1;
+                            }
+                        }
+                        if all_ok {
+                            kw_vals = col.kw_vals;
+                            anchor_val = col.anchor_val;
+                            query_ok = true;
+                        }
                     }
                 }
             }
 
             if query_ok {
-                /* Wave 26: Fast zero-alloc context check skips url_options Hash dup/freeze! */
+                /* Fast zero-alloc context check skips url_options Hash dup/freeze! */
                 let ctx_ok = if url_ctx_can_skip_url_options(t) {
                     true
                 } else {
@@ -4619,17 +4910,19 @@ unsafe fn rubun_url_helper_call_impl(
                 };
 
                 if ctx_ok {
-                    /* Fast path: parameterize args, validate requirements, build path in ONE String! */
+                    /* Fast path: parameterize args, validate requirements in pure C, build path in ONE String! */
                     let mut pvals = [QNIL; ROUTE_PLAN_MAX_SEGS];
-                    let n_args = (*plan).n_args as usize;
                     let has_reqs = (*plan).has_reqs != 0;
-                    let req_base = ((*plan).slot as usize) * ROUTE_PLAN_MAX_SEGS;
                     let mut est: c_long = (*plan).static_len + 32;
                     static mut ic_to_param: RubunIC = RubunIC::new();
                     let mut ok = true;
 
                     for i in 0..n_args {
-                        let a = *rarray_const_ptr(args).offset((*plan).arg_map[i] as isize);
+                        let a = if kw_mode {
+                            kw_vals[i]
+                        } else {
+                            *rarray_const_ptr(args).offset((*plan).arg_map[i] as isize)
+                        };
                         let pv = if exact_str_p(a) {
                             let alen = rstring_len(a);
                             if alen == 0 {
@@ -4653,41 +4946,12 @@ unsafe fn rubun_url_helper_call_impl(
                         };
 
                         if has_reqs {
-                            let rx = rarray_aref(rubun_route_plan_reqs, (req_base + i) as isize);
-                            if !nil_p(rx) {
-                                let pstr = if fixnum_p(pv) {
-                                    let mut nb = [0u8; 32];
-                                    let n = fix2long(pv);
-                                    let neg = n < 0;
-                                    let mut u: u64 = if neg {
-                                        (-(n + 1)) as u64 + 1
-                                    } else {
-                                        n as u64
-                                    };
-                                    let mut idx = nb.len();
-                                    loop {
-                                        idx -= 1;
-                                        nb[idx] = b'0' + (u % 10) as u8;
-                                        u /= 10;
-                                        if u == 0 {
-                                            break;
-                                        }
-                                    }
-                                    if neg {
-                                        idx -= 1;
-                                        nb[idx] = b'-';
-                                    }
-                                    rb_usascii_str_new(
-                                        nb.as_ptr().add(idx) as *const c_char,
-                                        (nb.len() - idx) as c_long,
-                                    )
-                                } else {
-                                    pv
-                                };
-                                if !rtest(rb_funcallv(rx, id_match_p, 1, &pstr)) {
-                                    ok = false;
-                                    break;
-                                }
+                            let kind = (*plan).req_kind[i];
+                            if kind != REQ_KIND_NONE
+                                && !route_req_matches(kind, (*plan).req_rx_idx[i], pv)
+                            {
+                                ok = false;
+                                break;
                             }
                         }
                         pvals[i] = pv;
@@ -6261,7 +6525,7 @@ pub unsafe fn rubun_erb_install_fastpaths() {
         rubun_pin_static(ptr::addr_of_mut!(rubun_erb_app_prefix));
         rubun_pin_static(ptr::addr_of_mut!(rubun_tag_ok_klasses));
         rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_helpers));
-        rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_reqs));
+        rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_rx_pool));
         rubun_pin_static(ptr::addr_of_mut!(rubun_url_ctx_objs));
         rubun_pin_static(ptr::addr_of_mut!(rubun_opt_sel_klasses));
         rubun_erb_init_enc_indices();
@@ -6323,11 +6587,37 @@ pub unsafe fn rubun_erb_install_fastpaths() {
         id_required_parts = rb_intern(c"required_parts".as_ptr());
         id_reqs_missing_keys_check = rb_intern(c"requirements_for_missing_keys_check".as_ptr());
         id_match_p = rb_intern(c"match?".as_ptr());
+        id_m_source_rx = rb_intern(c"source".as_ptr());
+        sym_escape = id2sym(rb_intern(c"escape".as_ptr()));
         id_option_text_and_value = rb_intern(c"option_text_and_value".as_ptr());
         id_option_html_attributes = rb_intern(c"option_html_attributes".as_ptr());
         id_option_value_selected_p = rb_intern(c"option_value_selected?".as_ptr());
         id_extract_selected_and_disabled = rb_intern(c"extract_selected_and_disabled".as_ptr());
         id_m_option = rb_intern(c"option".as_ptr());
+        id_tag_builder_m = rb_intern(c"tag_builder".as_ptr());
+        for &wid in &[
+            id_to_model,
+            id_to_key,
+            id_m_id_erb,
+            id__read_attribute_erb,
+            id_url_options,
+            id_optimize_routes_p,
+            id__routes,
+            id_default_url_options,
+            id_m_controller,
+            id_m_routes,
+            id_m_script_name,
+            id_m_original_script_name,
+            id_m_engine_script_name,
+            id_option_text_and_value,
+            id_option_html_attributes,
+            id_option_value_selected_p,
+            id_extract_selected_and_disabled,
+            id_tag_builder_m,
+            id_m_option,
+        ] {
+            rubun_aot_id_add(wid);
+        }
         id_notifier_ivar = rb_intern(c"@notifier".as_ptr());
         id_listening = rb_intern(c"listening?".as_ptr());
 
@@ -6803,6 +7093,31 @@ pub unsafe fn rubun_erb_install_fastpaths() {
                                         0,
                                         1,
                                     );
+                                    let id_ts = rb_intern(c"tag_string".as_ptr());
+                                    id_orig_tag_string = rb_intern(c"_rubun_orig_tag_string".as_ptr());
+                                    if !fast_skipped("av_tag_string")
+                                        && !rubun_orig_installed(cTB, id_orig_tag_string)
+                                        && rb_method_boundp(cTB, id_ts, 0) != 0
+                                        && stock_method(
+                                            cTB,
+                                            id_ts,
+                                            b"/action_view/helpers/tag_helper.rb",
+                                        )
+                                    {
+                                        rubun_alias_once(cTB, id_orig_tag_string, id_ts);
+                                        let sym_orig_ts = id2sym(id_orig_tag_string);
+                                        rb_funcallv(cTB, rb_intern(c"public".as_ptr()), 1, &sym_orig_ts);
+                                        rubun_define_rt_method(
+                                            cTB,
+                                            c"tag_string".as_ptr(),
+                                            rubun_tb_tag_string as *const c_void,
+                                            -1,
+                                            rubun_tb_tag_string as *const c_void as *mut c_void,
+                                            -1,
+                                            0,
+                                            1,
+                                        );
+                                    }
                                 }
                             }
                         }

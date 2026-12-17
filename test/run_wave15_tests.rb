@@ -1721,7 +1721,136 @@ make_bb_req = ->(ua) { ActionDispatch::Request.new(Rack::MockRequest.env_for("ht
   assert_eq(false, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome130), versions: { safari: 17.2, chrome: 120 }).blocked?, "W26 BrowserBlocker canonical key order hit")
 end
 
-# 10g. GC.compact stress across all Wave 15 / 23 / 24 / 25 / 26 caches!
+# 12. Wave 27: Keyword-arg constrained routes, TagBuilder#tag_string, Fused SQLite3Adapter#select / QueryCache#cache_sql, AR_TK_DATE / AR_TK_JSON
+# 12a. Keyword-arg constrained routes (C pure-C classifiers + kwarg fastpath + invalid constraint fallback)
+assert_eq(
+  "/slugs/alpha-1/items/42",
+  w26_vc.w26_constrained_item_path(slug: "alpha-1", id: 42),
+  "W27 kwarg constrained route path"
+)
+assert_eq(
+  "/slugs/alpha-1/items/42?a=1&b=2#top",
+  w26_vc.w26_constrained_item_path(slug: "alpha-1", id: 42, b: 2, a: 1, anchor: "top"),
+  "W27 kwarg constrained route with query + anchor"
+)
+w27_bad_kw = false
+begin
+  w26_vc.w26_constrained_item_path(slug: "BAD_UPPER", id: 42)
+rescue ActionController::UrlGenerationError
+  w27_bad_kw = true
+end
+assert_true(w27_bad_kw, "W27 kwarg constrained route rejects invalid slug constraint")
+
+w27_bad_id = false
+begin
+  w26_vc.w26_constrained_item_path(slug: "alpha-1", id: "not-digits")
+rescue ActionController::UrlGenerationError
+  w27_bad_id = true
+end
+assert_true(w27_bad_id, "W27 kwarg constrained route rejects invalid digits constraint")
+
+# 12b. ActionView::Helpers::TagHelper::TagBuilder#tag_string
+assert_eq(nil, ActionView::Helpers::TagHelper::TagBuilder.instance_method(:tag_string).source_location, "W27 TagBuilder#tag_string installed as C")
+assert_eq(%(<div class="card">hello</div>), w26_vc.tag.div("hello", class: "card"), "W27 tag.div content + class")
+assert_eq(%(<span id="s1">&lt;b&gt;x&lt;/b&gt;</span>), w26_vc.tag.span("<b>x</b>", id: "s1"), "W27 tag.span escapes content")
+assert_eq(%(<div><b>raw</b></div>), w26_vc.tag.div("<b>raw</b>", escape: false), "W27 tag.div escape: false")
+assert_eq(%(<div class="box">inner</div>), w26_vc.tag.div(class: "box") { "inner" }, "W27 tag.div block fallback")
+assert_eq(%(<div class="empty"></div>), w26_vc.tag.div(class: "empty"), "W27 tag.div nil content")
+
+# 12c. Fused SQLite3Adapter#select / #internal_exec_query & QueryCache#cache_sql + AR_TK_DATE / AR_TK_JSON
+ActiveRecord::Base.connection.create_table :w27_records, force: true do |t|
+  t.string :name
+  t.integer :score
+  t.float :ratio
+  t.boolean :active
+  t.date :due_on
+  t.json :tags
+end
+class W27Record < ActiveRecord::Base
+  self.table_name = "w27_records"
+end
+w27_a = W27Record.create!(name: "alpha", score: 10, ratio: 1.5, active: true, due_on: Date.new(2024, 2, 29), tags: ["ruby", "fast"])
+w27_b = W27Record.create!(name: "beta", score: 20, ratio: 2.5, active: false, due_on: Date.new(2025, 12, 31), tags: [])
+w27_c = W27Record.create!(name: "gamma", score: 30, ratio: nil, active: nil, due_on: nil, tags: { "k" => 1 })
+ActiveRecord::Base.connection.execute("INSERT INTO w27_records (name, due_on, tags) VALUES ('bad_date', '2025-02-30', '[\"a\\\"b\"]')")
+
+assert_eq(nil, ActiveRecord::ConnectionAdapters::SQLite3Adapter.instance_method(:select).source_location, "W27 DatabaseStatements#select installed as C")
+assert_eq(nil, ActiveRecord::ConnectionAdapters::SQLite3Adapter.instance_method(:internal_exec_query).source_location, "W27 DatabaseStatements#internal_exec_query installed as C")
+assert_eq(nil, ActiveRecord::ConnectionAdapters::SQLite3Adapter.instance_method(:cache_sql).source_location, "W27 QueryCache#cache_sql installed as C")
+
+# Warm prepared statements once
+W27Record.where(name: "alpha", score: 10, active: true).to_a
+W27Record.where(id: [w27_a.id, w27_b.id]).order(:id).to_a
+W27Record.count
+
+# Verify fused SELECT + QueryCache hit/miss + RuntimeRegistry stats exact parity
+ActiveRecord::RuntimeRegistry.reset
+w27_conn = ActiveRecord::Base.lease_connection
+ActiveRecord::Base.cache do
+  r1 = W27Record.where(name: "alpha", score: 10, active: true).to_a
+  r2 = W27Record.where(name: "alpha", score: 10, active: true).to_a # cache HIT
+  assert_eq([w27_a.id], r1.map(&:id), "W27 fused select QueryAttribute binds")
+  assert_eq([w27_a.id], r2.map(&:id), "W27 QueryCache HIT parity")
+
+  # AR_TK_DATE & AR_TK_JSON fast deserialization (via LazyAttributeSet + IC)
+  all_recs = W27Record.order(:id).to_a
+  assert_eq(Date.new(2024, 2, 29), all_recs[0].due_on, "W27 AR_TK_DATE leap year")
+  assert_eq(["ruby", "fast"], all_recs[0].tags, "W27 AR_TK_JSON string array")
+  assert_eq(Date.new(2025, 12, 31), all_recs[1].due_on, "W27 AR_TK_DATE standard date")
+  assert_eq([], all_recs[1].tags, "W27 AR_TK_JSON empty array")
+  assert_eq(nil, all_recs[2].due_on, "W27 AR_TK_DATE nil")
+  assert_eq({ "k" => 1 }, all_recs[2].tags, "W27 AR_TK_JSON hash fallback")
+  assert_eq(nil, all_recs[3].due_on, "W27 AR_TK_DATE invalid calendar date returns nil")
+  assert_eq(['a"b'], all_recs[3].tags, "W27 AR_TK_JSON escaped string array fallback")
+
+  # QueryCache invalidation on write!
+  W27Record.create!(name: "delta", score: 40, active: true)
+  c_after = W27Record.count
+  assert_eq(5, c_after, "W27 QueryCache invalidated after INSERT")
+end
+w27_stats = ActiveRecord::RuntimeRegistry.stats
+assert_true(w27_stats.queries_count >= 5, "W27 RuntimeRegistry queries_count incremented (#{w27_stats.queries_count})")
+assert_true(w27_stats.cached_queries_count >= 1, "W27 RuntimeRegistry cached_queries_count incremented (#{w27_stats.cached_queries_count})")
+assert_true(w27_stats.sql_runtime > 0.0, "W27 RuntimeRegistry sql_runtime positive")
+
+# Verify custom sql.active_record subscriber receives both uncached and cached events!
+w27_sub_events = []
+w27_sub = ActiveSupport::Notifications.subscribe("sql.active_record") { |*a| w27_sub_events << ActiveSupport::Notifications::Event.new(*a) }
+begin
+  ActiveRecord::Base.cache do
+    W27Record.where(name: "alpha").to_a
+    W27Record.where(name: "alpha").to_a
+  end
+ensure
+  ActiveSupport::Notifications.unsubscribe(w27_sub)
+end
+assert_eq(2, w27_sub_events.size, "W27 custom sql.active_record subscriber receives miss + cached hit")
+assert_eq(true, w27_sub_events[1].payload[:cached], "W27 custom sql.active_record subscriber cached flag")
+
+# Verify SQL syntax error raises ActiveRecord::StatementInvalid cleanly (falls back to Rails error translation)
+w27_sql_err = false
+begin
+  w27_conn.select_all("SELECT * FROM nonexistent_w27_table_xyz")
+rescue ActiveRecord::StatementInvalid => e
+  w27_sql_err = e.message.include?("nonexistent_w27_table_xyz")
+end
+assert_true(w27_sql_err, "W27 fused select error translates cleanly to ActiveRecord::StatementInvalid")
+
+# Verify ActiveSupport.parse_json_times = true falls back cleanly on AR_TK_JSON
+prev_pjt = ActiveSupport.parse_json_times
+prev_tz = Time.zone
+begin
+  Time.zone = "UTC"
+  ActiveSupport.parse_json_times = true
+  W27Record.create!(name: "iso_json", tags: ["2026-12-16T10:00:00Z"])
+  rec_iso = W27Record.find_by!(name: "iso_json")
+  assert_true(rec_iso.tags[0].is_a?(Time), "W27 AR_TK_JSON honors ActiveSupport.parse_json_times=true")
+ensure
+  ActiveSupport.parse_json_times = prev_pjt
+  Time.zone = prev_tz
+end
+
+# 10g. GC.compact stress across all Wave 15 / 23 / 24 / 25 / 26 / 27 caches!
 if GC.respond_to?(:verify_compaction_references)
   GC.verify_compaction_references(expand_heap: true, toward: :empty)
   assert_eq("cards", "card".pluralize, "Inflector survives GC.compact")
@@ -1737,6 +1866,9 @@ if GC.respond_to?(:verify_compaction_references)
   assert_eq("result_w15_parent_#{w26_loaded.id}", w26_vc.dom_id(w26_loaded, :result), "W26 dom_id cache survives GC.compact")
   assert_eq("<option selected=\"selected\" value=\"a\">a</option>", w26_vc.options_for_select(["a"], "a"), "W26 options_for_select survives GC.compact")
   assert_eq(true, ActionController::AllowBrowser::BrowserBlocker.new(make_bb_req.call(ua_chrome100), versions: :modern).blocked?, "W26 BrowserBlocker cache survives GC.compact")
+  assert_eq("/slugs/alpha-1/items/42", w26_vc.w26_constrained_item_path(slug: "alpha-1", id: 42), "W27 kwarg route survives GC.compact")
+  assert_eq(%(<div class="card">ok</div>), w26_vc.tag.div("ok", class: "card"), "W27 tag_string survives GC.compact")
+  assert_eq(Date.new(2024, 2, 29), W27Record.find_by!(name: "alpha").due_on, "W27 fused select + AR_TK_DATE survive GC.compact")
 end
 
 # Wave 26 watchpoint deopt: monkey-patch option_value_selected? -> must deopt cleanly!
