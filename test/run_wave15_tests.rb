@@ -1870,19 +1870,48 @@ assert_eq(true, w28_ev_list[1].payload[:cached], "W28 EventObject hit cached fla
 assert_eq(1, w28_ev_list[1].payload[:row_count], "W28 EventObject hit row_count")
 assert_eq(["alpha"], w28_ev_list[1].payload[:type_casted_binds].call, "W28 EventObject hit lazy type_casted_binds proc")
 
-# Verify legacy 5-arg sql.active_record subscriber (SQL_NOTIF_OTHER fallback) receives both miss and cached hit!
-w27_sub_events = []
-w27_sub = ActiveSupport::Notifications.subscribe("sql.active_record") { |n, s, f, id, p| w27_sub_events << [n, p[:cached]] }
+# Verify Wave 29 combined EventObject + Timed + MonotonicTimed + unrelated regex subscriber on sql.active_record!
+w29_ev_events = []
+w29_timed_events = []
+w29_mono_events = []
+w29_re_hits = 0
+w29_sub_re = ActiveSupport::Notifications.subscribe(/\Arender_(?:template|layout)\.action_view\z/) { |_ev| w29_re_hits += 1 }
+w29_sub_ev = ActiveSupport::Notifications.subscribe("sql.active_record") { |ev| w29_ev_events << ev }
+w29_sub_tm = ActiveSupport::Notifications.subscribe("sql.active_record") { |n, s, f, id, p| w29_timed_events << [n, s, f, id, p] }
+w29_sub_mn = ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") { |n, s, f, id, p| w29_mono_events << [n, s, f, id, p] }
+w29_tp_leaks = 0
+w29_tp = TracePoint.new(:call) do |t|
+  k = "#{t.defined_class}##{t.method_id}"
+  w29_tp_leaks += 1 if k.include?("AbstractAdapter#log") || k.include?("with_raw_connection") || k.include?("QueryCache::Store#compute_if_absent")
+end
 begin
-  ActiveRecord::Base.cache do
-    W27Record.where(name: "alpha").to_a
-    W27Record.where(name: "alpha").to_a
+  W27Record.where(name: "alpha").to_a # warm prepared stmt & @all_listeners_for
+  w29_ev_events.clear
+  w29_timed_events.clear
+  w29_mono_events.clear
+  w29_tp.enable do
+    ActiveRecord::Base.cache do
+      W27Record.where(name: "alpha").to_a
+      W27Record.where(name: "alpha").to_a
+    end
   end
 ensure
-  ActiveSupport::Notifications.unsubscribe(w27_sub)
+  ActiveSupport::Notifications.unsubscribe(w29_sub_re)
+  ActiveSupport::Notifications.unsubscribe(w29_sub_ev)
+  ActiveSupport::Notifications.unsubscribe(w29_sub_tm)
+  ActiveSupport::Notifications.unsubscribe(w29_sub_mn)
 end
-assert_eq(2, w27_sub_events.size, "W27 legacy 5-arg sql.active_record subscriber receives miss + cached hit")
-assert_eq(true, w27_sub_events[1][1], "W27 legacy 5-arg sql.active_record subscriber cached flag")
+assert_eq(0, w29_re_hits, "W29 unrelated regex subscriber not triggered by sql.active_record")
+assert_eq(0, w29_tp_leaks, "W29 combined regex+EventObject+Timed+MonotonicTimed hits fused C path with 0 Rails log/QC calls")
+assert_eq(2, w29_ev_events.size, "W29 EventObject receives miss + cached hit")
+assert_eq(2, w29_timed_events.size, "W29 Timed 5-arg receives miss + cached hit")
+assert_eq(2, w29_mono_events.size, "W29 MonotonicTimed 5-arg receives miss + cached hit")
+assert_true(w29_timed_events[0][1].is_a?(Time) && w29_timed_events[0][2].is_a?(Time) && w29_timed_events[0][2] >= w29_timed_events[0][1], "W29 Timed start/finish are Time objects with finish >= start")
+assert_true(w29_mono_events[0][1].is_a?(Float) && w29_mono_events[0][2].is_a?(Float) && w29_mono_events[0][2] >= w29_mono_events[0][1], "W29 MonotonicTimed start/finish are Floats")
+assert_true(w29_ev_events[0].payload.equal?(w29_timed_events[0][4]) && w29_ev_events[0].payload.equal?(w29_mono_events[0][4]), "W29 EventObject/Timed/MonotonicTimed share exact payload Hash on miss")
+assert_true(w29_ev_events[1].payload.equal?(w29_timed_events[1][4]) && w29_ev_events[1].payload[:cached] == true, "W29 cached hit shares exact payload Hash with cached:true")
+assert_eq(1, w29_timed_events[0][4][:row_count], "W29 Timed miss row_count == 1")
+assert_eq(1, w29_timed_events[1][4][:row_count], "W29 Timed hit row_count == 1")
 
 # Verify SQL syntax error raises ActiveRecord::StatementInvalid cleanly (falls back to Rails error translation)
 w27_sql_err = false

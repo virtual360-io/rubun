@@ -482,8 +482,52 @@ Dir.mktmpdir("rubun_th_rails_") do |dir|
       raise "to_summary_hash title" unless summary[:title] == item.title
       raise "to_summary_hash priority" unless summary[:priority] == item.priority
 
-      # 2i. Zero-Hash partial with explicit local_assigns access and strict_locals
-      # (tested via BoardsController view rendering custom inline partials compiled in a temp app below)
+      # 2i. Wave 29: Direct AOT partial render (including nested Zero-Hash stack-locals!) with
+      #     BOTH 5-arg Timed and 1-arg EventObject render_partial.action_view subscribers!
+      w29_p_timed = []
+      w29_p_ev = []
+      w29_psub_t = ActiveSupport::Notifications.subscribe("render_partial.action_view") { |n, s, f, id, p| w29_p_timed << [n, s, f, id, p] }
+      w29_psub_e = ActiveSupport::Notifications.subscribe("render_partial.action_view") { |ev| w29_p_ev << ev }
+      w29_pr_calls = 0
+      w29_ptp = TracePoint.new(:call) do |t|
+        w29_pr_calls += 1 if "\#{t.defined_class}#\#{t.method_id}" == "ActionView::PartialRenderer#render"
+      end
+      begin
+        # Warm cache once, then trace a nested partial render (column -> item_tile via stack locals!)
+        view.render(partial: "boards/column", locals: { board: board, column: col, items: [item] })
+        w29_p_timed.clear
+        w29_p_ev.clear
+        w29_ptp.enable do
+          html_sub = view.render(partial: "boards/column", locals: { board: board, column: col, items: [item] })
+          raise "W29 partial html missing title" unless html_sub.include?(item.title)
+        end
+        raise "W29 PartialRenderer#render leaked (\#{w29_pr_calls} calls)" unless w29_pr_calls == 0
+        raise "W29 timed partial events: expected >=2, got \#{w29_p_timed.size}" unless w29_p_timed.size >= 2
+        raise "W29 ev partial events: expected == timed" unless w29_p_ev.size == w29_p_timed.size
+        first_t = w29_p_timed.first
+        first_e = w29_p_ev.first
+        raise "W29 timed Time check" unless first_t[1].is_a?(Time) && first_t[2].is_a?(Time) && first_t[2] >= first_t[1]
+        raise "W29 shared payload Hash" unless first_e.payload.equal?(first_t[4])
+        idents = w29_p_timed.map { |e| File.basename(e[4][:identifier].to_s) }
+        raise "W29 identifier missing: \#{idents.inspect}" unless idents.include?("_item_tile.html.erb") && idents.include?("_column.html.erb")
+        raise "W29 layout expected nil" unless first_t[4][:layout].nil?
+        raise "W29 locals missing" unless first_t[4][:locals].is_a?(Hash) && !first_t[4][:locals].empty?
+
+        # Exception inside AOT partial must still deliver payload[:exception] & [:exception_object]!
+        w29_p_timed.clear
+        exc_caught = false
+        begin
+          view.render(partial: "boards/item_tile", locals: { board: board, item: partial_item })
+        rescue ActionView::Template::Error, ActiveModel::MissingAttributeError
+          exc_caught = true
+        end
+        raise "W29 partial exc not raised" unless exc_caught
+        raise "W29 partial exc notif missing" unless w29_p_timed.size == 1 && w29_p_timed[0][4][:exception].is_a?(Array) && w29_p_timed[0][4][:exception_object].is_a?(Exception)
+      ensure
+        ActiveSupport::Notifications.unsubscribe(w29_psub_t)
+        ActiveSupport::Notifications.unsubscribe(w29_psub_e)
+      end
+
       puts "RAILS_#{yjit_mode.upcase}_OK"
     RUBY
 

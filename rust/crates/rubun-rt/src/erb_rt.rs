@@ -5638,7 +5638,7 @@ unsafe fn erb_logger_silent_above(logger: VALUE, min_level: c_long) -> bool {
 ///   1. ActionView::LogSubscriber when Rails.logger.level > min_log_level
 ///      (DEBUG=0 for render_partial/render_collection; INFO=1 for render_template/render_layout)
 ///   2. ActionView::StructuredEventSubscriber when ActiveSupport.event_reporter.subscribers is empty
-unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -> bool {
+pub(crate) unsafe fn erb_render_listener_is_quiet(listener: VALUE, min_log_level: c_long) -> bool {
     static mut INIT: bool = false;
     static mut id_delegate: ID = 0;
     static mut id_rails_logger: ID = 0;
