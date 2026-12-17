@@ -142,35 +142,35 @@
               <div class="terminal-dots" aria-hidden="true">
                 <span></span><span></span><span></span>
               </div>
-              <span class="receipt-title" data-i18n="receiptTitle">rubun v0.4.4 // rails 8.1 receipt</span>
+              <span class="receipt-title" data-i18n="receiptTitle">rubun v0.4.17 // rails 8.1 receipt</span>
               <span class="receipt-env">RAILS_ENV=production</span>
             </div>
 
             <div class="receipt-banner">
               <span class="receipt-banner-label" data-i18n="receiptDataset">aboard · GCP n2-standard-8 · 3w×3t +YJIT</span>
-              <span class="receipt-parity" data-i18n="receiptParity">36/36 faster · 0 errors</span>
+              <span class="receipt-parity" data-i18n="receiptParity">36/36 faster (p &lt; 5e-9) · 0 errors</span>
             </div>
 
             <div class="receipt-metrics">
               <div class="receipt-stat">
-                <div class="receipt-stat-val emerald tabular">1.48×</div>
+                <div class="receipt-stat-val emerald tabular">1.46×</div>
                 <div class="receipt-stat-label" data-i18n="rStat1Label">Prod Mix throughput (c=6)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">1.48× less CPU · 1.47× at c=12</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat1Sub">1.48× less CPU · 1.52× faster p95</div>
               </div>
               <div class="receipt-stat">
-                <div class="receipt-stat-val emerald tabular">1.39×</div>
+                <div class="receipt-stat-val emerald tabular">1.38×</div>
                 <div class="receipt-stat-label" data-i18n="rStat2Label">HTML Mix throughput (c=6)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">1.34× less CPU · 1.31× faster p95</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat2Sub">1.34× less CPU · 1.45× steady-state</div>
               </div>
               <div class="receipt-stat">
-                <div class="receipt-stat-val brand tabular">1.48×</div>
+                <div class="receipt-stat-val brand tabular">1.52×</div>
                 <div class="receipt-stat-label" data-i18n="rStat3Label">Prod-weighted speed (p50)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat3Sub">36/36 faster · 1.48× less CPU</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat3Sub">36/36 faster · 1.52× less CPU</div>
               </div>
               <div class="receipt-stat">
-                <div class="receipt-stat-val amber tabular">1.51×</div>
+                <div class="receipt-stat-val amber tabular">1.61×</div>
                 <div class="receipt-stat-label" data-i18n="rStat4Label">ERB views (20 HTML)</div>
-                <div class="receipt-stat-sub tabular" data-i18n="rStat4Sub">Up to 2.00× faster best route</div>
+                <div class="receipt-stat-sub tabular" data-i18n="rStat4Sub">Up to 2.43× faster best route</div>
               </div>
             </div>
 
@@ -394,7 +394,7 @@
           <span class="section-kicker" data-i18n="benchKicker">Proof, Not Vibes</span>
           <h2 class="section-title" data-i18n="benchTitle">Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.</h2>
           <p class="section-lead" data-i18n-html="benchLead">
-            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (962 Ruby files + 6 gems, 578 ERB views, 7.2 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 69 Ruby files, 12 ERB views, 70 routes, 906 tests — 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).
+            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (966 Ruby files + 6 gems, 582 ERB views, 7.2 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 69 Ruby files, 12 ERB views, 70 routes, 906 tests — 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).
           </p>
         </div>
 
@@ -408,13 +408,13 @@
               <span class="dataset-name">aboard</span>
               <span class="dataset-subtitle" data-i18n="dsAboardSub">An internal Rails 8.1 application</span>
             </div>
-            <div class="dataset-scope" data-i18n="dsAboardScope">962 Ruby files (+6 gems) · 578 ERB views · 7.2 GB SQLite DB · rubun v0.4.4 +YJIT</div>
+            <div class="dataset-scope" data-i18n="dsAboardScope">966 Ruby files (+6 gems) · 582 ERB views · 7.2 GB SQLite DB · rubun v0.4.17 +YJIT</div>
             <div class="dataset-metrics">
-              <span class="dataset-chip tabular" data-i18n="dsAboardC1">1.48× Prod throughput</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC2">1.39× HTML throughput</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC3">1.48× weighted p50</span>
-              <span class="dataset-chip tabular" data-i18n="dsAboardC4">1.51× ERB Views</span>
-              <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">Up to 5.35× API</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC1">1.46× Prod throughput</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC2">1.38× HTML throughput</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC3">1.52× weighted p50</span>
+              <span class="dataset-chip tabular" data-i18n="dsAboardC4">1.61× ERB Views</span>
+              <span class="dataset-chip neutral tabular" data-i18n="dsAboardC5">Up to 5.41× API</span>
             </div>
           </button>
 
@@ -461,7 +461,7 @@
             <div class="bench-topbar">
               <div class="bench-route-wrap">
                 <span class="bench-route bench-route-lg">aboard</span>
-                <span class="bench-route-desc" data-i18n="aboardTopDesc">An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.4 +YJIT</span>
+                <span class="bench-route-desc" data-i18n="aboardTopDesc">An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.17 +YJIT</span>
               </div>
               <div class="bench-legend">
                 <span class="legend-item">
@@ -479,7 +479,7 @@
             <div class="rps-section">
               <div class="rps-head">
                 <span class="rps-title" data-i18n="rpsSectionTitle">Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)</span>
-                <span class="rps-steady-note tabular" data-i18n="rpsSteadyNote">Steady-state Prod c=6: 1.40× faster · HTML c=6: 1.37× faster</span>
+                <span class="rps-steady-note tabular" data-i18n="rpsSteadyNote">Steady-state Prod c=6: 1.48× faster · HTML c=6: 1.45× faster</span>
               </div>
               <div id="aboard-rps-grid" class="rps-grid"></div>
             </div>
@@ -487,23 +487,23 @@
             <div class="aboard-kpis">
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK1Kicker">Prod-Weighted Speed</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK1Val">1.48× faster</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">1.20× median · 1.48× less CPU · 36/36 faster</div>
+                <div class="aboard-kpi-val tabular" data-i18n="abK1Val">1.52× faster</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK1Note">1.26× median · 1.52× less CPU · 36/36 faster</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK2Kicker">ERB Views (views_ms)</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK2Val">1.51× faster</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK2Note">20 HTML routes · up to 2.00× best route</div>
+                <div class="aboard-kpi-val tabular" data-i18n="abK2Val">1.61× faster</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK2Note">20 HTML routes · up to 2.43× best route</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK3Kicker">Non-DB Ruby / Views</div>
-                <div class="aboard-kpi-val tabular" data-i18n="abK3Val">1.45× faster</div>
-                <div class="aboard-kpi-note tabular" data-i18n="abK3Note">3-cycle median · up to 8.39× Ruby-bound API</div>
+                <div class="aboard-kpi-val tabular" data-i18n="abK3Val">1.48× faster</div>
+                <div class="aboard-kpi-note tabular" data-i18n="abK3Note">HTML median · -14.5% ActiveRecord · up to 8.32× API</div>
               </div>
               <div class="aboard-kpi">
                 <div class="aboard-kpi-kicker" data-i18n="abK4Kicker">HTTP 200 Parity</div>
                 <div class="aboard-kpi-val is-white tabular" data-i18n="abK4Val">36 / 36 OK</div>
-                <div class="aboard-kpi-note" data-i18n="abK4Note">36/36 faster · 0 errors across 3 Latin-square + 2 fixed-queue cycles</div>
+                <div class="aboard-kpi-note" data-i18n="abK4Note">36/36 sig faster (p &lt; 5e-9) · 0 errors across 3 Latin-square + 2 fixed-queue cycles</div>
               </div>
             </div>
 
@@ -512,34 +512,34 @@
             <div id="aboard-summary" class="aboard-summary-card"></div>
 
             <div class="amdahl-box" data-i18n-html="aboardAmdahl">
-              <strong>Amdahl’s Law on a 7.2 GB SQLite DB:</strong> ~50.5% of median HTML request time sits inside <code>libsqlite3</code> queries. That is why speeding up non-DB Ruby &amp; Views by <strong>1.38× to 1.60×</strong> (ERB Views <strong>1.51×</strong> median, up to <strong>2.00×</strong>, and Ruby-bound API endpoints up to <strong>5.35×</strong> end-to-end / <strong>8.39×</strong> non-DB) delivers <strong>1.48×</strong> production-weighted speed (<strong>36/36 faster</strong>) and <strong>1.39× to 1.48× throughput</strong> under multi-worker concurrency.
+              <strong>Beating Amdahl’s Law on a 7.2 GB SQLite DB:</strong> ~45.5% of median HTML request time sits inside <code>libsqlite3</code> queries. By cutting ActiveRecord SQL overhead by <strong>-14.5%</strong> (fused SQLite3 + QueryCache C path) while accelerating ERB Views by <strong>1.61×</strong> median (up to <strong>2.43×</strong>) and Ruby-bound API endpoints up to <strong>5.41×</strong> end-to-end (<strong>8.32×</strong> non-DB), <code>rubun v0.4.17</code> delivers <strong>1.52×</strong> production-weighted speed (<strong>36/36 statistically significant, p &lt; 5e-9</strong>) and <strong>1.38× to 1.48× throughput</strong> under multi-worker concurrency.
             </div>
 
             <div class="tradeoff-grid">
               <div class="tradeoff-card">
-                <div class="tradeoff-kicker" data-i18n="abT1Kicker">AOT Bundle (v0.4.4, 8 Cores)</div>
-                <div class="tradeoff-val tabular" data-i18n="abT1Val">45.2s cold</div>
-                <div class="tradeoff-note tabular" data-i18n="abT1Note">962 Ruby + 368 gem files + 578 ERB → 5,141 AOT (44.2%, 34.2 MB .so)</div>
+                <div class="tradeoff-kicker" data-i18n="abT1Kicker">AOT Bundle (v0.4.17, 8 Cores)</div>
+                <div class="tradeoff-val tabular" data-i18n="abT1Val">48.8s cold</div>
+                <div class="tradeoff-note tabular" data-i18n="abT1Note">966 Ruby + 368 gem files + 582 ERB → 5,241 AOT (44.9%, 37.1 MB .so)</div>
               </div>
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="abT2Kicker">Warmup (108 Reqs / 36 Routes)</div>
-                <div class="tradeoff-val tabular" data-i18n="abT2Val">18.03s → 13.48s</div>
-                <div class="tradeoff-note tabular" data-i18n="abT2Note">1.34× faster cold route warmup</div>
+                <div class="tradeoff-val tabular" data-i18n="abT2Val">18.09s → 13.32s</div>
+                <div class="tradeoff-note tabular" data-i18n="abT2Note">1.36× faster cold route warmup</div>
               </div>
               <div class="tradeoff-card is-neutral-rss">
                 <div class="tradeoff-kicker" data-i18n="abT3Kicker">Cluster Boot (3w×3t +YJIT)</div>
-                <div class="tradeoff-val is-neutral tabular" data-i18n="abT3Val">5.33s → 5.85s</div>
-                <div class="tradeoff-note tabular" data-i18n="abT3Note">+0.52s loading 34.2 MB .so (app + 6 gems)</div>
+                <div class="tradeoff-val is-neutral tabular" data-i18n="abT3Val">5.34s → 5.86s</div>
+                <div class="tradeoff-note tabular" data-i18n="abT3Note">+0.52s loading 37.1 MB .so (app + 6 gems)</div>
               </div>
               <div class="tradeoff-card is-rss">
                 <div class="tradeoff-kicker" data-i18n="abT4Kicker">Cluster RSS (q_prod c=6, 3w)</div>
-                <div class="tradeoff-val tabular" data-i18n="abT4Val">2,090 → 2,313 MiB</div>
-                <div class="tradeoff-note tabular" data-i18n="abT4Note">+223 MiB (+10.7%) across 3 Puma workers</div>
+                <div class="tradeoff-val tabular" data-i18n="abT4Val">2,154 → 2,333 MiB</div>
+                <div class="tradeoff-note tabular" data-i18n="abT4Note">+179 MiB (+8.3%) across 3 Puma workers</div>
               </div>
             </div>
 
             <p class="bench-footnote" data-i18n="aboardFootnote">
-              Official isolated GCP dataset: aboard is an internal Rails 8.1 application (962 Ruby files + 368 files across 6 bundled gems, 578 ERB views, 7.2 GB SQLite DB) benchmarked on n2-standard-8 (x86_64 Linux, 3 Puma workers × 3 threads, RAILS_ENV=production) comparing CRuby 4.0.10 +YJIT vs rubun v0.4.4 +YJIT across 3 Latin-square cycles + 2 deterministic fixed-queue cycles (0 errors, 36/36 HTTP 200 parity, 36/36 routes faster).
+              Official isolated GCP dataset: aboard is an internal Rails 8.1 application (966 Ruby files + 368 files across 6 bundled gems, 582 ERB views, 7.2 GB SQLite DB) benchmarked on n2-standard-8 (x86_64 Linux, 3 Puma workers × 3 threads, RAILS_ENV=production) comparing CRuby 4.0.10 +YJIT vs rubun v0.4.17 +YJIT across 3 Latin-square cycles + 2 deterministic fixed-queue cycles (0 errors, 36/36 HTTP 200 parity, 36/36 routes statistically significant faster at p &lt; 5e-9).
             </p>
           </div>
 
