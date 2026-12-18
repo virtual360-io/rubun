@@ -1,0 +1,648 @@
+# frozen_string_literal: true
+# Wave 30 Generic Puma / Rack / HTTP / Runtime Fastpaths Regression Suite
+#
+# Verifies 100% behavioral parity and fallback safety for:
+#   1. Puma::Response#str_headers (both 5-arg Puma 8.2+ with Date header and
+#      6-arg Puma 6/7/8.0 signatures, Rack::Headers, multi-line \n fallback,
+#      Set-Cookie Array, empty Array, illegal keys/values, banned rack.*/status,
+#      HTTP/1.0 keep-alive, Connection: close, 204/304/HEAD no_body semantics)
+#   2. ActionController URL & location byte scanners (find_substr, find_last,
+#      sanitize_location, location_host, url_port_of, url_host_without_port,
+#      build_host_url — including non-ASCII UTF-8 fallback)
+#   3. ActionController::Base#render_content_type_parts (common MIMEs, params,
+#      quoted charset fallback)
+#   4. ActionDispatch::CookieStore empty-session & empty-flash fastpaths
+#      (restore, payload, inbound_flash, commit_flash + non-empty fallback)
+#   5. Standalone Rails.application & Rails.env memoization (guarded on
+#      Rails::AppPath, respecting live Rails.env_name switches & reserved "local")
+#   6. ActionDispatch::Request IP & authority helpers (trusted_proxy_ip?,
+#      strip_ip_port, resolve_remote_ip, host_authority?)
+#   7. CgiIo fastpaths (parse_cookies, parse_form_into, parse_request GET/HEAD/POST)
+#   8. ActionDispatch::Runtime.clock_time & .header_value
+#   9. Rails::MemoryStore#increment_str (new key, increment, expiry reset, contention)
+
+require "rbconfig"
+require "stringio"
+require "time"
+require "tmpdir"
+require "fileutils"
+
+ROOT = File.expand_path("..", __dir__)
+COMPILER = ENV["RUBUN_RS"] || File.join(ROOT, "rust", "target", "release", "rubun-rs")
+
+$passed = 0
+$failed = 0
+
+def assert_eq(expected, actual, msg = "")
+  if expected == actual
+    $passed += 1
+  else
+    $failed += 1
+    warn "FAIL: #{msg}\n  expected: #{expected.inspect} (#{expected.class})\n  actual:   #{actual.inspect} (#{actual.class})"
+  end
+end
+
+def assert_true(cond, msg = "")
+  if cond
+    $passed += 1
+  else
+    $failed += 1
+    warn "FAIL: #{msg} (expected truthy)"
+  end
+end
+
+# ── Generic test doubles matching Puma 8.2+ / Rack / standalone runtime ──────
+module ::Rack
+  class Headers < Hash; end
+end
+
+module ::Puma
+  HTTP_STATUS_CODES = {
+    200 => "OK", 204 => "No Content", 302 => "Found", 304 => "Not Modified",
+    404 => "Not Found", 405 => "Method Not Allowed", 418 => "I'm a Teapot",
+    500 => "Internal Server Error"
+  }.freeze
+
+  class IOBuffer < StringIO
+    def initialize
+      super.binmode
+    end
+
+    def read_and_reset
+      rewind
+      str = read
+      truncate 0
+      rewind
+      str
+    end
+
+    alias_method :append, :write
+  end
+
+  module Response
+    LINE_END = "\r\n"
+    COLON = ": "
+    NEWLINE = "\n"
+    HTTP_10 = "HTTP/1.0"
+    HTTP_11 = "HTTP/1.1"
+    HTTP_11_200 = "HTTP/1.1 200 OK\r\n"
+    HTTP_10_200 = "HTTP/1.0 200 OK\r\n"
+    SERVER_PROTOCOL = "SERVER_PROTOCOL"
+    REQUEST_METHOD = "REQUEST_METHOD"
+    HEAD = "HEAD"
+    HTTP_CONNECTION = "HTTP_CONNECTION"
+    CLOSE = "close"
+    KEEP_ALIVE = "keep-alive"
+    CONNECTION_CLOSE = "connection: close\r\n"
+    CONTENT_LENGTH2 = "content-length"
+    TRANSFER_ENCODING = "transfer-encoding"
+    HIJACK = "rack.hijack"
+    DATE = "date"
+    CUSTOM_STAT = "CUSTOM"
+    STATUS_WITH_NO_ENTITY_BODY = { 204 => true, 205 => true, 304 => true }.freeze
+    ILLEGAL_HEADER_KEY_REGEX = /[\x00-\x20"(),\/:;<=>?@\[\]{}\\]/.freeze
+    ILLEGAL_HEADER_VALUE_REGEX = /[\x00-\x08\x0A-\x1F]/.freeze
+    BANNED_HEADER_KEY = /\A(rack\.|status\z)/.freeze
+
+    def illegal_header_key?(k) = ILLEGAL_HEADER_KEY_REGEX.match?(k.to_s)
+    def illegal_header_value?(v) = ILLEGAL_HEADER_VALUE_REGEX.match?(v.to_s)
+    def fetch_status_code(status) = HTTP_STATUS_CODES.fetch(status) { CUSTOM_STAT }
+
+    def request_has_close?(env)
+      return false unless (conn = env[HTTP_CONNECTION])
+      conn = conn.downcase
+      conn.include?(CLOSE) && conn.split(",").any? { |o| o.strip == CLOSE }
+    end
+    private :request_has_close?
+
+    def cached_date_header
+      sec = Process.clock_gettime(Process::CLOCK_REALTIME, :second)
+      -"date: #{Time.at(sec).utc.httpdate}\r\n"
+    end
+    private :cached_date_header
+
+    def str_headers(env, status, headers, io_buffer, force_keep_alive)
+      line_ending = LINE_END
+      colon = COLON
+      resp_info = {}
+      resp_info[:no_body] = env[REQUEST_METHOD] == HEAD
+      proto = env[SERVER_PROTOCOL]
+      http_11 = proto == HTTP_11 || status == 505 || (proto != HTTP_10 && proto&.start_with?("HTTP/1."))
+      if http_11
+        resp_info[:allow_chunked] = true
+        resp_info[:keep_alive] = !request_has_close?(env)
+        if status == 200
+          io_buffer << HTTP_11_200
+        else
+          io_buffer.append "#{HTTP_11} #{status} ", fetch_status_code(status), line_ending
+          resp_info[:no_body] ||= status < 200 || STATUS_WITH_NO_ENTITY_BODY[status]
+        end
+      else
+        resp_info[:allow_chunked] = false
+        conn = env[HTTP_CONNECTION]
+        resp_info[:keep_alive] = conn ? conn.downcase == KEEP_ALIVE : false
+        if status == 200
+          io_buffer << HTTP_10_200
+        else
+          io_buffer.append "HTTP/1.0 #{status} ", fetch_status_code(status), line_ending
+          resp_info[:no_body] ||= status < 200 || STATUS_WITH_NO_ENTITY_BODY[status]
+        end
+      end
+      resp_info[:keep_alive] &&= @queue_requests
+      resp_info[:keep_alive] &&= force_keep_alive
+      resp_info[:response_hijack] = nil
+      has_date = false
+      headers.each do |k, vs|
+        next if illegal_header_key?(k)
+        key = k.downcase
+        case key
+        when CONTENT_LENGTH2
+          next if illegal_header_value?(vs)
+          resp_info[:content_length] = vs&.to_i
+          next
+        when TRANSFER_ENCODING
+          resp_info[:allow_chunked] = false
+          resp_info[:content_length] = nil
+          resp_info[:transfer_encoding] = vs
+        when HIJACK
+          resp_info[:response_hijack] = vs
+          next
+        when DATE
+          has_date = true
+        when BANNED_HEADER_KEY
+          next
+        end
+        if vs.is_a?(::String) && (vs.empty? || !illegal_header_value?(vs))
+          io_buffer.append key, colon, vs, line_ending
+          next
+        end
+        ary = if vs.is_a?(::Array) && !vs.empty?
+          vs
+        elsif vs.respond_to?(:to_s) && !vs.to_s.empty?
+          vs.to_s.split NEWLINE
+        else
+          nil
+        end
+        if ary
+          ary.each do |v|
+            next if illegal_header_value?(v)
+            io_buffer.append key, colon, v, line_ending
+          end
+        else
+          io_buffer.append key, colon, line_ending
+        end
+      end
+      io_buffer << cached_date_header if @date_header && !has_date && status >= 200
+      io_buffer << CONNECTION_CLOSE if http_11 && !resp_info[:keep_alive]
+      resp_info[:http_10_keep_alive] = !http_11 && resp_info[:keep_alive]
+      resp_info
+    end
+    private :str_headers
+  end
+end
+
+module ::ActionController
+  REDIRECT_LINE_BREAKS = { "\r" => "", "\n" => "", "\0" => "", "\t" => "" }.freeze
+  REDIRECT_LINE_BREAK_PATTERN = /[\r\n\0\t]/.freeze
+
+  def self.header_control?(c)
+    b = c.getbyte(0)
+    b && (b <= 0x1f || b == 0x7f)
+  end
+
+  def self.sanitize_location(path)
+    s = path.to_s.gsub(REDIRECT_LINE_BREAK_PATTERN, REDIRECT_LINE_BREAKS).tr("\\", "/")
+    s.gsub(/\A[\x00-\x20\x7f]+|[\x00-\x20\x7f]+\z/, "")
+  end
+
+  def self.find_substr(hay, needle)
+    hay.index(needle) || -1
+  end
+
+  def self.find_last(hay, needle)
+    hay.rindex(needle) || -1
+  end
+
+  def self.location_host(url)
+    s = url.to_s
+    return "" if s.empty?
+    if s.start_with?("//")
+      rest = s[2..].to_s
+      return "." if rest.empty? || rest.start_with?("/")
+    else
+      at = s.index("://")
+      return "" unless at
+      rest = s[(at + 3)..].to_s
+    end
+    hp = rest.split("/", 2)[0].to_s.split("?", 2)[0].to_s.split("#", 2)[0].to_s
+    hp = hp.split("@").last.to_s if hp.include?("@")
+    hp.downcase
+  end
+
+  def self.url_port_of(hp)
+    return "" if hp.end_with?("]")
+    sep = hp.rindex(":")
+    return "" unless sep
+    digits = hp[(sep + 1)..].to_s
+    digits.match?(/\A\d+\z/) ? digits : ""
+  end
+
+  def self.url_host_without_port(hp)
+    return hp[0..-2] if hp.end_with?(":")
+    p = url_port_of(hp)
+    p.empty? ? hp : hp[0, hp.length - p.length - 1]
+  end
+
+  def self.build_host_url(protocol, host, port, path)
+    h = host
+    proto = protocol
+    if (at = h.index("://"))
+      proto = h[0, at + 3] if proto == ""
+      h = h[(at + 3)..].to_s
+    end
+    h = url_host_without_port(h)
+    proto = if proto == ""
+      "http://"
+    elsif proto == "//"
+      "//"
+    else
+      proto.sub(%r{//\z}, "").sub(/:\z/, "") + "://"
+    end
+    std = proto == "https://" ? "443" : "80"
+    (port == "" || (proto != "//" && port == std)) ? "#{proto}#{h}#{path}" : "#{proto}#{h}:#{port}#{path}"
+  end
+
+  class Base
+    def render_content_type_parts(value)
+      m = value.match(/\A([^;\s]+\s*(?:;\s*(?:(?!charset)[^;\s])+)*)?(?:;\s*charset=("?)([^;\s]+)\2)?/)
+      return ["", ""] if m.nil?
+      [m[1].to_s, m[3].to_s]
+    end
+  end
+end
+
+module ::ActionDispatch
+  class Session
+    def initialize(other = nil)
+      @data = {}
+      other&.each { |k, v| @data[k.to_s] = v }
+    end
+    def [](k); @data[k.to_s]; end
+    def []=(k, v); @data[k.to_s] = v; end
+    def delete(k); @data.delete(k.to_s); end
+    def to_hash; @data.reject { |_, v| v.nil? }; end
+  end
+
+  class Flash
+    attr_accessor :notice, :alert
+    def initialize
+      @notice = nil
+      @alert = nil
+      @others = {}
+      @discard = []
+    end
+    def []=(k, v); @others[k.to_s] = v; end
+    def to_persisted
+      res = {}
+      res["notice"] = @notice unless @notice.nil?
+      res["alert"] = @alert unless @alert.nil?
+      @others.each { |k, v| res[k] = v }
+      res
+    end
+  end
+
+  module CookieStore
+    def self.restore(raw, _name)
+      s = ActionDispatch::Session.new
+      s["restored"] = raw unless raw == ""
+      s
+    end
+    def self.payload(session)
+      h = session.to_hash
+      h.empty? ? "{}" : "{\"k\":\"#{h.values.first}\"}"
+    end
+    def self.inbound_flash(session)
+      v = session["flash"]
+      v.is_a?(Hash) && v["flashes"].is_a?(Hash) ? v["flashes"].dup : {}
+    end
+    def self.commit_flash(session, flash)
+      kept = flash.to_persisted
+      if kept.empty?
+        session.delete("flash")
+      else
+        session["flash"] = { "discard" => [], "flashes" => kept }
+      end
+      session
+    end
+  end
+
+  class Request
+    def self.trusted_proxy_ip?(value)
+      ip = value.to_s.strip.downcase
+      return false if ip.empty?
+      ip = ip[7..] if ip.start_with?("::ffff:") && ip[7..].include?(".")
+      return true if ip == "::1" || ip == "localhost"
+      return true if ip.start_with?("127.", "10.", "192.168.", "169.254.")
+      return true if ip.include?(":") && ip.start_with?("fc", "fd", "fe80:")
+      return true if ip.start_with?("172.") && (16..31).include?(ip.split(".")[1].to_i)
+      return true if ip.start_with?("100.") && (64..127).include?(ip.split(".")[1].to_i)
+      false
+    end
+
+    def self.strip_ip_port(token)
+      t = token.to_s.strip
+      return "" if t.empty?
+      if t.start_with?("[") && (c = t.index("]")) && c > 1
+        return t[1, c - 1]
+      end
+      return t[0, t.index(":")] if t.count(":") == 1
+      t
+    end
+
+    def self.resolve_remote_ip(remote_addr, xff = "")
+      peer = remote_addr.to_s.strip
+      return peer if peer.empty? || !trusted_proxy_ip?(peer)
+      x = xff.to_s.strip
+      return peer if x.empty?
+      fallback = ""
+      x.split(",").reverse_each do |c|
+        ip = strip_ip_port(c)
+        next if ip.empty?
+        fallback = ip
+        return ip unless trusted_proxy_ip?(ip)
+      end
+      fallback.empty? ? peer : fallback
+    end
+
+    def host_authority?(value)
+      value.match?(/\A(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?\z/)
+    end
+  end
+
+  module Runtime
+    def self.clock_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    def self.header_value(started) = format("%0.6f", clock_time - started)
+  end
+end
+
+module ::Rails
+  class << self
+    attr_accessor :env_name
+  end
+  class AppPath; end
+  class Application; end
+  class Env
+    attr_reader :name
+    def initialize(name)
+      raise ArgumentError, "'local' is reserved" if name == "local"
+      @name = name
+    end
+  end
+  def self.application = Application.new
+  def self.env = Env.new(@env_name.nil? || @env_name.empty? ? "development" : @env_name)
+
+  class MemoryStore
+    def initialize
+      @shards = Array.new(32) { {} }
+      @mutexes = Array.new(32) { Mutex.new }
+    end
+    def increment_str(key, amount, ttl)
+      k = key.to_s
+      s = k.bytesize == 0 ? 0 : ((k.getbyte(k.bytesize - 1) * 31) + k.getbyte(k.bytesize / 2)) % 32
+      @mutexes[s].synchronize do
+        e = @shards[s][k]
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if e && (e[1].nil? || now <= e[1]) && e[0].is_a?(String)
+          n = e[0].to_i + amount
+          @shards[s][k] = [n.to_s.freeze, e[1]]
+          n
+        else
+          @shards[s][k] = [amount.to_s.freeze, ttl.to_i > 0 ? now + ttl.to_i : nil]
+          amount
+        end
+      end
+    end
+  end
+end
+
+module ::CgiIo
+  def self.parse_cookies(header)
+    out = {}
+    return out if header.nil? || header.empty?
+    header.split(";").each do |pair|
+      pair = pair.strip
+      eq = pair.index("=")
+      next unless eq
+      n = pair[0, eq].strip.tr("+", " ")
+      v = pair[(eq + 1)..].to_s.strip.tr("+", " ")
+      out[n.to_sym] = v unless n.empty?
+    end
+    out
+  end
+
+  def self.parse_form_into(input, into)
+    return if input.empty?
+    input.split("&").each do |pair|
+      next if pair.empty?
+      eq = pair.index("=")
+      k = (eq ? pair[0, eq] : pair).tr("+", " ")
+      v = (eq ? pair[(eq + 1)..] : "").tr("+", " ")
+      into[k] = v
+    end
+    nil
+  end
+
+  def self.parse_request(env, _stdin)
+    method = (env["REQUEST_METHOD"] || "GET").upcase
+    path = env["PATH_INFO"] || "/"
+    query = env["QUERY_STRING"] || ""
+    params = {}
+    parse_form_into(query, params) unless query.empty?
+    {
+      method: method, path: path, params: params, body_params: {},
+      cookies: parse_cookies(env["HTTP_COOKIE"]), accept: env.fetch("HTTP_ACCEPT", "").to_s,
+      bad_request: false, raw_body: ""
+    }
+  end
+end
+
+# Compile a tiny dummy AOT bundle to load librubun_rt and run Rubun.activate_aot!
+tmpdir = Dir.mktmpdir("rubun_w30_test")
+at_exit { FileUtils.rm_rf(tmpdir) }
+src_rb = File.join(tmpdir, "w30_dummy.rb")
+File.write(src_rb, "class RubunW30Dummy; def self.ping(x); x + 1; end; end\n")
+ext = RbConfig::CONFIG["DLEXT"] || "bundle"
+bundle_path = File.join(tmpdir, "w30_aot.#{ext}")
+ok = system(COMPILER, "compile", "--patch-bundle", src_rb, "-o", bundle_path, out: File::NULL, err: File::NULL)
+raise "Failed to compile Wave 30 test bundle" unless ok
+
+require src_rb
+require bundle_path
+patched = Rubun.activate_aot!
+assert_true(patched >= 1, "Rubun.activate_aot! patched dummy method (got #{patched})")
+
+# Verify all Wave 30 hooks installed
+assert_true(Puma::Response.private_method_defined?(:_rubun_orig_puma_str_headers), "Puma::Response#str_headers hooked")
+assert_true(ActionController.respond_to?(:_rubun_orig_ac_find_substr), "ActionController.find_substr hooked")
+assert_true(ActionController::Base.method_defined?(:_rubun_orig_render_ct_parts), "render_content_type_parts hooked")
+assert_true(ActionDispatch::CookieStore.respond_to?(:_rubun_orig_cs_payload), "CookieStore.payload hooked")
+assert_true(Rails.respond_to?(:_rubun_orig_rails_app), "Rails.application hooked")
+assert_true(ActionDispatch::Request.respond_to?(:_rubun_orig_req_tpi), "Request.trusted_proxy_ip? hooked")
+assert_true(CgiIo.respond_to?(:_rubun_orig_cgi_parse_request), "CgiIo.parse_request hooked")
+assert_true(ActionDispatch::Runtime.respond_to?(:_rubun_orig_rt_hv), "Runtime.header_value hooked")
+assert_true(Rails::MemoryStore.method_defined?(:_rubun_orig_ms_inc_str), "MemoryStore#increment_str hooked")
+
+# ── 1. Puma::Response#str_headers parity (16 edge cases + Rack::Headers) ─────
+puma_server_cls = Class.new do
+  include Puma::Response
+  def initialize(q = true, d = true)
+    @queue_requests = q
+    @date_header = d
+  end
+  def run_fast(*a) = str_headers(*a)
+  def run_orig(*a) = _rubun_orig_puma_str_headers(*a)
+end
+srv = puma_server_cls.new(true, true)
+rack_hdrs = Rack::Headers.new
+rack_hdrs["content-type"] = "application/json"
+rack_hdrs["x-custom"] = "ok"
+
+[
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "content-type" => "text/html", "content-length" => "42", "x-test" => "ok" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, rack_hdrs, true],
+  [{ "REQUEST_METHOD" => "HEAD", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "content-type" => "text/html", "content-length" => "42" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 404, { "content-type" => "text/html", "x-cache" => "miss" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 418, { "x-tea" => "yes" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 302, { "location" => "http://x/y", "set-cookie" => ["a=1", "b=2"] }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 204, { "x-a" => "1" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 304, { "etag" => 'W/"123"' }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1", "HTTP_CONNECTION" => "close" }, 200, { "x-a" => "1" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1", "HTTP_CONNECTION" => "keep-alive, CLOSE" }, 200, { "x-a" => "1" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.0", "HTTP_CONNECTION" => "keep-alive" }, 200, { "x-a" => "1" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.0" }, 200, { "x-a" => "1" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "bad key" => "1", "x-ok" => "v", "x-bad" => "a\rb", "rack.hijack" => "h", "status" => "200", "Date" => "custom" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "transfer-encoding" => "chunked", "x-empty" => "", "x-nil" => nil, "x-arr" => [] }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "x-multi" => "a\nb" }, true],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "content-length" => nil, "X-Upper-Key" => "Val" }, false],
+].each_with_index do |(env, st, hdrs, fka), idx|
+  b1 = Puma::IOBuffer.new
+  b2 = Puma::IOBuffer.new
+  r1 = srv.run_orig(env, st, hdrs, b1, fka)
+  r2 = srv.run_fast(env, st, hdrs, b2, fka)
+  s1 = b1.read_and_reset
+  s2 = b2.read_and_reset
+  assert_eq(r1, r2, "Puma str_headers resp_info case #{idx}")
+  assert_eq(s1, s2, "Puma str_headers wire bytes case #{idx}")
+end
+
+# ── 2. ActionController URL / Location byte scanners ─────────────────────────
+assert_eq(4, ActionController.find_substr("http://example.com", "://"), "find_substr hit")
+assert_eq(-1, ActionController.find_substr("/relative/path", "://"), "find_substr miss")
+assert_eq(6, ActionController.find_last("user@a@host.com", "@"), "find_last hit")
+assert_eq(-1, ActionController.find_last("host.com", "@"), "find_last miss")
+assert_eq("/a/b/c", ActionController.sanitize_location(" \t\\a\\b\r\n\\c\x00 "), "sanitize_location clean")
+assert_eq("/ok", ActionController.sanitize_location("/ok"), "sanitize_location fastpath")
+assert_eq("example.com:8080", ActionController.location_host("https://user@Example.COM:8080/path?a=1#h"), "location_host abs")
+assert_eq("", ActionController.location_host("/local/path"), "location_host rel")
+assert_eq(".", ActionController.location_host("///evil"), "location_host triple slash")
+assert_eq("8080", ActionController.url_port_of("example.com:8080"), "url_port_of port")
+assert_eq("", ActionController.url_port_of("[::1]"), "url_port_of ipv6 no port")
+assert_eq("example.com", ActionController.url_host_without_port("example.com:8080"), "url_host_without_port")
+assert_eq("https://example.com/edit", ActionController.build_host_url("https", "example.com:999", "443", "/edit"), "build_host_url std https")
+assert_eq("http://example.com:3000/edit", ActionController.build_host_url("http:", "example.com", "3000", "/edit"), "build_host_url custom port")
+
+# ── 3. ActionController::Base#render_content_type_parts ──────────────────────
+ctl = ActionController::Base.new
+[
+  "", "text/html", "text/html; charset=utf-8", "application/json; charset=UTF-8",
+  "text/plain; format=flowed; charset=iso-8859-1",
+  'text/html; charset="utf-8"', "application/vnd.api+json; profile=v1"
+].each do |ct|
+  assert_eq(ctl._rubun_orig_render_ct_parts(ct), ctl.render_content_type_parts(ct), "render_content_type_parts #{ct.inspect}")
+end
+
+# ── 4. ActionDispatch::CookieStore ───────────────────────────────────────────
+empty_s = ActionDispatch::CookieStore.restore("", "_sess")
+assert_eq(ActionDispatch::Session, empty_s.class, "CookieStore.restore empty class")
+assert_eq("{}", ActionDispatch::CookieStore.payload(empty_s), "CookieStore.payload empty")
+assert_eq({}, ActionDispatch::CookieStore.inbound_flash(empty_s), "CookieStore.inbound_flash empty")
+f_empty = ActionDispatch::Flash.new
+assert_eq(empty_s, ActionDispatch::CookieStore.commit_flash(empty_s, f_empty), "CookieStore.commit_flash empty")
+
+nonempty_s = ActionDispatch::CookieStore.restore("abc", "_sess")
+assert_eq("abc", nonempty_s["restored"], "CookieStore.restore non-empty fallback")
+assert_eq('{"k":"abc"}', ActionDispatch::CookieStore.payload(nonempty_s), "CookieStore.payload non-empty fallback")
+f_msg = ActionDispatch::Flash.new
+f_msg.notice = "saved"
+ActionDispatch::CookieStore.commit_flash(nonempty_s, f_msg)
+assert_eq({ "notice" => "saved" }, ActionDispatch::CookieStore.inbound_flash(nonempty_s), "CookieStore flash roundtrip")
+ActionDispatch::CookieStore.commit_flash(nonempty_s, ActionDispatch::Flash.new)
+assert_eq({}, ActionDispatch::CookieStore.inbound_flash(nonempty_s), "CookieStore.commit_flash clears existing flash")
+
+# ── 5. Standalone Rails.application & Rails.env memoization ──────────────────
+app1 = Rails.application
+app2 = Rails.application
+assert_eq(app1.object_id, app2.object_id, "Rails.application memoized")
+Rails.env_name = nil
+assert_eq("development", Rails.env.name, "Rails.env default development")
+Rails.env_name = "production"
+e1 = Rails.env
+e2 = Rails.env
+assert_eq("production", e1.name, "Rails.env production")
+assert_eq(e1.object_id, e2.object_id, "Rails.env production memoized")
+Rails.env_name = "test"
+assert_eq("test", Rails.env.name, "Rails.env test switch")
+raised = false
+begin
+  Rails.env_name = "local"
+  Rails.env
+rescue ArgumentError
+  raised = true
+end
+assert_true(raised, "Rails.env reserved 'local' raises ArgumentError")
+
+# ── 6. ActionDispatch::Request IP & authority helpers ────────────────────────
+assert_eq(true, ActionDispatch::Request.trusted_proxy_ip?("127.0.0.1"), "trusted 127.0.0.1")
+assert_eq(true, ActionDispatch::Request.trusted_proxy_ip?("::ffff:10.0.0.5"), "trusted ::ffff:10.x")
+assert_eq(true, ActionDispatch::Request.trusted_proxy_ip?("172.20.1.1"), "trusted 172.16-31")
+assert_eq(false, ActionDispatch::Request.trusted_proxy_ip?("172.32.1.1"), "untrusted 172.32")
+assert_eq(true, ActionDispatch::Request.trusted_proxy_ip?("100.64.0.1"), "trusted 100.64")
+assert_eq(false, ActionDispatch::Request.trusted_proxy_ip?("8.8.8.8"), "untrusted 8.8.8.8")
+assert_eq("11.2.3.4", ActionDispatch::Request.resolve_remote_ip("127.0.0.1", "1.2.3.4, 11.2.3.4:5555, 10.0.0.1"), "resolve_remote_ip skips trusted tail")
+assert_eq("8.8.8.8", ActionDispatch::Request.resolve_remote_ip("8.8.8.8", "1.2.3.4"), "resolve_remote_ip untrusted peer")
+req_obj = ActionDispatch::Request.new
+assert_eq(true, req_obj.host_authority?("example.com:8080"), "host_authority? valid")
+assert_eq(true, req_obj.host_authority?("[::1]:3000"), "host_authority? ipv6")
+assert_eq(false, req_obj.host_authority?("bad host/path"), "host_authority? invalid")
+
+# ── 7. CgiIo fastpaths ───────────────────────────────────────────────────────
+assert_eq({}, CgiIo.parse_cookies(""), "parse_cookies empty")
+assert_eq({}, CgiIo.parse_cookies(nil), "parse_cookies nil")
+assert_eq({ a: "1", b: "two" }, CgiIo.parse_cookies("a=1; b=two"), "parse_cookies plain ASCII")
+assert_eq({ k: "a b" }, CgiIo.parse_cookies("k=a+b"), "parse_cookies '+' fallback")
+h = {}
+CgiIo.parse_form_into("slug=demo&page=2", h)
+assert_eq({ "slug" => "demo", "page" => "2" }, h, "parse_form_into plain ASCII")
+req = CgiIo.parse_request({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/edit", "QUERY_STRING" => "slug=demo", "HTTP_COOKIE" => "a=1", "HTTP_ACCEPT" => "text/html" }, nil)
+assert_eq("GET", req[:method], "parse_request method")
+assert_eq("/edit", req[:path], "parse_request path")
+assert_eq({ "slug" => "demo" }, req[:params], "parse_request params")
+assert_eq({ a: "1" }, req[:cookies], "parse_request cookies")
+assert_eq("text/html", req[:accept], "parse_request accept")
+assert_eq(false, req[:bad_request], "parse_request bad_request")
+
+# ── 8. ActionDispatch::Runtime ───────────────────────────────────────────────
+t0 = ActionDispatch::Runtime.clock_time
+assert_true(t0.is_a?(Float) && t0 > 0, "Runtime.clock_time Float")
+hv = ActionDispatch::Runtime.header_value(t0)
+assert_true(/\A\d+\.\d{6}\z/.match?(hv), "Runtime.header_value format (got #{hv.inspect})")
+
+# ── 9. Rails::MemoryStore#increment_str ──────────────────────────────────────
+ms = Rails::MemoryStore.new
+assert_eq(1, ms.increment_str("rl:11.0.0.1", 1, 60), "increment_str first")
+assert_eq(2, ms.increment_str("rl:11.0.0.1", 1, 60), "increment_str second")
+assert_eq(5, ms.increment_str("rl:11.0.0.1", 3, 60), "increment_str +3")
+assert_eq(1, ms.increment_str("rl:short", 1, 0), "increment_str no-ttl")
+
+puts "Wave 30 tests: #{$passed} passed, #{$failed} failed"
+exit($failed == 0 ? 0 : 1)

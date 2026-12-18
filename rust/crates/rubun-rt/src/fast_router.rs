@@ -36,7 +36,7 @@ use crate::ruby_ffi::*;
 use libc::{c_char, c_long, c_void};
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 const FORMAT_EXTENSIONS: &[&str] = &[
     "html", "text", "js", "css", "ics", "csv", "vcf", "vtt", "png", "jpeg", "jpg", "gif", "bmp",
@@ -791,7 +791,7 @@ static mut IV_MR_INDEX: ID = 0;
 static mut IV_MR_GUARD: ID = 0;
 static mut IV_MR_DEFAULTS: ID = 0;
 
-static ROUTE_TABLES: Mutex<Vec<CompiledRouteTable>> = Mutex::new(Vec::new());
+static ROUTE_TABLES: RwLock<Vec<CompiledRouteTable>> = RwLock::new(Vec::new());
 
 unsafe fn ruby_str_to_string(v: VALUE) -> Option<String> {
     if !exact_str_p(v) {
@@ -1224,39 +1224,49 @@ unsafe extern "C" fn rubun_router_match_from(
 
                 let tlen = rarray_len(table_v) as usize;
                 let ep = rubun_const_epoch;
-                let mut tables = ROUTE_TABLES.lock().unwrap();
-                let pos = tables
+                let mut tables_read = ROUTE_TABLES.read().unwrap();
+                let mut pos = tables_read
                     .iter()
                     .position(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep);
-                let tidx = if let Some(p) = pos {
-                    p
-                } else {
-                    // Release lock while calling Ruby getters to compile the table
-                    drop(tables);
+                if pos.is_none() {
+                    // Release read lock while calling Ruby getters to compile the table
+                    drop(tables_read);
                     if let Some(compiled) = compile_route_table(table_v) {
-                        tables = ROUTE_TABLES.lock().unwrap();
-                        if tables.len() >= 16 {
-                            tables.remove(0);
+                        {
+                            let mut w = ROUTE_TABLES.write().unwrap();
+                            if !w.iter().any(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep) {
+                                if w.len() >= 16 {
+                                    w.remove(0);
+                                }
+                                w.push(compiled);
+                            }
                         }
-                        tables.push(compiled);
-                        tables.len() - 1
+                        tables_read = ROUTE_TABLES.read().unwrap();
+                        pos = tables_read
+                            .iter()
+                            .position(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep);
                     } else {
                         let av = [method_v, path_v, table_v, start_v];
                         return rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr());
                     }
+                }
+                let Some(tidx) = pos else {
+                    drop(tables_read);
+                    let av = [method_v, path_v, table_v, start_v];
+                    return rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr());
                 };
-                let match_res = tables[tidx].match_from(req_verb, req_verb_str, path_str, start_i as usize);
+                let match_res = tables_read[tidx].match_from(req_verb, req_verb_str, path_str, start_i as usize);
                 match match_res {
                     Ok(Some((ridx, captures))) => {
-                        // Copy needed scalar fields before releasing mutex and calling Ruby allocators
-                        let rt = &tables[tidx].routes[ridx];
+                        // Copy needed scalar fields before releasing read lock and calling Ruby allocators
+                        let rt = &tables_read[tidx].routes[ridx];
                         let ctrl = rt.controller;
                         let act = rt.action;
                         let rfmt = rt.req_format;
                         let idx_i = rt.index;
                         let guard = rt.guard;
                         let defaults = rt.defaults;
-                        drop(tables);
+                        drop(tables_read);
                         let params = rb_hash_new_capa(captures.len() as c_long);
                         for (k, v) in &captures {
                             let vstr = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
@@ -1276,7 +1286,7 @@ unsafe extern "C" fn rubun_router_match_from(
                         return QNIL;
                     }
                     Err(()) => {
-                        drop(tables);
+                        drop(tables_read);
                         rb_raise(rb_eArgError, c"Invalid encoding for path parameter".as_ptr());
                     }
                 }
