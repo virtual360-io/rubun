@@ -394,7 +394,7 @@
           <span class="section-kicker" data-i18n="benchKicker">Proof, Not Vibes</span>
           <h2 class="section-title" data-i18n="benchTitle">Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.</h2>
           <p class="section-lead" data-i18n-html="benchLead">
-            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (966 Ruby files + 6 gems, 582 ERB views, 7.2 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 69 Ruby files, 12 ERB views, 70 routes, 906 tests — 4-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).
+            Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (966 Ruby files + 6 gems, 582 ERB views, 7.2 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 75 Ruby files, 13 ERB views, 133 gems, 16 routes — 6-way stack comparison on <code>rubun v0.4.20</code>), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).
           </p>
         </div>
 
@@ -420,19 +420,19 @@
 
           <button type="button" id="tab-ds-combo" class="dataset-card" data-bench-dataset="combo" role="tab" aria-selected="false" aria-controls="panel-ds-combo">
             <div class="dataset-card-top">
-              <span class="dataset-pill" data-i18n="dsComboPill">Official GCP · 4-Way · 10/10 Parity</span>
+              <span class="dataset-pill" data-i18n="dsComboPill">Official GCP · 6-Way · 16/16 Parity</span>
               <span class="dataset-indicator">Click to inspect →</span>
             </div>
             <div class="dataset-title-row">
               <span class="dataset-name">roundhouse + rubun</span>
-              <span class="dataset-subtitle" data-i18n="dsComboSub">An internal Rails 8.1 application · 10 routes</span>
+              <span class="dataset-subtitle" data-i18n="dsComboSub">An internal Rails 8.1 application · 16 routes · rubun v0.4.20</span>
             </div>
-            <div class="dataset-scope" data-i18n="dsComboScope">69 Ruby files (~7.6k LOC) · 12 ERB views · 70 routes · 906 tests · 133 gems</div>
+            <div class="dataset-scope" data-i18n="dsComboScope">75 Ruby files (~9.4k LOC) · 13 ERB views · 133 gems · Ruby 4.0.10 --enable-shared</div>
             <div class="dataset-metrics">
-              <span class="dataset-chip tabular" data-i18n="dsComboC1">4.58× combo vs Rails</span>
-              <span class="dataset-chip tabular" data-i18n="dsComboC2">1.26× combo vs RH</span>
-              <span class="dataset-chip tabular" data-i18n="dsComboC3">1.47× rubun vs Rails</span>
-              <span class="dataset-chip neutral tabular" data-i18n="dsComboC4">Up to 2.02× SQL API</span>
+              <span class="dataset-chip tabular" data-i18n="dsComboC1">5.15× combo vs Rails</span>
+              <span class="dataset-chip tabular" data-i18n="dsComboC2">1.50×–1.58× combo vs RH</span>
+              <span class="dataset-chip tabular" data-i18n="dsComboC3">1.63× rubun vs Rails</span>
+              <span class="dataset-chip neutral tabular" data-i18n="dsComboC4">Up to 2.33× SQL API</span>
             </div>
           </button>
 
@@ -575,34 +575,34 @@
             <div id="combo-rows" class="bench-rows" aria-live="polite"></div>
 
             <div class="amdahl-box" data-i18n-html="comboNote">
-              <strong>Stacking AOT layers (zero app edits):</strong> <code>rubun v0.4.4</code> accelerates stock <strong>Rails 8.1 + YJIT</strong> by <strong>1.47×</strong> geomean (10/10 faster, up to <strong>1.82×</strong> RPS / <strong>2.03×</strong> less CPU on SQLite reads). Combining <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong> beats standalone <code>roundhouse --target ruby</code> by <strong>1.26×</strong> uncached (10/10 faster) and <strong>1.20×</strong> with response cache on (up to <strong>2.02×</strong> on SQL API), reaching <strong>4.58×</strong> geomean (up to <strong>11.58×</strong>) over stock Rails 8.1 + YJIT.
+              <strong>Stacking AOT layers (zero app edits, <code>rubun v0.4.20</code>):</strong> <code>rubun v0.4.20</code> accelerates stock <strong>Rails 8.1 + YJIT</strong> by <strong>1.63×</strong> geomean (<strong>16/16 faster</strong>, up to <strong>2.18×</strong> RPS / <strong>2.39×</strong> less CPU on SQLite reads). Combining <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong> beats standalone <code>roundhouse --target ruby</code> on <strong>16/16 routes</strong> — <strong>1.58×</strong> uncached and <strong>1.50×</strong> with response cache on (up to <strong>2.33×</strong> on SQL API and <strong>1.39×–1.60×</strong> with encrypted browser session cookies) — reaching <strong>5.15×</strong> geomean (up to <strong>19.81×</strong> static / <strong>6.84×</strong> HTML) over stock Rails 8.1 + YJIT.
             </div>
 
             <div class="tradeoff-grid">
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="cbT1Kicker">Rails + rubun Boot</div>
-                <div class="tradeoff-val tabular">2.17s → 2.32s</div>
-                <div class="tradeoff-note tabular" data-i18n="cbT1Note">473 Ruby + 98 ERB (app + auto-gems, 9.3 MB .so)</div>
+                <div class="tradeoff-val tabular">2.22s → 2.43s</div>
+                <div class="tradeoff-note tabular" data-i18n="cbT1Note">474 Ruby + 98 ERB (app + auto-gems, 10.8 MB .so in 10.3s)</div>
               </div>
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="cbT2Kicker">roundhouse + rubun Boot</div>
-                <div class="tradeoff-val tabular">0.96s → 1.03s</div>
-                <div class="tradeoff-note tabular" data-i18n="cbT2Note">+0.07s loading 4,332 AOT methods (12 MB .so)</div>
+                <div class="tradeoff-val tabular">1.01s → 1.08s</div>
+                <div class="tradeoff-note tabular" data-i18n="cbT2Note">+0.07s loading 4,323 AOT methods (12.3 MB .so in 15.4s)</div>
               </div>
               <div class="tradeoff-card is-neutral-rss">
                 <div class="tradeoff-kicker" data-i18n="cbT3Kicker">Idle RSS (1w×3t)</div>
-                <div class="tradeoff-val is-neutral tabular">75.1 → 88.5 MB</div>
-                <div class="tradeoff-note tabular" data-i18n="cbT3Note">+13.4 MB over standalone roundhouse (Rails: 128.5 MB)</div>
+                <div class="tradeoff-val is-neutral tabular">77.1 → 90.6 MB</div>
+                <div class="tradeoff-note tabular" data-i18n="cbT3Note">+13.5 MB over standalone roundhouse (Rails: 129.8 MB)</div>
               </div>
               <div class="tradeoff-card">
                 <div class="tradeoff-kicker" data-i18n="cbT4Kicker">HTTP Parity &amp; Errors</div>
-                <div class="tradeoff-val tabular">60 / 60 OK</div>
-                <div class="tradeoff-note tabular" data-i18n="cbT4Note">100% plain + gzip parity · 0 errors across 180 runs</div>
+                <div class="tradeoff-val tabular">96 / 96 OK</div>
+                <div class="tradeoff-note tabular" data-i18n="cbT4Note">100% plain + gzip parity (96/96) · 0 errors across 288 runs</div>
               </div>
             </div>
 
             <p class="bench-footnote" data-i18n="comboFootnote">
-              Official isolated GCP dataset: an internal Rails 8.1 + SQLite application (69 Ruby files / ~7.6k LOC across 19 controllers, 25 services, and 3 models; 12 ERB views / ~1.3k LOC; 70 route declarations; 133 Bundler gems; 906 passing Minitest tests) benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 +YJIT +jemalloc, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles. On the two static file routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 8 dynamic routes are strict body-for-body comparisons (0 errors, 100% plain + gzip parity).
+              Official isolated GCP dataset (rubun v0.4.20): an internal Rails 8.1 + SQLite application (75 Ruby files / ~9.4k LOC across 21 controllers, 28 services, and 3 models; 13 ERB views / ~1.5k LOC; 133 Bundler gems) benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 --enable-shared +YJIT +jemalloc matching official Docker ruby:4.0.10-slim, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles (16 routes including encrypted session cookies with +/%3D). On the two static file routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 14 dynamic routes are strict body-for-body comparisons (0 errors, 96/96 plain + gzip parity).
             </p>
           </div>
 
