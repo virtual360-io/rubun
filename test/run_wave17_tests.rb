@@ -163,7 +163,45 @@ module ::ActionController
       ::JSON.generate(val)
     end
   end
+
+  module AuthenticityToken
+    class << self
+      attr_accessor :force_fallback
+    end
+    @force_fallback = false
+    @raw_secret = ("A" * 32).b
+
+    def self.ensure_session_token
+      @force_fallback ? :fallback_sentinel : Base64.urlsafe_encode64(@raw_secret, padding: false)
+    end
+
+    def self.secret_bytes(raw_b64)
+      Base64.urlsafe_decode64(raw_b64)
+    end
+
+    def self.action_path(action)
+      action.to_s.chomp("/")
+    end
+
+    def self.masked
+      "ruby-fallback-token"
+    end
+
+    def self.masked_for(action, method)
+      "ruby-fallback-for:#{action}:#{method}"
+    end
+  end
 end
+
+$w17_recorded_tokens = []
+module ::TestTokenRecorderPrepend
+  def masked
+    tok = super
+    $w17_recorded_tokens << tok
+    tok
+  end
+end
+ActionController::AuthenticityToken.singleton_class.prepend(TestTokenRecorderPrepend)
 
 # ── Compile a tiny AOT bundle testing Wave 17 compiler intrinsics ────────────
 tmpdir = File.realpath(Dir.mktmpdir("rubun_w17_"))
@@ -344,6 +382,24 @@ begin
   assert_eq("stubbed-uuid", ActionDispatch::RequestId.make(""), "RequestId respects STUB_UUID_ON")
 ensure
   SecureRandom::STUB_UUID_ON[0] = false
+end
+
+# ── 6b. AuthenticityToken.masked/.masked_for with prepended TokenRecorder ────
+$w17_recorded_tokens.clear
+ActionController::AuthenticityToken.force_fallback = false
+tok_fast = ActionController::AuthenticityToken.masked
+assert_eq(86, tok_fast.bytesize, "AuthenticityToken.masked fastpath 86-byte base64url")
+assert_eq([tok_fast], $w17_recorded_tokens, "prepended TokenRecorder still observes fastpath token")
+tok_for_fast = ActionController::AuthenticityToken.masked_for("/items/", "POST")
+assert_eq(86, tok_for_fast.bytesize, "AuthenticityToken.masked_for fastpath 86-byte base64url")
+ActionController::AuthenticityToken.force_fallback = true
+begin
+  tok_fb = ActionController::AuthenticityToken.masked
+  assert_eq("ruby-fallback-token", tok_fb, "AuthenticityToken.masked fallback without recursion")
+  assert_eq([tok_fast, "ruby-fallback-token"], $w17_recorded_tokens, "prepended TokenRecorder observes fallback token without cycle")
+  assert_eq("ruby-fallback-for:/items:POST", ActionController::AuthenticityToken.masked_for("/items", "POST"), "AuthenticityToken.masked_for fallback without recursion")
+ensure
+  ActionController::AuthenticityToken.force_fallback = false
 end
 
 # ── 7. POSIX-Identity-Verified, Fork-Safe SQLite3::Database Recycler ────────
