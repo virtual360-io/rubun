@@ -72,9 +72,149 @@ fn monotonic_secs() -> f64 {
 }
 
 /* ============================================================================
+ * Owner-Safe UnboundMethod Fallback Helpers
+ *
+ * Walking `target.instance_method(mid)` down `.super_method` until
+ * `owner == target` captures the exact original method on `origin(target)`
+ * (skipping any prepended modules like cookie memoizers or search wrappers).
+ * Defining our fastpath directly on `target` and falling back via
+ * `UnboundMethod#bind_call` avoids BOTH:
+ *   1. `rb_alias` recursion cycles with pre-existing prepended modules calling
+ *      `super` (e.g. cookie memoizers, token recorders, search wrappers), AND
+ *   2. `rb_prepend_module` shadowing/recursion with later `alias_method` or
+ *      Minitest `Object#stub` calls on `target`.
+ * ============================================================================ */
+
+static mut ID_INSTANCE_METHOD: ID = 0;
+static mut ID_OWNER: ID = 0;
+static mut ID_SUPER_METHOD: ID = 0;
+static mut ID_BIND_CALL: ID = 0;
+
+unsafe fn find_own_instance_method(target: VALUE, mid: ID) -> VALUE {
+    if ID_INSTANCE_METHOD == 0 {
+        ID_INSTANCE_METHOD = rb_intern(c"instance_method".as_ptr());
+        ID_OWNER = rb_intern(c"owner".as_ptr());
+        ID_SUPER_METHOD = rb_intern(c"super_method".as_ptr());
+        ID_BIND_CALL = rb_intern(c"bind_call".as_ptr());
+    }
+    let sym = id2sym(mid);
+    let mut um = rb_funcallv(target, ID_INSTANCE_METHOD, 1, &sym);
+    let mut hops = 0;
+    while !nil_p(um) && hops < 64 {
+        let owner = rb_funcallv(um, ID_OWNER, 0, ptr::null());
+        if owner == target {
+            return um;
+        }
+        um = rb_funcallv(um, ID_SUPER_METHOD, 0, ptr::null());
+        hops += 1;
+    }
+    QNIL
+}
+
+#[inline]
+unsafe fn call_orig_um0(um: VALUE, self_val: VALUE) -> VALUE {
+    rb_funcallv(um, ID_BIND_CALL, 1, &self_val)
+}
+
+#[inline]
+unsafe fn call_orig_um1(um: VALUE, self_val: VALUE, a0: VALUE) -> VALUE {
+    let av = [self_val, a0];
+    rb_funcallv(um, ID_BIND_CALL, 2, av.as_ptr())
+}
+
+#[inline]
+unsafe fn call_orig_um2(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE) -> VALUE {
+    let av = [self_val, a0, a1];
+    rb_funcallv(um, ID_BIND_CALL, 3, av.as_ptr())
+}
+
+#[inline]
+unsafe fn call_orig_um3(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE, a2: VALUE) -> VALUE {
+    let av = [self_val, a0, a1, a2];
+    rb_funcallv(um, ID_BIND_CALL, 4, av.as_ptr())
+}
+
+#[inline]
+unsafe fn call_orig_um4(
+    um: VALUE,
+    self_val: VALUE,
+    a0: VALUE,
+    a1: VALUE,
+    a2: VALUE,
+    a3: VALUE,
+) -> VALUE {
+    let av = [self_val, a0, a1, a2, a3];
+    rb_funcallv(um, ID_BIND_CALL, 5, av.as_ptr())
+}
+
+#[inline]
+unsafe fn call_orig_um_kw(um: VALUE, self_val: VALUE, argc: c_int, argv: *const VALUE) -> VALUE {
+    let n = argc.max(0) as usize;
+    if n <= 15 {
+        let mut buf = [QNIL; 16];
+        buf[0] = self_val;
+        if n > 0 {
+            ptr::copy_nonoverlapping(argv, buf.as_mut_ptr().add(1), n);
+        }
+        rb_funcall_passing_block_kw(
+            um,
+            ID_BIND_CALL,
+            (n + 1) as c_int,
+            buf.as_ptr(),
+            rb_pass_called_keywords(),
+        )
+    } else {
+        let mut v = Vec::with_capacity(n + 1);
+        v.push(self_val);
+        v.extend_from_slice(std::slice::from_raw_parts(argv, n));
+        rb_funcall_passing_block_kw(
+            um,
+            ID_BIND_CALL,
+            (n + 1) as c_int,
+            v.as_ptr(),
+            rb_pass_called_keywords(),
+        )
+    }
+}
+
+unsafe fn install_own_hook(
+    target: VALUE,
+    define_on: VALUE,
+    is_singleton: bool,
+    is_private: bool,
+    name: &[u8],
+    fptr: *const c_void,
+    arity: c_int,
+    orig_slot: *mut VALUE,
+) {
+    if !nil_p(*orig_slot) {
+        return;
+    }
+    let mid = rb_intern(name.as_ptr() as *const c_char);
+    if rb_method_boundp(target, mid, 0) == 0 {
+        return;
+    }
+    let orig_um = find_own_instance_method(target, mid);
+    if nil_p(orig_um) {
+        return;
+    }
+    *orig_slot = orig_um;
+    rubun_gc_pin(orig_um);
+    if is_singleton {
+        rb_define_singleton_method(define_on, name.as_ptr() as *const c_char, fptr, arity);
+    } else if is_private {
+        rb_define_private_method(define_on, name.as_ptr() as *const c_char, fptr, arity);
+    } else {
+        rb_define_method(define_on, name.as_ptr() as *const c_char, fptr, arity);
+    }
+    rubun_rt_protect_method(target, mid);
+}
+
+/* ============================================================================
  * 1. Puma::Response#str_headers (Puma 6/7/8.0 6-arg & Puma 8.2+ 5-arg)
  * ============================================================================ */
 
+static mut UM_ORIG_PUMA_STR_HEADERS: VALUE = QNIL;
 static mut PUMA_HAS_DATE_HEADER: bool = false;
 static mut C_RACK_HEADERS: VALUE = QNIL;
 static mut H_PUMA_STATUS_CODES: VALUE = QNIL;
@@ -423,7 +563,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
     let is_v82 = PUMA_HAS_DATE_HEADER;
     let expected_argc = if is_v82 { 5 } else { 6 };
     if argc != expected_argc || rb_keyword_given_p() != 0 {
-        return rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+        return call_orig_um_kw(UM_ORIG_PUMA_STR_HEADERS, self_val, argc, argv);
     }
 
     let env = *argv;
@@ -435,7 +575,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
     let headers_is_hash = exact_hash_p(headers)
         || (!nil_p(C_RACK_HEADERS) && !special_const_p(headers) && rbasic_class(headers) == C_RACK_HEADERS);
     if !exact_hash_p(env) || !fixnum_p(status_v) || !headers_is_hash {
-        return rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+        return call_orig_um_kw(UM_ORIG_PUMA_STR_HEADERS, self_val, argc, argv);
     }
 
     let status = fix2long(status_v);
@@ -454,7 +594,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
     } else if nil_p(proto_v) {
         b""
     } else {
-        return rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+        return call_orig_um_kw(UM_ORIG_PUMA_STR_HEADERS, self_val, argc, argv);
     };
 
     let http_11 = if is_v82 {
@@ -471,7 +611,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
     } else if nil_p(conn_v) {
         b""
     } else {
-        return rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+        return call_orig_um_kw(UM_ORIG_PUMA_STR_HEADERS, self_val, argc, argv);
     };
 
     let mut allow_chunked = http_11;
@@ -591,7 +731,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
     });
 
     if bailed {
-        return rb_call_super_kw(argc, argv, rb_pass_called_keywords());
+        return call_orig_um_kw(UM_ORIG_PUMA_STR_HEADERS, self_val, argc, argv);
     }
 
     rb_funcallv(io_buffer, ID_WRITE, 1, &out_str);
@@ -628,6 +768,14 @@ unsafe extern "C" fn rubun_puma_str_headers(
 /* ============================================================================
  * 2. ActionController URL / Location Byte Scanners
  * ============================================================================ */
+
+static mut UM_ORIG_AC_FIND_SUBSTR: VALUE = QNIL;
+static mut UM_ORIG_AC_FIND_LAST: VALUE = QNIL;
+static mut UM_ORIG_AC_SANITIZE_LOC: VALUE = QNIL;
+static mut UM_ORIG_AC_LOC_HOST: VALUE = QNIL;
+static mut UM_ORIG_AC_URL_PORT_OF: VALUE = QNIL;
+static mut UM_ORIG_AC_URL_HOST_NOPORT: VALUE = QNIL;
+static mut UM_ORIG_AC_BUILD_HOST_URL: VALUE = QNIL;
 
 #[inline]
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -692,11 +840,10 @@ unsafe extern "C" fn rubun_ac_find_substr(self_val: VALUE, hay_v: VALUE, needle_
             };
         }
     }
-    let av = [hay_v, needle_v];
-    rb_call_super(2, av.as_ptr())
+    call_orig_um2(UM_ORIG_AC_FIND_SUBSTR, self_val, hay_v, needle_v)
 }
 
-unsafe extern "C" fn rubun_ac_find_last(_self_val: VALUE, hay_v: VALUE, needle_v: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_ac_find_last(self_val: VALUE, hay_v: VALUE, needle_v: VALUE) -> VALUE {
     if exact_str_p(hay_v) && exact_str_p(needle_v) {
         let hb = std::slice::from_raw_parts(rstring_ptr(hay_v), rstring_len(hay_v) as usize);
         let nb = std::slice::from_raw_parts(rstring_ptr(needle_v), rstring_len(needle_v) as usize);
@@ -707,8 +854,7 @@ unsafe extern "C" fn rubun_ac_find_last(_self_val: VALUE, hay_v: VALUE, needle_v
             };
         }
     }
-    let av = [hay_v, needle_v];
-    rb_call_super(2, av.as_ptr())
+    call_orig_um2(UM_ORIG_AC_FIND_LAST, self_val, hay_v, needle_v)
 }
 
 #[inline]
@@ -756,7 +902,7 @@ unsafe extern "C" fn rubun_ac_sanitize_location(self_val: VALUE, path_v: VALUE) 
             });
         }
     }
-    rb_call_super(1, &path_v)
+    call_orig_um1(UM_ORIG_AC_SANITIZE_LOC, self_val, path_v)
 }
 
 unsafe extern "C" fn rubun_ac_location_host(self_val: VALUE, url_v: VALUE) -> VALUE {
@@ -801,7 +947,7 @@ unsafe extern "C" fn rubun_ac_location_host(self_val: VALUE, url_v: VALUE) -> VA
             });
         }
     }
-    rb_call_super(1, &url_v)
+    call_orig_um1(UM_ORIG_AC_LOC_HOST, self_val, url_v)
 }
 
 #[inline]
@@ -839,10 +985,10 @@ unsafe extern "C" fn rubun_ac_url_port_of(self_val: VALUE, hp_v: VALUE) -> VALUE
             return rb_utf8_str_new(p.as_ptr() as *const c_char, p.len() as c_long);
         }
     }
-    rb_call_super(1, &hp_v)
+    call_orig_um1(UM_ORIG_AC_URL_PORT_OF, self_val, hp_v)
 }
 
-unsafe extern "C" fn rubun_ac_url_host_without_port(_self_val: VALUE, hp_v: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_ac_url_host_without_port(self_val: VALUE, hp_v: VALUE) -> VALUE {
     if exact_str_p(hp_v) {
         let hp = std::slice::from_raw_parts(rstring_ptr(hp_v), rstring_len(hp_v) as usize);
         if is_ascii_str(hp_v, hp) {
@@ -850,7 +996,7 @@ unsafe extern "C" fn rubun_ac_url_host_without_port(_self_val: VALUE, hp_v: VALU
             return rb_utf8_str_new(h.as_ptr() as *const c_char, h.len() as c_long);
         }
     }
-    rb_call_super(1, &hp_v)
+    call_orig_um1(UM_ORIG_AC_URL_HOST_NOPORT, self_val, hp_v)
 }
 
 unsafe extern "C" fn rubun_ac_build_host_url(
@@ -914,13 +1060,14 @@ unsafe extern "C" fn rubun_ac_build_host_url(
             });
         }
     }
-    let av = [proto_v, host_v, port_v, path_v];
-    rb_call_super(4, av.as_ptr())
+    call_orig_um4(UM_ORIG_AC_BUILD_HOST_URL, self_val, proto_v, host_v, port_v, path_v)
 }
 
 /* ============================================================================
  * 4. ActionController::Base#render_content_type_parts
  * ============================================================================ */
+
+static mut UM_ORIG_RENDER_CT_PARTS: VALUE = QNIL;
 
 #[inline]
 fn is_ascii_ws(b: u8) -> bool {
@@ -1018,7 +1165,7 @@ unsafe extern "C" fn rubun_render_content_type_parts(self_val: VALUE, value: VAL
             }
         }
     }
-    rb_call_super(1, &value)
+    call_orig_um1(UM_ORIG_RENDER_CT_PARTS, self_val, value)
 }
 
 /* ============================================================================
@@ -1031,28 +1178,31 @@ static mut IV_DATA: ID = 0;
 static mut IV_NOTICE: ID = 0;
 static mut IV_ALERT: ID = 0;
 static mut IV_OTHERS: ID = 0;
+static mut UM_ORIG_CS_RESTORE: VALUE = QNIL;
+static mut UM_ORIG_CS_PAYLOAD: VALUE = QNIL;
+static mut UM_ORIG_CS_INBOUND_FLASH: VALUE = QNIL;
+static mut UM_ORIG_CS_COMMIT_FLASH: VALUE = QNIL;
 
-unsafe extern "C" fn rubun_cs_restore(_self_val: VALUE, raw_v: VALUE, name_v: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_cs_restore(self_val: VALUE, raw_v: VALUE, name_v: VALUE) -> VALUE {
     if exact_str_p(raw_v) && rstring_len(raw_v) == 0 && !nil_p(C_AD_SESSION) {
         let sess = rb_obj_alloc(C_AD_SESSION);
         rb_ivar_set(sess, IV_DATA, rb_hash_new());
         return sess;
     }
-    let av = [raw_v, name_v];
-    rb_call_super(2, av.as_ptr())
+    call_orig_um2(UM_ORIG_CS_RESTORE, self_val, raw_v, name_v)
 }
 
-unsafe extern "C" fn rubun_cs_payload(_self_val: VALUE, session_v: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_cs_payload(self_val: VALUE, session_v: VALUE) -> VALUE {
     if !special_const_p(session_v) && rbasic_class(session_v) == C_AD_SESSION {
         let data = rb_ivar_get(session_v, IV_DATA);
         if exact_hash_p(data) && rhash_size(data) == 0 {
             return rb_utf8_str_new(c"{}".as_ptr(), 2);
         }
     }
-    rb_call_super(1, &session_v)
+    call_orig_um1(UM_ORIG_CS_PAYLOAD, self_val, session_v)
 }
 
-unsafe extern "C" fn rubun_cs_inbound_flash(_self_val: VALUE, session_v: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_cs_inbound_flash(self_val: VALUE, session_v: VALUE) -> VALUE {
     if !special_const_p(session_v) && rbasic_class(session_v) == C_AD_SESSION {
         let data = rb_ivar_get(session_v, IV_DATA);
         if exact_hash_p(data) {
@@ -1061,11 +1211,11 @@ unsafe extern "C" fn rubun_cs_inbound_flash(_self_val: VALUE, session_v: VALUE) 
             }
         }
     }
-    rb_call_super(1, &session_v)
+    call_orig_um1(UM_ORIG_CS_INBOUND_FLASH, self_val, session_v)
 }
 
 unsafe extern "C" fn rubun_cs_commit_flash(
-    _self_val: VALUE,
+    self_val: VALUE,
     session_v: VALUE,
     flash_v: VALUE,
 ) -> VALUE {
@@ -1088,25 +1238,26 @@ unsafe extern "C" fn rubun_cs_commit_flash(
             }
         }
     }
-    let av = [session_v, flash_v];
-    rb_call_super(2, av.as_ptr())
+    call_orig_um2(UM_ORIG_CS_COMMIT_FLASH, self_val, session_v, flash_v)
 }
 
 /* ============================================================================
  * 6. Standalone Rails.application & Rails.env Memoization
  * ============================================================================ */
 
+static mut UM_ORIG_RAILS_APPLICATION: VALUE = QNIL;
+static mut UM_ORIG_RAILS_ENV: VALUE = QNIL;
 static mut IV_RAILS_ENV_NAME: ID = 0;
 static mut CACHED_RAILS_APP: VALUE = QNIL;
 static mut CACHED_ENV_PROD: VALUE = QNIL;
 static mut CACHED_ENV_DEV: VALUE = QNIL;
 static mut CACHED_ENV_TEST: VALUE = QNIL;
 
-unsafe extern "C" fn rubun_rails_application(_self_val: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_rails_application(self_val: VALUE) -> VALUE {
     if !nil_p(CACHED_RAILS_APP) {
         return CACHED_RAILS_APP;
     }
-    let app = rb_call_super(0, ptr::null());
+    let app = call_orig_um0(UM_ORIG_RAILS_APPLICATION, self_val);
     if !nil_p(app) {
         CACHED_RAILS_APP = app;
         rubun_gc_pin(CACHED_RAILS_APP);
@@ -1118,7 +1269,7 @@ unsafe extern "C" fn rubun_rails_env(self_val: VALUE) -> VALUE {
     let env_name = rb_ivar_get(self_val, IV_RAILS_ENV_NAME);
     if nil_p(env_name) {
         if nil_p(CACHED_ENV_DEV) {
-            CACHED_ENV_DEV = rb_call_super(0, ptr::null());
+            CACHED_ENV_DEV = call_orig_um0(UM_ORIG_RAILS_ENV, self_val);
             rubun_gc_pin(CACHED_ENV_DEV);
         }
         return CACHED_ENV_DEV;
@@ -1128,21 +1279,21 @@ unsafe extern "C" fn rubun_rails_env(self_val: VALUE) -> VALUE {
         match eb {
             b"" | b"development" => {
                 if nil_p(CACHED_ENV_DEV) {
-                    CACHED_ENV_DEV = rb_call_super(0, ptr::null());
+                    CACHED_ENV_DEV = call_orig_um0(UM_ORIG_RAILS_ENV, self_val);
                     rubun_gc_pin(CACHED_ENV_DEV);
                 }
                 return CACHED_ENV_DEV;
             }
             b"production" => {
                 if nil_p(CACHED_ENV_PROD) {
-                    CACHED_ENV_PROD = rb_call_super(0, ptr::null());
+                    CACHED_ENV_PROD = call_orig_um0(UM_ORIG_RAILS_ENV, self_val);
                     rubun_gc_pin(CACHED_ENV_PROD);
                 }
                 return CACHED_ENV_PROD;
             }
             b"test" => {
                 if nil_p(CACHED_ENV_TEST) {
-                    CACHED_ENV_TEST = rb_call_super(0, ptr::null());
+                    CACHED_ENV_TEST = call_orig_um0(UM_ORIG_RAILS_ENV, self_val);
                     rubun_gc_pin(CACHED_ENV_TEST);
                 }
                 return CACHED_ENV_TEST;
@@ -1150,12 +1301,17 @@ unsafe extern "C" fn rubun_rails_env(self_val: VALUE) -> VALUE {
             _ => {}
         }
     }
-    rb_call_super(0, ptr::null())
+    call_orig_um0(UM_ORIG_RAILS_ENV, self_val)
 }
 
 /* ============================================================================
  * 7. ActionDispatch::Request IP & Authority Helpers
  * ============================================================================ */
+
+static mut UM_ORIG_REQ_TRUSTED_PROXY: VALUE = QNIL;
+static mut UM_ORIG_REQ_STRIP_IP_PORT: VALUE = QNIL;
+static mut UM_ORIG_REQ_RESOLVE_REMOTE_IP: VALUE = QNIL;
+static mut UM_ORIG_REQ_HOST_AUTHORITY: VALUE = QNIL;
 
 #[inline]
 fn ascii_trim(b: &[u8]) -> &[u8] {
@@ -1286,10 +1442,10 @@ unsafe extern "C" fn rubun_req_trusted_proxy_ip(self_val: VALUE, value: VALUE) -
             };
         }
     }
-    rb_call_super(1, &value)
+    call_orig_um1(UM_ORIG_REQ_TRUSTED_PROXY, self_val, value)
 }
 
-unsafe extern "C" fn rubun_req_strip_ip_port(_self_val: VALUE, token: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_req_strip_ip_port(self_val: VALUE, token: VALUE) -> VALUE {
     if nil_p(token) {
         return rb_utf8_str_new(c"".as_ptr(), 0);
     }
@@ -1300,7 +1456,7 @@ unsafe extern "C" fn rubun_req_strip_ip_port(_self_val: VALUE, token: VALUE) -> 
             return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
         }
     }
-    rb_call_super(1, &token)
+    call_orig_um1(UM_ORIG_REQ_STRIP_IP_PORT, self_val, token)
 }
 
 unsafe extern "C" fn rubun_req_resolve_remote_ip(
@@ -1351,7 +1507,7 @@ unsafe extern "C" fn rubun_req_resolve_remote_ip(
             }
         }
     }
-    rb_call_super_kw(argc, argv, rb_pass_called_keywords())
+    call_orig_um_kw(UM_ORIG_REQ_RESOLVE_REMOTE_IP, self_val, argc, argv)
 }
 
 // Exact match for:
@@ -1412,12 +1568,16 @@ unsafe extern "C" fn rubun_req_host_authority(self_val: VALUE, value: VALUE) -> 
             };
         }
     }
-    rb_call_super(1, &value)
+    call_orig_um1(UM_ORIG_REQ_HOST_AUTHORITY, self_val, value)
 }
 
 /* ============================================================================
  * 8. CgiIo Fastpaths (parse_cookies, parse_form_into, parse_request)
  * ============================================================================ */
+
+static mut UM_ORIG_CGI_PARSE_COOKIES: VALUE = QNIL;
+static mut UM_ORIG_CGI_PARSE_FORM_INTO: VALUE = QNIL;
+static mut UM_ORIG_CGI_PARSE_REQUEST: VALUE = QNIL;
 
 static mut SYM_METHOD: VALUE = QNIL;
 static mut SYM_PATH: VALUE = QNIL;
@@ -1492,23 +1652,22 @@ unsafe fn try_parse_form_into_fast(input: VALUE, into: VALUE) -> bool {
     true
 }
 
-unsafe extern "C" fn rubun_cgi_parse_cookies(_self_val: VALUE, header: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_cgi_parse_cookies(self_val: VALUE, header: VALUE) -> VALUE {
     if let Some(h) = try_parse_cookies_fast(header) {
         return h;
     }
-    rb_call_super(1, &header)
+    call_orig_um1(UM_ORIG_CGI_PARSE_COOKIES, self_val, header)
 }
 
 unsafe extern "C" fn rubun_cgi_parse_form_into(
-    _self_val: VALUE,
+    self_val: VALUE,
     input: VALUE,
     into: VALUE,
 ) -> VALUE {
     if try_parse_form_into_fast(input, into) {
         return QNIL;
     }
-    let av = [input, into];
-    rb_call_super(2, av.as_ptr())
+    call_orig_um2(UM_ORIG_CGI_PARSE_FORM_INTO, self_val, input, into)
 }
 
 unsafe extern "C" fn rubun_cgi_parse_request(
@@ -1565,19 +1724,21 @@ unsafe extern "C" fn rubun_cgi_parse_request(
             }
         }
     }
-    let av = [env, stdin];
-    rb_call_super(2, av.as_ptr())
+    call_orig_um2(UM_ORIG_CGI_PARSE_REQUEST, self_val, env, stdin)
 }
 
 /* ============================================================================
  * 9. ActionDispatch::Runtime.clock_time & .header_value
  * ============================================================================ */
 
+static mut UM_ORIG_RUNTIME_CLOCK_TIME: VALUE = QNIL;
+static mut UM_ORIG_RUNTIME_HEADER_VALUE: VALUE = QNIL;
+
 unsafe extern "C" fn rubun_runtime_clock_time(_self_val: VALUE) -> VALUE {
     rb_float_new(monotonic_secs())
 }
 
-unsafe extern "C" fn rubun_runtime_header_value(_self_val: VALUE, started: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_runtime_header_value(self_val: VALUE, started: VALUE) -> VALUE {
     if rb_float_type_p(started) || fixnum_p(started) {
         let s = if rb_float_type_p(started) {
             rfloat_value(started)
@@ -1596,13 +1757,14 @@ unsafe extern "C" fn rubun_runtime_header_value(_self_val: VALUE, started: VALUE
             return rb_utf8_str_new(buf.as_ptr() as *const c_char, n as c_long);
         }
     }
-    rb_call_super(1, &started)
+    call_orig_um1(UM_ORIG_RUNTIME_HEADER_VALUE, self_val, started)
 }
 
 /* ============================================================================
  * 10. Rails::MemoryStore#increment_str (GVL-safe trylock shard RMW)
  * ============================================================================ */
 
+static mut UM_ORIG_MS_INCREMENT_STR: VALUE = QNIL;
 static mut IV_MS_SHARDS: ID = 0;
 static mut IV_MS_MUTEXES: ID = 0;
 
@@ -1670,8 +1832,7 @@ unsafe extern "C" fn rubun_ms_increment_str(
                         } else {
                             // Exotic expiry type -> bail
                             rb_mutex_unlock(mutex);
-                            let av = [key_v, amount_v, ttl_v];
-                            return rb_call_super(3, av.as_ptr());
+                            return call_orig_um3(UM_ORIG_MS_INCREMENT_STR, self_val, key_v, amount_v, ttl_v);
                         };
                         if !expired && exact_str_p(v0) {
                             let v0b = std::slice::from_raw_parts(rstring_ptr(v0), rstring_len(v0) as usize);
@@ -1734,53 +1895,15 @@ unsafe extern "C" fn rubun_ms_increment_str(
             }
         }
     }
-    let av = [key_v, amount_v, ttl_v];
-    rb_call_super(3, av.as_ptr())
+    call_orig_um3(UM_ORIG_MS_INCREMENT_STR, self_val, key_v, amount_v, ttl_v)
 }
 
 /* ============================================================================
  * Installer (safe to call both early and late; every hook is idempotent and
- * uses `rb_prepend_module` + `rb_call_super` so pre-existing prepended modules
- * that call `super` can never trigger alias recursion cycles!)
+ * captures the target's own original UnboundMethod so fallbacks use
+ * `UnboundMethod#bind_call` — safe with BOTH pre-existing prepended modules
+ * and later Minitest `Object#stub` / `alias_method` calls!)
  * ============================================================================ */
-
-unsafe fn prepend_fast_methods(
-    m_rubun: VALUE,
-    mod_name: *const c_char,
-    target: VALUE,
-    is_private: bool,
-    specs: &[(&[u8], *const c_void, c_int)],
-) {
-    let id_mod = rb_intern(mod_name);
-    let already_defined = rb_const_defined_at(m_rubun, id_mod) != 0;
-    let m_fast = if already_defined {
-        rb_const_get_at(m_rubun, id_mod)
-    } else {
-        let any_bound = specs.iter().any(|(nm, _, _)| {
-            rb_method_boundp(target, rb_intern(nm.as_ptr() as *const c_char), 0) != 0
-        });
-        if !any_bound {
-            return;
-        }
-        rb_define_module_under(m_rubun, mod_name)
-    };
-
-    for &(nm, fptr, arity) in specs {
-        let mid = rb_intern(nm.as_ptr() as *const c_char);
-        if rb_method_boundp(target, mid, 0) != 0 && rb_method_boundp(m_fast, mid, 0) == 0 {
-            if is_private {
-                rb_define_private_method(m_fast, nm.as_ptr() as *const c_char, fptr, arity);
-            } else {
-                rb_define_method(m_fast, nm.as_ptr() as *const c_char, fptr, arity);
-            }
-            rubun_rt_protect_method(target, mid);
-        }
-    }
-
-    if !already_defined {
-        rb_prepend_module(target, m_fast);
-    }
-}
 
 pub unsafe fn install() {
     if fast_skipped("wave30") {
@@ -1849,8 +1972,6 @@ pub unsafe fn install() {
     let prev = rubun_installing;
     rubun_installing = 1;
 
-    let m_rubun = rb_define_module(c"Rubun".as_ptr());
-
     // 1. Puma::Response#str_headers
     if !fast_skipped("puma_str_headers") {
         let id_puma = rb_intern(c"Puma".as_ptr());
@@ -1868,15 +1989,18 @@ pub unsafe fn install() {
             if const_ready(m_puma, id_resp) {
                 let m_resp = rb_const_get_at(m_puma, id_resp);
                 let id_sh = rb_intern(c"str_headers".as_ptr());
-                if rb_method_boundp(m_resp, id_sh, 0) != 0 {
+                if nil_p(UM_ORIG_PUMA_STR_HEADERS) && rb_method_boundp(m_resp, id_sh, 0) != 0 {
                     let id_cdh = rb_intern(c"cached_date_header".as_ptr());
                     PUMA_HAS_DATE_HEADER = rb_method_boundp(m_resp, id_cdh, 0) != 0;
-                    prepend_fast_methods(
-                        m_rubun,
-                        c"FastPumaStrHeaders".as_ptr(),
+                    install_own_hook(
                         m_resp,
+                        m_resp,
+                        false,
                         true,
-                        &[(b"str_headers\0", rubun_puma_str_headers as *const c_void, -1)],
+                        b"str_headers\0",
+                        rubun_puma_str_headers as *const c_void,
+                        -1,
+                        ptr::addr_of_mut!(UM_ORIG_PUMA_STR_HEADERS),
                     );
                 }
             }
@@ -1909,18 +2033,14 @@ pub unsafe fn install() {
         if const_ready(m_ad, id_cs) && !nil_p(C_AD_SESSION) {
             let m_cs = rb_const_get_at(m_ad, id_cs);
             let sc = rb_singleton_class(m_cs);
-            prepend_fast_methods(
-                m_rubun,
-                c"FastCookieStore".as_ptr(),
-                sc,
-                false,
-                &[
-                    (b"restore\0", rubun_cs_restore as *const c_void, 2),
-                    (b"payload\0", rubun_cs_payload as *const c_void, 1),
-                    (b"inbound_flash\0", rubun_cs_inbound_flash as *const c_void, 1),
-                    (b"commit_flash\0", rubun_cs_commit_flash as *const c_void, 2),
-                ],
-            );
+            for (nm, fptr, arity, slot) in [
+                (b"restore\0".as_slice(), rubun_cs_restore as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_RESTORE)),
+                (b"payload\0".as_slice(), rubun_cs_payload as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CS_PAYLOAD)),
+                (b"inbound_flash\0".as_slice(), rubun_cs_inbound_flash as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CS_INBOUND_FLASH)),
+                (b"commit_flash\0".as_slice(), rubun_cs_commit_flash as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_COMMIT_FLASH)),
+            ] {
+                install_own_hook(sc, m_cs, true, false, nm, fptr, arity, slot);
+            }
         }
 
         // 7. ActionDispatch::Request IP & authority helpers
@@ -1928,23 +2048,22 @@ pub unsafe fn install() {
         if const_ready(m_ad, id_req) {
             let c_req = rb_const_get_at(m_ad, id_req);
             let sc = rb_singleton_class(c_req);
-            prepend_fast_methods(
-                m_rubun,
-                c"FastRequestClass".as_ptr(),
-                sc,
-                false,
-                &[
-                    (b"trusted_proxy_ip?\0", rubun_req_trusted_proxy_ip as *const c_void, 1),
-                    (b"strip_ip_port\0", rubun_req_strip_ip_port as *const c_void, 1),
-                    (b"resolve_remote_ip\0", rubun_req_resolve_remote_ip as *const c_void, -1),
-                ],
-            );
-            prepend_fast_methods(
-                m_rubun,
-                c"FastRequestInstance".as_ptr(),
+            for (nm, fptr, arity, slot) in [
+                (b"trusted_proxy_ip?\0".as_slice(), rubun_req_trusted_proxy_ip as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REQ_TRUSTED_PROXY)),
+                (b"strip_ip_port\0".as_slice(), rubun_req_strip_ip_port as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REQ_STRIP_IP_PORT)),
+                (b"resolve_remote_ip\0".as_slice(), rubun_req_resolve_remote_ip as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_REQ_RESOLVE_REMOTE_IP)),
+            ] {
+                install_own_hook(sc, c_req, true, false, nm, fptr, arity, slot);
+            }
+            install_own_hook(
+                c_req,
                 c_req,
                 false,
-                &[(b"host_authority?\0", rubun_req_host_authority as *const c_void, 1)],
+                false,
+                b"host_authority?\0",
+                rubun_req_host_authority as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_REQ_HOST_AUTHORITY),
             );
         }
 
@@ -1953,15 +2072,25 @@ pub unsafe fn install() {
         if const_ready(m_ad, id_rt) {
             let m_rt = rb_const_get_at(m_ad, id_rt);
             let sc = rb_singleton_class(m_rt);
-            prepend_fast_methods(
-                m_rubun,
-                c"FastRuntime".as_ptr(),
+            install_own_hook(
                 sc,
+                m_rt,
+                true,
                 false,
-                &[
-                    (b"clock_time\0", rubun_runtime_clock_time as *const c_void, 0),
-                    (b"header_value\0", rubun_runtime_header_value as *const c_void, 1),
-                ],
+                b"clock_time\0",
+                rubun_runtime_clock_time as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_RUNTIME_CLOCK_TIME),
+            );
+            install_own_hook(
+                sc,
+                m_rt,
+                true,
+                false,
+                b"header_value\0",
+                rubun_runtime_header_value as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_RUNTIME_HEADER_VALUE),
             );
         }
     }
@@ -1971,35 +2100,30 @@ pub unsafe fn install() {
     if const_ready(rb_cObject, id_ac) {
         let m_ac = rb_const_get_at(rb_cObject, id_ac);
         let sc = rb_singleton_class(m_ac);
-        prepend_fast_methods(
-            m_rubun,
-            c"FastActionControllerURL".as_ptr(),
-            sc,
-            false,
-            &[
-                (b"find_substr\0", rubun_ac_find_substr as *const c_void, 2),
-                (b"find_last\0", rubun_ac_find_last as *const c_void, 2),
-                (b"sanitize_location\0", rubun_ac_sanitize_location as *const c_void, 1),
-                (b"location_host\0", rubun_ac_location_host as *const c_void, 1),
-                (b"url_port_of\0", rubun_ac_url_port_of as *const c_void, 1),
-                (b"url_host_without_port\0", rubun_ac_url_host_without_port as *const c_void, 1),
-                (b"build_host_url\0", rubun_ac_build_host_url as *const c_void, 4),
-            ],
-        );
+        for (nm, fptr, arity, slot) in [
+            (b"find_substr\0".as_slice(), rubun_ac_find_substr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AC_FIND_SUBSTR)),
+            (b"find_last\0".as_slice(), rubun_ac_find_last as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AC_FIND_LAST)),
+            (b"sanitize_location\0".as_slice(), rubun_ac_sanitize_location as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_SANITIZE_LOC)),
+            (b"location_host\0".as_slice(), rubun_ac_location_host as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_LOC_HOST)),
+            (b"url_port_of\0".as_slice(), rubun_ac_url_port_of as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_URL_PORT_OF)),
+            (b"url_host_without_port\0".as_slice(), rubun_ac_url_host_without_port as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_URL_HOST_NOPORT)),
+            (b"build_host_url\0".as_slice(), rubun_ac_build_host_url as *const c_void, 4, ptr::addr_of_mut!(UM_ORIG_AC_BUILD_HOST_URL)),
+        ] {
+            install_own_hook(sc, m_ac, true, false, nm, fptr, arity, slot);
+        }
 
         let id_base = rb_intern(c"Base".as_ptr());
         if const_ready(m_ac, id_base) {
             let c_base = rb_const_get_at(m_ac, id_base);
-            prepend_fast_methods(
-                m_rubun,
-                c"FastRenderContentType".as_ptr(),
+            install_own_hook(
+                c_base,
                 c_base,
                 false,
-                &[(
-                    b"render_content_type_parts\0",
-                    rubun_render_content_type_parts as *const c_void,
-                    1,
-                )],
+                false,
+                b"render_content_type_parts\0",
+                rubun_render_content_type_parts as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_RENDER_CT_PARTS),
             );
         }
     }
@@ -2011,27 +2135,40 @@ pub unsafe fn install() {
         let id_app_path = rb_intern(c"AppPath".as_ptr());
         if const_ready(m_rails, id_app_path) {
             let sc = rb_singleton_class(m_rails);
-            prepend_fast_methods(
-                m_rubun,
-                c"FastStandaloneRails".as_ptr(),
+            install_own_hook(
                 sc,
+                m_rails,
+                true,
                 false,
-                &[
-                    (b"application\0", rubun_rails_application as *const c_void, 0),
-                    (b"env\0", rubun_rails_env as *const c_void, 0),
-                ],
+                b"application\0",
+                rubun_rails_application as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_RAILS_APPLICATION),
+            );
+            install_own_hook(
+                sc,
+                m_rails,
+                true,
+                false,
+                b"env\0",
+                rubun_rails_env as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_RAILS_ENV),
             );
         }
 
         let id_ms = rb_intern(c"MemoryStore".as_ptr());
         if const_ready(m_rails, id_ms) {
             let c_ms = rb_const_get_at(m_rails, id_ms);
-            prepend_fast_methods(
-                m_rubun,
-                c"FastMemoryStore".as_ptr(),
+            install_own_hook(
+                c_ms,
                 c_ms,
                 false,
-                &[(b"increment_str\0", rubun_ms_increment_str as *const c_void, 3)],
+                false,
+                b"increment_str\0",
+                rubun_ms_increment_str as *const c_void,
+                3,
+                ptr::addr_of_mut!(UM_ORIG_MS_INCREMENT_STR),
             );
         }
     }
@@ -2041,17 +2178,13 @@ pub unsafe fn install() {
     if const_ready(rb_cObject, id_cgi) {
         let m_cgi = rb_const_get_at(rb_cObject, id_cgi);
         let sc = rb_singleton_class(m_cgi);
-        prepend_fast_methods(
-            m_rubun,
-            c"FastCgiIo".as_ptr(),
-            sc,
-            false,
-            &[
-                (b"parse_cookies\0", rubun_cgi_parse_cookies as *const c_void, 1),
-                (b"parse_form_into\0", rubun_cgi_parse_form_into as *const c_void, 2),
-                (b"parse_request\0", rubun_cgi_parse_request as *const c_void, 2),
-            ],
-        );
+        for (nm, fptr, arity, slot) in [
+            (b"parse_cookies\0".as_slice(), rubun_cgi_parse_cookies as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CGI_PARSE_COOKIES)),
+            (b"parse_form_into\0".as_slice(), rubun_cgi_parse_form_into as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CGI_PARSE_FORM_INTO)),
+            (b"parse_request\0".as_slice(), rubun_cgi_parse_request as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CGI_PARSE_REQUEST)),
+        ] {
+            install_own_hook(sc, m_cgi, true, false, nm, fptr, arity, slot);
+        }
     }
 
     rubun_installing = prev;

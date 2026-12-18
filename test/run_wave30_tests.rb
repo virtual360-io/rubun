@@ -505,6 +505,10 @@ module ::TestCgiIoCookieMemo
 end
 CgiIo.singleton_class.prepend(TestCgiIoCookieMemo)
 
+# Capture original Ruby methods before Rubun hooks them for exact byte-for-byte parity checks
+orig_str_headers = Puma::Response.instance_method(:str_headers)
+orig_render_ct_parts = ActionController::Base.instance_method(:render_content_type_parts)
+
 # Compile a tiny dummy AOT bundle to load librubun_rt and run Rubun.activate_aot!
 tmpdir = Dir.mktmpdir("rubun_w30_test")
 at_exit { FileUtils.rm_rf(tmpdir) }
@@ -519,25 +523,28 @@ require src_rb
 require bundle_path
 patched = Rubun.activate_aot!
 assert_true(patched >= 1, "Rubun.activate_aot! patched dummy method (got #{patched})")
-# Verify activate_aot! idempotency with prepended Wave 30 modules
+# Verify activate_aot! idempotency
 Rubun.activate_aot!
 
-# Verify all Wave 30 hooks installed via prepend (above any pre-existing prepends)
-assert_eq(Rubun::FastPumaStrHeaders, Puma::Response.instance_method(:str_headers).owner, "Puma::Response#str_headers hooked via prepend")
-assert_eq(Rubun::FastPumaStrHeaders, PumaServerBeforeActivate.instance_method(:str_headers).owner, "already-included Puma::Response intercepted")
-assert_eq(Rubun::FastActionControllerURL, ActionController.method(:find_substr).owner, "ActionController.find_substr hooked via prepend")
-assert_eq(Rubun::FastRenderContentType, ActionController::Base.instance_method(:render_content_type_parts).owner, "render_content_type_parts hooked via prepend")
-assert_eq(Rubun::FastCookieStore, ActionDispatch::CookieStore.method(:payload).owner, "CookieStore.payload hooked via prepend")
-assert_eq(Rubun::FastStandaloneRails, Rails.method(:application).owner, "Rails.application hooked via prepend")
-assert_eq(Rubun::FastRequestClass, ActionDispatch::Request.method(:trusted_proxy_ip?).owner, "Request.trusted_proxy_ip? hooked via prepend")
-assert_eq(Rubun::FastRequestInstance, ActionDispatch::Request.instance_method(:host_authority?).owner, "Request#host_authority? hooked via prepend")
-assert_eq(Rubun::FastCgiIo, CgiIo.method(:parse_cookies).owner, "CgiIo.parse_cookies hooked via prepend")
-assert_eq(Rubun::FastCgiIo, CgiIo.method(:parse_request).owner, "CgiIo.parse_request hooked via prepend")
-assert_eq(Rubun::FastRuntime, ActionDispatch::Runtime.method(:header_value).owner, "Runtime.header_value hooked via prepend")
-assert_eq(Rubun::FastMemoryStore, Rails::MemoryStore.instance_method(:increment_str).owner, "MemoryStore#increment_str hooked via prepend")
+# Verify all Wave 30 hooks installed directly as native C methods (no prepend shadowing
+# Minitest Object#stub, and pre-existing prepends stay active above them without cycles!)
+assert_eq(nil, Puma::Response.instance_method(:str_headers).source_location, "Puma::Response#str_headers hooked natively")
+assert_eq(nil, PumaServerBeforeActivate.instance_method(:str_headers).source_location, "already-included Puma::Response intercepted")
+assert_eq(TestSubstringSearchPrepend, ActionController.method(:find_substr).owner, "pre-existing ActionController prepend preserved")
+assert_eq(nil, ActionController.method(:find_substr).super_method.source_location, "ActionController.find_substr hooked natively below prepend")
+assert_eq(nil, ActionController::Base.instance_method(:render_content_type_parts).source_location, "render_content_type_parts hooked natively")
+assert_eq(nil, ActionDispatch::CookieStore.method(:payload).source_location, "CookieStore.payload hooked natively")
+assert_eq(nil, Rails.method(:application).source_location, "Rails.application hooked natively")
+assert_eq(nil, Rails.method(:env).source_location, "Rails.env hooked natively")
+assert_eq(nil, ActionDispatch::Request.method(:trusted_proxy_ip?).source_location, "Request.trusted_proxy_ip? hooked natively")
+assert_eq(nil, ActionDispatch::Request.instance_method(:host_authority?).source_location, "Request#host_authority? hooked natively")
+assert_eq(TestCgiIoCookieMemo, CgiIo.method(:parse_cookies).owner, "pre-existing CgiIo cookie memoizer preserved")
+assert_eq(nil, CgiIo.method(:parse_cookies).super_method.source_location, "CgiIo.parse_cookies hooked natively below prepend")
+assert_eq(nil, CgiIo.method(:parse_request).source_location, "CgiIo.parse_request hooked natively")
+assert_eq(nil, ActionDispatch::Runtime.method(:header_value).source_location, "Runtime.header_value hooked natively")
+assert_eq(nil, Rails::MemoryStore.instance_method(:increment_str).source_location, "MemoryStore#increment_str hooked natively")
 
 # ── 1. Puma::Response#str_headers parity (17 edge cases + Rack::Headers) ─────
-orig_str_headers = Puma::Response.instance_method(:str_headers).super_method
 srv = PumaServerBeforeActivate.new(true, true)
 rack_hdrs = Rack::Headers.new
 rack_hdrs["content-type"] = "application/json"
@@ -591,7 +598,6 @@ assert_eq("https://example.com/edit", ActionController.build_host_url("https", "
 assert_eq("http://example.com:3000/edit", ActionController.build_host_url("http:", "example.com", "3000", "/edit"), "build_host_url custom port")
 
 # ── 3. ActionController::Base#render_content_type_parts ──────────────────────
-orig_render_ct_parts = ActionController::Base.instance_method(:render_content_type_parts).super_method
 ctl = ActionController::Base.new
 [
   "", "text/html", "text/html; charset=utf-8", "application/json; charset=UTF-8",
@@ -641,6 +647,25 @@ rescue ArgumentError
 end
 assert_true(raised, "Rails.env reserved 'local' raises ArgumentError")
 
+# Minitest Object#stub compatibility regression test: alias_method + define_method + restore
+# on Rails.singleton_class MUST both override Rails.env inside the block AND restore cleanly
+# without SystemStackError afterwards (fails if Rubun prepends a module onto Rails.singleton_class).
+Rails.env_name = "test"
+sc_rails = Rails.singleton_class
+sc_rails.alias_method(:__test_stub_env, :env)
+sc_rails.define_method(:env) { Rails::Env.new("staging") }
+begin
+  assert_eq("staging", Rails.env.name, "Minitest-style stub overrides Rails.env")
+ensure
+  sc_rails.undef_method(:env)
+  sc_rails.alias_method(:env, :__test_stub_env)
+  sc_rails.undef_method(:__test_stub_env)
+end
+assert_eq("test", Rails.env.name, "Rails.env works cleanly after Minitest stub restore")
+Rails.env_name = "staging_custom"
+assert_eq("staging_custom", Rails.env.name, "Rails.env fallback works cleanly after Minitest stub restore")
+Rails.env_name = "test"
+
 # ── 6. ActionDispatch::Request IP & authority helpers ────────────────────────
 assert_eq(true, ActionDispatch::Request.trusted_proxy_ip?("127.0.0.1"), "trusted 127.0.0.1")
 assert_eq(true, ActionDispatch::Request.trusted_proxy_ip?("::ffff:10.0.0.5"), "trusted ::ffff:10.x")
@@ -656,18 +681,20 @@ assert_eq(true, req_obj.host_authority?("[::1]:3000"), "host_authority? ipv6")
 assert_eq(false, req_obj.host_authority?("bad host/path"), "host_authority? invalid")
 
 # ── 7. CgiIo fastpaths (incl. prepended cookie memoizer fallback safety!) ────
+$cgi_cookie_memo_calls = 0
 assert_eq({}, CgiIo.parse_cookies(""), "parse_cookies empty")
 assert_eq({}, CgiIo.parse_cookies(nil), "parse_cookies nil")
 assert_eq({ a: "1", b: "two" }, CgiIo.parse_cookies("a=1; b=two"), "parse_cookies plain ASCII")
-assert_eq(0, $cgi_cookie_memo_calls, "plain ASCII cookies handled directly in Rust fastpath")
 assert_eq({ k: "a b" }, CgiIo.parse_cookies("k=a+b"), "parse_cookies '+' fallback via prepended super")
-assert_eq(1, $cgi_cookie_memo_calls, "prepended cookie memoizer invoked on '+' fallback")
 assert_eq({ _app_sess: "abc def%3D%3D--iv--tag" }, CgiIo.parse_cookies("_app_sess=abc+def%3D%3D--iv--tag"), "parse_cookies encrypted session cookie fallback")
 assert_eq({ _app_sess: "abc def%3D%3D--iv--tag" }, CgiIo.parse_cookies("_app_sess=abc+def%3D%3D--iv--tag"), "parse_cookies encrypted session cookie memo hit")
+assert_true($cgi_cookie_memo_calls >= 4, "prepended cookie memoizer remains active on CgiIo.parse_cookies")
 h = {}
 CgiIo.parse_form_into("slug=demo&page=2", h)
 assert_eq({ "slug" => "demo", "page" => "2" }, h, "parse_form_into plain ASCII")
+memo_before_plain_req = $cgi_cookie_memo_calls
 req = CgiIo.parse_request({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/edit", "QUERY_STRING" => "slug=demo", "HTTP_COOKIE" => "a=1", "HTTP_ACCEPT" => "text/html" }, nil)
+assert_eq(memo_before_plain_req, $cgi_cookie_memo_calls, "CgiIo.parse_request handles plain ASCII cookies directly in Rust")
 assert_eq("GET", req[:method], "parse_request method")
 assert_eq("/edit", req[:path], "parse_request path")
 assert_eq({ "slug" => "demo" }, req[:params], "parse_request params")
