@@ -40,7 +40,8 @@ use libc::{c_char, c_int, c_long, c_uchar, c_uint, c_void, size_t};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 #[inline(always)]
 unsafe fn const_ready(parent: VALUE, id: ID) -> bool {
@@ -1264,6 +1265,7 @@ static mut IV_AC_STATUS: ID = 0;
 static mut IV_AC_BODY: ID = 0;
 static mut IV_AC_CONTENT_TYPE: ID = 0;
 static mut FSTR_ETAG: VALUE = QNIL;
+static mut FSTR_ETAG_LOWER: VALUE = QNIL;
 static mut FSTR_LAST_MODIFIED: VALUE = QNIL;
 static mut FSTR_CACHE_CONTROL: VALUE = QNIL;
 static mut FSTR_DEFAULT_CC: VALUE = QNIL;
@@ -1494,12 +1496,55 @@ unsafe extern "C" fn rubun_commit_conditional_get(
         return rb_funcall_passing_block_kw(self_val, ID_ORIG_COMMIT_COND_GET, argc, argv, rb_pass_called_keywords());
     }
     let status = fix2long(status_v);
-    let mut etag = rb_funcallv(headers, ID_HS_GET, 1, &FSTR_ETAG);
-    let last_mod = rb_funcallv(headers, ID_HS_GET, 1, &FSTR_LAST_MODIFIED);
+    let direct_hs = !special_const_p(headers) && rbasic_class(headers) == C_HEADER_STORE;
+    let (hs_keys, hs_lower, hs_vals) = if direct_hs {
+        let k = rb_ivar_get(headers, IV_HS_KEYS);
+        let l = rb_ivar_get(headers, IV_HS_LOWER);
+        let v = rb_ivar_get(headers, IV_HS_VALS);
+        if exact_ary_p(k) && exact_ary_p(l) && exact_ary_p(v) && rarray_len(l) == rarray_len(v) && rarray_len(k) == rarray_len(v) {
+            (k, l, v)
+        } else {
+            (QNIL, QNIL, QNIL)
+        }
+    } else {
+        (QNIL, QNIL, QNIL)
+    };
+    let use_direct = !nil_p(hs_lower);
 
-    if (!nil_p(etag) || !nil_p(last_mod)) && nil_p(rb_funcallv(headers, ID_HS_GET, 1, &FSTR_CACHE_CONTROL)) {
-        let av = [FSTR_CACHE_CONTROL, FSTR_DEFAULT_CC];
-        rb_funcallv(headers, ID_HS_SET, 2, av.as_ptr());
+    let (mut etag, last_mod, mut has_cc) = if use_direct {
+        let e_idx = match hs_find_ascii_index(hs_lower, b"etag") {
+            Some(i) => i,
+            None => return rb_funcall_passing_block_kw(self_val, ID_ORIG_COMMIT_COND_GET, argc, argv, rb_pass_called_keywords()),
+        };
+        let lm_idx = match hs_find_ascii_index(hs_lower, b"last-modified") {
+            Some(i) => i,
+            None => return rb_funcall_passing_block_kw(self_val, ID_ORIG_COMMIT_COND_GET, argc, argv, rb_pass_called_keywords()),
+        };
+        let cc_idx = match hs_find_ascii_index(hs_lower, b"cache-control") {
+            Some(i) => i,
+            None => return rb_funcall_passing_block_kw(self_val, ID_ORIG_COMMIT_COND_GET, argc, argv, rb_pass_called_keywords()),
+        };
+        let e = if e_idx >= 0 { rarray_aref(hs_vals, e_idx) } else { QNIL };
+        let lm = if lm_idx >= 0 { rarray_aref(hs_vals, lm_idx) } else { QNIL };
+        let cc = if cc_idx >= 0 { rarray_aref(hs_vals, cc_idx) } else { QNIL };
+        (e, lm, !nil_p(cc))
+    } else {
+        let e = rb_funcallv(headers, ID_HS_GET, 1, &FSTR_ETAG);
+        let lm = rb_funcallv(headers, ID_HS_GET, 1, &FSTR_LAST_MODIFIED);
+        let cc = rb_funcallv(headers, ID_HS_GET, 1, &FSTR_CACHE_CONTROL);
+        (e, lm, !nil_p(cc))
+    };
+
+    if (!nil_p(etag) || !nil_p(last_mod)) && !has_cc {
+        if use_direct {
+            rb_ary_push(hs_keys, FSTR_CACHE_CONTROL);
+            rb_ary_push(hs_lower, FSTR_CC_LOWER);
+            rb_ary_push(hs_vals, FSTR_DEFAULT_CC);
+        } else {
+            let av = [FSTR_CACHE_CONTROL, FSTR_DEFAULT_CC];
+            rb_funcallv(headers, ID_HS_SET, 2, av.as_ptr());
+        }
+        has_cc = true;
     }
 
     let mut digested = false;
@@ -1513,18 +1558,30 @@ unsafe extern "C" fn rubun_commit_conditional_get(
             bytes_to_hex(&dig[..16], &mut out[3..35]);
             out[35] = b'"';
             etag = rb_utf8_str_new(out.as_ptr() as *const c_char, 36);
-            let av = [FSTR_ETAG, etag];
-            rb_funcallv(headers, ID_HS_SET, 2, av.as_ptr());
+            if use_direct {
+                rb_ary_push(hs_keys, FSTR_ETAG);
+                rb_ary_push(hs_lower, FSTR_ETAG_LOWER);
+                rb_ary_push(hs_vals, etag);
+            } else {
+                let av = [FSTR_ETAG, etag];
+                rb_funcallv(headers, ID_HS_SET, 2, av.as_ptr());
+            }
             digested = true;
         } else {
             return rb_funcall_passing_block_kw(self_val, ID_ORIG_COMMIT_COND_GET, argc, argv, rb_pass_called_keywords());
         }
     }
 
-    if nil_p(rb_funcallv(headers, ID_HS_GET, 1, &FSTR_CACHE_CONTROL)) {
+    if !has_cc {
         let cc = if digested { FSTR_DEFAULT_CC } else { FSTR_NO_CACHE };
-        let av = [FSTR_CACHE_CONTROL, cc];
-        rb_funcallv(headers, ID_HS_SET, 2, av.as_ptr());
+        if use_direct {
+            rb_ary_push(hs_keys, FSTR_CACHE_CONTROL);
+            rb_ary_push(hs_lower, FSTR_CC_LOWER);
+            rb_ary_push(hs_vals, cc);
+        } else {
+            let av = [FSTR_CACHE_CONTROL, cc];
+            rb_funcallv(headers, ID_HS_SET, 2, av.as_ptr());
+        }
     }
 
     if status == 200 && rstring_len(if_none_match) > 0 && exact_str_p(etag) {
@@ -1578,8 +1635,8 @@ struct FindByPlan {
     sql_val: VALUE,
 }
 
-static AR_FIND_BY_PLANS: Mutex<Option<HashMap<(VALUE, String), FindByPlan>>> = Mutex::new(None);
-static AR_SUM_PLANS: Mutex<Option<HashMap<(VALUE, String), Option<VALUE>>>> = Mutex::new(None);
+static AR_FIND_BY_PLANS: RwLock<Option<HashMap<(VALUE, ID), FindByPlan>>> = RwLock::new(None);
+static AR_SUM_PLANS: RwLock<Option<HashMap<(VALUE, ID), Option<VALUE>>>> = RwLock::new(None);
 
 struct SingleHashEntry {
     key: VALUE,
@@ -1695,51 +1752,57 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
         };
         rb_hash_foreach(conds, single_hash_cb, &mut entry as *mut SingleHashEntry as VALUE);
         if entry.count == 1 && (exact_str_p(entry.val) || fixnum_p(entry.val)) {
-            let kstr_v = if symbol_p(entry.key) {
-                rb_sym2str(entry.key)
+            let col_id: ID = if symbol_p(entry.key) {
+                sym2id(entry.key)
             } else if exact_str_p(entry.key) {
-                entry.key
+                rb_intern2(rstring_ptr(entry.key) as *const c_char, rstring_len(entry.key) as c_long)
             } else {
-                QNIL
+                0
             };
-            if exact_str_p(kstr_v) {
-                let kb = std::slice::from_raw_parts(rstring_ptr(kstr_v), rstring_len(kstr_v) as usize);
-                if let Ok(col_name) = std::str::from_utf8(kb) {
-                    let plan = {
-                        let map = AR_FIND_BY_PLANS.lock().unwrap();
-                        map.as_ref().and_then(|m| m.get(&(self_val, col_name.to_string())).copied())
-                    };
-                    let plan = match plan {
-                        Some(p) => p,
-                        None => {
-                            let p = compute_find_by_plan(self_val, col_name);
-                            let mut guard = AR_FIND_BY_PLANS.lock().unwrap();
-                            let map = guard.get_or_insert_with(HashMap::new);
-                            if map.len() < 512 {
-                                map.insert((self_val, col_name.to_string()), p);
-                            }
-                            p
-                        }
-                    };
-                    let val_ok = match plan.kind {
-                        ColKind::Text => exact_str_p(entry.val),
-                        ColKind::Int => fixnum_p(entry.val),
-                    };
-                    if plan.eligible && val_ok {
-                        let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &plan.sql_val);
-                        let ex = FindByExec {
-                            model: self_val,
-                            stmt,
-                            val: entry.val,
-                            kind: plan.kind,
+            if col_id != 0 {
+                let plan = {
+                    let map = AR_FIND_BY_PLANS.read().unwrap();
+                    map.as_ref().and_then(|m| m.get(&(self_val, col_id)).copied())
+                };
+                let plan = match plan {
+                    Some(p) => p,
+                    None => {
+                        let kstr_v = if symbol_p(entry.key) {
+                            rb_sym2str(entry.key)
+                        } else {
+                            entry.key
                         };
-                        return rb_ensure(
-                            find_by_body_cb,
-                            &ex as *const FindByExec as VALUE,
-                            db_finalize_ensure_cb,
-                            stmt,
-                        );
+                        let kb = std::slice::from_raw_parts(rstring_ptr(kstr_v), rstring_len(kstr_v) as usize);
+                        let p = match std::str::from_utf8(kb) {
+                            Ok(col_name) => compute_find_by_plan(self_val, col_name),
+                            Err(_) => FindByPlan { eligible: false, kind: ColKind::Text, sql_val: QNIL },
+                        };
+                        let mut guard = AR_FIND_BY_PLANS.write().unwrap();
+                        let map = guard.get_or_insert_with(HashMap::new);
+                        if map.len() < 512 {
+                            map.insert((self_val, col_id), p);
+                        }
+                        p
                     }
+                };
+                let val_ok = match plan.kind {
+                    ColKind::Text => exact_str_p(entry.val),
+                    ColKind::Int => fixnum_p(entry.val),
+                };
+                if plan.eligible && val_ok {
+                    let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &plan.sql_val);
+                    let ex = FindByExec {
+                        model: self_val,
+                        stmt,
+                        val: entry.val,
+                        kind: plan.kind,
+                    };
+                    return rb_ensure(
+                        find_by_body_cb,
+                        &ex as *const FindByExec as VALUE,
+                        db_finalize_ensure_cb,
+                        stmt,
+                    );
                 }
             }
         }
@@ -1765,57 +1828,59 @@ unsafe extern "C" fn rubun_ar_sum(argc: c_int, argv: *mut VALUE, self_val: VALUE
         && !rtest(rb_funcallv(self_val, ID_AR_READ_THROUGH, 0, ptr::null()))
     {
         let expr = *argv;
-        let s = rb_sym2str(expr);
-        let sb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
-        if let Ok(col_name) = std::str::from_utf8(sb) {
-            if col_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                let cached = {
-                    let map = AR_SUM_PLANS.lock().unwrap();
-                    map.as_ref().and_then(|m| m.get(&(self_val, col_name.to_string())).copied())
-                };
-                let sql_opt = match cached {
-                    Some(opt) => opt,
-                    None => {
-                        let opt = if rb_respond_to(self_val, ID_AR_TABLE_SQL) != 0
-                            && rb_respond_to(self_val, ID_AR_SCHEMA_TYPES) != 0
-                        {
-                            let types = rb_funcallv(self_val, ID_AR_SCHEMA_TYPES, 0, ptr::null());
-                            if exact_hash_p(types) && rb_hash_lookup2(types, expr, QNIL) == SYM_INTEGER {
-                                let tbl_v = rb_funcallv(self_val, ID_AR_TABLE_SQL, 0, ptr::null());
-                                if exact_str_p(tbl_v) {
-                                    let tbl_b = std::slice::from_raw_parts(rstring_ptr(tbl_v), rstring_len(tbl_v) as usize);
-                                    std::str::from_utf8(tbl_b).ok().map(|tbl| {
-                                        let sql = format!("SELECT COALESCE(SUM({}), 0) FROM {}", col_name, tbl);
-                                        let v = rb_str_new_frozen(rb_utf8_str_new(
-                                            sql.as_ptr() as *const c_char,
-                                            sql.len() as c_long,
-                                        ));
-                                        rubun_gc_pin(v);
-                                        rubun_gc_pin(self_val);
-                                        v
-                                    })
-                                } else {
-                                    None
-                                }
+        let col_id = sym2id(expr);
+        let cached = {
+            let map = AR_SUM_PLANS.read().unwrap();
+            map.as_ref().and_then(|m| m.get(&(self_val, col_id)).copied())
+        };
+        let sql_opt = match cached {
+            Some(opt) => opt,
+            None => {
+                let s = rb_sym2str(expr);
+                let sb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+                let opt = if let Ok(col_name) = std::str::from_utf8(sb) {
+                    if col_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && rb_respond_to(self_val, ID_AR_TABLE_SQL) != 0
+                        && rb_respond_to(self_val, ID_AR_SCHEMA_TYPES) != 0
+                    {
+                        let types = rb_funcallv(self_val, ID_AR_SCHEMA_TYPES, 0, ptr::null());
+                        if exact_hash_p(types) && rb_hash_lookup2(types, expr, QNIL) == SYM_INTEGER {
+                            let tbl_v = rb_funcallv(self_val, ID_AR_TABLE_SQL, 0, ptr::null());
+                            if exact_str_p(tbl_v) {
+                                let tbl_b = std::slice::from_raw_parts(rstring_ptr(tbl_v), rstring_len(tbl_v) as usize);
+                                std::str::from_utf8(tbl_b).ok().map(|tbl| {
+                                    let sql = format!("SELECT COALESCE(SUM({}), 0) FROM {}", col_name, tbl);
+                                    let v = rb_str_new_frozen(rb_utf8_str_new(
+                                        sql.as_ptr() as *const c_char,
+                                        sql.len() as c_long,
+                                    ));
+                                    rubun_gc_pin(v);
+                                    rubun_gc_pin(self_val);
+                                    v
+                                })
                             } else {
                                 None
                             }
                         } else {
                             None
-                        };
-                        let mut guard = AR_SUM_PLANS.lock().unwrap();
-                        let map = guard.get_or_insert_with(HashMap::new);
-                        if map.len() < 256 {
-                            map.insert((self_val, col_name.to_string()), opt);
                         }
-                        opt
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 };
-                if let Some(sql_val) = sql_opt {
-                    let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &sql_val);
-                    return rb_ensure(sum_body_cb, stmt, db_finalize_ensure_cb, stmt);
+                let mut guard = AR_SUM_PLANS.write().unwrap();
+                let map = guard.get_or_insert_with(HashMap::new);
+                if map.len() < 256 {
+                    map.insert((self_val, col_id), opt);
                 }
+                opt
             }
+        };
+        if let Some(sql_val) = sql_opt {
+            let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &sql_val);
+            return rb_ensure(sum_body_cb, stmt, db_finalize_ensure_cb, stmt);
         }
     }
     rb_funcall_passing_block_kw(self_val, ID_AR_ORIG_SUM, argc, argv, rb_pass_called_keywords())
@@ -1897,7 +1962,17 @@ struct NativeHttpCache {
     max_bytes: usize,
 }
 
-static NATIVE_HTTP_CACHE: Mutex<Option<NativeHttpCache>> = Mutex::new(None);
+static NATIVE_HTTP_CACHE: RwLock<Option<NativeHttpCache>> = RwLock::new(None);
+static NATIVE_HTTP_CACHE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+unsafe fn thruster_cache_enabled_fast() -> bool {
+    let p = libc::getenv(c"ROUNDHOUSE_RESPONSE_CACHE".as_ptr());
+    if p.is_null() {
+        return true;
+    }
+    !(*p == b'0' as c_char && *p.add(1) == 0)
+}
 
 #[inline]
 fn monotonic_secs() -> f64 {
@@ -2013,7 +2088,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     } else {
         false
     };
-    if !is_get_or_head || !rtest(rb_funcallv(self_val, ID_TC_ENABLED_P, 0, ptr::null())) {
+    if !is_get_or_head || !thruster_cache_enabled_fast() {
         let resp = rb_funcallv(app, rubun_id_call, 1, &env);
         return set_x_cache(resp, FSTR_BYPASS);
     }
@@ -2065,117 +2140,121 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         return set_x_cache(resp, FSTR_BYPASS);
     }
 
-    let mut key_owned = String::new();
-    let now = monotonic_secs();
     let is_head = mb == b"HEAD";
 
-    // 2. Fast cache lookup using thread-local scratch key buffer (zero heap alloc on hit!)
-    let hit_tuple: Option<(i64, VALUE, VALUE, bool, Option<String>)> = TL_CACHE_KEY_BUF.with(|cell| {
-        let mut kbuf = cell.borrow_mut();
-        kbuf.clear();
-        kbuf.push_str(std::str::from_utf8(mb).unwrap_or("GET"));
-        kbuf.push('\n');
-        let Ok(p_str) = std::str::from_utf8(pb) else {
-            return None;
+    // 2. Fast concurrent read-lock cache lookup (zero heap alloc on hit AND zero heap alloc on miss!)
+    if NATIVE_HTTP_CACHE_NONEMPTY.load(Ordering::Relaxed) {
+        let now = monotonic_secs();
+        let inm = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
+        let inm_str: Option<&str> = if exact_str_p(inm) && rstring_len(inm) > 0 {
+            let ib = std::slice::from_raw_parts(rstring_ptr(inm), rstring_len(inm) as usize);
+            std::str::from_utf8(ib).ok()
+        } else {
+            None
         };
-        kbuf.push_str(p_str);
-        if !qb.is_empty() {
-            kbuf.push('?');
-            let Ok(q_str) = std::str::from_utf8(qb) else {
+
+        let mut expired_key: Option<String> = None;
+        let hit_tuple: Option<(i64, VALUE, VALUE, bool, bool)> = TL_CACHE_KEY_BUF.with(|cell| {
+            let mut kbuf = cell.borrow_mut();
+            kbuf.clear();
+            kbuf.push_str(std::str::from_utf8(mb).unwrap_or("GET"));
+            kbuf.push('\n');
+            let Ok(p_str) = std::str::from_utf8(pb) else {
                 return None;
             };
-            kbuf.push_str(q_str);
-        }
-        kbuf.push('\n');
-        kbuf.push_str(std::str::from_utf8(hb).unwrap_or(""));
+            kbuf.push_str(p_str);
+            if !qb.is_empty() {
+                kbuf.push('?');
+                let Ok(q_str) = std::str::from_utf8(qb) else {
+                    return None;
+                };
+                kbuf.push_str(q_str);
+            }
+            kbuf.push('\n');
+            kbuf.push_str(std::str::from_utf8(hb).unwrap_or(""));
 
-        let mut guard = NATIVE_HTTP_CACHE.lock().unwrap();
-        let cache = guard.get_or_insert_with(|| NativeHttpCache {
-            entries: HashMap::new(),
-            total_size: 0,
-            max_bytes: 64 << 20,
-        });
-        let mut found: Option<(i64, VALUE, VALUE, bool, Option<String>)> = None;
-        let mut expired = false;
-        let mut need_variant = false;
-        if let Some(item) = cache.entries.get(kbuf.as_str()) {
-            if item.expires_at >= now {
-                let mut var_ok = true;
-                for (ekey, expected) in &item.variant {
-                    let actual_v = rb_hash_lookup2(env, *ekey, QNIL);
-                    let actual_b = if exact_str_p(actual_v) {
-                        std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
-                    } else {
-                        b""
-                    };
-                    if actual_b != expected.as_bytes() {
-                        var_ok = false;
-                        break;
-                    }
-                }
-                if var_ok {
-                    found = Some((item.status, item.headers_with_hit, item.body_ary, item.body_empty, item.etag.clone()));
+            let guard = NATIVE_HTTP_CACHE.read().unwrap();
+            let Some(cache) = guard.as_ref() else {
+                return None;
+            };
+            let Some(item) = cache.entries.get(kbuf.as_str()) else {
+                return None;
+            };
+            if item.expires_at < now {
+                expired_key = Some(kbuf.clone());
+                return None;
+            }
+            let mut var_ok = true;
+            for (ekey, expected) in &item.variant {
+                let actual_v = rb_hash_lookup2(env, *ekey, QNIL);
+                let actual_b = if exact_str_p(actual_v) {
+                    std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
                 } else {
-                    need_variant = true;
+                    b""
+                };
+                if actual_b != expected.as_bytes() {
+                    var_ok = false;
+                    break;
                 }
-            } else {
-                expired = true;
             }
-        }
-        if expired {
-            if let Some(old) = cache.entries.remove(kbuf.as_str()) {
-                cache.total_size = cache.total_size.saturating_sub(old.size);
+            if var_ok {
+                let is_304 = match (inm_str, item.etag.as_deref()) {
+                    (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
+                    _ => false,
+                };
+                return Some((item.status, item.headers_with_hit, item.body_ary, item.body_empty, is_304));
             }
-        } else if need_variant {
             let mut vkey = kbuf.clone();
-            if let Some(item) = cache.entries.get(kbuf.as_str()) {
-                for (ekey, _) in &item.variant {
-                    let actual_v = rb_hash_lookup2(env, *ekey, QNIL);
-                    let actual_s = if exact_str_p(actual_v) {
-                        std::str::from_utf8(std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)).unwrap_or("")
-                    } else {
-                        ""
-                    };
-                    vkey.push('\n');
-                    vkey.push_str(actual_s);
-                }
+            for (ekey, _) in &item.variant {
+                let actual_v = rb_hash_lookup2(env, *ekey, QNIL);
+                let actual_s = if exact_str_p(actual_v) {
+                    std::str::from_utf8(std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)).unwrap_or("")
+                } else {
+                    ""
+                };
+                vkey.push('\n');
+                vkey.push_str(actual_s);
             }
             if let Some(vitem) = cache.entries.get(vkey.as_str()) {
                 if vitem.expires_at >= now {
-                    found = Some((vitem.status, vitem.headers_with_hit, vitem.body_ary, vitem.body_empty, vitem.etag.clone()));
+                    let is_304 = match (inm_str, vitem.etag.as_deref()) {
+                        (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
+                        _ => false,
+                    };
+                    return Some((vitem.status, vitem.headers_with_hit, vitem.body_ary, vitem.body_empty, is_304));
                 }
             }
-        }
-        if found.is_none() {
-            key_owned.push_str(kbuf.as_str());
-        }
-        found
-    });
-    let key = key_owned;
+            None
+        });
 
-    if let Some((status, hdrs_hit, body_ary, body_empty, etag_opt)) = hit_tuple {
-        let inm = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
-        let mut out_status = status;
-        let out_hdrs = rb_hash_dup(hdrs_hit);
-        let mut out_body = if is_head || body_empty { rb_ary_new() } else { body_ary };
-        if let Some(ref etag) = etag_opt {
-            if exact_str_p(inm) && rstring_len(inm) > 0 {
-                let ib = std::slice::from_raw_parts(rstring_ptr(inm), rstring_len(inm) as usize);
-                if let Ok(is) = std::str::from_utf8(ib) {
-                    if is.split(',').any(|c| c.trim() == etag.as_str()) {
-                        out_status = 304;
-                        rb_hash_delete(out_hdrs, FSTR_CONTENT_TYPE_LOWER);
-                        rb_hash_delete(out_hdrs, FSTR_CONTENT_LENGTH_LOWER);
-                        out_body = rb_ary_new();
-                    }
+        if let Some(ek) = expired_key {
+            let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+            if let Some(cache) = guard.as_mut() {
+                if let Some(old) = cache.entries.remove(&ek) {
+                    cache.total_size = cache.total_size.saturating_sub(old.size);
+                }
+                if cache.entries.is_empty() {
+                    NATIVE_HTTP_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
                 }
             }
         }
-        let elts = [long2fix(out_status), out_hdrs, out_body];
-        return rb_ary_new_from_values(3, elts.as_ptr());
+
+        if let Some((status, hdrs_hit, body_ary, body_empty, is_304)) = hit_tuple {
+            let mut out_status = status;
+            let out_hdrs = rb_hash_dup(hdrs_hit);
+            let mut out_body = if is_head || body_empty { rb_ary_new() } else { body_ary };
+            if is_304 {
+                out_status = 304;
+                rb_hash_delete(out_hdrs, FSTR_CONTENT_TYPE_LOWER);
+                rb_hash_delete(out_hdrs, FSTR_CONTENT_LENGTH_LOWER);
+                out_body = rb_ary_new();
+            }
+            let elts = [long2fix(out_status), out_hdrs, out_body];
+            return rb_ary_new_from_values(3, elts.as_ptr());
+        }
     }
 
-    // 3. Cache miss -> invoke app
+    // 3. Cache miss -> invoke app (zero key allocation until response is proven cacheable!)
     let resp = rb_funcallv(app, rubun_id_call, 1, &env);
     if !exact_ary_p(resp) || rarray_len(resp) < 3 {
         return resp;
@@ -2227,6 +2306,22 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         return set_x_cache(resp, FSTR_MISS);
     }
 
+    // Response IS cacheable -> now construct key and record under write lock
+    let (Ok(p_str), Ok(q_str)) = (std::str::from_utf8(pb), std::str::from_utf8(qb)) else {
+        return set_x_cache(resp, FSTR_MISS);
+    };
+    let mut key = String::with_capacity(mb.len() + pb.len() + qb.len() + hb.len() + 3);
+    key.push_str(std::str::from_utf8(mb).unwrap_or("GET"));
+    key.push('\n');
+    key.push_str(p_str);
+    if !qb.is_empty() {
+        key.push('?');
+        key.push_str(q_str);
+    }
+    key.push('\n');
+    key.push_str(std::str::from_utf8(hb).unwrap_or(""));
+    let now = monotonic_secs();
+
     // Build normalized stored headers (no set-cookie, default vary: Accept-Encoding)
     let stored_hdrs = rb_hash_new_capa((rhash_size(hdrs_v) + 2) as c_long);
     let mut cctx = CopyHeadersCtx {
@@ -2277,7 +2372,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     rubun_gc_pin(body_ary);
 
     {
-        let mut guard = NATIVE_HTTP_CACHE.lock().unwrap();
+        let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
         let cache = guard.get_or_insert_with(|| NativeHttpCache {
             entries: HashMap::new(),
             total_size: 0,
@@ -2319,6 +2414,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
                 size: cctx.size_acc,
             },
         );
+        NATIVE_HTTP_CACHE_NONEMPTY.store(true, Ordering::Relaxed);
     }
 
     let out_elts = [st_v, resp_hdrs, body_ary];
@@ -2352,7 +2448,7 @@ struct PublicFilesSnapshot {
     paths: std::collections::HashSet<String>,
 }
 
-static PF_SNAPSHOT: Mutex<Option<PublicFilesSnapshot>> = Mutex::new(None);
+static PF_SNAPSHOT: RwLock<Option<PublicFilesSnapshot>> = RwLock::new(None);
 
 unsafe extern "C" fn collect_pf_key_cb(k: VALUE, _v: VALUE, arg: VALUE) -> c_int {
     let set = &mut *(arg as *mut std::collections::HashSet<String>);
@@ -2365,11 +2461,40 @@ unsafe extern "C" fn collect_pf_key_cb(k: VALUE, _v: VALUE, arg: VALUE) -> c_int
     0
 }
 
+#[inline]
+fn pf_set_contains(set: &std::collections::HashSet<String>, ps: &str) -> bool {
+    if set.contains(ps) {
+        return true;
+    }
+    let stem = ps.strip_suffix('/').unwrap_or(ps);
+    if !stem.is_empty() {
+        TL_CACHE_KEY_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.push_str(stem);
+            buf.push_str(".html");
+            if set.contains(buf.as_str()) {
+                return true;
+            }
+            buf.clear();
+            buf.push_str(stem);
+            buf.push_str("/index.html");
+            set.contains(buf.as_str())
+        })
+    } else {
+        set.contains("/index.html")
+    }
+}
+
 unsafe extern "C" fn rubun_public_files_lookup(self_val: VALUE, path_v: VALUE) -> VALUE {
     if exact_str_p(path_v) {
         let wd = rb_ivar_get(self_val, IV_PF_WATCH_DISK);
         let files = rb_ivar_get(self_val, IV_PF_FILES);
         if wd == QFALSE && exact_hash_p(files) {
+            let flen = rhash_size(files);
+            if flen == 0 {
+                return FSTR_EMPTY;
+            }
             let pb = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
             // Fast path: plain ASCII/UTF-8 path with no '%'
             if !pb.contains(&b'%') {
@@ -2377,44 +2502,35 @@ unsafe extern "C" fn rubun_public_files_lookup(self_val: VALUE, path_v: VALUE) -
                     if ps.contains("..") || pb.contains(&0) {
                         return FSTR_EMPTY;
                     }
-                    let flen = rhash_size(files);
-                    let mut guard = PF_SNAPSHOT.lock().unwrap();
-                    let need_rebuild = match guard.as_ref() {
-                        Some(s) => s.hash_val != files || s.hash_len != flen,
-                        None => true,
-                    };
-                    if need_rebuild {
-                        let mut paths = std::collections::HashSet::with_capacity(flen);
-                        rb_hash_foreach(files, collect_pf_key_cb, &mut paths as *mut std::collections::HashSet<String> as VALUE);
-                        *guard = Some(PublicFilesSnapshot {
-                            hash_val: files,
-                            hash_len: flen,
-                            paths,
-                        });
-                    }
-                    let set = &guard.as_ref().unwrap().paths;
-                    let stem = ps.strip_suffix('/').unwrap_or(ps);
-                    let mut hit = set.contains(ps);
-                    if !hit && !stem.is_empty() {
-                        TL_CACHE_KEY_BUF.with(|cell| {
-                            let mut buf = cell.borrow_mut();
-                            buf.clear();
-                            buf.push_str(stem);
-                            buf.push_str(".html");
-                            if set.contains(buf.as_str()) {
-                                hit = true;
-                            } else {
-                                buf.clear();
-                                buf.push_str(stem);
-                                buf.push_str("/index.html");
-                                if set.contains(buf.as_str()) {
-                                    hit = true;
-                                }
+                    let hit_opt = {
+                        let guard = PF_SNAPSHOT.read().unwrap();
+                        match guard.as_ref() {
+                            Some(s) if s.hash_val == files && s.hash_len == flen => {
+                                Some(pf_set_contains(&s.paths, ps))
                             }
-                        });
-                    } else if !hit {
-                        hit = set.contains("/index.html");
-                    }
+                            _ => None,
+                        }
+                    };
+                    let hit = match hit_opt {
+                        Some(h) => h,
+                        None => {
+                            let mut guard = PF_SNAPSHOT.write().unwrap();
+                            let need_rebuild = match guard.as_ref() {
+                                Some(s) => s.hash_val != files || s.hash_len != flen,
+                                None => true,
+                            };
+                            if need_rebuild {
+                                let mut paths = std::collections::HashSet::with_capacity(flen);
+                                rb_hash_foreach(files, collect_pf_key_cb, &mut paths as *mut std::collections::HashSet<String> as VALUE);
+                                *guard = Some(PublicFilesSnapshot {
+                                    hash_val: files,
+                                    hash_len: flen,
+                                    paths,
+                                });
+                            }
+                            pf_set_contains(&guard.as_ref().unwrap().paths, ps)
+                        }
+                    };
                     if !hit {
                         return FSTR_EMPTY;
                     }
@@ -2686,6 +2802,7 @@ pub unsafe fn install() {
     // Pin common frozen keys once
     if nil_p(FSTR_ETAG) {
         FSTR_ETAG = pin_fstr(b"ETag");
+        FSTR_ETAG_LOWER = pin_fstr(b"etag");
         FSTR_LAST_MODIFIED = pin_fstr(b"Last-Modified");
         FSTR_CACHE_CONTROL = pin_fstr(b"Cache-Control");
         FSTR_DEFAULT_CC = pin_fstr(b"max-age=0, private, must-revalidate");
