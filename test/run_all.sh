@@ -32,7 +32,11 @@ echo "=== [7/8] Type hints, ActiveRecord IC & zero-Hash ERB suite (test/run_type
 ruby "$ROOT/test/run_type_hints_tests.rb"
 
 echo ""
-echo "=== [8/8] Wave 30 Puma/Rack/HTTP/Runtime fastpaths suite (test/run_wave30_tests.rb) ==="
+echo "=== [8/9] Wave 17-19 runtime & crypto/router fastpaths suite (test/run_wave17_tests.rb) ==="
+ruby "$ROOT/test/run_wave17_tests.rb"
+
+echo ""
+echo "=== [9/9] Wave 30 Puma/Rack/HTTP/Runtime fastpaths suite (test/run_wave30_tests.rb) ==="
 ruby "$ROOT/test/run_wave30_tests.rb"
 
 echo ""

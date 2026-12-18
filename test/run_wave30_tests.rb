@@ -466,6 +466,45 @@ module ::CgiIo
   end
 end
 
+# Pre-existing classes/prepended modules BEFORE Rubun.activate_aot! to verify
+# zero infinite recursion when Rubun hooks classes that already have prepended
+# wrappers calling `super` (or modules already included by server classes).
+class ::PumaServerBeforeActivate
+  include Puma::Response
+  def initialize(q = true, d = true)
+    @queue_requests = q
+    @date_header = d
+  end
+  def run_fast(*a) = str_headers(*a)
+end
+
+module ::TestSubstringSearchPrepend
+  def find_substr(hay, needle)
+    return super unless hay.instance_of?(String) && needle.instance_of?(String) && hay.ascii_only? && needle.ascii_only?
+    hay.index(needle) || -1
+  end
+
+  def find_last(hay, needle)
+    return super unless hay.instance_of?(String) && needle.instance_of?(String) && hay.ascii_only? && needle.ascii_only?
+    hay.rindex(needle) || -1
+  end
+end
+ActionController.singleton_class.prepend(TestSubstringSearchPrepend)
+
+$cgi_cookie_memo_calls = 0
+module ::TestCgiIoCookieMemo
+  def parse_cookies(header)
+    $cgi_cookie_memo_calls += 1
+    return super unless header.is_a?(String) && !header.empty?
+    memo = Thread.current[:test_cookie_memo]
+    return memo[1].transform_values(&:dup) if !memo.nil? && memo[0] == header
+    parsed = super
+    Thread.current[:test_cookie_memo] = [header.dup.freeze, parsed.transform_values(&:dup).freeze].freeze
+    parsed
+  end
+end
+CgiIo.singleton_class.prepend(TestCgiIoCookieMemo)
+
 # Compile a tiny dummy AOT bundle to load librubun_rt and run Rubun.activate_aot!
 tmpdir = Dir.mktmpdir("rubun_w30_test")
 at_exit { FileUtils.rm_rf(tmpdir) }
@@ -480,29 +519,26 @@ require src_rb
 require bundle_path
 patched = Rubun.activate_aot!
 assert_true(patched >= 1, "Rubun.activate_aot! patched dummy method (got #{patched})")
+# Verify activate_aot! idempotency with prepended Wave 30 modules
+Rubun.activate_aot!
 
-# Verify all Wave 30 hooks installed
-assert_true(Puma::Response.private_method_defined?(:_rubun_orig_puma_str_headers), "Puma::Response#str_headers hooked")
-assert_true(ActionController.respond_to?(:_rubun_orig_ac_find_substr), "ActionController.find_substr hooked")
-assert_true(ActionController::Base.method_defined?(:_rubun_orig_render_ct_parts), "render_content_type_parts hooked")
-assert_true(ActionDispatch::CookieStore.respond_to?(:_rubun_orig_cs_payload), "CookieStore.payload hooked")
-assert_true(Rails.respond_to?(:_rubun_orig_rails_app), "Rails.application hooked")
-assert_true(ActionDispatch::Request.respond_to?(:_rubun_orig_req_tpi), "Request.trusted_proxy_ip? hooked")
-assert_true(CgiIo.respond_to?(:_rubun_orig_cgi_parse_request), "CgiIo.parse_request hooked")
-assert_true(ActionDispatch::Runtime.respond_to?(:_rubun_orig_rt_hv), "Runtime.header_value hooked")
-assert_true(Rails::MemoryStore.method_defined?(:_rubun_orig_ms_inc_str), "MemoryStore#increment_str hooked")
+# Verify all Wave 30 hooks installed via prepend (above any pre-existing prepends)
+assert_eq(Rubun::FastPumaStrHeaders, Puma::Response.instance_method(:str_headers).owner, "Puma::Response#str_headers hooked via prepend")
+assert_eq(Rubun::FastPumaStrHeaders, PumaServerBeforeActivate.instance_method(:str_headers).owner, "already-included Puma::Response intercepted")
+assert_eq(Rubun::FastActionControllerURL, ActionController.method(:find_substr).owner, "ActionController.find_substr hooked via prepend")
+assert_eq(Rubun::FastRenderContentType, ActionController::Base.instance_method(:render_content_type_parts).owner, "render_content_type_parts hooked via prepend")
+assert_eq(Rubun::FastCookieStore, ActionDispatch::CookieStore.method(:payload).owner, "CookieStore.payload hooked via prepend")
+assert_eq(Rubun::FastStandaloneRails, Rails.method(:application).owner, "Rails.application hooked via prepend")
+assert_eq(Rubun::FastRequestClass, ActionDispatch::Request.method(:trusted_proxy_ip?).owner, "Request.trusted_proxy_ip? hooked via prepend")
+assert_eq(Rubun::FastRequestInstance, ActionDispatch::Request.instance_method(:host_authority?).owner, "Request#host_authority? hooked via prepend")
+assert_eq(Rubun::FastCgiIo, CgiIo.method(:parse_cookies).owner, "CgiIo.parse_cookies hooked via prepend")
+assert_eq(Rubun::FastCgiIo, CgiIo.method(:parse_request).owner, "CgiIo.parse_request hooked via prepend")
+assert_eq(Rubun::FastRuntime, ActionDispatch::Runtime.method(:header_value).owner, "Runtime.header_value hooked via prepend")
+assert_eq(Rubun::FastMemoryStore, Rails::MemoryStore.instance_method(:increment_str).owner, "MemoryStore#increment_str hooked via prepend")
 
-# ── 1. Puma::Response#str_headers parity (16 edge cases + Rack::Headers) ─────
-puma_server_cls = Class.new do
-  include Puma::Response
-  def initialize(q = true, d = true)
-    @queue_requests = q
-    @date_header = d
-  end
-  def run_fast(*a) = str_headers(*a)
-  def run_orig(*a) = _rubun_orig_puma_str_headers(*a)
-end
-srv = puma_server_cls.new(true, true)
+# ── 1. Puma::Response#str_headers parity (17 edge cases + Rack::Headers) ─────
+orig_str_headers = Puma::Response.instance_method(:str_headers).super_method
+srv = PumaServerBeforeActivate.new(true, true)
 rack_hdrs = Rack::Headers.new
 rack_hdrs["content-type"] = "application/json"
 rack_hdrs["x-custom"] = "ok"
@@ -524,10 +560,11 @@ rack_hdrs["x-custom"] = "ok"
   [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "transfer-encoding" => "chunked", "x-empty" => "", "x-nil" => nil, "x-arr" => [] }, true],
   [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "x-multi" => "a\nb" }, true],
   [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "content-length" => nil, "X-Upper-Key" => "Val" }, false],
+  [{ "REQUEST_METHOD" => "GET", "SERVER_PROTOCOL" => "HTTP/1.1" }, 200, { "X-Café" => "1" }, true],
 ].each_with_index do |(env, st, hdrs, fka), idx|
   b1 = Puma::IOBuffer.new
   b2 = Puma::IOBuffer.new
-  r1 = srv.run_orig(env, st, hdrs, b1, fka)
+  r1 = orig_str_headers.bind_call(srv, env, st, hdrs, b1, fka)
   r2 = srv.run_fast(env, st, hdrs, b2, fka)
   s1 = b1.read_and_reset
   s2 = b2.read_and_reset
@@ -538,8 +575,10 @@ end
 # ── 2. ActionController URL / Location byte scanners ─────────────────────────
 assert_eq(4, ActionController.find_substr("http://example.com", "://"), "find_substr hit")
 assert_eq(-1, ActionController.find_substr("/relative/path", "://"), "find_substr miss")
+assert_eq(3, ActionController.find_substr("olá://example.com", "://"), "find_substr non-ASCII fallback via prepended super")
 assert_eq(6, ActionController.find_last("user@a@host.com", "@"), "find_last hit")
 assert_eq(-1, ActionController.find_last("host.com", "@"), "find_last miss")
+assert_eq(5, ActionController.find_last("olá@a@host.com", "@"), "find_last non-ASCII fallback via prepended super")
 assert_eq("/a/b/c", ActionController.sanitize_location(" \t\\a\\b\r\n\\c\x00 "), "sanitize_location clean")
 assert_eq("/ok", ActionController.sanitize_location("/ok"), "sanitize_location fastpath")
 assert_eq("example.com:8080", ActionController.location_host("https://user@Example.COM:8080/path?a=1#h"), "location_host abs")
@@ -552,13 +591,14 @@ assert_eq("https://example.com/edit", ActionController.build_host_url("https", "
 assert_eq("http://example.com:3000/edit", ActionController.build_host_url("http:", "example.com", "3000", "/edit"), "build_host_url custom port")
 
 # ── 3. ActionController::Base#render_content_type_parts ──────────────────────
+orig_render_ct_parts = ActionController::Base.instance_method(:render_content_type_parts).super_method
 ctl = ActionController::Base.new
 [
   "", "text/html", "text/html; charset=utf-8", "application/json; charset=UTF-8",
   "text/plain; format=flowed; charset=iso-8859-1",
   'text/html; charset="utf-8"', "application/vnd.api+json; profile=v1"
 ].each do |ct|
-  assert_eq(ctl._rubun_orig_render_ct_parts(ct), ctl.render_content_type_parts(ct), "render_content_type_parts #{ct.inspect}")
+  assert_eq(orig_render_ct_parts.bind_call(ctl, ct), ctl.render_content_type_parts(ct), "render_content_type_parts #{ct.inspect}")
 end
 
 # ── 4. ActionDispatch::CookieStore ───────────────────────────────────────────
@@ -615,11 +655,15 @@ assert_eq(true, req_obj.host_authority?("example.com:8080"), "host_authority? va
 assert_eq(true, req_obj.host_authority?("[::1]:3000"), "host_authority? ipv6")
 assert_eq(false, req_obj.host_authority?("bad host/path"), "host_authority? invalid")
 
-# ── 7. CgiIo fastpaths ───────────────────────────────────────────────────────
+# ── 7. CgiIo fastpaths (incl. prepended cookie memoizer fallback safety!) ────
 assert_eq({}, CgiIo.parse_cookies(""), "parse_cookies empty")
 assert_eq({}, CgiIo.parse_cookies(nil), "parse_cookies nil")
 assert_eq({ a: "1", b: "two" }, CgiIo.parse_cookies("a=1; b=two"), "parse_cookies plain ASCII")
-assert_eq({ k: "a b" }, CgiIo.parse_cookies("k=a+b"), "parse_cookies '+' fallback")
+assert_eq(0, $cgi_cookie_memo_calls, "plain ASCII cookies handled directly in Rust fastpath")
+assert_eq({ k: "a b" }, CgiIo.parse_cookies("k=a+b"), "parse_cookies '+' fallback via prepended super")
+assert_eq(1, $cgi_cookie_memo_calls, "prepended cookie memoizer invoked on '+' fallback")
+assert_eq({ _app_sess: "abc def%3D%3D--iv--tag" }, CgiIo.parse_cookies("_app_sess=abc+def%3D%3D--iv--tag"), "parse_cookies encrypted session cookie fallback")
+assert_eq({ _app_sess: "abc def%3D%3D--iv--tag" }, CgiIo.parse_cookies("_app_sess=abc+def%3D%3D--iv--tag"), "parse_cookies encrypted session cookie memo hit")
 h = {}
 CgiIo.parse_form_into("slug=demo&page=2", h)
 assert_eq({ "slug" => "demo", "page" => "2" }, h, "parse_form_into plain ASCII")
@@ -630,6 +674,8 @@ assert_eq({ "slug" => "demo" }, req[:params], "parse_request params")
 assert_eq({ a: "1" }, req[:cookies], "parse_request cookies")
 assert_eq("text/html", req[:accept], "parse_request accept")
 assert_eq(false, req[:bad_request], "parse_request bad_request")
+req_enc = CgiIo.parse_request({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "QUERY_STRING" => "", "HTTP_COOKIE" => "_app_sess=abc+def%3D%3D--iv--tag", "HTTP_ACCEPT" => "text/html" }, nil)
+assert_eq({ _app_sess: "abc def%3D%3D--iv--tag" }, req_enc[:cookies], "parse_request encrypted cookie fallback through prepended parse_cookies")
 
 # ── 8. ActionDispatch::Runtime ───────────────────────────────────────────────
 t0 = ActionDispatch::Runtime.clock_time

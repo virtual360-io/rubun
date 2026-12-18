@@ -2436,11 +2436,41 @@ static mut IV_RS_INDEX: ID = 0;
 static mut ID_ORIG_REQID_MAKE: ID = 0;
 static mut ID_ORIG_ME_ENCRYPT: ID = 0;
 static mut ID_ME_DERIVE_KEY: ID = 0;
-static mut ID_ORIG_AT_MASKED: ID = 0;
-static mut ID_ORIG_AT_MASKED_FOR: ID = 0;
+static mut UM_ORIG_AT_MASKED: VALUE = QNIL;
+static mut UM_ORIG_AT_MASKED_FOR: VALUE = QNIL;
 static mut ID_AT_ENSURE_TOK: ID = 0;
 static mut ID_AT_SECRET_BYTES: ID = 0;
 static mut ID_AT_ACTION_PATH: ID = 0;
+static mut ID_INSTANCE_METHOD: ID = 0;
+static mut ID_OWNER: ID = 0;
+static mut ID_SUPER_METHOD: ID = 0;
+static mut ID_BIND_CALL: ID = 0;
+
+/// Walks `target.instance_method(mid)` down `.super_method` until finding the
+/// `UnboundMethod` whose `owner == target`, skipping any prepended modules so a
+/// below-prepend wrapper can call the original method via `bind_call` without
+/// re-entering prepended wrappers (avoiding `rb_alias` infinite recursion while
+/// keeping prepended side-effect wrappers like token recorders active above it).
+unsafe fn find_own_instance_method(target: VALUE, mid: ID) -> VALUE {
+    if ID_INSTANCE_METHOD == 0 {
+        ID_INSTANCE_METHOD = rb_intern(c"instance_method".as_ptr());
+        ID_OWNER = rb_intern(c"owner".as_ptr());
+        ID_SUPER_METHOD = rb_intern(c"super_method".as_ptr());
+        ID_BIND_CALL = rb_intern(c"bind_call".as_ptr());
+    }
+    let sym = id2sym(mid);
+    let mut um = rb_funcallv(target, ID_INSTANCE_METHOD, 1, &sym);
+    let mut hops = 0;
+    while !nil_p(um) && hops < 64 {
+        let owner = rb_funcallv(um, ID_OWNER, 0, ptr::null());
+        if owner == target {
+            return um;
+        }
+        um = rb_funcallv(um, ID_SUPER_METHOD, 0, ptr::null());
+        hops += 1;
+    }
+    QNIL
+}
 
 struct PublicFilesSnapshot {
     hash_val: VALUE,
@@ -2738,7 +2768,7 @@ unsafe extern "C" fn rubun_at_masked(self_val: VALUE) -> VALUE {
             }
         }
     }
-    rb_funcallv(self_val, ID_ORIG_AT_MASKED, 0, ptr::null())
+    rb_funcallv(UM_ORIG_AT_MASKED, ID_BIND_CALL, 1, &self_val)
 }
 
 unsafe extern "C" fn rubun_at_masked_for(self_val: VALUE, action_v: VALUE, method_v: VALUE) -> VALUE {
@@ -2777,8 +2807,8 @@ unsafe extern "C" fn rubun_at_masked_for(self_val: VALUE, action_v: VALUE, metho
             }
         }
     }
-    let av = [action_v, method_v];
-    rb_funcallv(self_val, ID_ORIG_AT_MASKED_FOR, 2, av.as_ptr())
+    let av = [self_val, action_v, method_v];
+    rb_funcallv(UM_ORIG_AT_MASKED_FOR, ID_BIND_CALL, 3, av.as_ptr())
 }
 
 /* ============================================================================
@@ -3217,23 +3247,29 @@ pub unsafe fn install() {
             ID_AT_ENSURE_TOK = rb_intern(c"ensure_session_token".as_ptr());
             ID_AT_SECRET_BYTES = rb_intern(c"secret_bytes".as_ptr());
             ID_AT_ACTION_PATH = rb_intern(c"action_path".as_ptr());
-            ID_ORIG_AT_MASKED = rb_intern(c"_rubun_orig_at_masked".as_ptr());
-            ID_ORIG_AT_MASKED_FOR = rb_intern(c"_rubun_orig_at_masked_for".as_ptr());
-            if rb_method_boundp(sc_at, id_m, 0) != 0
+            if nil_p(UM_ORIG_AT_MASKED)
+                && rb_method_boundp(sc_at, id_m, 0) != 0
                 && rb_method_boundp(sc_at, ID_AT_ENSURE_TOK, 0) != 0
-                && rb_method_boundp(sc_at, ID_ORIG_AT_MASKED, 0) == 0
             {
-                rubun_alias_once(sc_at, ID_ORIG_AT_MASKED, id_m);
-                rb_define_singleton_method(m_at, c"masked".as_ptr(), rubun_at_masked as *const c_void, 0);
-                rubun_rt_protect_method(sc_at, id_m);
+                let orig_um = find_own_instance_method(sc_at, id_m);
+                if !nil_p(orig_um) {
+                    UM_ORIG_AT_MASKED = orig_um;
+                    rubun_gc_pin(UM_ORIG_AT_MASKED);
+                    rb_define_singleton_method(m_at, c"masked".as_ptr(), rubun_at_masked as *const c_void, 0);
+                    rubun_rt_protect_method(sc_at, id_m);
+                }
             }
-            if rb_method_boundp(sc_at, id_mf, 0) != 0
+            if nil_p(UM_ORIG_AT_MASKED_FOR)
+                && rb_method_boundp(sc_at, id_mf, 0) != 0
                 && rb_method_boundp(sc_at, ID_AT_ACTION_PATH, 0) != 0
-                && rb_method_boundp(sc_at, ID_ORIG_AT_MASKED_FOR, 0) == 0
             {
-                rubun_alias_once(sc_at, ID_ORIG_AT_MASKED_FOR, id_mf);
-                rb_define_singleton_method(m_at, c"masked_for".as_ptr(), rubun_at_masked_for as *const c_void, 2);
-                rubun_rt_protect_method(sc_at, id_mf);
+                let orig_um = find_own_instance_method(sc_at, id_mf);
+                if !nil_p(orig_um) {
+                    UM_ORIG_AT_MASKED_FOR = orig_um;
+                    rubun_gc_pin(UM_ORIG_AT_MASKED_FOR);
+                    rb_define_singleton_method(m_at, c"masked_for".as_ptr(), rubun_at_masked_for as *const c_void, 2);
+                    rubun_rt_protect_method(sc_at, id_mf);
+                }
             }
         }
 
