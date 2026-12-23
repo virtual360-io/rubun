@@ -4619,7 +4619,15 @@ pub unsafe fn rubun_str_strip_downcase(v: VALUE) -> VALUE {
             }
         }
         if !non_ascii {
+            static mut UTF8_ENC_IDX_SD: c_int = -1;
+            if UTF8_ENC_IDX_SD < 0 {
+                UTF8_ENC_IDX_SD = rb_enc_get_index(rb_utf8_str_new(c"".as_ptr(), 0));
+            }
+            let is_utf8 = string_encoding_index(v) == UTF8_ENC_IDX_SD;
             if !has_upper {
+                if is_utf8 {
+                    return rb_utf8_str_new(p.add(s) as *const c_char, n as c_long);
+                }
                 let out = rb_str_new(p.add(s) as *const c_char, n as c_long);
                 rb_enc_copy(out, v);
                 return out;
@@ -4630,6 +4638,9 @@ pub unsafe fn rubun_str_strip_downcase(v: VALUE) -> VALUE {
                     let c = slice[i];
                     buf[i] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
                 }
+                if is_utf8 {
+                    return rb_utf8_str_new(buf.as_ptr() as *const c_char, n as c_long);
+                }
                 let out = rb_str_new(buf.as_ptr() as *const c_char, n as c_long);
                 rb_enc_copy(out, v);
                 return out;
@@ -4638,6 +4649,9 @@ pub unsafe fn rubun_str_strip_downcase(v: VALUE) -> VALUE {
                 for i in 0..n {
                     let c = slice[i];
                     buf[i] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+                }
+                if is_utf8 {
+                    return rb_utf8_str_new(buf.as_ptr() as *const c_char, n as c_long);
                 }
                 let out = rb_str_new(buf.as_ptr() as *const c_char, n as c_long);
                 rb_enc_copy(out, v);

@@ -333,6 +333,29 @@ assert_eq({ a: 1, b: [2, 3] }, JSON.parse('{"a":1,"b":[2,3]}', symbolize_names: 
 assert_eq({}, JSON.parse("{}", symbolize_names: true), "JSON.parse {} with kwarg")
 assert_eq('{"a":1,"b":"x\\u003cy\\u003e\\u0026z"}', ActionController::JsonRender.encode_escaped({ a: 1, b: "x<y>&z" }), "JsonRender HTML escape")
 assert_eq('{"a":1,"b":"x<y>&z"}', ActionController::JsonRender.emit_json({ a: 1, b: "x<y>&z" }), "JsonRender unescaped")
+# Wave 31 SIMD JsonRender checks: Time (UTC + offset), Date, Float, custom as_json, non-finite fallback, escape flag
+jr_utc = Time.utc(2026, 12, 23, 15, 30, 45, 123456)
+jr_br = jr_utc.getlocal("-03:00")
+jr_date = Date.new(2026, 12, 23)
+jr_custom = Struct.new(:x) { def as_json(*); { v: x }; end }.new(7)
+assert_eq(
+  '{"t":"2026-12-23T15:30:45.123Z","br":"2026-12-23T12:30:45.123-03:00","d":"2026-12-23","f":1.5,"c":{"v":7}}',
+  ActionController::JsonRender.encode({ t: jr_utc, br: jr_br, d: jr_date, f: 1.5, c: jr_custom }, false),
+  "JsonRender SIMD encodes Time, Date, Float, and custom as_json in one pass"
+)
+assert_eq(
+  '{"s":"a\\u003cb\\u003ec\\u0026d\\u2028e\\u2029f"}',
+  ActionController::JsonRender.encode_escaped({ s: "a<b>c&d\u2028e\u2029f" }),
+  "JsonRender SIMD escapes HTML entities and JS separators"
+)
+assert_eq(
+  '{"s":"a<b>c&d"}',
+  ActionController::JsonRender.encode({ s: "a<b>c&d" }, false),
+  "JsonRender encode(val, false) skips HTML escaping"
+)
+big_payload = { items: (0...200).map { |i| { id: i, title: "Card ##{i} <tag> & \"quote\"", at: jr_utc, score: i * 0.25 } } }
+jr_big = ActionController::JsonRender.encode(big_payload, false)
+assert_true(jr_big.bytesize > 16_000 && jr_big.include?('"2026-12-23T15:30:45.123Z"') && jr_big.include?('"score":49.75'), "JsonRender SIMD handles large nested payloads")
 
 # ── 5. ActionDispatch::Router.match_from & decode_capture ───────────────────
 R = ActionDispatch::Router::Route
