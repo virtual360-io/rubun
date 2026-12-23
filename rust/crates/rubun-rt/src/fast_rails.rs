@@ -950,6 +950,9 @@ struct JsonBuf {
     esc_html: bool,
     esc_js: bool,
     time_prec: u32,
+    non_finite_to_null: bool,
+    allow_as_json: bool,
+    bail_non_utc_zero_offset: bool,
     exc_state: c_int,
     failed: bool,
 }
@@ -1780,8 +1783,13 @@ unsafe extern "C" fn json_hash_each_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_
 unsafe fn jbuf_push_float(b: &mut JsonBuf, v: VALUE) {
     let f = rb_float_value(v);
     if !f.is_finite() {
-        // ActiveSupport Float#as_json returns nil for NaN/Infinity/-Infinity
-        jbuf_push_slice(b, b"null");
+        // ActiveSupport Float#as_json returns nil for NaN/Infinity/-Infinity;
+        // ActionController::JsonRender falls back to emit_json instead.
+        if b.non_finite_to_null {
+            jbuf_push_slice(b, b"null");
+        } else {
+            b.failed = true;
+        }
         return;
     }
     if f == 0.0 {
@@ -2033,7 +2041,12 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
             return;
         }
         if fixnum_p(off_v) {
-            jbuf_push_offset_iso8601(b, sec, nsec, fix2long(off_v) as i32, false);
+            let off = fix2long(off_v) as i32;
+            if off == 0 && b.bail_non_utc_zero_offset {
+                b.failed = true;
+                return;
+            }
+            jbuf_push_offset_iso8601(b, sec, nsec, off, false);
             return;
         }
         b.failed = true;
@@ -2076,7 +2089,7 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
         return;
     }
     // Per-leaf fallback: call `v.as_json` ONLY for this leaf instead of aborting the whole SIMD pass!
-    if depth < 48 {
+    if b.allow_as_json && depth < 48 && rb_respond_to(v, id_json_as_json) != 0 {
         let mut state: c_int = 0;
         let aj = rb_protect(jbuf_call_as_json_cb, v, &mut state);
         if state != 0 {
@@ -2090,6 +2103,78 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
         }
     }
     b.failed = true;
+}
+
+unsafe fn ensure_simd_json_ids() {
+    if json_utf8_enc_idx < 0 {
+        let s_utf8 = rb_utf8_str_new(c"".as_ptr(), 0);
+        let s_asc = rb_usascii_str_new(c"".as_ptr(), 0);
+        json_utf8_enc_idx = rb_enc_get_index(s_utf8);
+        json_usascii_enc_idx = rb_enc_get_index(s_asc);
+    }
+    if id_json_as_json == 0 {
+        id_json_as_json = rb_intern(c"as_json".as_ptr());
+        id_json_utc_p = rb_intern(c"utc?".as_ptr());
+        id_json_utc_offset = rb_intern(c"utc_offset".as_ptr());
+        id_json_year = rb_intern(c"year".as_ptr());
+        id_json_mon = rb_intern(c"mon".as_ptr());
+        id_json_mday = rb_intern(c"mday".as_ptr());
+    }
+    if nil_p(rubun_cDateJson) {
+        let id_date = rb_intern(c"Date".as_ptr());
+        if const_ready(rb_cObject, id_date) {
+            let c_d = rb_const_get_at(rb_cObject, id_date);
+            if rb_type_p(c_d, RUBY_T_CLASS) {
+                rubun_cDateJson = c_d;
+                rubun_gc_pin(c_d);
+            }
+        }
+    }
+}
+
+/// Shared single-pass NEON/SSE2 SIMD JSON encoder usable by both Rails
+/// `ActiveSupport::JSON` and standalone `ActionController::JsonRender` /
+/// `ActiveSupport::JSON` runtimes. Returns a fresh UTF-8 Ruby String or `QUNDEF`.
+pub(crate) unsafe fn rubun_simd_json_encode_generic(
+    val: VALUE,
+    esc_html: bool,
+    esc_js: bool,
+    time_prec: u32,
+    non_finite_to_null: bool,
+    allow_as_json: bool,
+    bail_non_utc_zero_offset: bool,
+) -> VALUE {
+    ensure_simd_json_ids();
+    let mut stack_buf = [0u8; 4096];
+    let mut jbuf = JsonBuf {
+        ptr: stack_buf.as_mut_ptr(),
+        len: 0,
+        cap: stack_buf.len(),
+        heap: false,
+        owns_scratch: false,
+        esc_html,
+        esc_js,
+        time_prec,
+        non_finite_to_null,
+        allow_as_json,
+        bail_non_utc_zero_offset,
+        exc_state: 0,
+        failed: false,
+    };
+    jbuf_encode_val(&mut jbuf, val, 0);
+
+    if jbuf.exc_state != 0 {
+        let st = jbuf.exc_state;
+        jbuf_free(&mut jbuf);
+        rb_jump_tag(st);
+    }
+    if jbuf.failed {
+        jbuf_free(&mut jbuf);
+        return QUNDEF;
+    }
+    let res = rb_utf8_str_new(jbuf.ptr as *const c_char, jbuf.len as c_long);
+    jbuf_free(&mut jbuf);
+    res
 }
 
 unsafe fn rubun_try_as_json_encode(val: VALUE, do_escape: bool) -> VALUE {
@@ -2154,6 +2239,9 @@ unsafe fn rubun_try_as_json_encode(val: VALUE, do_escape: bool) -> VALUE {
         esc_html,
         esc_js,
         time_prec,
+        non_finite_to_null: true,
+        allow_as_json: true,
+        bail_non_utc_zero_offset: false,
         exc_state: 0,
         failed: false,
     };

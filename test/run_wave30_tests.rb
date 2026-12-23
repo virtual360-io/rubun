@@ -425,6 +425,119 @@ module ::Rails
   end
 end
 
+module ::SQLite3; end unless defined?(::SQLite3)
+
+module ::Db
+  QC_CAPTURE_ROWS = 16
+  def self.flush_statement_timing(entry)
+    return if entry[:sql_spent].nil?
+    entry[:sql_spent] = nil
+    $w31_step_flushes = ($w31_step_flushes || 0) + 1
+  end
+  def self.statement_failed(_entry, _op, err)
+    $w31_step_err = "failed:#{err.message}"
+    false
+  end
+  def self.step?(handle)
+    $w31_write_fallback_called = true
+    false
+  end
+  def self.write_sql?(sql)
+    $w31_write_sql_fallback = true
+    sql.to_s.match?(/\A\s*WITH\b.*\bINSERT\b/im)
+  end
+  def self.column_value(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    v = handle[:row][i]
+    v.is_a?(String) && v.encoding == Encoding::BINARY ? v.dup.force_encoding(Encoding::UTF_8) : v
+  end
+  def self.column_int(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    handle[:row][i].to_i
+  end
+  def self.column_int_opt(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    v = handle[:row][i]
+    v.nil? ? nil : v.to_i
+  end
+  def self.column_bool(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    handle[:row][i].to_i != 0
+  end
+  def self.column_bool_opt(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    v = handle[:row][i]
+    v.nil? ? nil : v.to_i != 0
+  end
+  def self.column_text(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    v = handle[:row][i]
+    v.nil? ? "" : v.to_s
+  end
+  def self.column_text_opt(handle, i)
+    $w31_col_fallback = ($w31_col_fallback || 0) + 1
+    v = handle[:row][i]
+    v.nil? ? nil : v.to_s
+  end
+end
+
+module ::ActiveRecord
+  class Relation
+    def self.bind_kind(text)
+      return "" if text.empty?
+      return "s" if text.start_with?("'") && text.end_with?("'") && text.length >= 2
+      return "i" if text.match?(/\A-?\d{1,18}\z/)
+      ""
+    end
+    def self.lift_binds(sql)
+      $w31_lift_fallback = ($w31_lift_fallback || 0) + 1
+      [sql, sql]
+    end
+  end
+  class Base
+    def _typed_store_stored = {}.freeze
+    def attributes = @attrs || {}
+    def _attributes_snapshot
+      $w31_snap_fallback = ($w31_snap_fallback || 0) + 1
+      attributes.transform_values { |v| v.is_a?(Array) ? v.dup : v }
+    end
+    def initialize(attrs = {}) = (@attrs = attrs)
+  end
+end
+
+module ::ActiveSupport
+  class TimeZoneData
+    attr_reader :name
+    def initialize(name, transitions, offsets, initial_offset, rule, dsts)
+      @name = name; @transitions = transitions; @offsets = offsets
+      @initial_offset = initial_offset; @rule = rule; @dsts = dsts
+    end
+    def offset_at(_epoch) = @initial_offset
+  end
+  DEFAULT_ZONE = [TimeZoneData.new("UTC", [], [], 0, [], [])]
+  def self.parse_db_time(str)
+    return nil if str.nil? || str.empty?
+    if (m = /\A(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(?:\.(\d+))?\z/.match(str))
+      usec = m[7] ? "#{m[7]}000000"[0, 6].to_i : 0
+      return Time.utc(m[1].to_i, m[2].to_i, m[3].to_i, m[4].to_i, m[5].to_i, m[6].to_i, usec)
+    end
+    Time.parse(str)
+  end
+  def self.present_in_zone(t, zone)
+    res = t.getlocal(zone.offset_at(t.to_i))
+    res.instance_variable_set(:@__rh_zone, zone)
+    res.instance_variable_set(:@__rh_time_zone_name, zone.name)
+    res
+  end
+  class << self
+    alias_method :_rh_shared_present_in_zone, :present_in_zone
+  end
+end
+
+module ::ActiveSupportNotificationsSqlName
+  def _rh_normalize_notification_sql(sql) = sql
+end
+
 module ::CgiIo
   def self.parse_cookies(header)
     out = {}
@@ -716,6 +829,161 @@ assert_eq(1, ms.increment_str("rl:11.0.0.1", 1, 60), "increment_str first")
 assert_eq(2, ms.increment_str("rl:11.0.0.1", 1, 60), "increment_str second")
 assert_eq(5, ms.increment_str("rl:11.0.0.1", 3, 60), "increment_str +3")
 assert_eq(1, ms.increment_str("rl:short", 1, 0), "increment_str no-ttl")
+
+# ── 10. Wave 31: Db.step?, ActiveSupport.parse_db_time/present_in_zone,
+#        and ActiveSupportNotificationsSqlName#_rh_normalize_notification_sql ──
+$w31_step_flushes = 0
+$w31_write_fallback_called = false
+$w31_step_err = nil
+fake_stmt_cls = Class.new do
+  def initialize(rows, boom: false) = (@rows = rows.dup; @boom = boom)
+  def step = (@boom ? raise(RuntimeError, "boom") : @rows.shift)
+end
+cap = { rows: [], eof: false }
+h_live = { stmt: fake_stmt_cls.new([[1, "alpha"], [2, "beta"]]), row: nil, sql: 'SELECT "t"."id" FROM "t"', sql_spent: 0.0, capture: cap }
+$w31_step_rows = []
+$w31_step_rows << h_live[:row] while Db.step?(h_live)
+$w31_step_spent = h_live[:sql_spent]
+assert_eq(true, cap[:eof], "Db.step? sets capture[:eof] = true on EOF")
+assert_eq([[1, "alpha"], [2, "beta"]], cap[:rows], "Db.step? populates capture[:rows]")
+
+h_rep = { replay: cap, pos: 0, row: nil }
+$w31_replay_rows = []
+$w31_replay_rows << h_rep[:row] while Db.step?(h_rep)
+
+h_write = { stmt: fake_stmt_cls.new([]), row: nil, sql: 'INSERT INTO "t" VALUES (1)' }
+Db.step?(h_write)
+
+h_err = { stmt: fake_stmt_cls.new([], boom: true), row: nil, sql: 'SELECT 1', sql_spent: 0.0 }
+Db.step?(h_err)
+
+assert_eq(1, $w31_step_flushes, "Db.step? flushed statement timing on EOF")
+assert_eq([[1, "alpha"], [2, "beta"]], $w31_step_rows, "Db.step? live SELECT read all rows")
+assert_true($w31_step_spent.nil?, "Db.step? cleared sql_spent after flush")
+assert_eq([[1, "alpha"], [2, "beta"]], $w31_replay_rows, "Db.step? replay read all cached rows")
+assert_true($w31_write_fallback_called, "Db.step? delegated non-SELECT first step to Ruby")
+assert_eq("failed:boom", $w31_step_err, "Db.step? delegated StandardError to statement_failed")
+
+assert_eq(nil, ActiveSupport.parse_db_time(nil), "parse_db_time nil")
+assert_eq(nil, ActiveSupport.parse_db_time(""), "parse_db_time empty")
+t_db = ActiveSupport.parse_db_time("2026-12-23 15:30:45.123456")
+assert_true(t_db.utc?, "parse_db_time UTC utc? == true")
+assert_eq("2026-12-23T15:30:45.123Z", t_db.iso8601(3), "parse_db_time UTC iso8601(3)")
+assert_eq(123456, t_db.usec, "parse_db_time preserves microseconds")
+assert_eq(ActiveSupport::DEFAULT_ZONE[0], t_db.instance_variable_get(:@__rh_zone), "parse_db_time tags @__rh_zone")
+assert_eq("UTC", t_db.instance_variable_get(:@__rh_time_zone_name), "parse_db_time tags @__rh_time_zone_name")
+t_trunc = ActiveSupport.parse_db_time("2024-02-29T00:00:00.987654321")
+assert_eq("2024-02-29T00:00:00.987Z", t_trunc.iso8601(3), "parse_db_time leap day & sub-usec truncation")
+assert_eq(987654, t_trunc.usec, "parse_db_time truncates to 6 digits")
+tz_br = ActiveSupport::TimeZoneData.new("America/Sao_Paulo", [1550372400], [-10800], -7200, [-10800], [false])
+t_br = ActiveSupport.present_in_zone(t_db, tz_br)
+assert_eq(false, t_br.utc?, "present_in_zone non-UTC utc? == false")
+assert_eq(-10800, t_br.utc_offset, "present_in_zone non-UTC offset")
+assert_eq("2026-12-23T12:30:45.123-03:00", t_br.iso8601(3), "present_in_zone non-UTC iso8601(3)")
+assert_eq(tz_br, t_br.instance_variable_get(:@__rh_zone), "present_in_zone tags @__rh_zone")
+assert_eq("America/Sao_Paulo", t_br.instance_variable_get(:@__rh_time_zone_name), "present_in_zone tags @__rh_time_zone_name")
+t_zoned = ActiveSupport.parse_db_time("2026-12-23T15:30:45+02:00")
+assert_eq(7200, t_zoned.utc_offset, "parse_db_time explicit offset falls back cleanly")
+assert_eq(Time.utc(2025, 3, 1, 0, 0, 0), ActiveSupport.parse_db_time("2025-02-29 00:00:00"), "parse_db_time invalid day falls back to Ruby rollover semantics")
+bad_raised = false
+begin
+  ActiveSupport.parse_db_time("2025-13-01 00:00:00")
+rescue ArgumentError
+  bad_raised = true
+end
+assert_true(bad_raised, "parse_db_time invalid month falls back and raises ArgumentError")
+
+norm_host = Object.new.extend(ActiveSupportNotificationsSqlName)
+plain_sql = 'SELECT "boards"."id" FROM "boards" WHERE "boards"."slug" = ?'
+assert_true(norm_host._rh_normalize_notification_sql(plain_sql).equal?(plain_sql), "sql_norm returns identical object when unchanged")
+assert_eq(
+  'SELECT "cards".* FROM "cards" WHERE "cards"."board_id" = ? AND "cards"."id" IN (?, ?, ?)',
+  norm_host._rh_normalize_notification_sql('SELECT "cards"."id" AS id, "cards"."body" AS body FROM cards WHERE cards.board_id = 42 AND "cards"."id" IN (1, -2, 300)'),
+  "sql_norm collapses full projection, quotes table refs, and normalizes = and IN literals"
+)
+assert_eq(
+  'SELECT COUNT(*) FROM "cards" WHERE "cards"."board_id" = ?',
+  norm_host._rh_normalize_notification_sql('SELECT COUNT(*) AS n FROM "cards" WHERE "cards"."board_id" = 99'),
+  "sql_norm rewrites SELECT COUNT(*) AS n"
+)
+begin
+  Thread.current[:__rh_sql_wildcard_cols] = '"cards"."id", "cards"."body"'
+  Thread.current[:__rh_sql_wildcard_table] = "cards"
+  assert_eq(
+    'SELECT "cards".* FROM "cards" WHERE "cards"."id" = ?',
+    norm_host._rh_normalize_notification_sql('SELECT "cards"."id", "cards"."body" FROM cards WHERE "cards"."id" = 7'),
+    "sql_norm rewrites thread-local wildcard cols"
+  )
+ensure
+  Thread.current[:__rh_sql_wildcard_cols] = nil
+  Thread.current[:__rh_sql_wildcard_table] = nil
+end
+
+# ── 11. Wave 31: Db.column_*, Db.write_sql?, Relation.lift_binds, AR#_attributes_snapshot ──
+$w31_col_fallback = 0
+bin_str = "ol\xC3\xA1".dup.force_encoding(Encoding::BINARY)
+h_cols = { row: [42, nil, "hello", 0, 1, "99", bin_str] }
+assert_eq(42, Db.column_int(h_cols, 0), "Db.column_int Fixnum")
+assert_eq(0, Db.column_int(h_cols, 1), "Db.column_int nil -> 0")
+assert_eq(42, Db.column_int_opt(h_cols, 0), "Db.column_int_opt Fixnum")
+assert_eq(nil, Db.column_int_opt(h_cols, 1), "Db.column_int_opt nil")
+assert_eq(false, Db.column_bool(h_cols, 3), "Db.column_bool 0 -> false")
+assert_eq(true, Db.column_bool(h_cols, 4), "Db.column_bool 1 -> true")
+assert_eq(false, Db.column_bool(h_cols, 1), "Db.column_bool nil -> false")
+assert_eq(nil, Db.column_bool_opt(h_cols, 1), "Db.column_bool_opt nil")
+assert_eq(true, Db.column_bool_opt(h_cols, 4), "Db.column_bool_opt 1 -> true")
+assert_eq("hello", Db.column_text(h_cols, 2), "Db.column_text UTF-8")
+assert_eq("", Db.column_text(h_cols, 1), "Db.column_text nil -> empty")
+assert_eq("hello", Db.column_text_opt(h_cols, 2), "Db.column_text_opt UTF-8")
+assert_eq(nil, Db.column_text_opt(h_cols, 1), "Db.column_text_opt nil")
+assert_eq("hello", Db.column_value(h_cols, 2), "Db.column_value UTF-8")
+assert_eq(42, Db.column_value(h_cols, 0), "Db.column_value Fixnum")
+assert_eq(0, $w31_col_fallback, "Db.column_* fast paths never fell back")
+assert_eq(99, Db.column_int(h_cols, 5), "Db.column_int string falls back")
+assert_eq("olá", Db.column_value(h_cols, 6), "Db.column_value BINARY falls back")
+assert_eq(2, $w31_col_fallback, "Db.column_* fell back exactly twice")
+
+$w31_write_sql_fallback = false
+assert_eq(false, Db.write_sql?('SELECT * FROM "cards"'), "Db.write_sql? SELECT false")
+assert_eq(false, Db.write_sql?("  -- leading comment\n/* block */ SELECT 1"), "Db.write_sql? commented SELECT false")
+assert_eq(true, Db.write_sql?('  /* c */ INSERT INTO "t" VALUES (1)'), "Db.write_sql? INSERT true")
+assert_eq(true, Db.write_sql?('update "t" set a = 1'), "Db.write_sql? lowercase update true")
+assert_eq(true, Db.write_sql?('ROLLBACK'), "Db.write_sql? ROLLBACK true")
+assert_eq(false, Db.write_sql?('INSERTED_SOMETHING'), "Db.write_sql? word boundary check")
+assert_eq(false, $w31_write_sql_fallback, "Db.write_sql? fast path skipped fallback")
+assert_eq(true, Db.write_sql?('WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte'), "Db.write_sql? WITH delegates to Ruby")
+assert_eq(true, $w31_write_sql_fallback, "Db.write_sql? WITH fallback ran")
+
+$w31_lift_fallback = 0
+marked = "SELECT * FROM \"cards\" WHERE \"id\" = \x0142\x02 AND \"slug\" = \x01'a''b'\x02 AND \"x\" = \x01NULL\x02 AND \"neg\" = \x01-7\x02"
+assert_eq(
+  [
+    'SELECT * FROM "cards" WHERE "id" = ? AND "slug" = ? AND "x" = NULL AND "neg" = ?',
+    'SELECT * FROM "cards" WHERE "id" = 42 AND "slug" = \'a\'\'b\' AND "x" = NULL AND "neg" = -7',
+    "i", "42", "s", "a'b", "i", "-7"
+  ],
+  ActiveRecord::Relation.lift_binds(marked),
+  "Relation.lift_binds lifts ints, escaped strings, negative ints, leaves NULL inline"
+)
+big_int_sql = "SELECT * FROM t WHERE id = \x011234567890123456789\x02"
+assert_eq(
+  ["SELECT * FROM t WHERE id = 1234567890123456789", "SELECT * FROM t WHERE id = 1234567890123456789"],
+  ActiveRecord::Relation.lift_binds(big_int_sql),
+  "Relation.lift_binds leaves >18 digit integers inline"
+)
+assert_eq(0, $w31_lift_fallback, "Relation.lift_binds fast path skipped fallback")
+ActiveRecord::Relation.lift_binds("SELECT '--' FROM t WHERE id = \x011\x02")
+ActiveRecord::Relation.lift_binds("SELECT 'odd \x011\x02'")
+assert_eq(2, $w31_lift_fallback, "Relation.lift_binds falls back on comments and odd quotes")
+
+$w31_snap_fallback = 0
+arr = [1, 2]
+rec = ActiveRecord::Base.new({ "id" => 10, "tags" => arr, "name" => "ok" })
+snap = rec._attributes_snapshot
+assert_eq({ "id" => 10, "tags" => [1, 2], "name" => "ok" }, snap, "AR#_attributes_snapshot values match")
+assert_true(!snap["tags"].equal?(arr), "AR#_attributes_snapshot dups Array values")
+assert_eq(false, snap.compare_by_identity?, "AR#_attributes_snapshot returns non-identity Hash")
+assert_eq(0, $w31_snap_fallback, "AR#_attributes_snapshot fast path skipped fallback")
 
 puts "Wave 30 tests: #{$passed} passed, #{$failed} failed"
 exit($failed == 0 ? 0 : 1)

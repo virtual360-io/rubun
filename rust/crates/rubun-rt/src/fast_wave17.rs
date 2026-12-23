@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
 
 #[inline(always)]
 unsafe fn const_ready(parent: VALUE, id: ID) -> bool {
@@ -918,6 +918,12 @@ static mut ID_ORIG_AS_JSON_ENCODE_NOESC: ID = 0;
 static mut ID_ORIG_AC_JR_ENCODE: ID = 0;
 static mut ID_ORIG_AC_JR_ENCODE_ESC: ID = 0;
 static mut ID_ORIG_AC_JR_EMIT: ID = 0;
+static mut SYM_ESCAPE_OPT: VALUE = QNIL;
+static mut M_RAILS_JR: VALUE = QNIL;
+static mut ID_RAILS_APP_JR: ID = 0;
+static mut ID_AC_ESC_JSON_RESP: ID = 0;
+static mut ID_AS_ESC_HTML_JSON: ID = 0;
+static mut ID_AS_ESC_JS_JSON: ID = 0;
 
 unsafe extern "C" fn rubun_json_parse_fast(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
     if argc == 1 && rb_keyword_given_p() == 0 && exact_str_p(*argv) {
@@ -939,200 +945,87 @@ unsafe extern "C" fn rubun_json_parse_fast(argc: c_int, argv: *mut VALUE, self_v
 }
 
 #[inline]
-fn write_json_str(bytes: &[u8], html_escape: bool, out: &mut Vec<u8>) -> bool {
-    // Require valid UTF-8 so non-UTF8 binary strings fall back to Ruby's encoder
-    if std::str::from_utf8(bytes).is_err() {
-        return false;
-    }
-    out.push(b'"');
-    let mut start = 0usize;
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        let b = bytes[i];
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            0x08 => Some(b"\\b"),
-            0x0c => Some(b"\\f"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            b'<' if html_escape => Some(b"\\u003c"),
-            b'>' if html_escape => Some(b"\\u003e"),
-            b'&' if html_escape => Some(b"\\u0026"),
-            0x00..=0x1f => None, // handled below
-            0xe2 if html_escape && i + 2 < n && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) => {
-                if i > start {
-                    out.extend_from_slice(&bytes[start..i]);
-                }
-                if bytes[i + 2] == 0xa8 {
-                    out.extend_from_slice(b"\\u2028");
-                } else {
-                    out.extend_from_slice(b"\\u2029");
-                }
-                i += 3;
-                start = i;
-                continue;
+unsafe fn jr_rails_app() -> VALUE {
+    if nil_p(M_RAILS_JR) {
+        let id_r = rb_intern(c"Rails".as_ptr());
+        if const_ready(rb_cObject, id_r) {
+            let m = rb_const_get_at(rb_cObject, id_r);
+            if rb_type_p(m, RUBY_T_MODULE) {
+                M_RAILS_JR = m;
+                rubun_gc_pin(m);
             }
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        if i > start {
-            out.extend_from_slice(&bytes[start..i]);
         }
-        if let Some(e) = esc {
-            out.extend_from_slice(e);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]);
-        }
-        i += 1;
-        start = i;
     }
-    if start < n {
-        out.extend_from_slice(&bytes[start..n]);
+    if !nil_p(M_RAILS_JR) && rb_respond_to(M_RAILS_JR, ID_RAILS_APP_JR) != 0 {
+        return rb_funcallv(M_RAILS_JR, ID_RAILS_APP_JR, 0, ptr::null());
     }
-    out.push(b'"');
-    true
+    QNIL
 }
 
-struct JsonHashCtx {
-    out: *mut Vec<u8>,
-    html_escape: bool,
-    depth: u8,
-    first: bool,
-    ok: bool,
-}
-
-unsafe extern "C" fn json_hash_entry_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_int {
-    let ctx = &mut *(arg as *mut JsonHashCtx);
-    let out = &mut *ctx.out;
-    if !ctx.first {
-        out.push(b',');
+#[inline]
+unsafe fn jr_escape_flags(escape: bool) -> (bool, bool) {
+    if !escape {
+        return (false, false);
     }
-    ctx.first = false;
-    if exact_str_p(key) {
-        let kb = std::slice::from_raw_parts(rstring_ptr(key), rstring_len(key) as usize);
-        if !write_json_str(kb, ctx.html_escape, out) {
-            ctx.ok = false;
-            return 1; // ST_STOP
-        }
-    } else if symbol_p(key) {
-        let s = rb_sym2str(key);
-        let kb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
-        if !write_json_str(kb, ctx.html_escape, out) {
-            ctx.ok = false;
-            return 1;
-        }
+    let app = jr_rails_app();
+    if nil_p(app) {
+        return (true, true);
+    }
+    let esc_html = if rb_respond_to(app, ID_AS_ESC_HTML_JSON) != 0 {
+        rtest(rb_funcallv(app, ID_AS_ESC_HTML_JSON, 0, ptr::null()))
     } else {
-        ctx.ok = false;
-        return 1;
-    }
-    out.push(b':');
-    if !rust_json_write(val, ctx.html_escape, out, ctx.depth + 1) {
-        ctx.ok = false;
-        return 1;
-    }
-    0 // ST_CONTINUE
+        true
+    };
+    let esc_js = if rb_respond_to(app, ID_AS_ESC_JS_JSON) != 0 {
+        rtest(rb_funcallv(app, ID_AS_ESC_JS_JSON, 0, ptr::null()))
+    } else {
+        true
+    };
+    (esc_html, esc_js)
 }
 
-unsafe fn rust_json_write(val: VALUE, html_escape: bool, out: &mut Vec<u8>, depth: u8) -> bool {
-    if depth > 24 {
-        return false;
-    }
-    if val == QNIL {
-        out.extend_from_slice(b"null");
-        return true;
-    }
-    if val == QTRUE {
-        out.extend_from_slice(b"true");
-        return true;
-    }
-    if val == QFALSE {
-        out.extend_from_slice(b"false");
-        return true;
-    }
-    if fixnum_p(val) {
-        use std::io::Write;
-        let _ = write!(out, "{}", fix2long(val));
-        return true;
-    }
-    if symbol_p(val) {
-        let s = rb_sym2str(val);
-        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
-        return write_json_str(b, html_escape, out);
-    }
-    if exact_str_p(val) {
-        let b = std::slice::from_raw_parts(rstring_ptr(val), rstring_len(val) as usize);
-        return write_json_str(b, html_escape, out);
-    }
-    if exact_ary_p(val) {
-        let n = rarray_len(val) as usize;
-        let p = rarray_const_ptr(val);
-        out.push(b'[');
-        for i in 0..n {
-            if i > 0 {
-                out.push(b',');
-            }
-            if !rust_json_write(*p.add(i), html_escape, out, depth + 1) {
-                return false;
-            }
-        }
-        out.push(b']');
-        return true;
-    }
-    if exact_hash_p(val) {
-        out.push(b'{');
-        let mut hctx = JsonHashCtx {
-            out: out as *mut Vec<u8>,
-            html_escape,
-            depth,
-            first: true,
-            ok: true,
-        };
-        rb_hash_foreach(val, json_hash_entry_cb, &mut hctx as *mut JsonHashCtx as VALUE);
-        if !hctx.ok {
-            return false;
-        }
-        out.push(b'}');
-        return true;
-    }
-    if flonum_p(val) || (!special_const_p(val) && rb_type_p(val, RUBY_T_FLOAT)) {
-        let f = rb_float_value(val);
-        if f.is_finite() {
-            // Only fast-path integer-like or standard finite floats via fallback when formatting could differ
-            return false;
-        }
-        return false;
-    }
-    false
-}
-
-unsafe fn try_fast_json_encode(val: VALUE, html_escape: bool) -> Option<VALUE> {
-    TL_SCRATCH_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        buf.clear();
-        if rust_json_write(val, html_escape, &mut buf, 0) {
-            Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long))
+unsafe extern "C" fn rubun_as_json_encode(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if rb_keyword_given_p() == 0 && (argc == 1 || argc == 2) {
+        let val = *argv;
+        let esc_opt = if argc == 1 {
+            Some(true)
         } else {
-            None
+            let opts = *argv.add(1);
+            if nil_p(opts) || (exact_hash_p(opts) && rhash_size(opts) == 0) {
+                Some(true)
+            } else if exact_hash_p(opts) && rhash_size(opts) == 1 && !nil_p(SYM_ESCAPE_OPT) {
+                let ev = rb_hash_lookup2(opts, SYM_ESCAPE_OPT, QUNDEF);
+                if ev == QFALSE {
+                    Some(false)
+                } else if ev != QUNDEF {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(esc_html) = esc_opt {
+            // Standalone ActiveSupport::JSON.encode escapes <, >, & only (not \u2028/\u2029),
+            // turns non-finite Floats to null, and defers custom to_json objects to Ruby.
+            let r = crate::fast_rails::rubun_simd_json_encode_generic(
+                val, esc_html, false, 3, true, false, true,
+            );
+            if r != QUNDEF {
+                return r;
+            }
         }
-    })
-}
-
-unsafe extern "C" fn rubun_as_json_encode(self_val: VALUE, val: VALUE) -> VALUE {
-    if let Some(s) = try_fast_json_encode(val, true) {
-        return s;
     }
-    rb_funcallv(self_val, ID_ORIG_AS_JSON_ENCODE, 1, &val)
+    rb_funcall_passing_block_kw(self_val, ID_ORIG_AS_JSON_ENCODE, argc, argv, rb_pass_called_keywords())
 }
 
 unsafe extern "C" fn rubun_as_json_encode_noesc(self_val: VALUE, val: VALUE) -> VALUE {
-    if let Some(s) = try_fast_json_encode(val, false) {
-        return s;
+    let r = crate::fast_rails::rubun_simd_json_encode_generic(
+        val, false, false, 3, true, false, true,
+    );
+    if r != QUNDEF {
+        return r;
     }
     rb_funcallv(self_val, ID_ORIG_AS_JSON_ENCODE_NOESC, 1, &val)
 }
@@ -1143,26 +1036,41 @@ unsafe extern "C" fn rubun_ac_jr_encode(argc: c_int, argv: *mut VALUE, self_val:
         let esc = if argc == 2 {
             rtest(*argv.add(1))
         } else {
-            // Respect Rails.application.action_controller_escape_json_responses when omitted
-            return rb_funcall_passing_block_kw(self_val, ID_ORIG_AC_JR_ENCODE, argc, argv, rb_pass_called_keywords());
+            let app = jr_rails_app();
+            if !nil_p(app) && rb_respond_to(app, ID_AC_ESC_JSON_RESP) != 0 {
+                rtest(rb_funcallv(app, ID_AC_ESC_JSON_RESP, 0, ptr::null()))
+            } else {
+                true
+            }
         };
-        if let Some(s) = try_fast_json_encode(val, esc) {
-            return s;
+        let (esc_html, esc_js) = jr_escape_flags(esc);
+        let r = crate::fast_rails::rubun_simd_json_encode_generic(
+            val, esc_html, esc_js, 3, false, true, true,
+        );
+        if r != QUNDEF {
+            return r;
         }
     }
     rb_funcall_passing_block_kw(self_val, ID_ORIG_AC_JR_ENCODE, argc, argv, rb_pass_called_keywords())
 }
 
 unsafe extern "C" fn rubun_ac_jr_encode_esc(self_val: VALUE, val: VALUE) -> VALUE {
-    if let Some(s) = try_fast_json_encode(val, true) {
-        return s;
+    let (esc_html, esc_js) = jr_escape_flags(true);
+    let r = crate::fast_rails::rubun_simd_json_encode_generic(
+        val, esc_html, esc_js, 3, false, true, true,
+    );
+    if r != QUNDEF {
+        return r;
     }
     rb_funcallv(self_val, ID_ORIG_AC_JR_ENCODE_ESC, 1, &val)
 }
 
 unsafe extern "C" fn rubun_ac_jr_emit(self_val: VALUE, val: VALUE) -> VALUE {
-    if let Some(s) = try_fast_json_encode(val, false) {
-        return s;
+    let r = crate::fast_rails::rubun_simd_json_encode_generic(
+        val, false, false, 3, false, false, true,
+    );
+    if r != QUNDEF {
+        return r;
     }
     rb_funcallv(self_val, ID_ORIG_AC_JR_EMIT, 1, &val)
 }
@@ -1183,7 +1091,8 @@ struct EncLruSlot {
 }
 
 const ENC_LRU_CAP: usize = 256;
-static ENC_LRU: Mutex<Vec<Option<EncLruSlot>>> = Mutex::new(Vec::new());
+// CRuby holds the GVL on every C-ext entry; no Mutex needed.
+static mut ENC_LRU: Vec<Option<EncLruSlot>> = Vec::new();
 
 #[inline]
 fn fnv64(b: &[u8]) -> u64 {
@@ -1208,29 +1117,25 @@ unsafe extern "C" fn rubun_are_decrypt_column(argc: c_int, argv: *mut VALUE, sel
             let h = fnv64(raw_b);
             let slot_idx = (h as usize) & (ENC_LRU_CAP - 1);
             let ep = rubun_const_epoch;
-            {
-                let tbl = ENC_LRU.lock().unwrap();
-                if tbl.len() == ENC_LRU_CAP {
-                    if let Some(ref e) = tbl[slot_idx] {
-                        if e.hash == h
-                            && e.det == det
-                            && e.allow_plain == allow_plain
-                            && e.const_ep == ep
-                            && e.raw.as_slice() == raw_b
-                        {
-                            return rb_utf8_str_new(e.plain.as_ptr() as *const c_char, e.plain.len() as c_long);
-                        }
+            if ENC_LRU.len() == ENC_LRU_CAP {
+                if let Some(ref e) = ENC_LRU[slot_idx] {
+                    if e.hash == h
+                        && e.det == det
+                        && e.allow_plain == allow_plain
+                        && e.const_ep == ep
+                        && e.raw.as_slice() == raw_b
+                    {
+                        return rb_utf8_str_new(e.plain.as_ptr() as *const c_char, e.plain.len() as c_long);
                     }
                 }
             }
             let res = rb_funcall_passing_block_kw(self_val, ID_ORIG_ARE_DECRYPT_COL, argc, argv, rb_pass_called_keywords());
             if exact_str_p(res) && rstring_len(res) <= 2048 {
                 let pb = std::slice::from_raw_parts(rstring_ptr(res), rstring_len(res) as usize);
-                let mut tbl = ENC_LRU.lock().unwrap();
-                if tbl.len() != ENC_LRU_CAP {
-                    tbl.resize_with(ENC_LRU_CAP, || None);
+                if ENC_LRU.len() != ENC_LRU_CAP {
+                    ENC_LRU.resize_with(ENC_LRU_CAP, || None);
                 }
-                tbl[slot_idx] = Some(EncLruSlot {
+                ENC_LRU[slot_idx] = Some(EncLruSlot {
                     hash: h,
                     det,
                     allow_plain,
@@ -1604,8 +1509,15 @@ unsafe extern "C" fn rubun_commit_conditional_get(
  * ============================================================================ */
 
 static mut M_DB: VALUE = QNIL;
+static mut M_AS_NOTIF_W17: VALUE = QNIL;
 static mut IV_DB_QUERY_LOG: ID = 0;
 static mut ID_DB_PREPARE_PLAIN: ID = 0;
+static mut ID_DB_OWN_QCACHE: ID = 0;
+static mut ID_DB_QC_GEN: ID = 0;
+static mut ID_DB_SQL_INSTR: ID = 0;
+static mut ID_NOTIF_SQL_CACHED: ID = 0;
+static mut ID_STMT_COLUMNS: ID = 0;
+static mut ID_STMT_TYPES: ID = 0;
 static mut ID_DB_BIND_TEXT: ID = 0;
 static mut ID_DB_BIND_INT: ID = 0;
 static mut ID_DB_STEP_P: ID = 0;
@@ -1621,6 +1533,15 @@ static mut ID_AR_ORIG_SUM: ID = 0;
 static mut SYM_STRING: VALUE = QNIL;
 static mut SYM_TEXT: VALUE = QNIL;
 static mut SYM_INTEGER: VALUE = QNIL;
+static mut SYM_QC_ROW: VALUE = QNIL;
+static mut SYM_QC_ROWS: VALUE = QNIL;
+static mut SYM_QC_NAMES: VALUE = QNIL;
+static mut SYM_QC_TYPES: VALUE = QNIL;
+static mut SYM_QC_EOF: VALUE = QNIL;
+static mut SYM_QC_SQL: VALUE = QNIL;
+static mut SYM_QC_GEN: VALUE = QNIL;
+static mut SYM_QC_STMT: VALUE = QNIL;
+static mut SYM_QC_CAPTURE: VALUE = QNIL;
 
 #[derive(Clone, Copy)]
 enum ColKind {
@@ -1628,15 +1549,17 @@ enum ColKind {
     Int,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FindByPlan {
     eligible: bool,
     kind: ColKind,
     sql_val: VALUE,
+    sql_prefix: String,
 }
 
-static AR_FIND_BY_PLANS: RwLock<Option<HashMap<(VALUE, ID), FindByPlan>>> = RwLock::new(None);
-static AR_SUM_PLANS: RwLock<Option<HashMap<(VALUE, ID), Option<VALUE>>>> = RwLock::new(None);
+// CRuby holds the GVL on every C-ext entry; no RwLock needed.
+static mut AR_FIND_BY_PLANS: Option<HashMap<(VALUE, ID), FindByPlan>> = None;
+static mut AR_SUM_PLANS: Option<HashMap<(VALUE, ID), Option<VALUE>>> = None;
 
 struct SingleHashEntry {
     key: VALUE,
@@ -1657,6 +1580,7 @@ unsafe fn compute_find_by_plan(model: VALUE, col_name: &str) -> FindByPlan {
         eligible: false,
         kind: ColKind::Text,
         sql_val: QNIL,
+        sql_prefix: String::new(),
     };
     if !col_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || col_name.is_empty() {
         return nope;
@@ -1700,7 +1624,10 @@ unsafe fn compute_find_by_plan(model: VALUE, col_name: &str) -> FindByPlan {
     let (Ok(cols), Ok(tbl)) = (cols_s, tbl_s) else {
         return nope;
     };
-    let sql = format!("SELECT {} FROM {} WHERE {} = ? LIMIT 1", cols, tbl, col_name);
+    let tbl_clean = tbl.trim_matches('"');
+    // Match exact quoted SQL shape so @rh_stmt_cache & Db.own_qcache share entries with Relation#where!
+    let sql_prefix = format!("SELECT {} FROM \"{}\" WHERE \"{}\".\"{}\" = ", cols, tbl_clean, tbl_clean, col_name);
+    let sql = format!("{}? LIMIT 1", sql_prefix);
     let sql_val = rb_str_new_frozen(rb_utf8_str_new(sql.as_ptr() as *const c_char, sql.len() as c_long));
     rubun_gc_pin(sql_val);
     rubun_gc_pin(model);
@@ -1708,7 +1635,63 @@ unsafe fn compute_find_by_plan(model: VALUE, col_name: &str) -> FindByPlan {
         eligible: true,
         kind,
         sql_val,
+        sql_prefix,
     }
+}
+
+unsafe fn build_find_by_qcache_key(prefix: &str, kind: ColKind, val: VALUE) -> Option<VALUE> {
+    TL_SCRATCH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.extend_from_slice(prefix.as_bytes());
+        match kind {
+            ColKind::Int => {
+                let mut n = fix2long(val);
+                if n == 0 {
+                    buf.push(b'0');
+                } else {
+                    let mut tmp = [0u8; 24];
+                    let mut i = 24usize;
+                    let neg = n < 0;
+                    let mut u = if neg { n.wrapping_neg() as u64 } else { n as u64 };
+                    while u > 0 {
+                        i -= 1;
+                        tmp[i] = b'0' + (u % 10) as u8;
+                        u /= 10;
+                    }
+                    if neg {
+                        i -= 1;
+                        tmp[i] = b'-';
+                    }
+                    buf.extend_from_slice(&tmp[i..24]);
+                    let _ = &mut n;
+                }
+            }
+            ColKind::Text => {
+                let b = std::slice::from_raw_parts(rstring_ptr(val), rstring_len(val) as usize);
+                // Match Db.escape_string: bail on NUL or non-ASCII BINARY blobs
+                if b.contains(&0) {
+                    return None;
+                }
+                if string_encoding_index(val) == rb_ascii8bit_encindex()
+                    && rb_enc_coderange(val) != RUBY_ENC_CODERANGE_7BIT
+                    && b.iter().any(|&c| c >= 0x80)
+                {
+                    return None;
+                }
+                buf.push(b'\'');
+                for &c in b {
+                    if c == b'\'' {
+                        buf.push(b'\'');
+                    }
+                    buf.push(c);
+                }
+                buf.push(b'\'');
+            }
+        }
+        buf.extend_from_slice(b" LIMIT 1");
+        Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long))
+    })
 }
 
 struct FindByExec {
@@ -1716,6 +1699,7 @@ struct FindByExec {
     stmt: VALUE,
     val: VALUE,
     kind: ColKind,
+    qcache_key: VALUE,
 }
 
 unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
@@ -1726,6 +1710,31 @@ unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
     };
     let bav = [ex.stmt, long2fix(1), ex.val];
     rb_funcallv(M_DB, bind_id, 3, bav.as_ptr());
+    // Attach query-cache capture matching Db.prepare_marked so Db.finalize populates qcache!
+    if !nil_p(ex.qcache_key) && exact_hash_p(ex.stmt) {
+        let raw_stmt = rb_hash_lookup2(ex.stmt, SYM_QC_STMT, QNIL);
+        if !nil_p(raw_stmt) {
+            let names = rb_funcallv(raw_stmt, ID_STMT_COLUMNS, 0, ptr::null());
+            let types = if rb_respond_to(raw_stmt, ID_STMT_TYPES) != 0 {
+                rb_funcallv(raw_stmt, ID_STMT_TYPES, 0, ptr::null())
+            } else {
+                QNIL
+            };
+            let gen = if ID_DB_QC_GEN != 0 {
+                rb_funcallv(M_DB, ID_DB_QC_GEN, 0, ptr::null())
+            } else {
+                long2fix(0)
+            };
+            let cap = rb_hash_new_capa(6);
+            rb_hash_aset(cap, SYM_QC_ROWS, rb_ary_new_capa(1));
+            rb_hash_aset(cap, SYM_QC_NAMES, names);
+            rb_hash_aset(cap, SYM_QC_TYPES, types);
+            rb_hash_aset(cap, SYM_QC_EOF, QFALSE);
+            rb_hash_aset(cap, SYM_QC_SQL, ex.qcache_key);
+            rb_hash_aset(cap, SYM_QC_GEN, gen);
+            rb_hash_aset(ex.stmt, SYM_QC_CAPTURE, cap);
+        }
+    }
     if rtest(rb_funcallv(M_DB, ID_DB_STEP_P, 1, &ex.stmt)) {
         rb_funcallv(ex.model, ID_AR_FROM_STMT, 1, &ex.stmt)
     } else {
@@ -1760,49 +1769,81 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
                 0
             };
             if col_id != 0 {
-                let plan = {
-                    let map = AR_FIND_BY_PLANS.read().unwrap();
-                    map.as_ref().and_then(|m| m.get(&(self_val, col_id)).copied())
-                };
-                let plan = match plan {
-                    Some(p) => p,
-                    None => {
-                        let kstr_v = if symbol_p(entry.key) {
-                            rb_sym2str(entry.key)
-                        } else {
-                            entry.key
-                        };
-                        let kb = std::slice::from_raw_parts(rstring_ptr(kstr_v), rstring_len(kstr_v) as usize);
-                        let p = match std::str::from_utf8(kb) {
-                            Ok(col_name) => compute_find_by_plan(self_val, col_name),
-                            Err(_) => FindByPlan { eligible: false, kind: ColKind::Text, sql_val: QNIL },
-                        };
-                        let mut guard = AR_FIND_BY_PLANS.write().unwrap();
-                        let map = guard.get_or_insert_with(HashMap::new);
-                        if map.len() < 512 {
-                            map.insert((self_val, col_id), p);
-                        }
-                        p
+                let map = AR_FIND_BY_PLANS.get_or_insert_with(HashMap::new);
+                let plan_ptr: *const FindByPlan = if let Some(p) = map.get(&(self_val, col_id)) {
+                    p as *const FindByPlan
+                } else {
+                    let kstr_v = if symbol_p(entry.key) {
+                        rb_sym2str(entry.key)
+                    } else {
+                        entry.key
+                    };
+                    let kb = std::slice::from_raw_parts(rstring_ptr(kstr_v), rstring_len(kstr_v) as usize);
+                    let p = match std::str::from_utf8(kb) {
+                        Ok(col_name) => compute_find_by_plan(self_val, col_name),
+                        Err(_) => FindByPlan { eligible: false, kind: ColKind::Text, sql_val: QNIL, sql_prefix: String::new() },
+                    };
+                    let map2 = AR_FIND_BY_PLANS.get_or_insert_with(HashMap::new);
+                    if map2.len() < 512 {
+                        map2.insert((self_val, col_id), p);
+                        map2.get(&(self_val, col_id)).unwrap() as *const FindByPlan
+                    } else {
+                        ptr::null()
                     }
                 };
-                let val_ok = match plan.kind {
-                    ColKind::Text => exact_str_p(entry.val),
-                    ColKind::Int => fixnum_p(entry.val),
-                };
-                if plan.eligible && val_ok {
-                    let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &plan.sql_val);
-                    let ex = FindByExec {
-                        model: self_val,
-                        stmt,
-                        val: entry.val,
-                        kind: plan.kind,
+                if !plan_ptr.is_null() {
+                    let plan = &*plan_ptr;
+                    let val_ok = match plan.kind {
+                        ColKind::Text => exact_str_p(entry.val),
+                        ColKind::Int => fixnum_p(entry.val),
                     };
-                    return rb_ensure(
-                        find_by_body_cb,
-                        &ex as *const FindByExec as VALUE,
-                        db_finalize_ensure_cb,
-                        stmt,
-                    );
+                    if plan.eligible && val_ok {
+                        let sql_val = plan.sql_val;
+                        let kind = plan.kind;
+                        let mut qcache_key = QNIL;
+                        if ID_DB_OWN_QCACHE != 0 {
+                            let qcache = rb_funcallv(M_DB, ID_DB_OWN_QCACHE, 0, ptr::null());
+                            if exact_hash_p(qcache) {
+                                let Some(kv) = build_find_by_qcache_key(&plan.sql_prefix, kind, entry.val) else {
+                                    return rb_funcall_passing_block_kw(self_val, ID_AR_ORIG_FIND_BY, argc, argv, rb_pass_called_keywords());
+                                };
+                                let hit = rb_hash_lookup2(qcache, kv, QNIL);
+                                if exact_hash_p(hit) {
+                                    let rows = rb_hash_lookup2(hit, SYM_QC_ROWS, QNIL);
+                                    if exact_ary_p(rows) {
+                                        if ID_DB_SQL_INSTR != 0
+                                            && !nil_p(M_AS_NOTIF_W17)
+                                            && ID_NOTIF_SQL_CACHED != 0
+                                            && rtest(rb_funcallv(M_DB, ID_DB_SQL_INSTR, 0, ptr::null()))
+                                        {
+                                            rb_funcallv(M_AS_NOTIF_W17, ID_NOTIF_SQL_CACHED, 1, &kv);
+                                        }
+                                        if rarray_len(rows) == 0 {
+                                            return QNIL;
+                                        }
+                                        let replay_h = rb_hash_new_capa(1);
+                                        rb_hash_aset(replay_h, SYM_QC_ROW, rarray_aref(rows, 0));
+                                        return rb_funcallv(self_val, ID_AR_FROM_STMT, 1, &replay_h);
+                                    }
+                                }
+                                qcache_key = kv;
+                            }
+                        }
+                        let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &sql_val);
+                        let ex = FindByExec {
+                            model: self_val,
+                            stmt,
+                            val: entry.val,
+                            kind,
+                            qcache_key,
+                        };
+                        return rb_ensure(
+                            find_by_body_cb,
+                            &ex as *const FindByExec as VALUE,
+                            db_finalize_ensure_cb,
+                            stmt,
+                        );
+                    }
                 }
             }
         }
@@ -1829,10 +1870,7 @@ unsafe extern "C" fn rubun_ar_sum(argc: c_int, argv: *mut VALUE, self_val: VALUE
     {
         let expr = *argv;
         let col_id = sym2id(expr);
-        let cached = {
-            let map = AR_SUM_PLANS.read().unwrap();
-            map.as_ref().and_then(|m| m.get(&(self_val, col_id)).copied())
-        };
+        let cached = AR_SUM_PLANS.as_ref().and_then(|m| m.get(&(self_val, col_id)).copied());
         let sql_opt = match cached {
             Some(opt) => opt,
             None => {
@@ -1870,8 +1908,7 @@ unsafe extern "C" fn rubun_ar_sum(argc: c_int, argv: *mut VALUE, self_val: VALUE
                 } else {
                     None
                 };
-                let mut guard = AR_SUM_PLANS.write().unwrap();
-                let map = guard.get_or_insert_with(HashMap::new);
+                let map = AR_SUM_PLANS.get_or_insert_with(HashMap::new);
                 if map.len() < 256 {
                     map.insert((self_val, col_id), opt);
                 }
@@ -2870,6 +2907,20 @@ pub unsafe fn install() {
         SYM_STRING = id2sym(rb_intern(c"string".as_ptr()));
         SYM_TEXT = id2sym(rb_intern(c"text".as_ptr()));
         SYM_INTEGER = id2sym(rb_intern(c"integer".as_ptr()));
+        SYM_ESCAPE_OPT = id2sym(rb_intern(c"escape".as_ptr()));
+        SYM_QC_ROW = id2sym(rb_intern(c"row".as_ptr()));
+        SYM_QC_ROWS = id2sym(rb_intern(c"rows".as_ptr()));
+        SYM_QC_NAMES = id2sym(rb_intern(c"names".as_ptr()));
+        SYM_QC_TYPES = id2sym(rb_intern(c"types".as_ptr()));
+        SYM_QC_EOF = id2sym(rb_intern(c"eof".as_ptr()));
+        SYM_QC_SQL = id2sym(rb_intern(c"sql".as_ptr()));
+        SYM_QC_GEN = id2sym(rb_intern(c"gen".as_ptr()));
+        SYM_QC_STMT = id2sym(rb_intern(c"stmt".as_ptr()));
+        SYM_QC_CAPTURE = id2sym(rb_intern(c"capture".as_ptr()));
+        ID_RAILS_APP_JR = rb_intern(c"application".as_ptr());
+        ID_AC_ESC_JSON_RESP = rb_intern(c"action_controller_escape_json_responses".as_ptr());
+        ID_AS_ESC_HTML_JSON = rb_intern(c"active_support_escape_html_entities_in_json".as_ptr());
+        ID_AS_ESC_JS_JSON = rb_intern(c"active_support_escape_js_separators_in_json".as_ptr());
     }
 
     // Track I18n if present
@@ -3047,14 +3098,15 @@ pub unsafe fn install() {
             let id_enc_ne = rb_intern(c"encode_without_escape".as_ptr());
             ID_ORIG_AS_JSON_ENCODE = rb_intern(c"_rubun_orig_as_json_enc".as_ptr());
             ID_ORIG_AS_JSON_ENCODE_NOESC = rb_intern(c"_rubun_orig_as_json_enc_ne".as_ptr());
-            // Only hook single-arg encode (standalone ActiveSupport::JSON) — Rails ActiveSupport::JSON.encode takes (value, options = nil)
+            // Hook standalone ActiveSupport::JSON.encode (arity -1 for optional options Hash) / encode_without_escape.
+            // Rails ActiveSupport::JSON has ::Encoding (handled by fast_rails.rs) and lacks encode_without_escape directly on ::JSON.
             if rb_method_boundp(sc, id_enc_ne, 0) != 0 && rb_method_boundp(sc, ID_ORIG_AS_JSON_ENCODE_NOESC, 0) == 0 {
                 rubun_alias_once(sc, ID_ORIG_AS_JSON_ENCODE_NOESC, id_enc_ne);
                 rb_define_singleton_method(m_json, c"encode_without_escape".as_ptr(), rubun_as_json_encode_noesc as *const c_void, 1);
                 rubun_rt_protect_method(sc, id_enc_ne);
                 if rb_method_boundp(sc, id_enc, 0) != 0 && rb_method_boundp(sc, ID_ORIG_AS_JSON_ENCODE, 0) == 0 {
                     rubun_alias_once(sc, ID_ORIG_AS_JSON_ENCODE, id_enc);
-                    rb_define_singleton_method(m_json, c"encode".as_ptr(), rubun_as_json_encode as *const c_void, 1);
+                    rb_define_singleton_method(m_json, c"encode".as_ptr(), rubun_as_json_encode as *const c_void, -1);
                     rubun_rt_protect_method(sc, id_enc);
                 }
             }
@@ -3099,17 +3151,22 @@ pub unsafe fn install() {
         }
     }
 
-    // 3a. ::JSON.parse fastpath
+    // 3a. ::JSON.parse fastpath — only install on pure-Ruby JSON shims; CRuby's C JSON::Ext::Parser
+    // is already native and wrapping it adds varargs trampoline overhead on every real payload.
     let id_json_top = rb_intern(c"JSON".as_ptr());
     if const_ready(rb_cObject, id_json_top) {
         let m_j = rb_const_get_at(rb_cObject, id_json_top);
-        let sc = rb_singleton_class(m_j);
-        let id_parse = rb_intern(c"parse".as_ptr());
-        ID_ORIG_JSON_PARSE = rb_intern(c"_rubun_orig_json_parse".as_ptr());
-        if rb_method_boundp(sc, id_parse, 0) != 0 && rb_method_boundp(sc, ID_ORIG_JSON_PARSE, 0) == 0 {
-            rubun_alias_once(sc, ID_ORIG_JSON_PARSE, id_parse);
-            rb_define_singleton_method(m_j, c"parse".as_ptr(), rubun_json_parse_fast as *const c_void, -1);
-            rubun_rt_protect_method(sc, id_parse);
+        let id_ext = rb_intern(c"Ext".as_ptr());
+        let has_c_ext = const_ready(m_j, id_ext);
+        if !has_c_ext {
+            let sc = rb_singleton_class(m_j);
+            let id_parse = rb_intern(c"parse".as_ptr());
+            ID_ORIG_JSON_PARSE = rb_intern(c"_rubun_orig_json_parse".as_ptr());
+            if rb_method_boundp(sc, id_parse, 0) != 0 && rb_method_boundp(sc, ID_ORIG_JSON_PARSE, 0) == 0 {
+                rubun_alias_once(sc, ID_ORIG_JSON_PARSE, id_parse);
+                rb_define_singleton_method(m_j, c"parse".as_ptr(), rubun_json_parse_fast as *const c_void, -1);
+                rubun_rt_protect_method(sc, id_parse);
+            }
         }
     }
 
@@ -3329,6 +3386,34 @@ pub unsafe fn install() {
                 rubun_gc_pin(M_DB);
                 IV_DB_QUERY_LOG = rb_intern(c"@query_log".as_ptr());
                 ID_DB_PREPARE_PLAIN = id_pp;
+                let id_oqc = rb_intern(c"own_qcache".as_ptr());
+                if rb_respond_to(m_db, id_oqc) != 0 {
+                    ID_DB_OWN_QCACHE = id_oqc;
+                }
+                let id_qcg = rb_intern(c"qc_generation".as_ptr());
+                if rb_respond_to(m_db, id_qcg) != 0 {
+                    ID_DB_QC_GEN = id_qcg;
+                }
+                let id_si = rb_intern(c"sql_instrumenting?".as_ptr());
+                if rb_respond_to(m_db, id_si) != 0 {
+                    ID_DB_SQL_INSTR = id_si;
+                }
+                ID_STMT_COLUMNS = rb_intern(c"columns".as_ptr());
+                ID_STMT_TYPES = rb_intern(c"types".as_ptr());
+                let id_as_n = rb_intern(c"ActiveSupport".as_ptr());
+                if const_ready(rb_cObject, id_as_n) {
+                    let m_as_n = rb_const_get_at(rb_cObject, id_as_n);
+                    let id_nf = rb_intern(c"Notifications".as_ptr());
+                    if const_ready(m_as_n, id_nf) {
+                        let m_nf = rb_const_get_at(m_as_n, id_nf);
+                        let id_sc = rb_intern(c"sql_cached".as_ptr());
+                        if rb_respond_to(m_nf, id_sc) != 0 {
+                            M_AS_NOTIF_W17 = m_nf;
+                            rubun_gc_pin(M_AS_NOTIF_W17);
+                            ID_NOTIF_SQL_CACHED = id_sc;
+                        }
+                    }
+                }
                 ID_DB_BIND_TEXT = rb_intern(c"bind_text".as_ptr());
                 ID_DB_BIND_INT = rb_intern(c"bind_int".as_ptr());
                 ID_DB_STEP_P = rb_intern(c"step?".as_ptr());
