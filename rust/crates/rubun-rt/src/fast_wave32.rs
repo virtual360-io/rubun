@@ -15750,7 +15750,14 @@ pub unsafe extern "C" fn rubun_hash_pairs_flat47(h: VALUE) -> VALUE {
 #[no_mangle]
 pub unsafe extern "C" fn rubun_is_stock_index_by47() -> c_int {
     if ID_INDEX_BY47 == 0 {
-        return 0;
+        ID_INDEX_BY47 = rb_intern(c"index_by".as_ptr());
+        rubun_aot_id_add(ID_INDEX_BY47);
+    }
+    if ID_INST_METHOD32 == 0 {
+        ID_INST_METHOD32 = rb_intern(c"instance_method".as_ptr());
+    }
+    if ID_SRCLOC32 == 0 {
+        ID_SRCLOC32 = rb_intern(c"source_location".as_ptr());
     }
     let ep = rubun_epoch_for_id(ID_INDEX_BY47).wrapping_add(rubun_mixin_epoch);
     if INDEX_BY_CACHE_EPOCH47 == ep {
@@ -15783,6 +15790,9 @@ pub unsafe extern "C" fn rubun_is_stock_index_by47() -> c_int {
 /// `elems` and `keys` are live Ruby Arrays on the caller's stack/frame so CRuby GC marks every VALUE.
 #[no_mangle]
 pub unsafe extern "C" fn rubun_sort_by_finish47(elems: VALUE, keys: VALUE) -> VALUE {
+    if ID_CMP36 == 0 {
+        ID_CMP36 = rb_intern(c"<=>".as_ptr());
+    }
     let n = rarray_len(keys) as usize;
     if n <= 1 {
         let out = rb_ary_new_capa(n as c_long);
@@ -15872,6 +15882,12 @@ pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
     raw_iv: ID,
 ) -> VALUE {
     if !nil_p(col_sym) {
+        if IV_UNLOADED_COLS == 0 {
+            IV_UNLOADED_COLS = rb_intern(c"@__unloaded_columns".as_ptr());
+        }
+        if ID_MISSING_ATTR44 == 0 {
+            ID_MISSING_ATTR44 = rb_intern(c"_missing_attribute".as_ptr());
+        }
         let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
         if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
             rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
@@ -15880,6 +15896,9 @@ pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
     let raw = rb_ivar_get(self_val, raw_iv);
     if nil_p(raw) {
         return QNIL;
+    }
+    if ID_PARSE_DB_DATE47 == 0 {
+        ID_PARSE_DB_DATE47 = rb_intern(c"parse_db_date".as_ptr());
     }
     if PARSE_DB_DATE_HOOK_OK47
         && rubun_epoch_for_id(ID_PARSE_DB_DATE47) == PARSE_DB_DATE_EPOCH47

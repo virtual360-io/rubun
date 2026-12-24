@@ -192,6 +192,22 @@ File.write(dummy_rb, <<~'RUBY')
       end
     end
 
+    def self.w47_plain_rails_blocks(pairs, nums, h)
+      s_tuple = pairs.sort_by { |k, v| [-k, v] }
+      s_fix = pairs.sort_by { |k, _| -k }
+      s_str = pairs.sort_by { |_, v| v }
+      idx = pairs.index_by { |_, v| v }
+      sm = nums.sum { |x| x * 2 }
+      rd = nums.reduce(10) { |acc, x| acc + x }
+      tv = h.transform_values { |v| v + 1 }
+      t = (+"x").tap { |s| s << "y" }.then { |s| s.upcase }
+      [s_tuple, s_fix, s_str, idx, sm, rd, tv, t]
+    end
+
+    def self.w47_custom_tap(obj)
+      obj.tap { |x| x }
+    end
+
     def self.w23_in_tz_to_date(t, z)
       t.in_time_zone(z).to_date
     end
@@ -2033,6 +2049,20 @@ RubunW15Dummy.define_singleton_method(:caller_locations) do |*|
   [FakeLoc.new("/mock/app/test.rb", 42, "mock")]
 end
 assert_eq(["/mock/app/test.rb", 42, "mock"], RubunW15Dummy.find_caller_matching("/mock/"), "Stage2 caller_locations watchpoint deopt")
+
+# Wave 47 plain-Rails regression: sort_by (tuple/Array keys, Fixnum, String), index_by, tap override without Roundhouse stubs
+w47_pairs = [[1, "b"], [2, "a"], [2, "c"], [1, "a"]]
+w47_got = RubunW15Dummy.w47_plain_rails_blocks(w47_pairs, [1, 2, 3], { a: 10, b: 20 })
+assert_eq([[2, "a"], [2, "c"], [1, "a"], [1, "b"]], w47_got[0], "W47 plain Rails sort_by tuple/Array keys")
+assert_eq([2, 2, 1, 1], w47_got[1].map(&:first), "W47 plain Rails sort_by Fixnum keys")
+assert_eq(["a", "a", "b", "c"], w47_got[2].map(&:last), "W47 plain Rails sort_by String keys")
+assert_eq({ "b" => [1, "b"], "a" => [1, "a"], "c" => [2, "c"] }, w47_got[3], "W47 plain Rails index_by")
+assert_eq(12, w47_got[4], "W47 plain Rails sum")
+assert_eq(16, w47_got[5], "W47 plain Rails reduce")
+assert_eq({ a: 11, b: 21 }, w47_got[6], "W47 plain Rails transform_values")
+assert_eq("XY", w47_got[7], "W47 plain Rails tap + then")
+w47_tap_cls = Class.new { def tap; :custom_tap; end }
+assert_eq(:custom_tap, RubunW15Dummy.w47_custom_tap(w47_tap_cls.new), "W47 tap subclass override respected")
 
 yjit_on = defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?
 puts "Wave 15 tests (yjit=#{yjit_on}): #{$passed} passed, #{$failed} failed"
