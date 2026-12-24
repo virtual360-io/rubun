@@ -3062,152 +3062,6 @@ unsafe fn time_cmp_fast_ok() -> bool {
             ))
 }
 
-static mut UM_ORIG_ARY_UNIQ40: VALUE = QNIL;
-static mut ID_EQL_P40: ID = 0;
-static mut ID_HASH40: ID = 0;
-
-#[inline(always)]
-unsafe fn scalar_eql40(a: VALUE, b: VALUE) -> bool {
-    if a == b {
-        return true;
-    }
-    if exact_str_p(a) && exact_str_p(b) {
-        let la = rstring_len(a);
-        if la != rstring_len(b) {
-            return false;
-        }
-        if string_encoding_index(a) != string_encoding_index(b) {
-            return false;
-        }
-        return la == 0
-            || libc::memcmp(
-                rstring_ptr(a) as *const c_void,
-                rstring_ptr(b) as *const c_void,
-                la as usize,
-            ) == 0;
-    }
-    false
-}
-
-unsafe extern "C" fn rubun_ary_uniq40(self_val: VALUE) -> VALUE {
-    if rb_block_given_p() != 0 || !exact_ary_p(self_val) {
-        if rb_block_given_p() != 0 {
-            let blk = rb_block_proc();
-            return rb_funcall_with_block_kw(
-                UM_ORIG_ARY_UNIQ40,
-                rb_intern(c"bind_call".as_ptr()),
-                1,
-                &self_val,
-                blk,
-                0,
-            );
-        }
-        return call_orig_um0(UM_ORIG_ARY_UNIQ40, self_val);
-    }
-    let n = rarray_len(self_val) as usize;
-    if n == 0 {
-        return rb_ary_new();
-    }
-    let ptr = rarray_const_ptr(self_val);
-    if n == 1 {
-        let el = *ptr;
-        return rb_ary_new_from_values(1, &el);
-    }
-    // Small arrays (n <= 8): zero-Hash stack dedup for Fixnum/Symbol/exact-String (same encoding)
-    if n <= 8 {
-        let mut all_fast = true;
-        let mut has_str = false;
-        let mut str_enc: c_int = -1;
-        for i in 0..n {
-            let v = *ptr.add(i);
-            if fixnum_p(v) || symbol_p(v) || nil_p(v) || v == QTRUE || v == QFALSE {
-                continue;
-            }
-            if exact_str_p(v) {
-                let e = string_encoding_index(v);
-                if !has_str {
-                    has_str = true;
-                    str_enc = e;
-                } else if e != str_enc {
-                    all_fast = false;
-                    break;
-                }
-                continue;
-            }
-            all_fast = false;
-            break;
-        }
-        if all_fast
-            && (!has_str
-                || (rb_method_basic_definition_p(rb_cString, ID_EQL_P40) != 0
-                    && rb_method_basic_definition_p(rb_cString, ID_HASH40) != 0))
-            && rb_method_basic_definition_p(rb_cInteger, ID_EQL_P40) != 0
-            && rb_method_basic_definition_p(rb_cInteger, ID_HASH40) != 0
-            && rb_method_basic_definition_p(rb_cSymbol, ID_EQL_P40) != 0
-            && rb_method_basic_definition_p(rb_cSymbol, ID_HASH40) != 0
-        {
-            let mut out = [QNIL; 8];
-            let mut out_n = 0usize;
-            for i in 0..n {
-                let v = *ptr.add(i);
-                let mut dup = false;
-                for j in 0..out_n {
-                    if scalar_eql40(out[j], v) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if !dup {
-                    out[out_n] = v;
-                    out_n += 1;
-                }
-            }
-            return rb_ary_new_from_values(out_n as c_long, out.as_ptr());
-        }
-    } else if rb_method_basic_definition_p(rb_cInteger, ID_EQL_P40) != 0
-        && rb_method_basic_definition_p(rb_cInteger, ID_HASH40) != 0
-    {
-        // Larger arrays: pure-Fixnum open-addressed dedup (zero Ruby Hash alloc!)
-        let mut all_fix = true;
-        for i in 0..n {
-            if !fixnum_p(*ptr.add(i)) {
-                all_fix = false;
-                break;
-            }
-        }
-        if all_fix {
-            let mut cap = 16usize;
-            let want = n.saturating_mul(2);
-            while cap < want && cap < (1 << 22) {
-                cap <<= 1;
-            }
-            if cap >= want {
-                let mask = cap - 1;
-                let mut tbl = vec![QUNDEF; cap];
-                let mut out: Vec<VALUE> = Vec::with_capacity(n.min(256));
-                for i in 0..n {
-                    let v = *ptr.add(i);
-                    let mut h = ((v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
-                    loop {
-                        let slot = *tbl.get_unchecked(h);
-                        if slot == QUNDEF {
-                            *tbl.get_unchecked_mut(h) = v;
-                            out.push(v);
-                            break;
-                        }
-                        if slot == v {
-                            break;
-                        }
-                        h = (h + 1) & mask;
-                    }
-                }
-                return rb_ary_new_from_values(out.len() as c_long, out.as_ptr());
-            }
-        }
-    }
-    call_orig_um0(UM_ORIG_ARY_UNIQ40, self_val)
-}
-
 unsafe extern "C" fn rubun_ary_sort_by(self_val: VALUE) -> VALUE {
     if rb_block_given_p() == 0 {
         return call_orig_um0(UM_ORIG_ARY_SORT_BY, self_val);
@@ -8143,8 +7997,6 @@ pub unsafe fn install() {
         ID_INITIALIZE36 = rb_intern(c"initialize".as_ptr());
         ID_CMP36 = rb_intern(c"<=>".as_ptr());
         ID_SORT_BANG36 = rb_intern(c"sort!".as_ptr());
-        ID_EQL_P40 = rb_intern(c"eql?".as_ptr());
-        ID_HASH40 = rb_intern(c"hash".as_ptr());
         ID_NOTIFY40 = rb_intern(c"notify".as_ptr());
         ID_MONOTONIC_NOW40 = rb_intern(c"monotonic_now".as_ptr());
         ID_INSTANTIATE40 = rb_intern(c"instantiate".as_ptr());
@@ -8579,14 +8431,6 @@ pub unsafe fn install() {
             install_own_hook(rb_cTime, rb_cTime, false, false, b"<=>\0", rubun_time_cmp40 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TIME_CMP40));
             TIME_CMP_HOOK_EPOCH40 = rubun_epoch_for_id(ID_CMP36);
             TIME_CMP_HOOK_OK40 = true;
-        }
-    }
-
-    // 4e. Wave 40-6: Fast Array#uniq for small scalar arrays & pure-Fixnum arrays
-    if !fast_skipped("w40_uniq") && nil_p(UM_ORIG_ARY_UNIQ40) {
-        let id_uniq = rb_intern(c"uniq".as_ptr());
-        if rb_method_basic_definition_p(rb_cArray, id_uniq) != 0 {
-            install_own_hook(rb_cArray, rb_cArray, false, false, b"uniq\0", rubun_ary_uniq40 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_ARY_UNIQ40));
         }
     }
 
