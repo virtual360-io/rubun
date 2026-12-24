@@ -198,6 +198,17 @@ module ::ActiveSupport
 
   class TimeZone
     attr_reader :name
+    @@lookup_calls = 0
+    def self.lookup_calls = @@lookup_calls
+    def self.lookup(name)
+      @@lookup_calls += 1
+      return nil if name.nil? || name.to_s.empty?
+      return nil if name.to_s == "Invalid/Zone"
+      new(name.to_s, TimeZoneData.new(name.to_s, [], [], -10800, [], []))
+    end
+    def self.[](name)
+      lookup(name)
+    end
     def initialize(name, data)
       @name = name
       @data = data
@@ -351,6 +362,105 @@ module ::ActionView
     end
   end
 end
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "action_view_helpers_cruby.rb", 1)
+  module ::ActionView
+    module ViewHelpers
+      def self.render_attrs(attrs)
+        return "" if attrs.empty?
+        out = +""
+        attrs.each do |k, v|
+          next if v.nil?
+          name = k.to_s
+          next if name.empty?
+          if v.is_a?(Hash) && name == "class"
+            out << " class=\"" << attr_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          elsif v.is_a?(Hash)
+            v.each do |ik, iv|
+              next if iv.nil?
+              out << " #{name}-#{ik.to_s.tr('_', '-')}=\"#{attr_escape(iv.to_s)}\""
+            end
+          elsif %w[disabled hidden checked selected readonly required open].include?(name)
+            out << " #{name}=\"#{name}\"" unless v == false
+          elsif v.is_a?(Array)
+            toks = []
+            v.each do |item|
+              if item.is_a?(Hash)
+                item.each { |ik, iv| toks << ik.to_s unless iv.nil? || iv.to_s == "false" }
+              elsif !item.nil? && item != false
+                toks << item.to_s unless item.to_s == ""
+              end
+            end
+            out << " #{name}=\"#{attr_escape(toks.join(' '))}\""
+          else
+            out << " #{name}=\"#{attr_escape(v)}\""
+          end
+        end
+        out
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "json_column.rb", 1)
+  module ::RoundhouseJsonColumn
+    class Held
+      attr_reader :value
+      attr_accessor :from
+      def initialize(from, value)
+        @from = from
+        @value = value
+      end
+    end
+    def self.hold(serialized, held)
+      return held if held && held.from.equal?(serialized)
+      Held.new(serialized, serialized ? serialized.upcase : nil)
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/base.rb", 1)
+  module ::ActiveRecord
+    class Base
+      def persisted?; @persisted; end
+      def destroyed?; @destroyed; end
+      def changes_to_save; @__fallback_changes_calls = (@__fallback_changes_calls || 0) + 1; {}; end
+      def attribute_changed?(name); changes_to_save.key?(name); end
+      def will_save_change_to_attribute?(name); attribute_changed?(name.to_s); end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
+  module ::ActiveRecord
+    class Base
+      def _equality_key?
+        persisted? || destroyed? || !(id.nil? || id == 0 || id == "")
+      end
+      def ==(other)
+        super || (other.instance_of?(self.class) && _equality_key? && other._equality_key? && other.id == id)
+      end
+      alias eql? ==
+      def hash
+        _equality_key? ? [self.class, id].hash : super
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
+  module ::ActiveRecord
+    class Relation
+      def column_bound_value(col, val)
+        return val if val.is_a?(Integer)
+        return 1 if val == true && col == "flag_int"
+        return 0 if val == false && col == "flag_int"
+        return false if val == "false" && col == "flag_bool"
+        val
+      end
+    end
+  end
+RUBY
 
 module ::ActionController
   module AuthenticityToken
@@ -614,6 +724,36 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
           v.encoding == ::Encoding::UTF_8,
           v.encoding != ::Encoding::US_ASCII
         ]
+      end
+
+      # 10. Wave 42 Guarded ivar readers (Pattern A checked column + Pattern B cached assoc)
+      class GuardedModel
+        def initialize(val, unloaded: nil, loaded: false, cache: nil)
+          @val = val
+          @__unloaded_columns = unloaded
+          @assoc_loaded = loaded
+          @assoc_cache = cache
+          @fallback_hits = 0
+        end
+        attr_reader :fallback_hits
+        def _missing(sym)
+          @fallback_hits += 1
+          raise "missing:#{sym}" if @__unloaded_columns.include?(sym)
+        end
+        def val
+          _missing(:val) if @__unloaded_columns
+          @val
+        end
+        def assoc
+          return @assoc_cache if @assoc_loaded
+          @fallback_hits += 1
+          @assoc_loaded = true
+          @assoc_cache = :loaded_from_db
+        end
+      end
+
+      def self.read_guarded(m)
+        [m.val, m.assoc]
       end
     end
   RUBY
@@ -1113,6 +1253,115 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq([true, false, false, false], W35Fixture.check_enc_fast("abc".encode("US-ASCII")), "W41 encoding inline US-ASCII")
   custom_enc_obj = Class.new { def encoding = Encoding::BINARY }.new
   assert_eq([false, true, false, true], W35Fixture.check_enc_fast(custom_enc_obj), "W41 encoding non-String fallback")
+
+  # Wave 42-1: ActionView::ViewHelpers.render_attrs in C
+  assert_eq("", ActionView::ViewHelpers.render_attrs({}), "W42 render_attrs empty")
+  assert_eq(
+    ' id="card-42" class="a b" data-controller="x" data-card-id="7" disabled="disabled"',
+    ActionView::ViewHelpers.render_attrs({
+      id: "card-42",
+      title: nil,
+      class: ["a", false, nil, "", { "b" => true, "c" => false, "d" => "false" }],
+      data: { controller: "x", card_id: 7, skipped: nil },
+      disabled: true,
+      hidden: false
+    }),
+    "W42 render_attrs complex attrs (array class, nested data, booleans)"
+  )
+  assert_eq(
+    ' class="foo bar" title="a &lt;b&gt; &quot;c&quot; &#39;d&#39;" raw="<b>&quot;x&quot;</b>"',
+    ActionView::ViewHelpers.render_attrs({
+      class: { "foo" => true, "nope" => false, "bar" => 1 },
+      title: %(a <b> "c" 'd'),
+      raw: SafeString.new('<b>"x"</b>')
+    }),
+    "W42 render_attrs Hash class + escaping + SafeString quote escape"
+  )
+
+  # Wave 42-2 & 42-3: ActiveRecord::Base equality/hash/persisted?/attribute_changed?
+  w42_model = Class.new(ActiveRecord::Base) do
+    def self.primary_key = "id"
+    def self.schema_columns = %w[id vm_id title]
+    def self._rh_hydrate_specs
+      {
+        "id" => [:int, :@id],
+        "vm_id" => [:int_opt, :@vm_id],
+        "title" => [:text_opt, :@title]
+      }
+    end
+    def self._rh_lazy_dirty_eligible? = true
+    def self._rh_hydrate_after_initialize? = false
+    def self._columns_sql = '"id", "vm_id", "title"'
+    attr_accessor :id, :vm_id, :title
+  end
+  rec1 = w42_model.allocate
+  rec1.instance_variable_set(:@persisted, true)
+  rec1.instance_variable_set(:@id, 101)
+  rec1.instance_variable_set(:@vm_id, 5)
+  rec1.instance_variable_set(:@__rh_raw_row, [101, 5, "hello"])
+  rec2 = w42_model.allocate
+  rec2.instance_variable_set(:@persisted, true)
+  rec2.instance_variable_set(:@id, 101)
+  rec3 = w42_model.allocate
+  rec3.instance_variable_set(:@persisted, false)
+  rec3.instance_variable_set(:@id, 101)
+  rec4 = w42_model.allocate
+  rec4.instance_variable_set(:@persisted, false)
+  rec4.instance_variable_set(:@id, 0)
+  rec5 = w42_model.allocate
+  rec5.instance_variable_set(:@persisted, false)
+  rec5.instance_variable_set(:@id, 0)
+  assert_eq(true, rec1.persisted?, "W42 AR persisted? true")
+  assert_eq(false, rec4.persisted?, "W42 AR persisted? false")
+  assert_eq(true, rec1 == rec2, "W42 AR == same class & id")
+  assert_eq(true, rec1.eql?(rec2), "W42 AR eql? same class & id")
+  assert_eq(rec1.hash, rec2.hash, "W42 AR hash agrees with eql?")
+  assert_eq(true, rec1 == rec3, "W42 AR == new(id: 101) == find(101)")
+  assert_eq(rec1.hash, rec3.hash, "W42 AR hash agrees for new(id: 101) & find(101)")
+  assert_eq(false, rec4 == rec5, "W42 AR == two unsaved id=0 records not equal")
+  assert_eq(false, rec1.attribute_changed?("vm_id"), "W42 AR attribute_changed? unchanged scalar without dirty baseline")
+  assert_eq(nil, rec1.instance_variable_get(:@__fallback_changes_calls), "W42 AR attribute_changed? bypassed changes_to_save")
+  assert_eq(false, rec1.will_save_change_to_attribute?(:vm_id), "W42 AR will_save_change_to_attribute? symbol unchanged")
+  rec1.vm_id = 9
+  assert_eq(true, rec1.attribute_changed?("vm_id"), "W42 AR attribute_changed? detects scalar mutation")
+  assert_eq(true, rec1.will_save_change_to_attribute?(:vm_id), "W42 AR will_save_change_to_attribute? detects mutation")
+  assert_eq(nil, rec1.instance_variable_get(:@__fallback_changes_calls), "W42 AR mutation check still bypassed changes_to_save")
+
+  # Wave 42-4: ActiveRecord::Relation#column_bound_value
+  rel42 = ActiveRecord::Relation.new
+  assert_eq(42, rel42.column_bound_value("id", 42), "W42 column_bound_value Integer fastpath")
+  assert_eq(nil, rel42.column_bound_value("id", nil), "W42 column_bound_value nil fastpath")
+  assert_eq(1, rel42.column_bound_value("flag_int", true), "W42 column_bound_value true fallback")
+  assert_eq(0, rel42.column_bound_value("flag_int", false), "W42 column_bound_value false fallback")
+  assert_eq(false, rel42.column_bound_value("flag_bool", "false"), "W42 column_bound_value String fallback")
+
+  # Wave 42-5: ActiveSupport::TimeZone.lookup & [] C cache
+  c0 = ActiveSupport::TimeZone.lookup_calls
+  z1 = ActiveSupport::TimeZone["America/Sao_Paulo"]
+  z2 = ActiveSupport::TimeZone["America/Sao_Paulo"]
+  z3 = ActiveSupport::TimeZone.lookup("America/Sao_Paulo")
+  assert_true(z1.equal?(z2) && z1.equal?(z3), "W42 TimeZone[] & lookup return cached identical instance")
+  assert_eq(c0 + 1, ActiveSupport::TimeZone.lookup_calls, "W42 TimeZone lookup hit cache on repeat calls")
+  assert_eq(nil, ActiveSupport::TimeZone["Invalid/Zone"], "W42 TimeZone invalid returns nil")
+
+  # Wave 42-6: RoundhouseJsonColumn.hold C fastpath
+  s_raw = '{"a":1}'
+  h1 = RoundhouseJsonColumn.hold(s_raw, nil)
+  h2 = RoundhouseJsonColumn.hold(s_raw, h1)
+  h3 = RoundhouseJsonColumn.hold(s_raw.dup, h1)
+  assert_true(h2.equal?(h1), "W42 RoundhouseJsonColumn.hold same object_id cache hit")
+  assert_true(!h3.equal?(h1), "W42 RoundhouseJsonColumn.hold different string object misses")
+
+  # Wave 42-7: Guarded ivar readers (Pattern A & Pattern B)
+  gm_hit = W35Fixture::GuardedModel.new(99, unloaded: nil, loaded: true, cache: :cached_val)
+  assert_eq([99, :cached_val], W35Fixture.read_guarded(gm_hit), "W42 guarded ivar readers fast hit")
+  assert_eq(0, gm_hit.fallback_hits, "W42 guarded ivar readers zero fallback on hit")
+  gm_nil_cache = W35Fixture::GuardedModel.new(77, unloaded: nil, loaded: true, cache: nil)
+  assert_eq([77, nil], W35Fixture.read_guarded(gm_nil_cache), "W42 guarded assoc returns cached nil without fallback")
+  assert_eq(0, gm_nil_cache.fallback_hits, "W42 guarded assoc cached nil zero fallback")
+  gm_miss = W35Fixture::GuardedModel.new(55, unloaded: [:other], loaded: false, cache: nil)
+  assert_eq([55, :loaded_from_db], W35Fixture.read_guarded(gm_miss), "W42 guarded ivar readers fallback when guard fails")
+  assert_eq(2, gm_miss.fallback_hits, "W42 guarded ivar readers invoked fallback on both misses")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

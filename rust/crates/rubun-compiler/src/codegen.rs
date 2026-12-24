@@ -1922,12 +1922,13 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_memo_ivar_function(&mut self, midx: usize, part: usize) -> String {
-        let (c_name, ov_sym, memo_iv, mname) = {
+        let (c_name, ov_sym, memo_iv, guarded, mname) = {
             let info = &self.sema.methods[midx];
             (
                 info.c_name.clone(),
                 info.ov_sym.clone(),
-                info.memo_ivar_name.clone().unwrap(),
+                info.memo_ivar_name.clone(),
+                info.guarded_ivar_reader.clone(),
                 info.name.clone(),
             )
         };
@@ -1936,23 +1937,46 @@ impl<'a> Codegen<'a> {
             "#[no_mangle]\npub static mut {}: u8 = 1;",
             ov_sym
         );
-        let ivid = self.intern_id(&memo_iv);
         let mid = self.intern_id(&mname);
-        let ivc = self.next_ivc();
         let mut s = String::new();
         let _ = writeln!(
             s,
             "\n#[no_mangle]\npub unsafe extern \"C\" fn {}(self_val: VALUE) -> VALUE {{",
             c_name
         );
-        let _ = writeln!(s, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
-        let _ = writeln!(
-            s,
-            "    let v: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
-            ivc, ivid
-        );
-        s.push_str("    if rtest(v) { return v; }\n");
-        let _ = writeln!(s, "    rb_funcallv(self_val, {}, 0, core::ptr::null())", mid);
+        if let Some((guard_iv, val_iv, when_truthy)) = guarded {
+            let gid = self.intern_id(&guard_iv);
+            let vid = self.intern_id(&val_iv);
+            let ivc_g = self.next_ivc();
+            let ivc_v = self.next_ivc();
+            let _ = writeln!(s, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc_g);
+            let _ = writeln!(s, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc_v);
+            let _ = writeln!(
+                s,
+                "    let g: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                ivc_g, gid
+            );
+            let cond = if when_truthy { "rtest(g)" } else { "!rtest(g)" };
+            let _ = writeln!(s, "    if {} {{", cond);
+            let _ = writeln!(
+                s,
+                "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                ivc_v, vid
+            );
+            s.push_str("    }\n");
+            let _ = writeln!(s, "    rb_funcallv(self_val, {}, 0, core::ptr::null())", mid);
+        } else {
+            let ivid = self.intern_id(&memo_iv.unwrap());
+            let ivc = self.next_ivc();
+            let _ = writeln!(s, "    static mut {}: RubunIvarCache = RubunIvarCache::new();", ivc);
+            let _ = writeln!(
+                s,
+                "    let v: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                ivc, ivid
+            );
+            s.push_str("    if rtest(v) { return v; }\n");
+            let _ = writeln!(s, "    rb_funcallv(self_val, {}, 0, core::ptr::null())", mid);
+        }
         s.push_str("}\n");
         self.part_defs[part].push_str(&s);
         c_name

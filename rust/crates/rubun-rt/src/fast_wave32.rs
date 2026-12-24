@@ -1685,6 +1685,443 @@ unsafe extern "C" fn rubun_vh_attr_escape41(self_val: VALUE, s: VALUE) -> VALUE 
 }
 
 static mut UM_ORIG_VH_ATTR_ESCAPE41: VALUE = QNIL;
+static mut UM_ORIG_VH_RENDER_ATTRS42: VALUE = QNIL;
+
+#[inline]
+fn xml_name_safe42(b: &[u8]) -> bool {
+    if b.is_empty() {
+        return false;
+    }
+    let c0 = b[0];
+    if !((c0 >= b'A' && c0 <= b'Z') || (c0 >= b'a' && c0 <= b'z') || c0 == b'_' || c0 == b'@' || c0 == b':') {
+        return false;
+    }
+    for &c in &b[1..] {
+        if !((c >= b'A' && c <= b'Z')
+            || (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_'
+            || c == b'@'
+            || c == b':'
+            || c == b'.'
+            || c == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_boolean_attr42(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"allowfullscreen"
+            | b"allowpaymentrequest"
+            | b"async"
+            | b"autofocus"
+            | b"autoplay"
+            | b"checked"
+            | b"compact"
+            | b"controls"
+            | b"declare"
+            | b"default"
+            | b"defaultchecked"
+            | b"defaultmuted"
+            | b"defaultselected"
+            | b"defer"
+            | b"disabled"
+            | b"enabled"
+            | b"formnovalidate"
+            | b"hidden"
+            | b"indeterminate"
+            | b"inert"
+            | b"ismap"
+            | b"itemscope"
+            | b"loop"
+            | b"multiple"
+            | b"muted"
+            | b"nohref"
+            | b"nomodule"
+            | b"noresize"
+            | b"noshade"
+            | b"novalidate"
+            | b"nowrap"
+            | b"open"
+            | b"pauseonexit"
+            | b"playsinline"
+            | b"pubdate"
+            | b"readonly"
+            | b"required"
+            | b"reversed"
+            | b"scoped"
+            | b"seamless"
+            | b"selected"
+            | b"sortable"
+            | b"truespeed"
+            | b"typemustmatch"
+            | b"visible"
+    )
+}
+
+#[inline]
+fn push_attr_escaped42(out: &mut Vec<u8>, bytes: &[u8], safe_str: bool) {
+    if safe_str {
+        for &c in bytes {
+            if c == b'"' {
+                out.extend_from_slice(b"&quot;");
+            } else {
+                out.push(c);
+            }
+        }
+        return;
+    }
+    let mut start = 0usize;
+    for (i, &c) in bytes.iter().enumerate() {
+        let rep: &[u8] = match c {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#39;",
+            _ => continue,
+        };
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        out.extend_from_slice(rep);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+#[inline]
+unsafe fn key_to_safe_xml_bytes42(k: VALUE, tmp: &mut Vec<u8>) -> bool {
+    let s = if symbol_p(k) {
+        rb_sym2str(k)
+    } else if exact_str_p(k) {
+        k
+    } else {
+        return false;
+    };
+    let len = rstring_len(s) as usize;
+    let b = std::slice::from_raw_parts(rstring_ptr(s), len);
+    if !xml_name_safe42(b) {
+        return false;
+    }
+    tmp.clear();
+    tmp.extend_from_slice(b);
+    true
+}
+
+#[inline]
+unsafe fn push_primitive_escaped42(out: &mut Vec<u8>, v: VALUE) -> bool {
+    if fixnum_p(v) {
+        let mut buf = [0u8; 24];
+        let sl = fmt_i64_stack(fix2long(v), &mut buf);
+        out.extend_from_slice(sl);
+        return true;
+    }
+    if v == QTRUE {
+        out.extend_from_slice(b"true");
+        return true;
+    }
+    if v == QFALSE {
+        out.extend_from_slice(b"false");
+        return true;
+    }
+    if symbol_p(v) {
+        let s = rb_sym2str(v);
+        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        push_attr_escaped42(out, b, false);
+        return true;
+    }
+    if !special_const_p(v) {
+        let cls = rbasic_class(v);
+        if cls == C_SAFE_STRING {
+            let b = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+            push_attr_escaped42(out, b, true);
+            return true;
+        }
+        if cls == rb_cString {
+            let b = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+            push_attr_escaped42(out, b, false);
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+unsafe fn push_primitive_raw42(out: &mut Vec<u8>, v: VALUE) -> bool {
+    if fixnum_p(v) {
+        let mut buf = [0u8; 24];
+        let sl = fmt_i64_stack(fix2long(v), &mut buf);
+        out.extend_from_slice(sl);
+        return true;
+    }
+    if v == QTRUE {
+        out.extend_from_slice(b"true");
+        return true;
+    }
+    if v == QFALSE {
+        out.extend_from_slice(b"false");
+        return true;
+    }
+    if symbol_p(v) {
+        let s = rb_sym2str(v);
+        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        out.extend_from_slice(b);
+        return true;
+    }
+    if !special_const_p(v) {
+        let cls = rbasic_class(v);
+        if cls == rb_cString || cls == C_SAFE_STRING {
+            let b = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+            out.extend_from_slice(b);
+            return true;
+        }
+    }
+    false
+}
+
+struct RenderAttrsState42 {
+    out: Vec<u8>,
+    kbuf: Vec<u8>,
+    tbuf: Vec<u8>,
+    abort: bool,
+}
+
+struct ClassHashState42<'a> {
+    tbuf: &'a mut Vec<u8>,
+    first: bool,
+    check_false_str: bool,
+    abort: bool,
+}
+
+unsafe extern "C" fn class_hash_cb42(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let st = &mut *(arg as *mut ClassHashState42<'_>);
+    if st.check_false_str {
+        if nil_p(v) || v == QFALSE {
+            return ST_CONTINUE;
+        }
+        if !special_const_p(v) && (rbasic_class(v) == rb_cString || rbasic_class(v) == C_SAFE_STRING) {
+            let b = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+            if b == b"false" {
+                return ST_CONTINUE;
+            }
+        } else if symbol_p(v) {
+            let s = rb_sym2str(v);
+            let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+            if b == b"false" {
+                return ST_CONTINUE;
+            }
+        } else if v != QTRUE && !fixnum_p(v) {
+            st.abort = true;
+            return ST_STOP;
+        }
+    } else if !rtest(v) {
+        return ST_CONTINUE;
+    }
+    let start_len = st.tbuf.len();
+    if !st.first {
+        st.tbuf.push(b' ');
+    }
+    let val_start = st.tbuf.len();
+    if !push_primitive_raw42(st.tbuf, k) {
+        st.abort = true;
+        return ST_STOP;
+    }
+    if st.tbuf.len() == val_start && !st.check_false_str {
+        st.tbuf.truncate(start_len);
+        return ST_CONTINUE;
+    }
+    st.first = false;
+    ST_CONTINUE
+}
+
+struct NestedHashState42<'a> {
+    out: &'a mut Vec<u8>,
+    prefix: &'a [u8],
+    abort: bool,
+}
+
+unsafe extern "C" fn nested_hash_cb42(inner_k: VALUE, inner_v: VALUE, arg: VALUE) -> c_int {
+    let st = &mut *(arg as *mut NestedHashState42<'_>);
+    if nil_p(inner_v) {
+        return ST_CONTINUE;
+    }
+    let ks = if symbol_p(inner_k) {
+        rb_sym2str(inner_k)
+    } else if exact_str_p(inner_k) {
+        inner_k
+    } else {
+        st.abort = true;
+        return ST_STOP;
+    };
+    let kb = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
+    if kb.is_empty() {
+        st.abort = true;
+        return ST_STOP;
+    }
+    // Check all chars valid for xml_name_escape after `prefix + "-" + inner_k.tr("_", "-")`
+    for &c in kb {
+        let c2 = if c == b'_' { b'-' } else { c };
+        if !((c2 >= b'A' && c2 <= b'Z')
+            || (c2 >= b'a' && c2 <= b'z')
+            || (c2 >= b'0' && c2 <= b'9')
+            || c2 == b'@'
+            || c2 == b':'
+            || c2 == b'.'
+            || c2 == b'-')
+        {
+            st.abort = true;
+            return ST_STOP;
+        }
+    }
+    st.out.push(b' ');
+    st.out.extend_from_slice(st.prefix);
+    st.out.push(b'-');
+    for &c in kb {
+        st.out.push(if c == b'_' { b'-' } else { c });
+    }
+    st.out.extend_from_slice(b"=\"");
+    if !push_primitive_escaped42(st.out, inner_v) {
+        st.abort = true;
+        return ST_STOP;
+    }
+    st.out.push(b'"');
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn render_attrs_cb42(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let st = &mut *(arg as *mut RenderAttrsState42);
+    if nil_p(v) {
+        return ST_CONTINUE;
+    }
+    if !key_to_safe_xml_bytes42(k, &mut st.kbuf) {
+        st.abort = true;
+        return ST_STOP;
+    }
+    if exact_hash_p(v) {
+        if st.kbuf.as_slice() == b"class" {
+            st.tbuf.clear();
+            let mut cs = ClassHashState42 {
+                tbuf: &mut st.tbuf,
+                first: true,
+                check_false_str: false,
+                abort: false,
+            };
+            rb_hash_foreach(v, class_hash_cb42, &mut cs as *mut ClassHashState42<'_> as VALUE);
+            if cs.abort {
+                st.abort = true;
+                return ST_STOP;
+            }
+            st.out.extend_from_slice(b" class=\"");
+            push_attr_escaped42(&mut st.out, &st.tbuf, false);
+            st.out.push(b'"');
+        } else {
+            let mut ns = NestedHashState42 {
+                out: &mut st.out,
+                prefix: &st.kbuf,
+                abort: false,
+            };
+            rb_hash_foreach(v, nested_hash_cb42, &mut ns as *mut NestedHashState42<'_> as VALUE);
+            if ns.abort {
+                st.abort = true;
+                return ST_STOP;
+            }
+        }
+        return ST_CONTINUE;
+    }
+    if is_boolean_attr42(&st.kbuf) {
+        if v != QFALSE {
+            st.out.push(b' ');
+            st.out.extend_from_slice(&st.kbuf);
+            st.out.extend_from_slice(b"=\"");
+            st.out.extend_from_slice(&st.kbuf);
+            st.out.push(b'"');
+        }
+        return ST_CONTINUE;
+    }
+    if exact_ary_p(v) {
+        st.tbuf.clear();
+        let n = rarray_len(v);
+        let mut first = true;
+        for i in 0..n {
+            let item = rarray_aref(v, i);
+            if nil_p(item) || item == QFALSE {
+                continue;
+            }
+            if exact_hash_p(item) {
+                let mut cs = ClassHashState42 {
+                    tbuf: &mut st.tbuf,
+                    first,
+                    check_false_str: true,
+                    abort: false,
+                };
+                rb_hash_foreach(item, class_hash_cb42, &mut cs as *mut ClassHashState42<'_> as VALUE);
+                if cs.abort {
+                    st.abort = true;
+                    return ST_STOP;
+                }
+                first = cs.first;
+            } else {
+                let start_len = st.tbuf.len();
+                if !first {
+                    st.tbuf.push(b' ');
+                }
+                let val_start = st.tbuf.len();
+                if !push_primitive_raw42(&mut st.tbuf, item) {
+                    st.abort = true;
+                    return ST_STOP;
+                }
+                if st.tbuf.len() == val_start {
+                    st.tbuf.truncate(start_len);
+                } else {
+                    first = false;
+                }
+            }
+        }
+        st.out.push(b' ');
+        st.out.extend_from_slice(&st.kbuf);
+        st.out.extend_from_slice(b"=\"");
+        push_attr_escaped42(&mut st.out, &st.tbuf, false);
+        st.out.push(b'"');
+        return ST_CONTINUE;
+    }
+    st.out.push(b' ');
+    st.out.extend_from_slice(&st.kbuf);
+    st.out.extend_from_slice(b"=\"");
+    if !push_primitive_escaped42(&mut st.out, v) {
+        st.abort = true;
+        return ST_STOP;
+    }
+    st.out.push(b'"');
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn rubun_vh_render_attrs42(self_val: VALUE, attrs: VALUE) -> VALUE {
+    if !exact_hash_p(attrs) {
+        return call_orig_um1(UM_ORIG_VH_RENDER_ATTRS42, self_val, attrs);
+    }
+    if rb_hash_size_num(attrs) == 0 {
+        return rb_utf8_str_new(c"".as_ptr(), 0);
+    }
+    let mut st = RenderAttrsState42 {
+        out: Vec::with_capacity(128),
+        kbuf: Vec::with_capacity(32),
+        tbuf: Vec::with_capacity(64),
+        abort: false,
+    };
+    rb_hash_foreach(attrs, render_attrs_cb42, &mut st as *mut RenderAttrsState42 as VALUE);
+    if st.abort {
+        return call_orig_um1(UM_ORIG_VH_RENDER_ATTRS42, self_val, attrs);
+    }
+    rb_utf8_str_new(st.out.as_ptr() as *const c_char, st.out.len() as c_long)
+}
 
 unsafe extern "C" fn rubun_vh_escape_segment(self_val: VALUE, s: VALUE) -> VALUE {
     if fixnum_p(s) {
@@ -8508,6 +8945,304 @@ unsafe extern "C" fn rubun_preload_records(self_val: VALUE, records_v: VALUE, sp
 }
 
 /* ============================================================================
+ * Wave 42: ActiveSupport::TimeZone.lookup / [] cache, RoundhouseJsonColumn.hold,
+ *          ActiveRecord::Relation#column_bound_value,
+ *          ActiveRecord::Base#{persisted?, _equality_key?, ==, eql?, hash,
+ *                              attribute_changed?, will_save_change_to_attribute?}
+ * ============================================================================ */
+
+static mut UM_ORIG_TZ_LOOKUP42: VALUE = QNIL;
+static mut UM_ORIG_TZ_AREF42: VALUE = QNIL;
+static mut TZ_LOOKUP_DIR42: Option<Vec<u8>> = None;
+static mut TZ_LOOKUP_CACHE42: Option<HashMap<Vec<u8>, VALUE>> = None;
+static mut TZ_LOOKUP_EPOCH42: u64 = 0;
+
+unsafe fn tz_lookup_fast42(self_val: VALUE, name_v: VALUE, orig_um: VALUE) -> VALUE {
+    if nil_p(name_v) {
+        return QNIL;
+    }
+    if !exact_str_p(name_v) {
+        return call_orig_um1(orig_um, self_val, name_v);
+    }
+    let len = rstring_len(name_v) as usize;
+    if len == 0 {
+        return QNIL;
+    }
+    let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    let env_dir_ptr = libc::getenv(c"TZDIR".as_ptr());
+    let env_dir: &[u8] = if env_dir_ptr.is_null() {
+        b"/usr/share/zoneinfo"
+    } else {
+        std::ffi::CStr::from_ptr(env_dir_ptr).to_bytes()
+    };
+    let dir_changed = match TZ_LOOKUP_DIR42.as_deref() {
+        Some(prev) => prev != env_dir,
+        None => true,
+    };
+    if TZ_LOOKUP_EPOCH42 != ep || dir_changed {
+        TZ_LOOKUP_EPOCH42 = ep;
+        TZ_LOOKUP_DIR42 = Some(env_dir.to_vec());
+        if let Some(ref mut m) = TZ_LOOKUP_CACHE42 {
+            m.clear();
+        }
+    }
+    let name_bytes = std::slice::from_raw_parts(rstring_ptr(name_v), len);
+    let map = TZ_LOOKUP_CACHE42.get_or_insert_with(HashMap::new);
+    if let Some(&hit) = map.get(name_bytes) {
+        return hit;
+    }
+    let key = name_bytes.to_vec();
+    let res = call_orig_um1(orig_um, self_val, name_v);
+    if !nil_p(res) && map.len() < 256 {
+        rubun_gc_pin(res);
+        map.insert(key, res);
+    }
+    res
+}
+
+unsafe extern "C" fn rubun_tz_lookup42(self_val: VALUE, name_v: VALUE) -> VALUE {
+    tz_lookup_fast42(self_val, name_v, UM_ORIG_TZ_LOOKUP42)
+}
+
+unsafe extern "C" fn rubun_tz_aref42(self_val: VALUE, name_v: VALUE) -> VALUE {
+    tz_lookup_fast42(self_val, name_v, UM_ORIG_TZ_AREF42)
+}
+
+static mut UM_ORIG_RJC_HOLD42: VALUE = QNIL;
+static mut IV_RJC_FROM42: ID = 0;
+
+unsafe extern "C" fn rubun_rjc_hold42(self_val: VALUE, serialized: VALUE, held: VALUE) -> VALUE {
+    if !nil_p(held) && !special_const_p(held) && rb_attr_get(held, IV_RJC_FROM42) == serialized {
+        return held;
+    }
+    call_orig_um2(UM_ORIG_RJC_HOLD42, self_val, serialized, held)
+}
+
+static mut UM_ORIG_REL_COL_BOUND42: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_rel_col_bound42(self_val: VALUE, col: VALUE, val: VALUE) -> VALUE {
+    if fixnum_p(val) {
+        return val;
+    }
+    if val != QTRUE && val != QFALSE {
+        if special_const_p(val) || !rb_type_p(val, RUBY_T_STRING) {
+            return val;
+        }
+    }
+    call_orig_um2(UM_ORIG_REL_COL_BOUND42, self_val, col, val)
+}
+
+static mut UM_ORIG_AR_PERSISTED42: VALUE = QNIL;
+static mut UM_ORIG_AR_EQ_KEY42: VALUE = QNIL;
+static mut UM_ORIG_AR_EQ42: VALUE = QNIL;
+static mut UM_ORIG_AR_EQL42: VALUE = QNIL;
+static mut UM_ORIG_AR_HASH42: VALUE = QNIL;
+static mut UM_ORIG_AR_ATTR_CHANGED42: VALUE = QNIL;
+static mut UM_ORIG_AR_WILL_SAVE42: VALUE = QNIL;
+static mut IV_ID42: ID = 0;
+static mut IV_LAST_SAVED_ATTRS42: ID = 0;
+static mut IV_FORCED_CHANGES42: ID = 0;
+static mut IV_TOUCHED_UPDATED_AT42: ID = 0;
+static mut ID_PRIMARY_KEY42: ID = 0;
+static mut SIMPLE_ID_MODELS42: Option<HashMap<VALUE, bool>> = None;
+static mut SIMPLE_ID_EPOCH42: u64 = 0;
+
+#[inline]
+unsafe fn is_simple_id_model42(cls: VALUE) -> bool {
+    let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if SIMPLE_ID_EPOCH42 != ep {
+        SIMPLE_ID_EPOCH42 = ep;
+        if let Some(ref mut m) = SIMPLE_ID_MODELS42 {
+            m.clear();
+        }
+    }
+    let map = SIMPLE_ID_MODELS42.get_or_insert_with(HashMap::new);
+    if let Some(&v) = map.get(&cls) {
+        return v;
+    }
+    let mut ok = false;
+    if rb_respond_to(cls, ID_RH_HYDRATE_SPECS) != 0 && rb_respond_to(cls, ID_PRIMARY_KEY42) != 0 {
+        let pk = rb_funcallv(cls, ID_PRIMARY_KEY42, 0, ptr::null());
+        if exact_str_p(pk) && rstring_len(pk) == 2 {
+            let b = std::slice::from_raw_parts(rstring_ptr(pk), 2);
+            if b == b"id" {
+                ok = true;
+            }
+        }
+    }
+    map.insert(cls, ok);
+    ok
+}
+
+unsafe extern "C" fn rubun_ar_persisted42(self_val: VALUE) -> VALUE {
+    rb_attr_get(self_val, IV_PERSISTED)
+}
+
+unsafe extern "C" fn rubun_ar_eq_key42(self_val: VALUE) -> VALUE {
+    if rtest(rb_attr_get(self_val, IV_PERSISTED)) || rtest(rb_attr_get(self_val, IV_DESTROYED)) {
+        return QTRUE;
+    }
+    if !rtest(rb_attr_get(self_val, IV_UNLOADED_COLS)) && is_simple_id_model42(rb_obj_class(self_val)) {
+        let id_v = rb_attr_get(self_val, IV_ID42);
+        if fixnum_p(id_v) {
+            return if id_v != long2fix(0) { QTRUE } else { QFALSE };
+        }
+    }
+    call_orig_um0(UM_ORIG_AR_EQ_KEY42, self_val)
+}
+
+#[inline]
+unsafe fn ar_eq_impl42(self_val: VALUE, other: VALUE, orig_um: VALUE) -> VALUE {
+    if self_val == other {
+        return QTRUE;
+    }
+    if special_const_p(other) {
+        return QFALSE;
+    }
+    let cls = rb_obj_class(self_val);
+    if rb_obj_class(other) != cls {
+        return QFALSE;
+    }
+    if is_simple_id_model42(cls)
+        && !rtest(rb_attr_get(self_val, IV_UNLOADED_COLS))
+        && !rtest(rb_attr_get(other, IV_UNLOADED_COLS))
+    {
+        let id_a = rb_attr_get(self_val, IV_ID42);
+        let id_b = rb_attr_get(other, IV_ID42);
+        if fixnum_p(id_a) && fixnum_p(id_b) {
+            let zero = long2fix(0);
+            if id_a != zero && id_b != zero {
+                return if id_a == id_b { QTRUE } else { QFALSE };
+            }
+            let ka = rtest(rb_attr_get(self_val, IV_PERSISTED)) || rtest(rb_attr_get(self_val, IV_DESTROYED));
+            let kb = rtest(rb_attr_get(other, IV_PERSISTED)) || rtest(rb_attr_get(other, IV_DESTROYED));
+            if !ka || !kb {
+                return QFALSE;
+            }
+            return if id_a == id_b { QTRUE } else { QFALSE };
+        }
+    }
+    call_orig_um1(orig_um, self_val, other)
+}
+
+unsafe extern "C" fn rubun_ar_eq42(self_val: VALUE, other: VALUE) -> VALUE {
+    ar_eq_impl42(self_val, other, UM_ORIG_AR_EQ42)
+}
+
+unsafe extern "C" fn rubun_ar_eql42(self_val: VALUE, other: VALUE) -> VALUE {
+    ar_eq_impl42(self_val, other, UM_ORIG_AR_EQL42)
+}
+
+unsafe extern "C" fn rubun_ar_hash42(self_val: VALUE) -> VALUE {
+    let cls = rb_obj_class(self_val);
+    if is_simple_id_model42(cls) && !rtest(rb_attr_get(self_val, IV_UNLOADED_COLS)) {
+        let id_v = rb_attr_get(self_val, IV_ID42);
+        if fixnum_p(id_v) && id_v != long2fix(0) {
+            let h = (cls as u64)
+                .wrapping_mul(0x9e3779b97f4a7c15)
+                ^ (id_v as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+            let h = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            return long2fix((h & 0x3fff_ffff_ffff_ffff) as c_long);
+        }
+    }
+    call_orig_um0(UM_ORIG_AR_HASH42, self_val)
+}
+
+#[inline]
+unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VALUE> {
+    if !exact_str_p(name_str) {
+        return None;
+    }
+    if rtest(rb_attr_get(self_val, IV_FORCED_CHANGES42)) {
+        return None;
+    }
+    let last_saved = rb_attr_get(self_val, IV_LAST_SAVED_ATTRS42);
+    let raw_row = rb_attr_get(self_val, IV_RH_RAW_ROW);
+    let raw_cols = rb_attr_get(self_val, IV_RH_RAW_COLS);
+    if nil_p(last_saved) && (nil_p(raw_row) || !nil_p(raw_cols) || !exact_ary_p(raw_row)) {
+        return None;
+    }
+    if !nil_p(last_saved) && !exact_hash_p(last_saved) {
+        return None;
+    }
+    let nlen = rstring_len(name_str) as usize;
+    let nbytes = std::slice::from_raw_parts(rstring_ptr(name_str), nlen);
+    if nbytes == b"updated_at" && !nil_p(rb_attr_get(self_val, IV_TOUCHED_UPDATED_AT42)) {
+        return None;
+    }
+    let cls = rb_obj_class(self_val);
+    let plan = get_full_model_plan(cls)?;
+    // Find exact scalar (non-Text) column in FullModelPlan whose ivar is `@<col>` (excludes timestamps & JSON/coded columns!)
+    let mut found_idx: isize = -1;
+    let mut found_kind = HydrateKind::Int;
+    let mut found_ivar: ID = 0;
+    let mut found_col_str: VALUE = QNIL;
+    for op in &plan.ops {
+        if matches!(op.kind, HydrateKind::Text | HydrateKind::TextOpt) {
+            continue;
+        }
+        let clen = rstring_len(op.col_str) as usize;
+        if clen != nlen {
+            continue;
+        }
+        let cbytes = std::slice::from_raw_parts(rstring_ptr(op.col_str), clen);
+        if cbytes != nbytes {
+            continue;
+        }
+        // Verify ivar name matches `@<col>` (excludes `@<col>_raw` timestamps or custom ivars)
+        let iv_sym = rb_sym2str(id2sym(op.ivar));
+        let iv_len = rstring_len(iv_sym) as usize;
+        if iv_len != clen + 1 {
+            return None;
+        }
+        let iv_bytes = std::slice::from_raw_parts(rstring_ptr(iv_sym), iv_len);
+        if iv_bytes[0] != b'@' || &iv_bytes[1..] != cbytes {
+            return None;
+        }
+        found_idx = op.idx;
+        found_kind = op.kind;
+        found_ivar = op.ivar;
+        found_col_str = op.col_str;
+        break;
+    }
+    if found_idx < 0 {
+        return None;
+    }
+    let cur = rb_attr_get(self_val, found_ivar);
+    let prev = if !nil_p(last_saved) {
+        rb_hash_aref(last_saved, found_col_str)
+    } else {
+        let rlen = rarray_len(raw_row);
+        if found_idx >= rlen {
+            return None;
+        }
+        coerce_hydrate_val(found_kind, rarray_aref(raw_row, found_idx))
+    };
+    if cur == prev {
+        return Some(QFALSE);
+    }
+    if (fixnum_p(cur) && fixnum_p(prev)) || (nil_p(cur) && !nil_p(prev)) || (!nil_p(cur) && nil_p(prev)) {
+        return Some(QTRUE);
+    }
+    Some(if rb_equal(prev, cur) == QTRUE { QFALSE } else { QTRUE })
+}
+
+unsafe extern "C" fn rubun_ar_attr_changed42(self_val: VALUE, name: VALUE) -> VALUE {
+    if let Some(res) = ar_attr_changed_fast42(self_val, name) {
+        return res;
+    }
+    call_orig_um1(UM_ORIG_AR_ATTR_CHANGED42, self_val, name)
+}
+
+unsafe extern "C" fn rubun_ar_will_save42(self_val: VALUE, name: VALUE) -> VALUE {
+    let s = if symbol_p(name) { rb_sym2str(name) } else { name };
+    if let Some(res) = ar_attr_changed_fast42(self_val, s) {
+        return res;
+    }
+    call_orig_um1(UM_ORIG_AR_WILL_SAVE42, self_val, name)
+}
+
+/* ============================================================================
  * Public Installer
  * ============================================================================ */
 
@@ -8707,6 +9442,12 @@ pub unsafe fn install() {
         IV_RH_RAW_ROW = rb_intern(c"@__rh_raw_row".as_ptr());
         IV_RH_RAW_COLS = rb_intern(c"@__rh_raw_cols".as_ptr());
         IV_UNLOADED_COLS = rb_intern(c"@__unloaded_columns".as_ptr());
+        IV_ID42 = rb_intern(c"@id".as_ptr());
+        IV_LAST_SAVED_ATTRS42 = rb_intern(c"@__last_saved_attributes".as_ptr());
+        IV_FORCED_CHANGES42 = rb_intern(c"@__forced_changes".as_ptr());
+        IV_TOUCHED_UPDATED_AT42 = rb_intern(c"@__touched_updated_at".as_ptr());
+        IV_RJC_FROM42 = rb_intern(c"@from".as_ptr());
+        ID_PRIMARY_KEY42 = rb_intern(c"primary_key".as_ptr());
 
         ID_DECODE_PLUCKED = rb_intern(c"decode_plucked".as_ptr());
         ID_CRUBY_PLUCK_DEC = rb_intern(c"_cruby_pluck_decoder".as_ptr());
@@ -8821,6 +9562,15 @@ pub unsafe fn install() {
                         let c_tz = rb_const_get_at(m_as, id_tz);
                         if rb_type_p(c_tz, RUBY_T_CLASS) {
                             install_own_hook(c_tz, c_tz, false, false, b"local\0", rubun_tz_local39 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_TZ_LOCAL39));
+                            if !fast_skipped("w42_tz_lookup") {
+                                let sc_tz = rb_singleton_class(c_tz);
+                                if rb_method_boundp(sc_tz, rb_intern(c"lookup".as_ptr()), 0) != 0 {
+                                    install_own_hook(sc_tz, c_tz, true, false, b"lookup\0", rubun_tz_lookup42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZ_LOOKUP42));
+                                }
+                                if rb_method_boundp(sc_tz, rb_intern(c"[]".as_ptr()), 0) != 0 {
+                                    install_own_hook(sc_tz, c_tz, true, false, b"[]\0", rubun_tz_aref42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZ_AREF42));
+                                }
+                            }
                         }
                     }
                 }
@@ -9014,6 +9764,12 @@ pub unsafe fn install() {
                 if rb_method_boundp(sc, rb_intern(c"attr_escape".as_ptr()), 0) != 0 {
                     install_own_hook(sc, m_vh, true, false, b"attr_escape\0", rubun_vh_attr_escape41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ATTR_ESCAPE41));
                 }
+                if !fast_skipped("w42_render_attrs")
+                    && rb_method_boundp(sc, rb_intern(c"render_attrs".as_ptr()), 0) != 0
+                    && stock_method(sc, rb_intern(c"render_attrs".as_ptr()), b"action_view_helpers_cruby.rb")
+                {
+                    install_own_hook(sc, m_vh, true, false, b"render_attrs\0", rubun_vh_render_attrs42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_RENDER_ATTRS42));
+                }
             }
             install_own_hook(sc, m_vh, true, false, b"escape_segment\0", rubun_vh_escape_segment as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ESCAPE_SEG));
             install_own_hook(sc, m_vh, true, false, b"tag_attr\0", rubun_vh_tag_attr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_TAG_ATTR));
@@ -9168,6 +9924,25 @@ pub unsafe fn install() {
                 if rb_method_boundp(sc_base, rb_intern(c"_hydrate_selected_all".as_ptr()), 0) != 0 {
                     install_own_hook(sc_base, c_base, true, false, b"_hydrate_selected_all\0", rubun_rh_hyd_sel_all as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_ALL));
                 }
+                if !fast_skipped("w42_ar_eq") {
+                    if stock_method(c_base, rb_intern(c"persisted?".as_ptr()), b"active_record/base.rb") {
+                        install_own_hook(c_base, c_base, false, false, b"persisted?\0", rubun_ar_persisted42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_PERSISTED42));
+                    }
+                    if stock_method(c_base, rb_intern(c"_equality_key?".as_ptr()), b"active_record_bang.rb") {
+                        install_own_hook(c_base, c_base, false, false, b"_equality_key?\0", rubun_ar_eq_key42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_EQ_KEY42));
+                        install_own_hook(c_base, c_base, false, false, b"==\0", rubun_ar_eq42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_EQ42));
+                        install_own_hook(c_base, c_base, false, false, b"eql?\0", rubun_ar_eql42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_EQL42));
+                        install_own_hook(c_base, c_base, false, false, b"hash\0", rubun_ar_hash42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_HASH42));
+                    }
+                }
+                if !fast_skipped("w42_attr_changed")
+                    && stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record/base.rb")
+                {
+                    install_own_hook(c_base, c_base, false, false, b"attribute_changed?\0", rubun_ar_attr_changed42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_ATTR_CHANGED42));
+                    if stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record/base.rb") {
+                        install_own_hook(c_base, c_base, false, false, b"will_save_change_to_attribute?\0", rubun_ar_will_save42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_WILL_SAVE42));
+                    }
+                }
                 // Wave 40-3: Fast Model.instantiate(hash) on eligible ActiveRecord::Base descendants
                 if !fast_skipped("w40_instantiate") && rb_respond_to(c_base, ID_DESCENDANTS40) != 0 {
                     let descs = rb_funcallv(c_base, ID_DESCENDANTS40, 0, ptr::null());
@@ -9229,6 +10004,19 @@ pub unsafe fn install() {
                 if rb_method_boundp(c_rel, rb_intern(c"share_lists".as_ptr()), 0) != 0 {
                     install_own_hook(c_rel, c_rel, false, false, b"share_lists\0", rubun_rel_share_lists as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_SHARE_LISTS));
                 }
+                if !fast_skipped("w42_col_bound")
+                    && stock_method(c_rel, rb_intern(c"column_bound_value".as_ptr()), b"active_record/relation.rb")
+                {
+                    install_own_hook(c_rel, c_rel, false, false, b"column_bound_value\0", rubun_rel_col_bound42 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_COL_BOUND42));
+                }
+            }
+        }
+        let id_rjc = rb_intern(c"RoundhouseJsonColumn".as_ptr());
+        if !fast_skipped("w42_json_hold") && const_ready(rb_cObject, id_rjc) {
+            let m_rjc = rb_const_get_at(rb_cObject, id_rjc);
+            let sc_rjc = rb_singleton_class(m_rjc);
+            if stock_method(sc_rjc, rb_intern(c"hold".as_ptr()), b"json_column.rb") {
+                install_own_hook(sc_rjc, m_rjc, true, false, b"hold\0", rubun_rjc_hold42 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_HOLD42));
             }
         }
         if !fast_skipped("w32_preload") {

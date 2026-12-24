@@ -70,6 +70,7 @@ pub struct MethodInfo<'a> {
     pub dual_entry: DualEntry,
     pub dual_ivar_name: Option<String>,
     pub memo_ivar_name: Option<String>,
+    pub guarded_ivar_reader: Option<(String, String, bool)>,
     pub hoist_guard_count: usize,
     pub may_clobber_backref: bool,
     pub reads_backref: bool,
@@ -375,6 +376,21 @@ impl<'a> Sema<'a> {
                 self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
                 self.methods[idx].fixed_arity = 0;
                 self.methods[idx].memo_ivar_name = Some(iv_name);
+                self.methods[idx].dual_entry = DualEntry::Method;
+                self.stats.aot_memo_ivar += 1;
+                self.stats.aot_dual_entry += 1;
+                continue;
+            }
+            if let Some(spec) = guarded_ivar_reader_spec(&self.methods[idx].def_node) {
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                    ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                    _ => {}
+                }
+                self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                self.methods[idx].fixed_arity = 0;
+                self.methods[idx].guarded_ivar_reader = Some(spec);
                 self.methods[idx].dual_entry = DualEntry::Method;
                 self.stats.aot_memo_ivar += 1;
                 self.stats.aot_dual_entry += 1;
@@ -1117,6 +1133,7 @@ impl<'a> Sema<'a> {
             dual_entry: DualEntry::None,
             dual_ivar_name: None,
             memo_ivar_name: None,
+            guarded_ivar_reader: None,
             hoist_guard_count: 0,
             may_clobber_backref: false,
             reads_backref: false,
@@ -1289,6 +1306,13 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                     info.dual_entry = DualEntry::Method;
                     return;
                 }
+                if let Some(spec) = guarded_ivar_reader_spec(&node) {
+                    info.arity_kind = ArityKind::MemoIvarReader;
+                    info.fixed_arity = 0;
+                    info.guarded_ivar_reader = Some(spec);
+                    info.dual_entry = DualEntry::Method;
+                    return;
+                }
             }
             info.arity_kind = ArityKind::YarvFallback;
             info.fallback_reason = Some(fb);
@@ -1364,6 +1388,13 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                 info.arity_kind = ArityKind::MemoIvarReader;
                 info.fixed_arity = 0;
                 info.memo_ivar_name = Some(iv_name);
+                info.dual_entry = DualEntry::Method;
+                return;
+            }
+            if let Some(spec) = guarded_ivar_reader_spec(&node) {
+                info.arity_kind = ArityKind::MemoIvarReader;
+                info.fixed_arity = 0;
+                info.guarded_ivar_reader = Some(spec);
                 info.dual_entry = DualEntry::Method;
                 return;
             }
@@ -2515,6 +2546,76 @@ fn single_memo_ivar_name(def_node: &DefNode<'_>) -> Option<String> {
     let stmt = single_body_stmt(def_node.body())?;
     let ivor = stmt.as_instance_variable_or_write_node()?;
     Some(cid_string(ivor.name()))
+}
+
+/// Wave 42: Detect 0-arg guarded ivar reader methods for zero-frame AOT DualEntry:
+/// - Pattern A (checked column getter): `foo if @guard; @val` -> `(guard, val, false)`
+/// - Pattern B (cached association getter): `return @cache if @loaded; ...` -> `(loaded, cache, true)`
+fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, bool)> {
+    if let Some(recv) = def_node.receiver() {
+        if recv.as_self_node().is_none() {
+            return None;
+        }
+    }
+    if let Some(p) = def_node.parameters() {
+        if !p.requireds().is_empty()
+            || !p.optionals().is_empty()
+            || p.rest().is_some()
+            || !p.posts().is_empty()
+            || !p.keywords().is_empty()
+            || p.keyword_rest().is_some()
+            || p.block().is_some()
+        {
+            return None;
+        }
+    }
+    let body = def_node.body()?;
+    let stmts = if let Some(s) = body.as_statements_node() {
+        s
+    } else if let Some(b) = body.as_begin_node() {
+        if b.rescue_clause().is_some() || b.ensure_clause().is_some() {
+            return None;
+        }
+        b.statements()?
+    } else {
+        return None;
+    };
+    let mut iter = stmts.body().iter();
+    let first = iter.next()?;
+    let second = iter.next()?;
+    let has_third = iter.next().is_some();
+
+    let ifn = first.as_if_node()?;
+    if ifn.subsequent().is_some() {
+        return None;
+    }
+    let guard_iv = cid_string(ifn.predicate().as_instance_variable_read_node()?.name());
+
+    // Pattern B: `return @cache if @loaded; ...`
+    if let Some(then_stmts) = ifn.statements() {
+        let mut ti = then_stmts.body().iter();
+        if let (Some(t0), None) = (ti.next(), ti.next()) {
+            if let Some(ret) = t0.as_return_node() {
+                if let Some(args) = ret.arguments() {
+                    let mut ai = args.arguments().iter();
+                    if let (Some(a0), None) = (ai.next(), ai.next()) {
+                        if let Some(iv) = a0.as_instance_variable_read_node() {
+                            return Some((guard_iv, cid_string(iv.name()), true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern A: `<anything> if @guard; @val` (exactly 2 statements)
+    if !has_third {
+        if let Some(val_iv) = second.as_instance_variable_read_node() {
+            return Some((guard_iv, cid_string(val_iv.name()), false));
+        }
+    }
+
+    None
 }
 
 fn count_hoistable_guards(def_node: &DefNode<'_>) -> usize {
