@@ -1444,15 +1444,20 @@ impl<'a> Codegen<'a> {
             let needs_cfunc_frame = info.needs_cfunc_frame;
 
             if arity_kind == ArityKind::MemoIvarReader {
+                let is_ts_kernel = self.sema.methods[midx].timestamp_ivar_reader.is_some();
                 let fast_fn = self.emit_memo_ivar_function(midx, ctx.part);
                 self.patch_entries.push(PatchEntry {
-                    kind: PatchKind::DualMethod,
+                    kind: if is_ts_kernel {
+                        PatchKind::NativeKernelMethod
+                    } else {
+                        PatchKind::DualMethod
+                    },
                     owner_path,
                     name,
                     ivar_name: None,
                     is_singleton,
                     visibility,
-                    wrapper: None,
+                    wrapper: if is_ts_kernel { Some(fast_fn.clone()) } else { None },
                     cruby_arity: 0,
                     fast_fn: Some(fast_fn),
                     fast_arity: 0,
@@ -1922,13 +1927,14 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_memo_ivar_function(&mut self, midx: usize, part: usize) -> String {
-        let (c_name, ov_sym, memo_iv, guarded, mname) = {
+        let (c_name, ov_sym, memo_iv, guarded, ts_reader, mname) = {
             let info = &self.sema.methods[midx];
             (
                 info.c_name.clone(),
                 info.ov_sym.clone(),
                 info.memo_ivar_name.clone(),
                 info.guarded_ivar_reader.clone(),
+                info.timestamp_ivar_reader.clone(),
                 info.name.clone(),
             )
         };
@@ -1944,7 +1950,21 @@ impl<'a> Codegen<'a> {
             "\n#[no_mangle]\npub unsafe extern \"C\" fn {}(self_val: VALUE) -> VALUE {{",
             c_name
         );
-        if let Some((guard_iv, val_iv, when_truthy, missing_col)) = guarded {
+        if let Some((missing_col, cache_iv, raw_iv)) = ts_reader {
+            let cid = self.intern_id(&cache_iv);
+            let rid = self.intern_id(&raw_iv);
+            let col_expr = if let Some(col_name) = missing_col {
+                let col_id = self.intern_id(&col_name);
+                format!("id2sym({})", col_id)
+            } else {
+                "QNIL".to_string()
+            };
+            let _ = writeln!(
+                s,
+                "    rubun_ar_ts_ivar_read45(self_val, {}, {}, {})",
+                col_expr, cid, rid
+            );
+        } else if let Some((guard_iv, val_iv, when_truthy, missing_col)) = guarded {
             let gid = self.intern_id(&guard_iv);
             let vid = self.intern_id(&val_iv);
             let ivc_g = self.next_ivc();

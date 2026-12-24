@@ -71,6 +71,7 @@ pub struct MethodInfo<'a> {
     pub dual_ivar_name: Option<String>,
     pub memo_ivar_name: Option<String>,
     pub guarded_ivar_reader: Option<(String, String, bool, Option<String>)>,
+    pub timestamp_ivar_reader: Option<(Option<String>, String, String)>,
     pub hoist_guard_count: usize,
     pub may_clobber_backref: bool,
     pub reads_backref: bool,
@@ -395,6 +396,21 @@ impl<'a> Sema<'a> {
                 self.methods[idx].dual_entry = DualEntry::Method;
                 self.stats.aot_memo_ivar += 1;
                 self.stats.aot_dual_entry += 1;
+                continue;
+            }
+            if let Some(ts_spec) = timestamp_ivar_reader_spec(&self.methods[idx].def_node) {
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                    ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                    _ => {}
+                }
+                self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                self.methods[idx].fixed_arity = 0;
+                self.methods[idx].timestamp_ivar_reader = Some(ts_spec);
+                self.methods[idx].dual_entry = DualEntry::None;
+                self.methods[idx].has_native_kernel = true;
+                self.stats.aot_memo_ivar += 1;
                 continue;
             }
             match self.methods[idx].arity_kind {
@@ -1135,6 +1151,7 @@ impl<'a> Sema<'a> {
             dual_ivar_name: None,
             memo_ivar_name: None,
             guarded_ivar_reader: None,
+            timestamp_ivar_reader: None,
             hoist_guard_count: 0,
             may_clobber_backref: false,
             reads_backref: false,
@@ -2657,6 +2674,124 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
     }
 
     None
+}
+
+/// Wave 45-8: Match standalone timestamp getter pattern:
+///   `_missing_attribute(:col) if @__unloaded_columns` (optional)
+///   `ActiveSupport.present_db(@__t_col ||= ActiveSupport.parse_db_time(@col_raw))`
+/// Returns `Some((Option<col_sym_name>, cache_ivar_name, raw_ivar_name))`.
+fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String, String)> {
+    if let Some(recv) = def_node.receiver() {
+        if recv.as_self_node().is_none() {
+            return None;
+        }
+    }
+    if let Some(p) = def_node.parameters() {
+        if !p.requireds().is_empty()
+            || !p.optionals().is_empty()
+            || p.rest().is_some()
+            || !p.posts().is_empty()
+            || !p.keywords().is_empty()
+            || p.keyword_rest().is_some()
+            || p.block().is_some()
+        {
+            return None;
+        }
+    }
+    let body = def_node.body()?;
+    let stmts = if let Some(s) = body.as_statements_node() {
+        s
+    } else if let Some(b) = body.as_begin_node() {
+        if b.rescue_clause().is_some() || b.ensure_clause().is_some() {
+            return None;
+        }
+        b.statements()?
+    } else {
+        return None;
+    };
+    let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
+    let (missing_col, expr_node) = match nodes.len() {
+        1 => (None, &nodes[0]),
+        2 => {
+            let ifn = nodes[0].as_if_node()?;
+            if ifn.subsequent().is_some() {
+                return None;
+            }
+            if cid_str(&ifn.predicate().as_instance_variable_read_node()?.name()) != "@__unloaded_columns" {
+                return None;
+            }
+            let then_stmts = ifn.statements()?;
+            let mut ti = then_stmts.body().iter();
+            let t0 = ti.next()?;
+            if ti.next().is_some() {
+                return None;
+            }
+            let call = t0.as_call_node()?;
+            if call.receiver().is_some()
+                || cid_str(&call.name()) != "_missing_attribute"
+                || call.block().is_some()
+            {
+                return None;
+            }
+            let args = call.arguments()?;
+            let mut ai = args.arguments().iter();
+            let a0 = ai.next()?;
+            if ai.next().is_some() {
+                return None;
+            }
+            let sym = a0.as_symbol_node()?;
+            let col = std::str::from_utf8(sym.unescaped()).ok()?.to_string();
+            (Some(col), &nodes[1])
+        }
+        _ => return None,
+    };
+    // Match `ActiveSupport.present_db(@__t_x ||= ActiveSupport.parse_db_time(@x_raw))`
+    let outer = expr_node.as_call_node()?;
+    if cid_str(&outer.name()) != "present_db" || outer.block().is_some() {
+        return None;
+    }
+    let outer_recv = outer.receiver()?;
+    let outer_recv_ok = if let Some(cr) = outer_recv.as_constant_read_node() {
+        cid_str(&cr.name()) == "ActiveSupport"
+    } else if let Some(cp) = outer_recv.as_constant_path_node() {
+        cp.parent().is_none() && cp.name().is_some_and(|n| cid_str(&n) == "ActiveSupport")
+    } else {
+        false
+    };
+    if !outer_recv_ok {
+        return None;
+    }
+    let outer_args = outer.arguments()?;
+    let mut oai = outer_args.arguments().iter();
+    let oa0 = oai.next()?;
+    if oai.next().is_some() {
+        return None;
+    }
+    let or_write = oa0.as_instance_variable_or_write_node()?;
+    let cache_iv = cid_string(or_write.name());
+    let parse_call = or_write.value().as_call_node()?;
+    if cid_str(&parse_call.name()) != "parse_db_time" || parse_call.block().is_some() {
+        return None;
+    }
+    let parse_recv = parse_call.receiver()?;
+    let parse_recv_ok = if let Some(cr) = parse_recv.as_constant_read_node() {
+        cid_str(&cr.name()) == "ActiveSupport"
+    } else if let Some(cp) = parse_recv.as_constant_path_node() {
+        cp.parent().is_none() && cp.name().is_some_and(|n| cid_str(&n) == "ActiveSupport")
+    } else {
+        false
+    };
+    if !parse_recv_ok {
+        return None;
+    }
+    let parse_args = parse_call.arguments()?;
+    let mut pai = parse_args.arguments().iter();
+    let pa0 = pai.next()?;
+    if pai.next().is_some() {
+        return None;
+    }
+    let raw_iv = cid_string(pa0.as_instance_variable_read_node()?.name());
+    Some((missing_col, cache_iv, raw_iv))
 }
 
 fn count_hoistable_guards(def_node: &DefNode<'_>) -> usize {

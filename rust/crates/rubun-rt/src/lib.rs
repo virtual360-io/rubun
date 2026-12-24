@@ -38,9 +38,9 @@ pub use fast_wave13::{rubun_erb_render_into_or_call, rubun_erb_render_static_loc
 pub use fast_wave14::{RubunArIC, rubun_ar_ic_call, rubun_ar_ic_call_public};
 pub use fast_wave15::{rubun_aot_in_time_zone_to_date, rubun_aot_localize_numeric};
 pub use fast_wave32::{
-    RubunDataKwCache, rubun_as_blank_p_aot, rubun_as_presence_aot, rubun_as_present_p_aot,
-    rubun_data_new_kw, rubun_str_append_obj, rubun_str_eq_bytes, rubun_str_scan_anchor_miss44,
-    rubun_str_scan_nobackref, rubun_to_h_store, rubun_unloaded_allows_col44,
-    rubun_vh_html_escape_append,
+    RubunDataKwCache, rubun_ar_ts_ivar_read45, rubun_as_blank_p_aot, rubun_as_presence_aot,
+    rubun_as_present_p_aot, rubun_data_new_kw, rubun_str_append_obj, rubun_str_eq_bytes,
+    rubun_str_scan_anchor_miss44, rubun_str_scan_nobackref, rubun_to_h_store,
+    rubun_unloaded_allows_col44, rubun_vh_html_escape_append,
 };
 pub use patch_rt::*;
