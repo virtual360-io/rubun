@@ -577,3 +577,25 @@ int rubun_sqlite3_like_init(
     }
     return SQLITE_OK;
 }
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+int sqlite3_extension_init(
+    sqlite3 *db,
+    char **pzErrMsg,
+    const rubun_sqlite3_api_routines *pApi
+) {
+    return rubun_sqlite3_like_init(db, pzErrMsg, pApi);
+}
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const void *rubun_sqlite_ext_api(void) {
+    return (const void *)g_api;
+}

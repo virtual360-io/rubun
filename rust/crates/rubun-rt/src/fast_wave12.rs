@@ -2380,26 +2380,38 @@ unsafe fn set_squish_out_coderange(out: VALUE, enc_idx: c_int, saw_non_ascii: bo
     }
 }
 
-unsafe extern "C" fn rubun_str_squish(self_val: VALUE) -> VALUE {
-    if exact_str_p(self_val) {
-        if let Some((enc_idx, mode)) = classify_squish_mode(self_val) {
-            let len = rstring_len(self_val) as usize;
+#[inline]
+unsafe fn ensure_squish_encs() {
+    if sq_utf8_idx < 0 {
+        sq_utf8_idx = rb_utf8_encindex();
+        sq_usascii_idx = rb_usascii_encindex();
+        sq_bin_idx = rb_ascii8bit_encindex();
+        sq_utf8_enc = rb_enc_from_index(sq_utf8_idx);
+        sq_usascii_enc = rb_enc_from_index(sq_usascii_idx);
+        sq_bin_enc = rb_enc_from_index(sq_bin_idx);
+    }
+}
+
+pub(crate) unsafe fn rubun_wave12_squish_opt(val: VALUE) -> Option<VALUE> {
+    ensure_squish_encs();
+    if exact_str_p(val) {
+        if let Some((enc_idx, mode)) = classify_squish_mode(val) {
+            let len = rstring_len(val) as usize;
             if len == 0 {
                 let out = rb_enc_str_new(c"".as_ptr(), 0, sq_enc_ptr(enc_idx));
                 rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
-                return out;
+                return Some(out);
             }
-            let src = std::slice::from_raw_parts(rstring_ptr(self_val), len);
+            let src = std::slice::from_raw_parts(rstring_ptr(val), len);
             if len <= 8192 {
                 let mut buf = MaybeUninit::<[u8; 8192]>::uninit();
                 let dptr = buf.as_mut_ptr() as *mut u8;
                 if let Some((olen, saw_non_ascii)) = squish_fast_into(src, dptr, mode) {
                     let out = rb_enc_str_new(dptr as *const c_char, olen as c_long, sq_enc_ptr(enc_idx));
                     set_squish_out_coderange(out, enc_idx, saw_non_ascii);
-                    return out;
+                    return Some(out);
                 }
             } else {
-                // Re-entrancy-safe TLS scratch buffer (Cell::take prevents borrow conflicts across GC)
                 let mut buf = SQUISH_SCRATCH.with(|c| c.take());
                 if buf.capacity() < len {
                     buf.reserve(len - buf.len());
@@ -2412,7 +2424,7 @@ unsafe extern "C" fn rubun_str_squish(self_val: VALUE) -> VALUE {
                     if buf.capacity() <= 4 * 1024 * 1024 {
                         SQUISH_SCRATCH.with(|c| c.set(buf));
                     }
-                    return out;
+                    return Some(out);
                 }
                 if buf.capacity() <= 4 * 1024 * 1024 {
                     SQUISH_SCRATCH.with(|c| c.set(buf));
@@ -2420,29 +2432,30 @@ unsafe extern "C" fn rubun_str_squish(self_val: VALUE) -> VALUE {
             }
         }
     }
-    rb_funcallv(self_val, id_orig_str_squish, 0, ptr::null())
+    None
 }
 
-unsafe extern "C" fn rubun_str_squish_bang(self_val: VALUE) -> VALUE {
-    if exact_str_p(self_val) && !obj_frozen(self_val) {
-        if let Some((enc_idx, mode)) = classify_squish_mode(self_val) {
-            let len = rstring_len(self_val) as usize;
+pub(crate) unsafe fn rubun_wave12_squish_bang_opt(val: VALUE) -> Option<VALUE> {
+    ensure_squish_encs();
+    if exact_str_p(val) && !obj_frozen(val) {
+        if let Some((enc_idx, mode)) = classify_squish_mode(val) {
+            let len = rstring_len(val) as usize;
             if len == 0 {
-                return self_val;
+                return Some(val);
             }
-            let src = std::slice::from_raw_parts(rstring_ptr(self_val), len);
+            let src = std::slice::from_raw_parts(rstring_ptr(val), len);
             if len <= 8192 {
                 let mut buf = MaybeUninit::<[u8; 8192]>::uninit();
                 let dptr = buf.as_mut_ptr() as *mut u8;
                 if let Some((olen, saw_non_ascii)) = squish_fast_into(src, dptr, mode) {
-                    rb_str_modify(self_val);
-                    let dst = rstring_ptr(self_val) as *mut u8;
+                    rb_str_modify(val);
+                    let dst = rstring_ptr(val) as *mut u8;
                     if olen > 0 {
                         ptr::copy_nonoverlapping(dptr, dst, olen);
                     }
-                    rb_str_set_len(self_val, olen as c_long);
-                    set_squish_out_coderange(self_val, enc_idx, saw_non_ascii);
-                    return self_val;
+                    rb_str_set_len(val, olen as c_long);
+                    set_squish_out_coderange(val, enc_idx, saw_non_ascii);
+                    return Some(val);
                 }
             } else {
                 let mut buf = SQUISH_SCRATCH.with(|c| c.take());
@@ -2452,23 +2465,168 @@ unsafe extern "C" fn rubun_str_squish_bang(self_val: VALUE) -> VALUE {
                 let dptr = buf.as_mut_ptr();
                 let res = squish_fast_into(src, dptr, mode);
                 if let Some((olen, saw_non_ascii)) = res {
-                    rb_str_modify(self_val);
-                    let dst = rstring_ptr(self_val) as *mut u8;
+                    rb_str_modify(val);
+                    let dst = rstring_ptr(val) as *mut u8;
                     if olen > 0 {
                         ptr::copy_nonoverlapping(dptr, dst, olen);
                     }
-                    rb_str_set_len(self_val, olen as c_long);
-                    set_squish_out_coderange(self_val, enc_idx, saw_non_ascii);
+                    rb_str_set_len(val, olen as c_long);
+                    set_squish_out_coderange(val, enc_idx, saw_non_ascii);
                     if buf.capacity() <= 4 * 1024 * 1024 {
                         SQUISH_SCRATCH.with(|c| c.set(buf));
                     }
-                    return self_val;
+                    return Some(val);
                 }
                 if buf.capacity() <= 4 * 1024 * 1024 {
                     SQUISH_SCRATCH.with(|c| c.set(buf));
                 }
             }
         }
+    }
+    None
+}
+
+pub(crate) unsafe fn rubun_wave12_truncate_opt(
+    val: VALUE,
+    truncate_to_val: VALUE,
+    omission: VALUE,
+    separator: VALUE,
+) -> Option<VALUE> {
+    ensure_squish_encs();
+    if rtest(separator) || !exact_str_p(val) || !fixnum_p(truncate_to_val) {
+        return None;
+    }
+    let mut argv = [truncate_to_val, QNIL];
+    if nil_p(omission) {
+        // Call our inner fast path directly without needing a Ruby options Hash!
+        let truncate_to = fix2long(truncate_to_val) as isize;
+        let utf8_idx = sq_utf8_idx;
+        let usascii_idx = sq_usascii_idx;
+        let bin_idx = sq_bin_idx;
+        let enc_idx = string_encoding_index(val);
+        let cr = rb_enc_coderange(val);
+        if cr == RUBY_ENC_CODERANGE_BROKEN
+            || (enc_idx != utf8_idx && enc_idx != usascii_idx && enc_idx != bin_idx)
+        {
+            return None;
+        }
+        let len = rstring_len(val) as usize;
+        let src = std::slice::from_raw_parts(rstring_ptr(val), len);
+        let is_single_byte = enc_idx == bin_idx || enc_idx == usascii_idx || cr == RUBY_ENC_CODERANGE_7BIT;
+        if enc_idx == usascii_idx && cr == RUBY_ENC_CODERANGE_UNKNOWN && src.iter().any(|&b| b >= 0x80) {
+            return None;
+        }
+        if enc_idx == utf8_idx && cr == RUBY_ENC_CODERANGE_UNKNOWN && std::str::from_utf8(src).is_err() {
+            return None;
+        }
+        if truncate_to >= 0 && (len as isize) <= truncate_to {
+            let out = rb_enc_str_new(src.as_ptr() as *const c_char, len as c_long, sq_enc_ptr(enc_idx));
+            if cr == RUBY_ENC_CODERANGE_7BIT || (enc_idx == utf8_idx && cr == RUBY_ENC_CODERANGE_VALID) {
+                rb_enc_coderange_set(out, cr);
+            }
+            return Some(out);
+        }
+        let room = truncate_to - 3;
+        let mut truncated = false;
+        let mut stop_byte = 0usize;
+        let mut prefix_non_ascii = false;
+        let mut any_non_ascii = cr != RUBY_ENC_CODERANGE_7BIT && enc_idx != usascii_idx && enc_idx != bin_idx;
+        if truncate_to < 0 {
+            truncated = true;
+        } else if is_single_byte {
+            truncated = true;
+            if room > 0 {
+                stop_byte = room as usize;
+                if enc_idx == bin_idx {
+                    prefix_non_ascii = src[..stop_byte].iter().any(|&b| b >= 0x80);
+                }
+            }
+        } else {
+            any_non_ascii = false;
+            let mut chars = 0isize;
+            let mut i = 0usize;
+            if room > 16 {
+                while i + 16 <= len && chars + 16 < room {
+                    let (c16, na16) = utf8_count_16(src.as_ptr().add(i));
+                    chars += c16;
+                    if na16 {
+                        any_non_ascii = true;
+                        prefix_non_ascii = true;
+                    }
+                    i += 16;
+                }
+            }
+            while i < len {
+                let b = *src.get_unchecked(i);
+                if (b & 0xC0) != 0x80 {
+                    if b >= 0x80 {
+                        any_non_ascii = true;
+                        if chars < room {
+                            prefix_non_ascii = true;
+                        }
+                    }
+                    if chars == room {
+                        stop_byte = i;
+                    }
+                    chars += 1;
+                    if chars > truncate_to {
+                        truncated = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        }
+        if !truncated {
+            let out = rb_enc_str_new(src.as_ptr() as *const c_char, len as c_long, sq_enc_ptr(enc_idx));
+            if enc_idx == utf8_idx {
+                rb_enc_coderange_set(out, if any_non_ascii { RUBY_ENC_CODERANGE_VALID } else { RUBY_ENC_CODERANGE_7BIT });
+            } else if cr == RUBY_ENC_CODERANGE_7BIT {
+                rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+            }
+            return Some(out);
+        }
+        if room <= 0 {
+            let out = rb_enc_str_new(b"...".as_ptr() as *const c_char, 3, sq_enc_ptr(utf8_idx));
+            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+            return Some(out);
+        }
+        let total_len = stop_byte + 3;
+        let out_enc_idx = if enc_idx == usascii_idx { utf8_idx } else { enc_idx };
+        let out = if total_len <= 4096 {
+            let mut sbuf = MaybeUninit::<[u8; 4096]>::uninit();
+            let dptr = sbuf.as_mut_ptr() as *mut u8;
+            ptr::copy_nonoverlapping(src.as_ptr(), dptr, stop_byte);
+            ptr::copy_nonoverlapping(b"...".as_ptr(), dptr.add(stop_byte), 3);
+            rb_enc_str_new(dptr as *const c_char, total_len as c_long, sq_enc_ptr(out_enc_idx))
+        } else {
+            let out = rb_enc_str_new(ptr::null(), total_len as c_long, sq_enc_ptr(out_enc_idx));
+            let dst = rstring_ptr(out) as *mut u8;
+            ptr::copy_nonoverlapping(rstring_ptr(val), dst, stop_byte);
+            ptr::copy_nonoverlapping(b"...".as_ptr(), dst.add(stop_byte), 3);
+            out
+        };
+        if !prefix_non_ascii {
+            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+        } else if out_enc_idx == utf8_idx {
+            rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_VALID);
+        }
+        return Some(out);
+    }
+    let _ = &mut argv;
+    None
+}
+
+unsafe extern "C" fn rubun_str_squish(self_val: VALUE) -> VALUE {
+    if let Some(out) = rubun_wave12_squish_opt(self_val) {
+        return out;
+    }
+    rb_funcallv(self_val, id_orig_str_squish, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_str_squish_bang(self_val: VALUE) -> VALUE {
+    if let Some(out) = rubun_wave12_squish_bang_opt(self_val) {
+        return out;
     }
     rb_funcallv(self_val, id_orig_str_squish_bang, 0, ptr::null())
 }
@@ -2772,9 +2930,11 @@ unsafe fn install_fast_squish() {
     if !DONE_SQUISH && !fast_skipped("squish") {
         let id_sq = rb_intern(c"squish".as_ptr());
         let id_sqb = rb_intern(c"squish!".as_ptr());
-        if stock_method(rb_cString, id_sq, b"/active_support/core_ext/string/filters.rb")
-            && stock_method(rb_cString, id_sqb, b"/active_support/core_ext/string/filters.rb")
-        {
+        let stock_sq = (stock_method(rb_cString, id_sq, b"/active_support/core_ext/string/filters.rb")
+            && stock_method(rb_cString, id_sqb, b"/active_support/core_ext/string/filters.rb"))
+            || (stock_method(rb_cString, id_sq, b"/active_support_core_ext.rb")
+                && stock_method(rb_cString, id_sqb, b"/active_support_core_ext.rb"));
+        if stock_sq {
             DONE_SQUISH = true;
             id_orig_str_squish = rb_intern(c"__rubun_orig_str_squish".as_ptr());
             id_orig_str_squish_bang = rb_intern(c"__rubun_orig_str_squish_bang".as_ptr());
@@ -2787,7 +2947,9 @@ unsafe fn install_fast_squish() {
 
     if !DONE_TRUNCATE && !fast_skipped("truncate") {
         let id_tr = rb_intern(c"truncate".as_ptr());
-        if stock_method(rb_cString, id_tr, b"/active_support/core_ext/string/filters.rb") {
+        if stock_method(rb_cString, id_tr, b"/active_support/core_ext/string/filters.rb")
+            || stock_method(rb_cString, id_tr, b"/active_support_core_ext.rb")
+        {
             DONE_TRUNCATE = true;
             id_orig_str_truncate = rb_intern(c"__rubun_orig_str_truncate".as_ptr());
             sym_trunc_omission = id2sym(rb_intern(c"omission".as_ptr()));

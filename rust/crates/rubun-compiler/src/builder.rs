@@ -848,6 +848,10 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
             // Cross-part symbols have been resolved at link time. Ruby only
             // looks up the extension entry point from the dynamic symbol table.
             linker_args.push("-Clink-arg=-Wl,--exclude-libs,ALL".to_owned());
+        } else if is_macos && matches!(cfg.mode, BuildMode::Bundle | BuildMode::PatchBundle) {
+            // Export only the Ruby extension init symbol on macOS, hiding
+            // thousands of internal compiled-method symbols from dyld.
+            linker_args.push(format!("-Clink-arg=-Wl,-exported_symbol,_Init_{}", cfg.bundle_name));
         }
 
         // 3a. Optional final-bundle cache hit inside --cache-dir (0ms link when unchanged!)
