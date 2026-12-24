@@ -4340,20 +4340,22 @@ impl<'a> Codegen<'a> {
     fn emit_inlined_block_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> String {
         let m = cid_string(node.name());
         let bnode = node.block().unwrap().as_block_node().unwrap();
-        let (p0_name, p1_name, mut b_locals) = match bnode.parameters() {
+        let (req_names, mut b_locals) = match bnode.parameters() {
             Some(bp) if bp.as_it_parameters_node().is_some() => {
                 let mut s = HashSet::new();
                 s.insert("__rubun_it".to_string());
-                (Some("__rubun_it".to_string()), None, s)
+                (vec!["__rubun_it".to_string()], s)
             }
             Some(bp) if bp.as_numbered_parameters_node().is_some() => {
                 let np = bp.as_numbered_parameters_node().unwrap();
+                let mut reqs = Vec::new();
                 let mut s = HashSet::new();
                 for k in 1..=np.maximum() {
-                    s.insert(format!("_{}", k));
+                    let nm = format!("_{}", k);
+                    reqs.push(nm.clone());
+                    s.insert(nm);
                 }
-                let p1 = if np.maximum() >= 2 { Some("_2".to_string()) } else { None };
-                (Some("_1".to_string()), p1, s)
+                (reqs, s)
             }
             Some(bp) if bp.as_block_parameters_node().is_some() => {
                 let mut reqs = Vec::new();
@@ -4371,9 +4373,9 @@ impl<'a> Codegen<'a> {
                         s.insert(cid_string(blv.name()));
                     }
                 }
-                (reqs.get(0).cloned(), reqs.get(1).cloned(), s)
+                (reqs, s)
             }
-            _ => (None, None, HashSet::new()),
+            _ => (Vec::new(), HashSet::new()),
         };
         for lv in bnode.locals().iter() {
             let lvs = cid_string(lv);
@@ -4404,8 +4406,9 @@ impl<'a> Codegen<'a> {
             None
         };
 
+        let p0_name = req_names.first().map(|s| s.as_str());
         match m.as_str() {
-            "times" => self.emit_inlined_times(ctx, node, &bnode, &recv, p0_name.as_deref(), &b_locals, &res),
+            "times" => self.emit_inlined_times(ctx, node, &bnode, &recv, p0_name, &b_locals, &res),
             "upto" | "downto" => self.emit_inlined_upto(
                 ctx,
                 node,
@@ -4413,7 +4416,7 @@ impl<'a> Codegen<'a> {
                 &recv,
                 arg0.as_deref().unwrap(),
                 m == "upto",
-                p0_name.as_deref(),
+                p0_name,
                 &b_locals,
                 &res,
             ),
@@ -4424,8 +4427,7 @@ impl<'a> Codegen<'a> {
                 &recv,
                 &m,
                 arg0.as_deref(),
-                p0_name.as_deref(),
-                p1_name.as_deref(),
+                &req_names,
                 &b_locals,
                 &res,
             ),
@@ -4817,8 +4819,7 @@ impl<'a> Codegen<'a> {
         recv: &str,
         m: &str,
         memo: Option<&str>,
-        p0_name: Option<&str>,
-        p1_name: Option<&str>,
+        req_names: &[String],
         b_locals: &HashSet<String>,
         res: &str,
     ) {
@@ -4833,12 +4834,24 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(ctx.out, "        let _len: isize = rarray_len({});", recv);
         let mut has_cnt = false;
         let uniq_seen = if m == "uniq" { Some(self.next_tmp()) } else { None };
+        let part_pair = if m == "partition" {
+            Some((self.next_tmp(), self.next_tmp()))
+        } else {
+            None
+        };
         match m {
             "map" | "collect" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new_capa(_len as c_long);", res);
             }
             "filter_map" | "select" | "filter" | "reject" | "flat_map" | "collect_concat" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
+            }
+            "partition" => {
+                let (pt_t, pt_f) = part_pair.as_ref().unwrap();
+                let _ = writeln!(ctx.out, "        let {pt_t}: VALUE = rb_ary_new();");
+                let _ = writeln!(ctx.out, "        let {pt_f}: VALUE = rb_ary_new();");
+                let _ = writeln!(ctx.out, "        let _pt_vals = [{pt_t}, {pt_f}];");
+                let _ = writeln!(ctx.out, "        {res} = rb_ary_new_from_values(2, _pt_vals.as_ptr());");
             }
             "uniq" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
@@ -4876,39 +4889,23 @@ impl<'a> Codegen<'a> {
         let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
         let _ = writeln!(ctx.out, "            let _el: VALUE = rarray_aref({}, _i);", recv);
         if m == "each_with_index" || memo.is_some() {
-            if let Some(p0) = p0_name {
+            if let Some(p0) = req_names.first() {
                 let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_el"));
             }
-            if let Some(p1) = p1_name {
+            if let Some(p1) = req_names.get(1) {
                 let _ = writeln!(
                     ctx.out,
                     "            {};",
                     self.emit_inlined_param_write(ctx, p1, memo.unwrap_or("long2fix(_i as i64)"))
                 );
             }
-        } else if let Some(p1) = p1_name {
+        } else if req_names.len() >= 2 {
             ctx.out.push_str("            let _pair: VALUE = rubun_to_ary_for_masgn(_el);\n");
-            if let Some(p0) = p0_name {
-                let _ = writeln!(
-                    ctx.out,
-                    "            {};",
-                    self.emit_inlined_param_write(
-                        ctx,
-                        p0,
-                        "if rarray_len(_pair) > 0 { rarray_aref(_pair, 0) } else { QNIL }"
-                    )
-                );
+            for (pi, pn) in req_names.iter().enumerate() {
+                let expr = format!("if rarray_len(_pair) > {pi} {{ rarray_aref(_pair, {pi}) }} else {{ QNIL }}");
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, pn, &expr));
             }
-            let _ = writeln!(
-                ctx.out,
-                "            {};",
-                self.emit_inlined_param_write(
-                    ctx,
-                    p1,
-                    "if rarray_len(_pair) > 1 { rarray_aref(_pair, 1) } else { QNIL }"
-                )
-            );
-        } else if let Some(p0) = p0_name {
+        } else if let Some(p0) = req_names.first() {
             let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_el"));
         }
         let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", er);
@@ -4919,35 +4916,30 @@ impl<'a> Codegen<'a> {
                 .and_then(|t| t.iter_element_type());
             let mut saved: Vec<(String, Option<TypeRef>)> = Vec::new();
             if m == "each_with_index" {
-                if let Some(p0) = p0_name {
-                    saved.push((p0.to_string(), ctx.var_types.get(p0).cloned()));
+                if let Some(p0) = req_names.first() {
+                    saved.push((p0.clone(), ctx.var_types.get(p0).cloned()));
                     if let Some(ety) = elem_ty {
-                        ctx.var_types.insert(p0.to_string(), ety);
+                        ctx.var_types.insert(p0.clone(), ety);
                     } else {
                         ctx.var_types.remove(p0);
                     }
                 }
-                if let Some(p1) = p1_name {
-                    saved.push((p1.to_string(), ctx.var_types.get(p1).cloned()));
-                    ctx.var_types.insert(p1.to_string(), TypeRef::Integer);
+                if let Some(p1) = req_names.get(1) {
+                    saved.push((p1.clone(), ctx.var_types.get(p1).cloned()));
+                    ctx.var_types.insert(p1.clone(), TypeRef::Integer);
                 }
-            } else if p1_name.is_none() && memo.is_none() {
-                if let Some(p0) = p0_name {
-                    saved.push((p0.to_string(), ctx.var_types.get(p0).cloned()));
-                    if let Some(ety) = elem_ty {
-                        ctx.var_types.insert(p0.to_string(), ety);
-                    } else {
-                        ctx.var_types.remove(p0);
-                    }
-                }
-            } else {
-                if let Some(p0) = p0_name {
-                    saved.push((p0.to_string(), ctx.var_types.get(p0).cloned()));
+            } else if req_names.len() == 1 && memo.is_none() {
+                let p0 = &req_names[0];
+                saved.push((p0.clone(), ctx.var_types.get(p0).cloned()));
+                if let Some(ety) = elem_ty {
+                    ctx.var_types.insert(p0.clone(), ety);
+                } else {
                     ctx.var_types.remove(p0);
                 }
-                if let Some(p1) = p1_name {
-                    saved.push((p1.to_string(), ctx.var_types.get(p1).cloned()));
-                    ctx.var_types.remove(p1);
+            } else {
+                for pn in req_names {
+                    saved.push((pn.clone(), ctx.var_types.get(pn).cloned()));
+                    ctx.var_types.remove(pn);
                 }
             }
             Some(saved)
@@ -5061,6 +5053,13 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(
                     ctx.out,
                     "            if rb_hash_lookup2({us}, {er}, QUNDEF) == QUNDEF {{ rb_hash_aset({us}, {er}, QTRUE); rb_ary_push({res}, _el); }}"
+                );
+            }
+            "partition" => {
+                let (pt_t, pt_f) = part_pair.as_ref().unwrap();
+                let _ = writeln!(
+                    ctx.out,
+                    "            if rtest({er}) {{ rb_ary_push({pt_t}, _el); }} else {{ rb_ary_push({pt_f}, _el); }}"
                 );
             }
             _ => {

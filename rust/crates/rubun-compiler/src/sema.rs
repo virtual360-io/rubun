@@ -143,6 +143,7 @@ pub fn is_inline_block_method(name: &str) -> bool {
             | "group_by"
             | "to_h"
             | "uniq"
+            | "partition"
             | "times"
             | "upto"
             | "downto"
@@ -340,15 +341,31 @@ impl<'a> Sema<'a> {
                 continue;
             }
             let (native_ops, ext_calls, has_loop) = self.score_aot_roi(&self.methods[idx]);
-            // Wave 17: Promote compact StripDowncase/StripUpcase methods and tight
-            // pure-Ruby byte/string loops without dragging giant closure-heavy methods
-            // out of YJIT dual-mode.
-            if !self.methods[idx].has_non_inlined_block && ext_calls <= 2 {
-                if self.methods[idx].has_byte_loop_kernel && has_loop {
-                    self.methods[idx].has_native_kernel = true;
-                    continue;
+            // Wave 17+46: Promote compact StripDowncase/StripUpcase methods, tight
+            // pure-Ruby byte/string loops, and high-ROI compute loops (native_ops >= 20,
+            // >= 4x external calls) into NativeKernelMethod so YJIT callers enter AOT
+            // directly without dragging thin Rails glue methods out of YJIT dual-mode.
+            if !self.methods[idx].has_non_inlined_block
+                && !self.methods[idx].has_rescue
+                && !self.methods[idx].uses_super
+                && !self.methods[idx].uses_yield
+            {
+                if ext_calls <= 2 {
+                    if self.methods[idx].has_byte_loop_kernel && has_loop {
+                        self.methods[idx].has_native_kernel = true;
+                        continue;
+                    }
+                    if self.methods[idx].has_small_str_kernel && !has_loop && native_ops <= 40 {
+                        self.methods[idx].has_native_kernel = true;
+                        continue;
+                    }
                 }
-                if self.methods[idx].has_small_str_kernel && !has_loop && native_ops <= 40 {
+                if self.methods[idx].arity_kind == ArityKind::Fixed
+                    && !self.methods[idx].uses_keywords
+                    && has_loop
+                    && native_ops >= 20
+                    && native_ops >= ext_calls * 4
+                {
                     self.methods[idx].has_native_kernel = true;
                     continue;
                 }
@@ -1385,13 +1402,13 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     }
 
     if abi_cost_model {
-        let keep_block_kernel = info.view_stream_count >= 10 || info.has_to_enum_scan_kernel;
+        let keep_block_kernel = info.view_stream_count >= 3 || info.has_to_enum_scan_kernel;
         let abi_fb = if !info.captured_locals.is_empty() && !keep_block_kernel {
             Some("abi_cost:closure_env")
         } else if info.has_block_param
             && info.forward_only_block_param.is_none()
             && !info.anon_forward_block
-            && info.view_stream_count < 10
+            && info.view_stream_count < 3
         {
             Some("abi_cost:block_param")
         } else if info.has_non_inlined_block && !keep_block_kernel {
@@ -1755,7 +1772,7 @@ fn scan_body<'a>(
             }
             if is_wave35_view_stream_append(n) {
                 self.info.view_stream_count += 1;
-                if self.info.view_stream_count >= 3 && !self.info.uses_keywords {
+                if self.info.view_stream_count >= 3 {
                     self.info.has_native_kernel = true;
                 }
             }
@@ -2267,7 +2284,7 @@ fn scan_block_body<'a>(
             }
             if is_wave35_view_stream_append(n) {
                 self.info.view_stream_count += 1;
-                if self.info.view_stream_count >= 3 && !self.info.uses_keywords {
+                if self.info.view_stream_count >= 3 {
                     self.info.has_native_kernel = true;
                 }
             }
@@ -3540,7 +3557,13 @@ pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {
     if !is_inline_block_method(name) {
         return false;
     }
-    let max_req = if matches!(name, "times" | "upto" | "downto") { 1 } else { 2 };
+    let max_req = if matches!(name, "times" | "upto" | "downto") {
+        1
+    } else if matches!(name, "each_with_index" | "each_with_object") {
+        2
+    } else {
+        6
+    };
     let argc = call_node.arguments().map_or(0, |a| a.arguments().len());
     if matches!(name, "upto" | "downto" | "each_with_object") {
         if argc != 1 || call_node.arguments().unwrap().arguments().iter().any(|arg| {

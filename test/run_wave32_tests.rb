@@ -137,6 +137,39 @@ module ::Rails
       out
     end
   end
+  eval <<~'RUBY', binding, "runtime/rails_cache.rb", 1
+    class MemoryStore
+      def fetch(key, opts = {})
+        k = key.to_s
+        s = shard_of(k)
+        entry = @shards[s][k]
+        return decode(entry[0]) if entry && !expired?(entry)
+        val = yield
+        write(key, val, opts)
+        val
+      end
+
+      def fetch_str(key, ttl, &block)
+        fetch(key, ttl.to_i > 0 ? { expires_in: ttl.to_i } : {}, &block)
+      end
+
+      def increment_str(key, amount, ttl)
+        k = key.to_s
+        s = shard_of(k)
+        @mutexes[s].synchronize do
+          entry = @shards[s][k]
+          if entry && !expired?(entry) && entry[0].is_a?(String)
+            n = entry[0].to_i + amount
+            @shards[s][k] = [n.to_s.freeze, entry[1]]
+            n
+          else
+            store_in_shard(@shards[s], k, [amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil])
+            amount
+          end
+        end
+      end
+    end
+  RUBY
 end
 
 module ::ActiveSupport
@@ -916,6 +949,153 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "action_dispatch/router.rb", 1)
   end
 RUBY
 
+eval <<~'RUBY', binding, "runtime/action_view/view_helpers.rb", 500
+  module ::ActionView
+    module ViewHelpers
+      def self.nested_attr_text(_name, v) = v.to_s
+      def self.nested_tag_attr(key, value)
+        value.nil? ? "" : " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\""
+      end
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/action_view_safe_buffer.rb", 85
+  module ::ActionView
+    module ViewHelpers
+      def self.safe_join(parts, separator = "")
+        SafeString.new(parts.to_a.flatten.map { |part| html_escape(part) }.join(html_escape(separator)))
+      end
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/action_view/view_helpers_ext.rb", 159
+  module ::ActionView
+    module ViewHelpers
+      def self.class_names(*args)
+        tokens = []
+        args.each do |arg|
+          if arg.is_a?(Hash)
+            arg.each { |k, v| k.to_s.split(" ").each { |t| tokens << t } if v }
+          elsif arg.is_a?(Array)
+            class_names(*arg).split(" ").each { |t| tokens << t }
+          elsif arg
+            arg.to_s.split(" ").each { |t| tokens << t }
+          end
+        end
+        tokens.uniq.join(" ")
+      end
+      def self.token_list(*args) = class_names(*args)
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/action_view_record_identifier.rb", 39
+  module ::ActionView
+    module ViewHelpers
+      def self.rh_dom_prefix(record)
+        klass = record.is_a?(Class) ? record : record.class
+        klass.name.to_s.split("::").last.downcase
+      end
+      def self.dom_id(record, suffix = nil)
+        prefix = rh_dom_prefix(record)
+        persisted = !record.is_a?(Class) && record.respond_to?(:persisted?) && record.persisted?
+        key = persisted && record.respond_to?(:id) ? record.id : nil
+        return (suffix.nil? ? "new_#{prefix}" : "#{suffix}_#{prefix}") if key.nil?
+        suffix.nil? ? "#{prefix}_#{key}" : "#{suffix}_#{prefix}_#{key}"
+      end
+    end
+    module RecordIdentifier
+      def self.dom_id(record, suffix = nil) = ActionView::ViewHelpers.dom_id(record, suffix)
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/action_dispatch/session.rb", 13
+  module ::ActionDispatch
+    class Session
+      def initialize(other = nil)
+        @data = {}
+        other.each { |k, v| @data[k.to_s] = v } if other
+      end
+      def [](k) = @data[k.to_s]
+      def []=(k, v)
+        @data[k.to_s] = v
+      end
+      def to_hash = @data
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/cookie_store.rb", 43
+  module ::ActionDispatch
+    module CookieStore
+      def self.restore(raw, _name)
+        @__fallback_restore = (@__fallback_restore || 0) + 1
+        ActionDispatch::Session.new(raw.empty? ? nil : { "raw" => raw })
+      end
+      def self.payload(session)
+        @__fallback_payload = (@__fallback_payload || 0) + 1
+        session.to_hash.empty? ? "{}" : '{"k":1}'
+      end
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/cgi_io.rb", 183
+  module ::CgiIo
+    def self.parse_cookies(header)
+      @__fallback_cookies = (@__fallback_cookies || 0) + 1
+      out = {}
+      return out if header.nil? || header.empty?
+      header.split(";").each do |pair|
+        k, v = pair.strip.split("=", 2)
+        out[k.to_sym] = v if k && !k.empty?
+      end
+      out
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/action_controller_json_render_cruby.rb", 75
+  module ::JsonBuilder
+    def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)
+      return json unless escape
+      json = escape_html_entities(json) if Rails.application.active_support_escape_html_entities_in_json
+      if Rails.application.active_support_escape_js_separators_in_json
+        json = json.gsub("\u2028", "\\u2028") if json.include?("\u2028")
+        json = json.gsub("\u2029", "\\u2029") if json.include?("\u2029")
+      end
+      json
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/active_record/base.rb", 10
+  module ::ActiveRecord
+    class Base
+      def persisted? = @persisted == true
+      def to_key = persisted? && !@id.nil? ? [@id] : nil
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/active_record_bang.rb", 2376
+  module ::ActiveRecord
+    module FromStmtInstrumentation
+      def from_stmt(stmt)
+        super
+      end
+    end
+    class Base
+      def self._rh_snapshot_from_row(raw)
+        allocate._hydrate_from_row_cols(raw)._attributes_snapshot
+      end
+    end
+  end
+RUBY
+
 module ::ActionController
   module AuthenticityToken
     def self.action_path(action)
@@ -936,6 +1116,14 @@ module ::Db
   def self.escape_int(v) = v.to_i.to_s
   def self.escape_string(s) = "'#{s.to_s.gsub("'", "''")}'"
   def self.escape_bool_opt(b) = b ? "1" : "0"
+  def self._row_int(v) = v.to_i
+  def self._row_int_opt(v) = v.nil? ? nil : v.to_i
+  def self._row_text(v) = v.nil? ? "" : v.to_s
+  def self._row_text_opt(v) = v.nil? ? nil : v.to_s
+  def self._row_bool(v) = v == 1 || v == true
+  def self._row_bool_opt(v) = v.nil? ? nil : (v == 1 || v == true)
+  def self._row_float(v) = v.to_f
+  def self._row_float_opt(v) = v.nil? ? nil : v.to_f
   def self.dbh=(conn)
     @dbh = conn
   end
@@ -1213,6 +1401,28 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         (?<kind>docs|issues)\/
         (?<slug>[a-z0-9_-]+)
       /ix.freeze
+
+      # 12. Wave 46: 5-param block inlining, Array#partition inline, keyword view-stream NativeKernelMethod
+      def self.sum_tuples_5(rows)
+        total = 0
+        rows.each do |a, b, c, d, e|
+          total += a + b + c + d + e
+        end
+        total
+      end
+
+      def self.partition_evens(arr)
+        arr.partition { |x| (x % 2) == 0 }
+      end
+
+      def self.render_kw_view(io, label:, count: 1)
+        io << "<div class=\"row\">"
+        io << ActionView::ViewHelpers.html_escape(label)
+        io << ":"
+        io << count.to_s
+        io << "</div>"
+        io
+      end
 
       def self.extract_links_to_enum(texts, prefix)
         texts.compact.flat_map do |text|
@@ -2166,6 +2376,109 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_true(pm_ts.created_at.equal?(t1), "W45 TimestampIvarReader returns memoized Time on second read")
   pm_ts_unl = W35Fixture::PartialArModel.new(8, "T", "B", unloaded: [:created_at].freeze, created_at_raw: "2026-12-24 10:20:30")
   assert_raises(ActiveModel::MissingAttributeError, "W45 TimestampIvarReader raises on unloaded column") { pm_ts_unl.created_at }
+
+  # ── 12. Wave 46 Tests ──────────────────────────────────────────────────────
+  # W46-3: Rails::MemoryStore#{fetch, fetch_str, increment_str}
+  ms46 = Rails::MemoryStore.new
+  miss_runs = 0
+  v1 = ms46.fetch("w46:k1", expires_in: 60) { miss_runs += 1; "hello" }
+  v2 = ms46.fetch("w46:k1", expires_in: 60) { miss_runs += 1; "other" }
+  assert_eq(["hello", "hello", 1], [v1, v2, miss_runs], "W46 MemoryStore#fetch caches miss and serves hit")
+  imm_val = W35Fixture::Point.new(x: 1, y: 2, label: "ok".freeze)
+  ms46.fetch("w46:imm", expires_in: 60) { imm_val }
+  assert_true(ms46.fetch("w46:imm") { nil }.equal?(imm_val), "W46 MemoryStore#fetch zero-copy on deeply immutable Data")
+  assert_eq("strval", ms46.fetch_str("w46:s1", 60) { "strval" }, "W46 MemoryStore#fetch_str miss")
+  assert_eq("strval", ms46.fetch_str("w46:s1", 60) { "nope" }, "W46 MemoryStore#fetch_str hit")
+  assert_eq(1, ms46.increment_str("w46:cnt", 1, 60), "W46 MemoryStore#increment_str first")
+  assert_eq(4, ms46.increment_str("w46:cnt", 3, 60), "W46 MemoryStore#increment_str second")
+
+  # W46-4: ActionView::ViewHelpers.{nested_tag_attr, safe_join, dom_id, class_names, token_list} & JsonBuilder.escape_json_response
+  assert_eq("", ActionView::ViewHelpers.nested_tag_attr("data-x", nil), "W46 nested_tag_attr nil")
+  assert_eq(' data-id="42"', ActionView::ViewHelpers.nested_tag_attr("data-id", 42), "W46 nested_tag_attr int")
+  assert_eq(' data-msg="a &lt;b&gt; &quot;c&quot;"', ActionView::ViewHelpers.nested_tag_attr("data-msg", 'a <b> "c"'), "W46 nested_tag_attr escape")
+  assert_eq(' data-flag="true"', ActionView::ViewHelpers.nested_tag_attr("data-flag", true), "W46 nested_tag_attr bool")
+  sj = ActionView::ViewHelpers.safe_join(["<a>", SafeString.new("<b>ok</b>"), 7, nil], " | ")
+  assert_true(sj.is_a?(SafeString), "W46 safe_join returns SafeString")
+  assert_eq("&lt;a&gt; | <b>ok</b> | 7 | ", sj, "W46 safe_join escapes plain and preserves SafeString")
+  assert_eq("a b c", ActionView::ViewHelpers.class_names("a  b", { "b c" => true, "d" => false }, [nil, "a"]), "W46 class_names dedupes and filters")
+  assert_eq("x y", ActionView::ViewHelpers.token_list(:x, ["y", "x"]), "W46 token_list")
+  dom_cls = Class.new(ActiveRecord::Base) do
+    def self.name = "DemoItem"
+    attr_reader :id
+    def initialize(id, persisted)
+      @id = id
+      @persisted = persisted
+    end
+  end
+  assert_eq("demoitem_99", ActionView::ViewHelpers.dom_id(dom_cls.new(99, true)), "W46 dom_id persisted")
+  assert_eq("edit_demoitem_99", ActionView::RecordIdentifier.dom_id(dom_cls.new(99, true), :edit), "W46 RecordIdentifier.dom_id with prefix")
+  assert_eq("new_demoitem", ActionView::ViewHelpers.dom_id(dom_cls.new(nil, false)), "W46 dom_id new record")
+  # JsonBuilder.escape_json_response
+  app_stub = Object.new
+  app_stub.define_singleton_method(:action_controller_escape_json_responses) { true }
+  app_stub.define_singleton_method(:active_support_escape_html_entities_in_json) { true }
+  app_stub.define_singleton_method(:active_support_escape_js_separators_in_json) { true }
+  Rails.define_singleton_method(:application) { app_stub }
+  clean_jr = '{"ok":true,"n":123}'
+  assert_true(JsonBuilder.escape_json_response(clean_jr).equal?(clean_jr), "W46 escape_json_response clean zero-alloc")
+  assert_eq('{"h":"\u003ca\u003e\u0026\u2028\u2029"}', JsonBuilder.escape_json_response("{\"h\":\"<a>&\u2028\u2029\"}"), "W46 escape_json_response escapes html + u2028/u2029")
+  assert_true(JsonBuilder.escape_json_response('{"h":"<a>"}', false).equal?('{"h":"<a>"}') || JsonBuilder.escape_json_response('{"h":"<a>"}', false) == '{"h":"<a>"}', "W46 escape_json_response false skips")
+
+  # W46-5: ActionDispatch::CookieStore.{restore, payload} & CgiIo.parse_cookies
+  sess_empty = ActionDispatch::CookieStore.restore("", "_app_session")
+  assert_true(sess_empty.is_a?(ActionDispatch::Session) && sess_empty.to_hash.empty?, "W46 CookieStore.restore empty fastpath")
+  assert_eq(nil, ActionDispatch::CookieStore.instance_variable_get(:@__fallback_restore), "W46 CookieStore.restore bypassed Ruby")
+  assert_eq("{}", ActionDispatch::CookieStore.payload(sess_empty), "W46 CookieStore.payload empty fastpath")
+  assert_eq(nil, ActionDispatch::CookieStore.instance_variable_get(:@__fallback_payload), "W46 CookieStore.payload bypassed Ruby")
+  sess_empty["uid"] = 7
+  assert_eq('{"k":1}', ActionDispatch::CookieStore.payload(sess_empty), "W46 CookieStore.payload non-empty falls back")
+  assert_eq({}, CgiIo.parse_cookies(""), "W46 CgiIo.parse_cookies empty fastpath")
+  assert_eq({}, CgiIo.parse_cookies(nil), "W46 CgiIo.parse_cookies nil fastpath")
+  assert_eq(nil, CgiIo.instance_variable_get(:@__fallback_cookies), "W46 CgiIo.parse_cookies bypassed Ruby")
+  assert_eq({ a: "1" }, CgiIo.parse_cookies("a=1"), "W46 CgiIo.parse_cookies non-empty falls back")
+
+  # W46-1: Universal probe hydration (no _rh_hydrate_specs + _before_type_cast mirror + custom init rejection + from_stmt + _rh_snapshot_from_row)
+  w46_probe_cls = Class.new(ActiveRecord::Base) do
+    singleton_class.prepend(ActiveRecord::FromStmtInstrumentation)
+    def self.name = "W46ProbedModel"
+    def self.schema_columns = [:id, :name, :active, :score, :updated_at].freeze
+    def self.schema_column_types = { id: :integer, name: :string, active: :boolean, score: :integer, updated_at: :datetime }
+    def self._columns_sql = '"t"."id", "t"."name", "t"."active", "t"."score", "t"."updated_at"'
+    def self._rh_direct_hydration_blocked? = false
+    def self._rh_hydrate_after_initialize? = false
+    def self.from_stmt(stmt)
+      @__from_stmt_calls = (@__from_stmt_calls || 0) + 1
+      row = stmt[:row]
+      obj = allocate
+      obj.instance_variable_set(:@persisted, true)
+      obj.instance_variable_set(:@destroyed, false)
+      obj.instance_variable_set(:@id, row[0])
+      obj.instance_variable_set(:@name, row[1].nil? ? "" : row[1].to_s)
+      obj.instance_variable_set(:@active, row[2] == 1)
+      sc = row[3].nil? ? 0 : row[3].to_i
+      obj.instance_variable_set(:@score, sc)
+      obj.instance_variable_set(:@score_before_type_cast, sc)
+      obj.instance_variable_set(:@updated_at_raw, row[4])
+      obj.instance_variable_set(:@assoc_loaded, false)
+      obj
+    end
+    def _attributes_snapshot = { "id" => @id, "name" => @name, "active" => @active, "score" => @score, "updated_at" => @updated_at_raw }
+    attr_reader :id, :name, :active, :score, :score_before_type_cast, :updated_at_raw
+  end
+  pr1 = w46_probe_cls.from_stmt({ row: [42, "alpha", 1, 77, "2026-12-24 12:00:00"] })
+  calls_after_first = w46_probe_cls.instance_variable_get(:@__from_stmt_calls)
+  pr2 = w46_probe_cls.from_stmt({ row: [43, nil, 0, nil, nil] })
+  assert_eq(calls_after_first, w46_probe_cls.instance_variable_get(:@__from_stmt_calls), "W46 from_stmt C hook bypassed Ruby on 2nd call")
+  assert_eq([42, "alpha", true, 77, 77, "2026-12-24 12:00:00"], [pr1.id, pr1.name, pr1.active, pr1.score, pr1.score_before_type_cast, pr1.updated_at_raw], "W46 probe hydrated row 1 + mirror ivar")
+  assert_eq([43, "", false, 0, 0, nil], [pr2.id, pr2.name, pr2.active, pr2.score, pr2.score_before_type_cast, pr2.updated_at_raw], "W46 probe hydrated row 2 nil defaults")
+  snap46 = w46_probe_cls._rh_snapshot_from_row([42, "alpha", 1, 77, "2026-12-24 12:00:00"])
+  assert_eq({ "id" => 42, "name" => "alpha", "active" => true, "score" => 77, "updated_at" => "2026-12-24 12:00:00" }, snap46, "W46 _rh_snapshot_from_row works on probed model without _hydrate_from_row_cols")
+
+  # W46-6: 5-param block inlining, Array#partition, keyword view-stream NativeKernelMethod
+  assert_eq(45, W35Fixture.sum_tuples_5([[1, 2, 3, 4, 5], [6, 7, 8, 9, 0]]), "W46 5-param block inlining")
+  assert_eq([[2, 4, 6], [1, 3, 5]], W35Fixture.partition_evens([1, 2, 3, 4, 5, 6]), "W46 Array#partition inline")
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture.method(:render_kw_view)), "W46 keyword view_stream >= 3 promoted to NativeKernelMethod")
+  assert_eq('<div class="row">a &amp; b:3</div>', W35Fixture.render_kw_view(+"", label: "a & b", count: 3), "W46 keyword view-stream executes cleanly")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

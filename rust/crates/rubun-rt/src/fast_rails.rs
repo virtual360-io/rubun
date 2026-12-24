@@ -916,6 +916,7 @@ static mut rubun_cJsonGemCoderEnc: VALUE = QNIL;
 static mut rubun_cJsonGemEnc: VALUE = QNIL;
 static mut rubun_cTwzJson: VALUE = QNIL;
 static mut rubun_cDateJson: VALUE = QNIL;
+static mut rubun_cSafeStringJson: VALUE = QNIL;
 static mut id_as_json_orig_encode: ID = 0;
 static mut id_as_json_orig_enc_no_opt: ID = 0;
 static mut id_as_json_orig_enc_no_esc: ID = 0;
@@ -1896,7 +1897,7 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
         return;
     }
     let cls = rbasic_class(v);
-    if cls == rb_cString {
+    if cls == rb_cString || (!nil_p(rubun_cSafeStringJson) && cls == rubun_cSafeStringJson) {
         jbuf_push_json_str(b, v);
         return;
     }
@@ -2028,29 +2029,31 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
         let mut sec: i64 = 0;
         let mut nsec: i64 = 0;
         rubun_shim_time_timespec(v, &mut sec, &mut nsec);
-        let is_utc = jbuf_call0_protected(b, v, id_json_utc_p);
-        if b.failed {
-            return;
-        }
-        if is_utc == QTRUE {
+        if crate::fast_wave30::fast_time_utc_p(v) {
             jbuf_push_utc_iso8601(b, sec, nsec);
             return;
         }
-        let off_v = jbuf_call0_protected(b, v, id_json_utc_offset);
-        if b.failed {
-            return;
-        }
+        let off_v = rb_time_utc_offset(v);
         if fixnum_p(off_v) {
             let off = fix2long(off_v) as i32;
-            if off == 0 && b.bail_non_utc_zero_offset {
+            if off != 0 {
+                jbuf_push_offset_iso8601(b, sec, nsec, off, false);
+                return;
+            }
+            if !b.bail_non_utc_zero_offset {
+                jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
+                return;
+            }
+            // Non-UTC 0-offset Time (e.g. Time.new(..., "+00:00") or TZ=UTC/Europe/London):
+            // fall through to per-leaf `v.as_json` when allowed instead of aborting the whole SIMD pass!
+            if !b.allow_as_json {
                 b.failed = true;
                 return;
             }
-            jbuf_push_offset_iso8601(b, sec, nsec, off, false);
+        } else {
+            b.failed = true;
             return;
         }
-        b.failed = true;
-        return;
     }
     if cls == rubun_cDateJson && !nil_p(rubun_cDateJson) {
         let yv = jbuf_call0_protected(b, v, id_json_year);
@@ -2130,6 +2133,16 @@ unsafe fn ensure_simd_json_ids() {
             }
         }
     }
+    if nil_p(rubun_cSafeStringJson) {
+        let id_ss = rb_intern(c"SafeString".as_ptr());
+        if const_ready(rb_cObject, id_ss) {
+            let c_ss = rb_const_get_at(rb_cObject, id_ss);
+            if rb_type_p(c_ss, RUBY_T_CLASS) && rb_class_inherited_p(c_ss, rb_cString) == QTRUE {
+                rubun_cSafeStringJson = c_ss;
+                rubun_gc_pin(c_ss);
+            }
+        }
+    }
 }
 
 /// Shared single-pass NEON/SSE2 SIMD JSON encoder usable by both Rails
@@ -2197,6 +2210,16 @@ unsafe fn rubun_try_as_json_encode(val: VALUE, do_escape: bool) -> VALUE {
             if rb_type_p(c_d, RUBY_T_CLASS) {
                 rubun_cDateJson = c_d;
                 rubun_gc_pin(c_d);
+            }
+        }
+    }
+    if nil_p(rubun_cSafeStringJson) {
+        let id_ss = rb_intern(c"SafeString".as_ptr());
+        if const_ready(rb_cObject, id_ss) {
+            let c_ss = rb_const_get_at(rb_cObject, id_ss);
+            if rb_type_p(c_ss, RUBY_T_CLASS) && rb_class_inherited_p(c_ss, rb_cString) == QTRUE {
+                rubun_cSafeStringJson = c_ss;
+                rubun_gc_pin(c_ss);
             }
         }
     }
