@@ -46,7 +46,7 @@ Options:
   --disallow-code-generation-from-strings  Raise Rubun::EvalError on runtime eval
   --no-sealed-builtins                   Disable inline sealed built-in fast paths
   --split-parts N                        Split Rust codegen into N parallel crates (default: 8)
-  -j, --jobs N                           Parallel rustc jobs (default: CPU cores)
+  -j, --jobs N                           Parallel rustc jobs (default: CPU/RAM-capped; override with RUBUN_JOBS)
   -O LEVEL                               rustc opt-level (default: 3)
   --target-cpu CPU                       rustc target-cpu (default: native; use 'generic' for portable Docker builds)
   --cache-dir DIR                        Content-addressed incremental .rlib cache directory (exact -O 3 parity)
@@ -104,9 +104,7 @@ fn main() {
     let mut output: Option<String> = None;
     let mut mode = BuildMode::Standalone;
     let mut split_parts: usize = 8;
-    let mut jobs: usize = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4);
+    let mut jobs: usize = default_jobs();
     let mut opt_level = "3".to_string();
     let mut target_cpu = "native".to_string();
     let mut linker = "default".to_string();
@@ -253,8 +251,8 @@ fn main() {
             }
             "-j" | "--jobs" => {
                 i += 1;
-                if let Some(v) = raw_args.get(i).and_then(|s| s.parse().ok()) {
-                    jobs = v;
+                if let Some(v) = raw_args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    jobs = v.max(1);
                 }
             }
             "-O" => {
@@ -442,4 +440,107 @@ fn expand_path(p: &str) -> String {
         .unwrap_or(abs)
         .to_string_lossy()
         .into_owned()
+}
+
+fn default_jobs() -> usize {
+    let env_jobs = env::var("RUBUN_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let cpu_cap = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let ram_bytes = detect_host_ram_bytes();
+    compute_default_jobs(env_jobs, cpu_cap, ram_bytes)
+}
+
+fn compute_default_jobs(
+    env_jobs: Option<usize>,
+    cpu_cores: usize,
+    ram_bytes: Option<u64>,
+) -> usize {
+    if let Some(j) = env_jobs {
+        return j.max(1);
+    }
+    let cpu_cap = cpu_cores.clamp(1, 8);
+    match ram_bytes {
+        Some(bytes) => {
+            // Large AOT bundles can peak ~2.5-3.5 GB per parallel rustc -O 3 worker;
+            // budget ~6 GiB per worker so 16 GiB hosts default to 2 jobs instead of 8.
+            let gib = bytes / (1024 * 1024 * 1024);
+            let ram_cap = (gib / 6).clamp(1, 8) as usize;
+            cpu_cap.min(ram_cap)
+        }
+        None => cpu_cap,
+    }
+}
+
+fn detect_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        return String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut limit = None::<u64>;
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                        limit = Some(kb.saturating_mul(1024));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(cg) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+            if let Ok(cg_bytes) = cg.trim().parse::<u64>() {
+                limit = Some(match limit {
+                    Some(host) => host.min(cg_bytes),
+                    None => cg_bytes,
+                });
+            }
+        }
+        return limit;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn default_jobs_caps_by_host_ram() {
+        assert_eq!(compute_default_jobs(None, 10, Some(8 * GIB)), 1);
+        assert_eq!(compute_default_jobs(None, 10, Some(16 * GIB)), 2);
+        assert_eq!(compute_default_jobs(None, 10, Some(24 * GIB)), 4);
+        assert_eq!(compute_default_jobs(None, 10, Some(32 * GIB)), 5);
+        assert_eq!(compute_default_jobs(None, 16, Some(64 * GIB)), 8);
+        assert_eq!(compute_default_jobs(None, 2, Some(64 * GIB)), 2);
+        assert_eq!(compute_default_jobs(None, 10, None), 8);
+    }
+
+    #[test]
+    fn rubun_jobs_env_overrides_ram_cap() {
+        assert_eq!(compute_default_jobs(Some(4), 10, Some(16 * GIB)), 4);
+        assert_eq!(compute_default_jobs(Some(0), 10, Some(16 * GIB)), 1);
+    }
+
+    #[test]
+    fn host_ram_detection_succeeds_on_supported_os() {
+        let ram = detect_host_ram_bytes();
+        assert!(ram.unwrap_or(0) >= GIB, "expected >= 1 GiB host RAM, got {ram:?}");
+    }
 }
