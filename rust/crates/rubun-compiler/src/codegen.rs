@@ -2042,6 +2042,10 @@ impl<'a> Codegen<'a> {
         let uses_yield = info.uses_yield;
         let unboxed_int_fn = info.unboxed_int_fn;
         let has_nokw_fast_entry = info.has_nokw_fast_entry;
+        let has_kwfast_entry = info.has_kwfast_entry;
+        let kwfast_req_pos = info.kwfast_req_pos;
+        let kwfast_opt_pos = info.kwfast_opt_pos;
+        let kwfast_kw_names = info.kwfast_kw_names.clone();
         let arity_kind = info.arity_kind;
         let fixed_arity = info.fixed_arity;
         let hoist_guard_count = info.hoist_guard_count;
@@ -2308,6 +2312,135 @@ impl<'a> Codegen<'a> {
         self.part_defs[part].push_str(&header);
         self.part_defs[part].push_str(&mctx.out);
 
+        // Wave 48-2: Emit zero-Hash static `_kwfast` companion for devirtualized keyword calls.
+        if has_kwfast_entry {
+            let kwfast_name = format!("{}_kwfast", c_name);
+            let total_pos = kwfast_req_pos + kwfast_opt_pos;
+            let mut sig_parts = vec!["self_val: VALUE".to_string()];
+            for i in 0..total_pos {
+                sig_parts.push(format!("p_{}: VALUE", i));
+            }
+            for i in 0..kwfast_kw_names.len() {
+                sig_parts.push(format!("k_{}: VALUE", i));
+            }
+            let kwf_hdr = format!(
+                "\n#[no_mangle]\npub unsafe extern \"C\" fn {}({}) -> VALUE {{\n",
+                kwfast_name,
+                sig_parts.join(", ")
+            );
+            let mut kctx = Ctx {
+                part,
+                file_id: Some(file_id),
+                rel_path: self.sema.files[file_id].rel_path.to_string(),
+                frozen_string_literal: frozen_lit,
+                method_idx: Some(midx),
+                self_expr: "self_val".to_string(),
+                nesting_vars: Vec::new(),
+                nesting_names: self.sema.methods[midx].nesting.clone(),
+                in_method: true,
+                has_frame: false,
+                env_var: if captured_map.is_empty() {
+                    None
+                } else {
+                    Some("rubun_env".to_string())
+                },
+                env_depth: 0,
+                captured_map: captured_map.clone(),
+                local_vars: self.sema.methods[midx].all_locals.clone(),
+                block_locals: HashSet::new(),
+                loop_stack: Vec::new(),
+                in_lambda: false,
+                in_c_block: false,
+                in_rescue_cb: false,
+                prev_exc_var: None,
+                no_block_variant: false,
+                in_erb: false,
+                erb_rel_path: None,
+                erb_bare_locals: None,
+                erb_uses_local_assigns: false,
+                var_types: mctx.var_types.clone(),
+                cur_visibility: Visibility::Public,
+                in_sclass,
+                out: String::new(),
+            };
+            if may_clobber_backref {
+                kctx.out.push_str("    let _rubun_backref_guard = RubunBackrefGuard::save();\n");
+            }
+            for lv in &non_captured_locals {
+                let _ = writeln!(kctx.out, "    let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+            }
+            if !captured_map.is_empty() {
+                let _ = writeln!(
+                    kctx.out,
+                    "    let rubun_env: VALUE = rubun_env_new({}, self_val);",
+                    captured_map.len() + 1
+                );
+            }
+            if let Some(ref p) = params {
+                let mut pos_idx = 0usize;
+                for r in p.requireds().iter() {
+                    if let Some(rp) = r.as_required_parameter_node() {
+                        let w = self.emit_lvar_write(&kctx, cid_str(&rp.name()), &format!("p_{}", pos_idx));
+                        let _ = writeln!(kctx.out, "    {};", w);
+                        pos_idx += 1;
+                    }
+                }
+                for o in p.optionals().iter() {
+                    if let Some(op) = o.as_optional_parameter_node() {
+                        let nm = cid_string(op.name());
+                        let _ = writeln!(kctx.out, "    if p_{} != QUNDEF {{", pos_idx);
+                        let w1 = self.emit_lvar_write(&kctx, &nm, &format!("p_{}", pos_idx));
+                        let _ = writeln!(kctx.out, "        {};", w1);
+                        kctx.out.push_str("    } else {\n");
+                        let dv = self.emit_expr(&mut kctx, &op.value());
+                        let w2 = self.emit_lvar_write(&kctx, &nm, &dv);
+                        let _ = writeln!(kctx.out, "        {};", w2);
+                        kctx.out.push_str("    }\n");
+                        pos_idx += 1;
+                    }
+                }
+                if let Some(kwr) = p.keyword_rest().and_then(|k| k.as_keyword_rest_parameter_node()) {
+                    if let Some(nm) = kwr.name() {
+                        let kwr_name = cid_str(&nm);
+                        let init_expr = if node.body().as_ref().map_or(true, |b| self.is_kwrest_safe_empty(b, kwr_name, &kctx.nesting_names)) {
+                            "rubun_empty_frozen_hash48()"
+                        } else {
+                            "rb_hash_new()"
+                        };
+                        let w = self.emit_lvar_write(&kctx, kwr_name, init_expr);
+                        let _ = writeln!(kctx.out, "    {};", w);
+                    }
+                }
+                // Bind required keywords first so optional keyword defaults may reference them.
+                for (ki, kw) in p.keywords().iter().enumerate() {
+                    if let Some(rk) = kw.as_required_keyword_parameter_node() {
+                        let w = self.emit_lvar_write(&kctx, cid_str(&rk.name()), &format!("k_{}", ki));
+                        let _ = writeln!(kctx.out, "    {};", w);
+                    }
+                }
+                for (ki, kw) in p.keywords().iter().enumerate() {
+                    if let Some(ok) = kw.as_optional_keyword_parameter_node() {
+                        let nm = cid_string(ok.name());
+                        let _ = writeln!(kctx.out, "    if k_{} != QUNDEF {{", ki);
+                        let w1 = self.emit_lvar_write(&kctx, &nm, &format!("k_{}", ki));
+                        let _ = writeln!(kctx.out, "        {};", w1);
+                        kctx.out.push_str("    } else {\n");
+                        let dv = self.emit_expr(&mut kctx, &ok.value());
+                        let w2 = self.emit_lvar_write(&kctx, &nm, &dv);
+                        let _ = writeln!(kctx.out, "        {};", w2);
+                        kctx.out.push_str("    }\n");
+                    }
+                }
+            }
+            let kres = match node.body() {
+                Some(b) => self.emit_expr(&mut kctx, &b),
+                None => "QNIL".to_string(),
+            };
+            let _ = writeln!(kctx.out, "    {}\n}}", kres);
+            self.part_defs[part].push_str(&kwf_hdr);
+            self.part_defs[part].push_str(&kctx.out);
+        }
+
         if has_nokw_fast_entry {
             let nokw_name = format!("{}_nokw", c_name);
             let mut sig_parts = vec!["self_val: VALUE".to_string()];
@@ -2385,7 +2518,13 @@ impl<'a> Codegen<'a> {
                 }
                 if let Some(kwr) = p.keyword_rest().and_then(|k| k.as_keyword_rest_parameter_node()) {
                     if let Some(nm) = kwr.name() {
-                        let w = self.emit_lvar_write(&nctx, cid_str(&nm), "rb_hash_new()");
+                        let kwr_name = cid_str(&nm);
+                        let init_expr = if node.body().as_ref().map_or(true, |b| self.is_kwrest_safe_empty(b, kwr_name, &nctx.nesting_names)) {
+                            "rubun_empty_frozen_hash48()"
+                        } else {
+                            "rb_hash_new()"
+                        };
+                        let w = self.emit_lvar_write(&nctx, kwr_name, init_expr);
                         let _ = writeln!(nctx.out, "    {};", w);
                     }
                 }
@@ -3130,6 +3269,232 @@ impl<'a> Codegen<'a> {
 
     pub fn method_info(&self, ctx: &Ctx) -> Option<&'a MethodInfo<'a>> {
         ctx.method_idx.map(|i| &self.sema.methods[i])
+    }
+
+    /// Wave 48-2: Conservatively verifies that an empty `**kwrest` parameter can never be
+    /// mutated or returned as a mutable Hash from `body`, allowing `_nokw` and `_kwfast` to
+    /// bind it to a shared frozen empty Hash (`rubun_empty_frozen_hash48()`) with 0 allocations.
+    fn is_kwrest_safe_empty(&self, body: &Node<'a>, name: &str, nesting_names: &[String]) -> bool {
+        use ruby_prism::Visit;
+        fn is_lvar(n: &Node<'_>, name: &str) -> bool {
+            n.as_local_variable_read_node()
+                .is_some_and(|lv| cid_str(&lv.name()) == name)
+        }
+        fn pred_guards_nonempty(pred: &Node<'_>, name: &str) -> bool {
+            if let Some(p) = pred.as_parentheses_node() {
+                if let Some(b) = p.body() {
+                    let inner = b
+                        .as_statements_node()
+                        .and_then(|s| if s.body().len() == 1 { s.body().first() } else { None })
+                        .unwrap_or(b);
+                    return pred_guards_nonempty(&inner, name);
+                }
+            }
+            if let Some(a) = pred.as_and_node() {
+                return pred_guards_nonempty(&a.left(), name) || pred_guards_nonempty(&a.right(), name);
+            }
+            if let Some(c) = pred.as_call_node() {
+                let nm = cid_str(&c.name());
+                if matches!(nm, "key?" | "has_key?" | "include?" | "member?" | "any?" | "present?") {
+                    if let Some(r) = c.receiver() {
+                        return is_lvar(&r, name);
+                    }
+                }
+            }
+            false
+        }
+        fn is_readonly_method(nm: &str) -> bool {
+            matches!(
+                nm,
+                "empty?" | "nil?" | "key?" | "has_key?" | "include?" | "member?"
+                    | "[]" | "fetch" | "each" | "each_pair" | "each_key" | "each_value"
+                    | "keys" | "values" | "length" | "size" | "any?" | "none?" | "map"
+                    | "select" | "reject" | "slice" | "except" | "merge" | "dup" | "clone"
+                    | "to_h" | "to_hash" | "compact" | "blank?" | "present?" | "is_a?"
+                    | "kind_of?" | "==" | "!="
+            )
+        }
+        fn callee_param_is_empty_safe(callee: &MethodInfo<'_>, param_idx: usize) -> bool {
+            let def = callee.def_node.as_node().as_def_node().unwrap();
+            let Some(params) = def.parameters() else { return false };
+            let mut pname: Option<String> = None;
+            let mut idx = 0usize;
+            for r in params.requireds().iter() {
+                if idx == param_idx {
+                    pname = r.as_required_parameter_node().map(|rp| cid_string(rp.name()));
+                    break;
+                }
+                idx += 1;
+            }
+            if pname.is_none() {
+                for o in params.optionals().iter() {
+                    if idx == param_idx {
+                        pname = o.as_optional_parameter_node().map(|op| cid_string(op.name()));
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            let Some(pname) = pname else { return false };
+            let Some(body) = def.body() else { return false };
+            let first_stmt = body
+                .as_statements_node()
+                .and_then(|s| s.body().first())
+                .unwrap_or(body);
+            // Check `return <expr> if param.empty?` or `return <expr> if param.nil? || param.empty?`
+            let Some(ifn) = first_stmt.as_if_node() else { return false };
+            if ifn.subsequent().is_some() {
+                return false;
+            }
+            let then_is_return = ifn
+                .statements()
+                .and_then(|s| if s.body().len() == 1 { s.body().first() } else { None })
+                .and_then(|n| n.as_return_node())
+                .is_some_and(|ret| {
+                    // Ensure the returned expression does not return `param` itself!
+                    ret.arguments().map_or(true, |a| {
+                        a.arguments().iter().all(|arg| !is_lvar(&arg, &pname))
+                    })
+                });
+            if !then_is_return {
+                return false;
+            }
+            fn checks_empty(n: &Node<'_>, pname: &str) -> bool {
+                if let Some(o) = n.as_or_node() {
+                    return checks_empty(&o.left(), pname) || checks_empty(&o.right(), pname);
+                }
+                if let Some(c) = n.as_call_node() {
+                    if cid_str(&c.name()) == "empty?" && c.arguments().is_none() {
+                        if let Some(r) = c.receiver() {
+                            return is_lvar(&r, pname);
+                        }
+                    }
+                }
+                false
+            }
+            checks_empty(&ifn.predicate(), &pname)
+        }
+
+        struct KwRestChecker<'c, 'a> {
+            cg: &'c Codegen<'a>,
+            name: &'c str,
+            nesting_names: &'c [String],
+            safe: bool,
+            allow_delete_depth: usize,
+        }
+        impl<'pr, 'c> Visit<'pr> for KwRestChecker<'c, 'pr> {
+            fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+                if cid_str(&n.name()) == self.name {
+                    // Any bare read not intercepted by an approved parent fails safe.
+                    self.safe = false;
+                }
+            }
+            fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+                if cid_str(&n.name()) == self.name {
+                    self.safe = false;
+                    return;
+                }
+                ruby_prism::visit_local_variable_write_node(self, n);
+            }
+            fn visit_assoc_splat_node(&mut self, n: &ruby_prism::AssocSplatNode<'pr>) {
+                if let Some(v) = n.value() {
+                    if is_lvar(&v, self.name) {
+                        return;
+                    }
+                }
+                ruby_prism::visit_assoc_splat_node(self, n);
+            }
+            fn visit_if_node(&mut self, n: &ruby_prism::IfNode<'pr>) {
+                if !self.safe {
+                    return;
+                }
+                let pred = n.predicate();
+                self.visit(&pred);
+                let guards = pred_guards_nonempty(&pred, self.name);
+                if guards {
+                    self.allow_delete_depth += 1;
+                }
+                if let Some(stmts) = n.statements() {
+                    self.visit(&stmts.as_node());
+                }
+                if guards {
+                    self.allow_delete_depth -= 1;
+                }
+                if let Some(sub) = n.subsequent() {
+                    self.visit(&sub);
+                }
+            }
+            fn visit_call_node(&mut self, n: &CallNode<'pr>) {
+                if !self.safe {
+                    return;
+                }
+                let nm = cid_str(&n.name());
+                let recv_is_kwr = n.receiver().as_ref().is_some_and(|r| is_lvar(r, self.name));
+                if recv_is_kwr {
+                    let allowed = is_readonly_method(nm)
+                        || (self.allow_delete_depth > 0 && nm == "delete");
+                    if !allowed {
+                        self.safe = false;
+                        return;
+                    }
+                    if let Some(a) = n.arguments() {
+                        self.visit(&a.as_node());
+                    }
+                    if let Some(b) = n.block() {
+                        self.visit(&b);
+                    }
+                    return;
+                }
+                // Check if `self.name` is passed as positional arg to a static singleton helper
+                // whose matching param returns early when `.empty?`.
+                if let Some(args) = n.arguments() {
+                    let arg_vec: Vec<Node<'pr>> = args.arguments().iter().collect();
+                    let kwr_arg_idx = arg_vec.iter().position(|a| is_lvar(a, self.name));
+                    if let Some(ai) = kwr_arg_idx {
+                        let static_callee = n.receiver().and_then(|r| {
+                            if Codegen::static_const_path(&r) {
+                                let enc = self.nesting_names.last().map(std::slice::from_ref).unwrap_or_default();
+                                let cp = resolve_const_path_str(enc, &r);
+                                cp.as_deref()
+                                    .and_then(|c| self.cg.sema.resolve_static_singleton(c, nm, arg_vec.len()))
+                                    .or_else(|| {
+                                        resolve_const_path_str(&[], &r)
+                                            .and_then(|c| self.cg.sema.resolve_static_singleton(&c, nm, arg_vec.len()))
+                                    })
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(callee) = static_callee {
+                            if callee_param_is_empty_safe(callee, ai) {
+                                if let Some(r) = n.receiver() {
+                                    self.visit(&r);
+                                }
+                                for (i, a) in arg_vec.iter().enumerate() {
+                                    if i != ai {
+                                        self.visit(a);
+                                    }
+                                }
+                                if let Some(b) = n.block() {
+                                    self.visit(&b);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                ruby_prism::visit_call_node(self, n);
+            }
+        }
+        let mut chk = KwRestChecker {
+            cg: self,
+            name,
+            nesting_names,
+            safe: true,
+            allow_delete_depth: 0,
+        };
+        chk.visit(body);
+        chk.safe
     }
 
     pub fn unused_block_param_ref(_bp: &BlockParameterNode<'_>) {}

@@ -2563,14 +2563,12 @@ pub unsafe extern "C" fn rubun_vh_html_escape_append(
     }
     if symbol_p(val) {
         let s = rb_sym2str(val);
-        rubun_erb_html_escape_into(io, s);
-        return 1;
+        return rubun_erb_html_escape_into(io, s);
     }
     if !special_const_p(val) {
         let cls = rbasic_class(val);
         if cls == rb_cString {
-            rubun_erb_html_escape_into(io, val);
-            return 1;
+            return rubun_erb_html_escape_into(io, val);
         }
         if !nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING {
             rb_str_buf_append(io, val);
@@ -9957,9 +9955,62 @@ unsafe extern "C" fn rubun_rel_pluck(argc: c_int, argv: *const VALUE, self_val: 
 
     // Build projection SQL identically to Relation#pluck (no AS needed for positional reading,
     // keep exact SQL shape for query-cache compatibility with standard pluck!).
+    let rel_sc = if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+        get_rel_model_schema47(model)
+    } else {
+        None
+    };
     let mut proj_sql = String::with_capacity(cols_vec.len() * 32);
     let mut specs = Vec::with_capacity(cols_vec.len());
     for (idx, &col) in cols_vec.iter().enumerate() {
+        let mut fast_done = false;
+        if symbol_p(col) {
+            if let Some(sc) = rel_sc {
+                if sc.has_gen_schema && !sc.quoted_table.is_empty() {
+                    let cs = rb_sym2str(col);
+                    let cb = std::slice::from_raw_parts(rstring_ptr(cs), rstring_len(cs) as usize);
+                    if sc.all_cols.contains(cb) {
+                        if idx > 0 {
+                            proj_sql.push_str(", ");
+                        }
+                        if let Ok(qt) = std::str::from_utf8(&sc.quoted_table) {
+                            proj_sql.push_str(qt);
+                            proj_sql.push_str(".\"");
+                            for &b in cb {
+                                if b == b'"' {
+                                    proj_sql.push_str("\"\"");
+                                } else {
+                                    proj_sql.push(b as char);
+                                }
+                            }
+                            proj_sql.push('"');
+                            let cast = if sc.bool_cols.contains(cb) {
+                                PluckCast::Boolean
+                            } else if sc.time_cols.contains(cb) {
+                                PluckCast::Datetime
+                            } else if sc.date_cols.contains(cb) {
+                                PluckCast::Date
+                            } else if sc.decimal_cols.contains(cb) {
+                                PluckCast::Decimal
+                            } else {
+                                PluckCast::None
+                            };
+                            let needs_decode = model_col_needs_decode(model, col);
+                            specs.push(PluckSpec {
+                                target_model: model,
+                                col_sym: col,
+                                needs_decode,
+                                cast,
+                            });
+                            fast_done = true;
+                        }
+                    }
+                }
+            }
+        }
+        if fast_done {
+            continue;
+        }
         let p = rb_funcallv(self_val, ID_PLUCK_COL_SQL, 1, &col);
         if !exact_str_p(p) {
             return call_orig_um_kw(UM_ORIG_REL_PLUCK, self_val, argc, argv);
@@ -10638,10 +10689,55 @@ unsafe extern "C" fn rubun_tz_aref42(self_val: VALUE, name_v: VALUE) -> VALUE {
 
 static mut UM_ORIG_RJC_HOLD42: VALUE = QNIL;
 static mut IV_RJC_FROM42: ID = 0;
+static mut IV_RJC_VALUE48: ID = 0;
+static mut C_RJC_HELD48: VALUE = QNIL;
+static mut M_JSON48: VALUE = QNIL;
+static mut ID_JSON_PARSE48: ID = 0;
+
+#[inline]
+unsafe fn rjc_hold_fast48(serialized: VALUE, held: VALUE) -> Option<VALUE> {
+    if !nil_p(held) && !special_const_p(held) && !nil_p(C_RJC_HELD48) && rbasic_class(held) == C_RJC_HELD48 {
+        if rb_attr_get(held, IV_RJC_FROM42) == serialized {
+            return Some(held);
+        }
+    }
+    if nil_p(C_RJC_HELD48) || nil_p(M_JSON48) || ID_JSON_PARSE48 == 0 {
+        return None;
+    }
+    let decoded = if nil_p(serialized) {
+        QNIL
+    } else if exact_str_p(serialized) {
+        let len = rstring_len(serialized) as usize;
+        if len == 0 {
+            QNIL
+        } else {
+            let b = std::slice::from_raw_parts(rstring_ptr(serialized), len);
+            if b == b"[]" {
+                rb_ary_new()
+            } else if b == b"{}" {
+                rb_hash_new()
+            } else if b == b"null" {
+                QNIL
+            } else if b == b"true" {
+                QTRUE
+            } else if b == b"false" {
+                QFALSE
+            } else {
+                rb_funcallv(M_JSON48, ID_JSON_PARSE48, 1, &serialized)
+            }
+        }
+    } else {
+        return None;
+    };
+    let h = rb_obj_alloc(C_RJC_HELD48);
+    rb_ivar_set(h, IV_RJC_FROM42, serialized);
+    rb_ivar_set(h, IV_RJC_VALUE48, decoded);
+    Some(h)
+}
 
 unsafe extern "C" fn rubun_rjc_hold42(self_val: VALUE, serialized: VALUE, held: VALUE) -> VALUE {
-    if !nil_p(held) && !special_const_p(held) && rb_attr_get(held, IV_RJC_FROM42) == serialized {
-        return held;
+    if let Some(h) = rjc_hold_fast48(serialized, held) {
+        return h;
     }
     call_orig_um2(UM_ORIG_RJC_HOLD42, self_val, serialized, held)
 }
@@ -14316,13 +14412,8 @@ pub unsafe fn install() {
         return;
     }
 
-    let id_rails_gate = rb_intern(c"Rails".as_ptr());
-    let is_standalone = const_ready(rb_cObject, id_rails_gate)
-        && const_ready(rb_const_get_at(rb_cObject, id_rails_gate), rb_intern(c"AppPath".as_ptr()));
-    if !is_standalone {
-        return;
-    }
-
+    // Wave 48 Rank 0: Unconditionally intern all IDs/Symbols/pinned objects BEFORE checking
+    // standalone mode so exported AOT runtime helpers never observe ID == 0 on stock Rails.
     static mut IDS_INIT: bool = false;
     if !IDS_INIT {
         IDS_INIT = true;
@@ -14593,24 +14684,6 @@ pub unsafe fn install() {
         ID_STRFTIME44 = rb_intern(c"strftime".as_ptr());
         FSTR_DATE_FMT44 = pin_fstr(b"%Y-%m-%d");
         ID_SHARE_LISTS44 = rb_intern(c"share_lists".as_ptr());
-        rubun_aot_id_add(ID_LIFT_BINDS41);
-        rubun_aot_id_add(ID_MISSING_ATTR44);
-        rubun_aot_id_add(ID_SHARE_LISTS44);
-        rubun_aot_id_add(ID_CLONE37);
-        rubun_aot_id_add(ID_INIT_COPY36);
-        rubun_aot_id_add(ID_INIT_CLONE37);
-        rubun_aot_id_add(ID_AS_BLANK_P37);
-        rubun_aot_id_add(ID_AS_PRESENT_P37);
-        rubun_aot_id_add(ID_AS_PRESENCE37);
-        rubun_aot_id_add(ID_AS_CLOCK37);
-        rubun_aot_id_add(ID_TIME_NOW37);
-        rubun_aot_id_add(ID_CMP36);
-        rubun_aot_id_add(ID_VH_HTML_ESCAPE32);
-        rubun_aot_id_add(ID_RH_HYDRATE_SPECS);
-        rubun_aot_id_add(ID_SCHEMA_COLUMNS);
-        rubun_aot_id_add(ID_RH_LAZY_DIRTY_P);
-        rubun_aot_id_add(ID_RH_AFTER_INIT_P);
-        rubun_aot_id_add(ID_COLUMNS_SQL32);
         IV_REL_WHERES44 = rb_intern(c"@wheres".as_ptr());
         IV_REL_WHERE_COLS44 = rb_intern(c"@where_cols".as_ptr());
         IV_REL_WHERE_NULL44 = rb_intern(c"@where_null".as_ptr());
@@ -14660,9 +14733,6 @@ pub unsafe fn install() {
         ID_APPLICATION45 = rb_intern(c"application".as_ptr());
         ID_CONFIG_TZ45 = rb_intern(c"config_time_zone".as_ptr());
         ID_ZONE_NAME45 = rb_intern(c"@name".as_ptr());
-        rubun_aot_id_add(ID_PARSE_DB_TIME45);
-        rubun_aot_id_add(ID_PRESENT_DB45);
-        rubun_aot_id_add(ID_TIME_JSON45);
 
         ID_SCHEMA_ATTR_API_NAMES45 = rb_intern(c"schema_attribute_api_names".as_ptr());
         ID_ANCESTORS45 = rb_intern(c"ancestors".as_ptr());
@@ -14698,6 +14768,90 @@ pub unsafe fn install() {
             C_RUBY_DATA32 = rb_const_get_at(rb_cObject, id_data);
             rubun_gc_pin(C_RUBY_DATA32);
         }
+
+        // Wave 47 & 48 unconditional IDs/pinned objects (always initialized on both Rails & Roundhouse)
+        ID_SUBCLASSES47 = rb_intern(c"subclasses".as_ptr());
+        ID_SCHEMA_CODED47 = rb_intern(c"schema_coded_columns".as_ptr());
+        ID_SCHEMA_ENUM47 = rb_intern(c"schema_enum_columns".as_ptr());
+        ID_SCHEMA_UUID47 = rb_intern(c"schema_uuid_columns".as_ptr());
+        ID_SCHEMA_INT_LIMITS47 = rb_intern(c"schema_integer_query_limits".as_ptr());
+        ID_AREF47 = rb_intern(c"[]".as_ptr());
+        ID_INDEX_BY47 = rb_intern(c"index_by".as_ptr());
+        ID_PRELOAD_ASSOCS47 = rb_intern(c"preload_associations".as_ptr());
+        ID_PRELOAD_BT_GROUP0_47 = rb_intern(c"_preload_batch_bt_group_0".as_ptr());
+        ID_VH_TAG_ATTR47 = rb_intern(c"tag_attr".as_ptr());
+        ID_VH_NESTED_ATTR47 = rb_intern(c"nested_tag_attr".as_ptr());
+        ID_PARSE_DB_DATE47 = rb_intern(c"parse_db_date".as_ptr());
+        ID_EQL47 = rb_intern(c"eql?".as_ptr());
+        IV_ASSOC_OWNER47 = rb_intern(c"@_assoc_owner".as_ptr());
+        IV_ASSOC_NAME47 = rb_intern(c"@_assoc_name".as_ptr());
+        IV_FLASH_NOTICE47 = rb_intern(c"@notice".as_ptr());
+        IV_FLASH_ALERT47 = rb_intern(c"@alert".as_ptr());
+        IV_FLASH_OTHERS47 = rb_intern(c"@others".as_ptr());
+        SYM_NOTICE47 = id2sym(rb_intern(c"notice".as_ptr()));
+        SYM_ALERT47 = id2sym(rb_intern(c"alert".as_ptr()));
+        SYM_ID47 = id2sym(rb_intern(c"id".as_ptr()));
+        FSTR_1_EQ_0_47 = pin_fstr(b"1=0");
+
+        let eh = rb_hash_new();
+        rb_obj_freeze(eh);
+        rubun_gc_pin(eh);
+        EMPTY_FROZEN_HASH48 = eh;
+        IV_RJC_VALUE48 = rb_intern(c"@value".as_ptr());
+        ID_JSON_PARSE48 = rb_intern(c"parse".as_ptr());
+        ID_ESCAPE_SQL_BIND48 = rb_intern(c"_escape_sql_bind".as_ptr());
+        ID_SCHEMA_UUID_QUERY48 = rb_intern(c"schema_uuid_query_columns".as_ptr());
+        ID_ASSOCIATION48 = rb_intern(c"association".as_ptr());
+        ID_METHOD_DEFINED_P48 = rb_intern(c"method_defined?".as_ptr());
+        ID_ENV48 = rb_intern(c"env".as_ptr());
+        ID_KEY_P48 = rb_intern(c"key?".as_ptr());
+        ID_INCREMENT48 = rb_intern(c"increment".as_ptr());
+        IV_AP_OWNER48 = rb_intern(c"@owner".as_ptr());
+        IV_AP_NAME48 = rb_intern(c"@name".as_ptr());
+        IV_AP_LOADED_IV48 = rb_intern(c"@loaded_ivar".as_ptr());
+        IV_AP_CACHE_IV48 = rb_intern(c"@cache_ivar".as_ptr());
+        IV_AP_READER48 = rb_intern(c"@reader_name".as_ptr());
+        FSTR_CONTENT_TYPE48 = pin_fstr(b"CONTENT_TYPE");
+    }
+
+    let id_rails_gate = rb_intern(c"Rails".as_ptr());
+    let is_standalone = const_ready(rb_cObject, id_rails_gate)
+        && const_ready(rb_const_get_at(rb_cObject, id_rails_gate), rb_intern(c"AppPath".as_ptr()));
+    if !is_standalone {
+        return;
+    }
+
+    static mut STANDALONE_AOT_IDS_INIT48: bool = false;
+    if !STANDALONE_AOT_IDS_INIT48 {
+        STANDALONE_AOT_IDS_INIT48 = true;
+        rubun_aot_id_add(ID_LIFT_BINDS41);
+        rubun_aot_id_add(ID_MISSING_ATTR44);
+        rubun_aot_id_add(ID_SHARE_LISTS44);
+        rubun_aot_id_add(ID_CLONE37);
+        rubun_aot_id_add(ID_INIT_COPY36);
+        rubun_aot_id_add(ID_INIT_CLONE37);
+        rubun_aot_id_add(ID_AS_BLANK_P37);
+        rubun_aot_id_add(ID_AS_PRESENT_P37);
+        rubun_aot_id_add(ID_AS_PRESENCE37);
+        rubun_aot_id_add(ID_AS_CLOCK37);
+        rubun_aot_id_add(ID_TIME_NOW37);
+        rubun_aot_id_add(ID_CMP36);
+        rubun_aot_id_add(ID_VH_HTML_ESCAPE32);
+        rubun_aot_id_add(ID_RH_HYDRATE_SPECS);
+        rubun_aot_id_add(ID_SCHEMA_COLUMNS);
+        rubun_aot_id_add(ID_RH_LAZY_DIRTY_P);
+        rubun_aot_id_add(ID_RH_AFTER_INIT_P);
+        rubun_aot_id_add(ID_COLUMNS_SQL32);
+        rubun_aot_id_add(ID_PARSE_DB_TIME45);
+        rubun_aot_id_add(ID_PRESENT_DB45);
+        rubun_aot_id_add(ID_TIME_JSON45);
+        rubun_aot_id_add(ID_AREF47);
+        rubun_aot_id_add(ID_INDEX_BY47);
+        rubun_aot_id_add(ID_VH_TAG_ATTR47);
+        rubun_aot_id_add(ID_VH_NESTED_ATTR47);
+        rubun_aot_id_add(ID_PARSE_DB_DATE47);
+        rubun_aot_id_add(ID_ASSOCIATION48);
+        rubun_aot_id_add(ID_INCREMENT48);
     }
 
     let id_date = rb_intern(c"Date".as_ptr());
@@ -14925,6 +15079,10 @@ pub unsafe fn install() {
         if !fast_skipped("w32_ms") && const_ready(m_rails, id_ms) {
             let c_ms = rb_const_get_at(m_rails, id_ms);
             if rb_type_p(c_ms, RUBY_T_CLASS) {
+                if nil_p(C_MEMORY_STORE48) {
+                    C_MEMORY_STORE48 = c_ms;
+                    rubun_gc_pin(C_MEMORY_STORE48);
+                }
                 install_own_hook(c_ms, c_ms, false, false, b"read\0", rubun_ms_read as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_READ));
                 install_own_hook(c_ms, c_ms, false, false, b"read_multi\0", rubun_ms_read_multi as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_READ_MULTI));
                 install_own_hook(c_ms, c_ms, false, false, b"write\0", rubun_ms_write as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_WRITE));
@@ -15305,6 +15463,19 @@ pub unsafe fn install() {
         let id_rjc = rb_intern(c"RoundhouseJsonColumn".as_ptr());
         if !fast_skipped("w42_json_hold") && const_ready(rb_cObject, id_rjc) {
             let m_rjc = rb_const_get_at(rb_cObject, id_rjc);
+            let id_held = rb_intern(c"Held".as_ptr());
+            if nil_p(C_RJC_HELD48) && const_ready(m_rjc, id_held) {
+                let c_held = rb_const_get_at(m_rjc, id_held);
+                if rb_type_p(c_held, RUBY_T_CLASS) {
+                    C_RJC_HELD48 = c_held;
+                    rubun_gc_pin(C_RJC_HELD48);
+                }
+            }
+            let id_json = rb_intern(c"JSON".as_ptr());
+            if nil_p(M_JSON48) && const_ready(rb_cObject, id_json) {
+                M_JSON48 = rb_const_get_at(rb_cObject, id_json);
+                rubun_gc_pin(M_JSON48);
+            }
             let sc_rjc = rb_singleton_class(m_rjc);
             if stock_method(sc_rjc, rb_intern(c"hold".as_ptr()), b"json_column.rb") {
                 install_own_hook(sc_rjc, m_rjc, true, false, b"hold\0", rubun_rjc_hold42 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_HOLD42));
@@ -15633,9 +15804,10 @@ pub unsafe fn install() {
     }
 
     // =========================================================================
-    // Wave 47 Hook Installations & Helpers
+    // Wave 47 & Wave 48 Hook Installations & Helpers
     // =========================================================================
     install_wave47_fastpaths();
+    install_wave48_fastpaths();
 
     rubun_installing = prev;
 }
@@ -15921,6 +16093,7 @@ enum ArefKind47 {
     DirectStrOrNil,
     DirectBoolOrNil,
     DateRaw,
+    JsonHeld(ID),
     Fallback,
 }
 
@@ -16092,6 +16265,30 @@ unsafe fn build_aref_plan47(cls: VALUE, orig_um: VALUE) -> Option<ArefPlan47> {
             && exact_str_p(iv1)
         {
             ArefKind47::DateRaw
+        } else if !nil_p(C_RJC_HELD48) && exact_str_p(iv1) && nil_p(iv0) && nil_p(v0) {
+            // Wave 48-4: Self-verifying JsonHeld detection for `json`/`jsonb`/`serialize` columns!
+            let col_s = rb_sym2str(col);
+            let col_b = std::slice::from_raw_parts(rstring_ptr(col_s), rstring_len(col_s) as usize);
+            let mut hname = Vec::with_capacity(col_b.len() + 10);
+            hname.extend_from_slice(b"@__");
+            hname.extend_from_slice(col_b);
+            hname.extend_from_slice(b"_held\0");
+            let held_iv = rb_intern(hname.as_ptr() as *const c_char);
+            let h1 = rb_attr_get(rec1, held_iv);
+            let h0 = rb_attr_get(rec0, held_iv);
+            if !special_const_p(h1)
+                && rbasic_class(h1) == C_RJC_HELD48
+                && rb_attr_get(h1, IV_RJC_FROM42) == iv1
+                && rb_attr_get(h1, IV_RJC_VALUE48) == v1
+                && !special_const_p(h0)
+                && rbasic_class(h0) == C_RJC_HELD48
+                && nil_p(rb_attr_get(h0, IV_RJC_FROM42))
+                && nil_p(rb_attr_get(h0, IV_RJC_VALUE48))
+            {
+                ArefKind47::JsonHeld(held_iv)
+            } else {
+                ArefKind47::Fallback
+            }
         } else {
             ArefKind47::Fallback
         };
@@ -16242,6 +16439,17 @@ unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALU
                     call_orig_um1(plan.orig_um, self_val, name_v)
                 }
             }
+            ArefKind47::JsonHeld(held_iv) => {
+                let cur_held = rb_attr_get(self_val, held_iv);
+                if let Some(new_held) = rjc_hold_fast48(val, cur_held) {
+                    if new_held != cur_held {
+                        rb_ivar_set(self_val, held_iv, new_held);
+                    }
+                    rb_attr_get(new_held, IV_RJC_VALUE48)
+                } else {
+                    call_orig_um1(plan.orig_um, self_val, name_v)
+                }
+            }
             ArefKind47::Fallback => call_orig_um1(plan.orig_um, self_val, name_v),
         };
     }
@@ -16313,11 +16521,18 @@ unsafe extern "C" fn rubun_ar_read_attribute47(self_val: VALUE, name_v: VALUE) -
 
 struct RelationModelSchema47 {
     table_prefix: Vec<u8>, // "<table_name>."
+    quoted_table: Vec<u8>, // "\"<table_name>\""
+    all_cols: HashSet<Vec<u8>>,
     int_cols: HashMap<Vec<u8>, u8>, // col_name -> integer query limit (0 = int without limit, 4 or 8)
     bool_cols: HashSet<Vec<u8>>,
+    time_cols: HashSet<Vec<u8>>,
+    date_cols: HashSet<Vec<u8>>,
+    decimal_cols: HashSet<Vec<u8>>,
     coded_cols: HashSet<Vec<u8>>,
     enum_cols: HashSet<Vec<u8>>,
     uuid_cols: HashSet<Vec<u8>>,
+    uuid_query_cols: HashSet<Vec<u8>>,
+    has_gen_schema: bool,
 }
 
 impl RelationModelSchema47 {
@@ -16418,19 +16633,68 @@ unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47
     table_prefix.extend_from_slice(tnb);
     table_prefix.push(b'.');
 
+    let mut quoted_table = Vec::with_capacity(tnb.len() + 2);
+    quoted_table.push(b'"');
+    for &b in tnb {
+        if b == b'"' {
+            quoted_table.extend_from_slice(b"\"\"");
+        } else {
+            quoted_table.push(b);
+        }
+    }
+    quoted_table.push(b'"');
+
     let ctypes = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_COL_TYPES46 } as *const P0 as VALUE, &mut st);
     if st != 0 || !exact_hash_p(ctypes) { return None; }
 
+    let mut has_gen_schema = false;
+    if !nil_p(C_AR_BASE44) && rb_respond_to(model, ID_SCHEMA_BOOL_COLS) != 0 {
+        let sc_m = rb_singleton_class(model);
+        let sym = id2sym(ID_SCHEMA_BOOL_COLS);
+        let um = rb_funcallv(sc_m, ID_INST_METHOD32, 1, &sym);
+        let owner = rb_funcallv(um, ID_OWNER32, 0, ptr::null());
+        if owner != rb_singleton_class(C_AR_BASE44) {
+            has_gen_schema = true;
+        }
+    }
+
     let mut sc = RelationModelSchema47 {
         table_prefix,
+        quoted_table,
+        all_cols: HashSet::new(),
         int_cols: HashMap::new(),
         bool_cols: HashSet::new(),
+        time_cols: HashSet::new(),
+        date_cols: HashSet::new(),
+        decimal_cols: HashSet::new(),
         coded_cols: HashSet::new(),
         enum_cols: HashSet::new(),
         uuid_cols: HashSet::new(),
+        uuid_query_cols: HashSet::new(),
+        has_gen_schema,
     };
     rb_hash_foreach(ctypes, rel_schema_types_cb47, &mut sc as *mut RelationModelSchema47 as VALUE);
 
+    if rb_respond_to(model, ID_SCHEMA_COLUMNS) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_COLUMNS } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.all_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_BOOL_COLS) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_BOOL_COLS } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.bool_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_TIME_COLS) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_TIME_COLS } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.time_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_DATE_COLS) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_DATE_COLS } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.date_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_DEC_COLS) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_DEC_COLS } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.decimal_cols); }
+    }
     if rb_respond_to(model, ID_SCHEMA_INT_LIMITS47) != 0 {
         let lims = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_INT_LIMITS47 } as *const P0 as VALUE, &mut st);
         if st == 0 && exact_hash_p(lims) {
@@ -16448,6 +16712,10 @@ unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47
     if rb_respond_to(model, ID_SCHEMA_UUID47) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_UUID47 } as *const P0 as VALUE, &mut st);
         if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_UUID_QUERY48) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_UUID_QUERY48 } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_query_cols); }
     }
     Some(sc)
 }
@@ -16939,6 +17207,10 @@ pub unsafe extern "C" fn rubun_vh_tag_attr_append47(
         let enc = string_encoding_index(val_v);
         if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
             let vb = std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize);
+            let io_enc = string_encoding_index(io);
+            if io_enc != rb_utf8_encindex() && (!vb.is_ascii() || !kb.is_ascii()) {
+                return 0;
+            }
             append_attr_escaped47(io, kb, vb);
             return 1;
         }
@@ -16994,6 +17266,10 @@ pub unsafe extern "C" fn rubun_vh_nested_tag_attr_append47(
     } else {
         return 0;
     };
+    let io_enc = string_encoding_index(io);
+    if io_enc != rb_utf8_encindex() && (!vb.is_ascii() || !kb.is_ascii()) {
+        return 0;
+    }
     append_attr_escaped47(io, kb, vb);
     1
 }
@@ -17235,4 +17511,879 @@ unsafe fn install_wave47_fastpaths() {
             }
         }
     }
+}
+
+/* ============================================================================
+ * Wave 48:
+ *   - W48-3: Native Rust single-pass SQL bind sanitizer (`_sanitize_sql_named`,
+ *            `sanitize_sql`, `sanitize_sql_array`, `substitute_named_binds`)
+ *   - W48-5: Native `Relation` predicates (`uuid_query_column?`,
+ *            `integer_query_limit`, `cast_schema_value`, `value_predicate`)
+ *   - W48-6: Cached `AssociationProxy` + zero-alloc `rubun_assoc_loaded_p48`,
+ *            `ActionController::RateLimiter.exceeded?`, `Params.wrap`,
+ *            exported `rubun_empty_frozen_hash48`
+ * ============================================================================ */
+
+static mut EMPTY_FROZEN_HASH48: VALUE = QNIL;
+static mut C_MEMORY_STORE48: VALUE = QNIL;
+static mut ID_ESCAPE_SQL_BIND48: ID = 0;
+static mut ID_SCHEMA_UUID_QUERY48: ID = 0;
+static mut ID_ASSOCIATION48: ID = 0;
+static mut ID_METHOD_DEFINED_P48: ID = 0;
+static mut ID_ENV48: ID = 0;
+static mut ID_KEY_P48: ID = 0;
+static mut ID_INCREMENT48: ID = 0;
+static mut IV_AP_OWNER48: ID = 0;
+static mut IV_AP_NAME48: ID = 0;
+static mut IV_AP_LOADED_IV48: ID = 0;
+static mut IV_AP_CACHE_IV48: ID = 0;
+static mut IV_AP_READER48: ID = 0;
+static mut FSTR_CONTENT_TYPE48: VALUE = QNIL;
+
+static mut UM_ORIG_AR_SANITIZE_NAMED48: VALUE = QNIL;
+static mut UM_ORIG_AR_SANITIZE_SQL48: VALUE = QNIL;
+static mut UM_ORIG_AR_SANITIZE_SQL_ARY48: VALUE = QNIL;
+static mut UM_ORIG_REL_SUBST_NAMED48: VALUE = QNIL;
+static mut UM_ORIG_REL_UUID_QCOL48: VALUE = QNIL;
+static mut UM_ORIG_REL_INT_LIM48: VALUE = QNIL;
+static mut UM_ORIG_REL_CAST_SCHEMA48: VALUE = QNIL;
+static mut UM_ORIG_REL_VALUE_PRED48: VALUE = QNIL;
+static mut UM_ORIG_AP_INIT48: VALUE = QNIL;
+static mut UM_ORIG_AP_LOADED48: VALUE = QNIL;
+static mut UM_ORIG_AP_TARGET48: VALUE = QNIL;
+static mut UM_ORIG_AP_SET_TARGET48: VALUE = QNIL;
+static mut UM_ORIG_AP_RESET48: VALUE = QNIL;
+static mut UM_ORIG_RL_EXCEEDED48: VALUE = QNIL;
+static mut UM_ORIG_PARAMS_WRAP48: VALUE = QNIL;
+static mut UM_ORIG_VH_CAPTURE48: VALUE = QNIL;
+
+static mut ASSOC_INSTALLED48: bool = false;
+static mut ASSOC_FAST_OK48: bool = false;
+static mut ASSOC_EPOCH48: u64 = u64::MAX;
+static mut MS_INCR_OK48: bool = false;
+static mut MS_INCR_EPOCH48: u64 = u64::MAX;
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_empty_frozen_hash48() -> VALUE {
+    if nil_p(EMPTY_FROZEN_HASH48) {
+        let eh = rb_hash_new();
+        rb_obj_freeze(eh);
+        rubun_gc_pin(eh);
+        EMPTY_FROZEN_HASH48 = eh;
+    }
+    EMPTY_FROZEN_HASH48
+}
+
+#[inline(always)]
+unsafe fn is_utf8_or_ascii_str48(v: VALUE) -> bool {
+    if !exact_str_p(v) {
+        return false;
+    }
+    let idx = rb_enc_get_index(v);
+    idx == rb_utf8_encindex() || idx == rb_usascii_encindex()
+}
+
+#[inline]
+unsafe fn is_sqlite_adapter_active48() -> bool {
+    if nil_p(M_ACTIVE_RECORD32) || nil_p(M_SQLITE_ADAPTER32) {
+        return false;
+    }
+    rb_funcallv(M_ACTIVE_RECORD32, ID_ADAPTER32, 0, ptr::null()) == M_SQLITE_ADAPTER32
+}
+
+// ── W48-3: Single-pass UTF-8-safe SQL Bind Sanitizer ─────────────────────────
+
+unsafe fn escape_sql_bind_into_buf48(v: VALUE, out: &mut Vec<u8>, depth: u8) -> bool {
+    if nil_p(v) {
+        out.extend_from_slice(b"NULL");
+        return true;
+    }
+    if fixnum_p(v) {
+        let mut nbuf = [0u8; 24];
+        let nb = fmt_i64_stack(fix2long(v), &mut nbuf);
+        out.extend_from_slice(nb);
+        return true;
+    }
+    if v == QTRUE {
+        out.push(b'1');
+        return true;
+    }
+    if v == QFALSE {
+        out.push(b'0');
+        return true;
+    }
+    if is_utf8_or_ascii_str48(v) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+        if sb.contains(&0) {
+            // Let adapter handle NUL bytes if any
+            if nil_p(C_AR_BASE44) {
+                return false;
+            }
+            let esc = rb_funcallv(C_AR_BASE44, ID_ESCAPE_SQL_BIND48, 1, &v);
+            if !exact_str_p(esc) {
+                return false;
+            }
+            let eb = std::slice::from_raw_parts(rstring_ptr(esc), rstring_len(esc) as usize);
+            out.extend_from_slice(eb);
+            return true;
+        }
+        out.push(b'\'');
+        let mut start = 0usize;
+        for (i, &b) in sb.iter().enumerate() {
+            if b == b'\'' {
+                out.extend_from_slice(&sb[start..i]);
+                out.extend_from_slice(b"''");
+                start = i + 1;
+            }
+        }
+        out.extend_from_slice(&sb[start..]);
+        out.push(b'\'');
+        return true;
+    }
+    if exact_ary_p(v) && depth < 4 {
+        let n = rarray_len(v);
+        if n == 0 {
+            out.extend_from_slice(b"NULL");
+            return true;
+        }
+        for i in 0..n {
+            if i > 0 {
+                out.extend_from_slice(b", ");
+            }
+            let el = rarray_aref(v, i);
+            if !escape_sql_bind_into_buf48(el, out, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if nil_p(C_AR_BASE44) {
+        return false;
+    }
+    let esc = rb_funcallv(C_AR_BASE44, ID_ESCAPE_SQL_BIND48, 1, &v);
+    if !exact_str_p(esc) {
+        return false;
+    }
+    let eb = std::slice::from_raw_parts(rstring_ptr(esc), rstring_len(esc) as usize);
+    out.extend_from_slice(eb);
+    true
+}
+
+unsafe fn sanitize_sql_named_impl48(sql: VALUE, values: VALUE, raise_missing: bool) -> Option<VALUE> {
+    if !is_utf8_or_ascii_str48(sql) || !exact_hash_p(values) || !is_sqlite_adapter_active48() {
+        return None;
+    }
+    let sb = std::slice::from_raw_parts(rstring_ptr(sql), rstring_len(sql) as usize);
+    let n = sb.len();
+    if n == 0 {
+        return Some(rb_utf8_str_new(ptr::null(), 0));
+    }
+    if !sb.contains(&b':') {
+        return Some(rb_utf8_str_new(sb.as_ptr() as *const c_char, n as c_long));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(n + 64);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let ch = sb[i];
+        if ch == b'\'' || ch == b'"' {
+            let quote = ch;
+            i += 1;
+            while i < n {
+                let c = sb[i];
+                i += 1;
+                if c == quote {
+                    if i < n && sb[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if ch == b':' {
+            if i + 1 < n && sb[i + 1] == b':' {
+                i += 2;
+            } else if (i == 0 || sb[i - 1] != b':')
+                && i + 1 < n
+                && (sb[i + 1].is_ascii_alphabetic() || sb[i + 1] == b'_')
+            {
+                let start = i + 1;
+                let mut j = start;
+                while j < n && (sb[j].is_ascii_alphanumeric() || sb[j] == b'_') {
+                    j += 1;
+                }
+                let klen = j - start;
+                let kptr = sb.as_ptr().add(start) as *const c_char;
+                let ksym = id2sym(rb_intern2(kptr, klen as c_long));
+                let mut bound = rb_hash_lookup2(values, ksym, QUNDEF);
+                if bound == QUNDEF {
+                    let kstr = rb_utf8_str_new(kptr, klen as c_long);
+                    bound = rb_hash_lookup2(values, kstr, QUNDEF);
+                }
+                if bound == QUNDEF {
+                    if raise_missing {
+                        return None;
+                    }
+                    i = j;
+                } else {
+                    out.extend_from_slice(&sb[copied..i]);
+                    if !escape_sql_bind_into_buf48(bound, &mut out, 0) {
+                        return None;
+                    }
+                    copied = j;
+                    i = j;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if copied < n {
+        out.extend_from_slice(&sb[copied..n]);
+    }
+    Some(rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long))
+}
+
+unsafe fn sanitize_sql_positional_impl48(sql: VALUE, stmt_ary: VALUE) -> Option<VALUE> {
+    if !is_utf8_or_ascii_str48(sql) || !is_sqlite_adapter_active48() {
+        return None;
+    }
+    let sb = std::slice::from_raw_parts(rstring_ptr(sql), rstring_len(sql) as usize);
+    let n = sb.len();
+    if n == 0 {
+        return Some(rb_utf8_str_new(ptr::null(), 0));
+    }
+    if !sb.contains(&b'?') {
+        return Some(rb_utf8_str_new(sb.as_ptr() as *const c_char, n as c_long));
+    }
+    let stmt_len = rarray_len(stmt_ary);
+    let mut out: Vec<u8> = Vec::with_capacity(n + 64);
+    let mut copied = 0usize;
+    let mut bind: isize = 1;
+    let mut i = 0usize;
+    while i < n {
+        let ch = sb[i];
+        if ch == b'\'' || ch == b'"' {
+            let quote = ch;
+            i += 1;
+            while i < n {
+                let c = sb[i];
+                i += 1;
+                if c == quote {
+                    if i < n && sb[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if ch == b'?' {
+            out.extend_from_slice(&sb[copied..i]);
+            if bind < stmt_len {
+                let val = rarray_aref(stmt_ary, bind);
+                bind += 1;
+                if !escape_sql_bind_into_buf48(val, &mut out, 0) {
+                    return None;
+                }
+            }
+            copied = i + 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if copied < n {
+        out.extend_from_slice(&sb[copied..n]);
+    }
+    Some(rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long))
+}
+
+unsafe extern "C" fn rubun_ar_sanitize_sql_named48(self_val: VALUE, sql: VALUE, values: VALUE) -> VALUE {
+    if let Some(res) = sanitize_sql_named_impl48(sql, values, true) {
+        return res;
+    }
+    call_orig_um2(UM_ORIG_AR_SANITIZE_NAMED48, self_val, sql, values)
+}
+
+unsafe extern "C" fn rubun_ar_sanitize_sql48_with_um(self_val: VALUE, stmt: VALUE, orig_um: VALUE) -> VALUE {
+    if exact_ary_p(stmt) {
+        let len = rarray_len(stmt);
+        if len == 0 {
+            return rb_utf8_str_new(ptr::null(), 0);
+        }
+        let sql = rarray_aref(stmt, 0);
+        if exact_str_p(sql) {
+            if len == 2 {
+                let v1 = rarray_aref(stmt, 1);
+                if exact_hash_p(v1) {
+                    if let Some(res) = sanitize_sql_named_impl48(sql, v1, true) {
+                        return res;
+                    }
+                    return call_orig_um1(orig_um, self_val, stmt);
+                }
+            }
+            if let Some(res) = sanitize_sql_positional_impl48(sql, stmt) {
+                return res;
+            }
+        }
+    }
+    call_orig_um1(orig_um, self_val, stmt)
+}
+
+unsafe extern "C" fn rubun_ar_sanitize_sql48(self_val: VALUE, stmt: VALUE) -> VALUE {
+    rubun_ar_sanitize_sql48_with_um(self_val, stmt, UM_ORIG_AR_SANITIZE_SQL48)
+}
+
+unsafe extern "C" fn rubun_ar_sanitize_sql_ary48(self_val: VALUE, stmt: VALUE) -> VALUE {
+    rubun_ar_sanitize_sql48_with_um(self_val, stmt, UM_ORIG_AR_SANITIZE_SQL_ARY48)
+}
+
+unsafe extern "C" fn rubun_rel_subst_named_binds48(self_val: VALUE, sql: VALUE, binds: VALUE) -> VALUE {
+    if exact_str_p(sql) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(sql), rstring_len(sql) as usize);
+        if !sb.contains(&b':') {
+            return sql;
+        }
+        if let Some(res) = sanitize_sql_named_impl48(sql, binds, false) {
+            return res;
+        }
+    }
+    call_orig_um2(UM_ORIG_REL_SUBST_NAMED48, self_val, sql, binds)
+}
+
+// ── W48-5: Native Relation Predicates & Schema Value Casting ─────────────────
+
+unsafe extern "C" fn rubun_rel_uuid_qcol48(self_val: VALUE, col: VALUE) -> VALUE {
+    if exact_str_p(col) {
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+                return match sc.strip_own_prefix(cb) {
+                    Some(name) if sc.uuid_query_cols.contains(name) => QTRUE,
+                    _ => QFALSE,
+                };
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_REL_UUID_QCOL48, self_val, col)
+}
+
+unsafe extern "C" fn rubun_rel_int_lim48(self_val: VALUE, col: VALUE) -> VALUE {
+    if exact_str_p(col) {
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+                let lim = match sc.strip_own_prefix(cb) {
+                    Some(name) => sc.int_limit(name) as i64,
+                    None => 0,
+                };
+                return long2fix(lim);
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_REL_INT_LIM48, self_val, col)
+}
+
+unsafe extern "C" fn rubun_rel_cast_schema_val48(self_val: VALUE, val: VALUE, col: VALUE) -> VALUE {
+    if nil_p(val) {
+        return QNIL;
+    }
+    if nil_p(col) {
+        return val;
+    }
+    if symbol_p(col) || exact_str_p(col) {
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                let cs = if symbol_p(col) { rb_sym2str(col) } else { col };
+                let cb = std::slice::from_raw_parts(rstring_ptr(cs), rstring_len(cs) as usize);
+                if sc.bool_cols.contains(cb) {
+                    if val == QTRUE || val == QFALSE {
+                        return val;
+                    }
+                    if fixnum_p(val) {
+                        return if fix2long(val) != 0 { QTRUE } else { QFALSE };
+                    }
+                    return call_orig_um2(UM_ORIG_REL_CAST_SCHEMA48, self_val, val, col);
+                }
+                if sc.time_cols.contains(cb) {
+                    if exact_str_p(val) && PARSE_PRESENT_HOOKS_OK45 && !nil_p(M_ACTIVE_SUPPORT) {
+                        return rubun_as_parse_db_time(M_ACTIVE_SUPPORT, val);
+                    }
+                    return call_orig_um2(UM_ORIG_REL_CAST_SCHEMA48, self_val, val, col);
+                }
+                if sc.date_cols.contains(cb) || sc.decimal_cols.contains(cb) {
+                    return call_orig_um2(UM_ORIG_REL_CAST_SCHEMA48, self_val, val, col);
+                }
+                return val;
+            }
+        }
+    }
+    call_orig_um2(UM_ORIG_REL_CAST_SCHEMA48, self_val, val, col)
+}
+
+unsafe extern "C" fn rubun_rel_value_pred48(self_val: VALUE, col: VALUE, qcol: VALUE, val: VALUE) -> VALUE {
+    if exact_str_p(col) && exact_str_p(qcol) && is_sqlite_adapter_active48() {
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+                let qb = std::slice::from_raw_parts(rstring_ptr(qcol), rstring_len(qcol) as usize);
+                if let Some(own) = sc.strip_own_prefix(cb) {
+                    if !sc.is_coded(own) && !sc.is_enum(own) && !sc.uuid_query_cols.contains(own) {
+                        if nil_p(val) {
+                            let mut out = Vec::with_capacity(qb.len() + 8);
+                            out.extend_from_slice(qb);
+                            out.extend_from_slice(b" IS NULL");
+                            return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                        }
+                        let lim = sc.int_limit(own);
+                        if fixnum_p(val) {
+                            let iv = fix2long(val);
+                            if lim == 4 && (iv < -2147483648 || iv > 2147483647) {
+                                return FSTR_1_EQ_0_47;
+                            }
+                            let mut nbuf = [0u8; 24];
+                            let nb = fmt_i64_stack(iv, &mut nbuf);
+                            let mut out = Vec::with_capacity(qb.len() + nb.len() + 5);
+                            out.extend_from_slice(qb);
+                            out.extend_from_slice(b" = \x01");
+                            out.extend_from_slice(nb);
+                            out.push(b'\x02');
+                            return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                        }
+                        if (val == QTRUE || val == QFALSE) && lim == 0 {
+                            let mut out = Vec::with_capacity(qb.len() + 6);
+                            out.extend_from_slice(qb);
+                            out.extend_from_slice(if val == QTRUE { b" = \x011\x02" } else { b" = \x010\x02" });
+                            return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                        }
+                        if lim == 0 && !sc.is_bool(own) && is_utf8_or_ascii_str48(val) {
+                            let vb = std::slice::from_raw_parts(rstring_ptr(val), rstring_len(val) as usize);
+                            if !vb.contains(&0) && !vb.contains(&1) && !vb.contains(&2) {
+                                let mut out = Vec::with_capacity(qb.len() + vb.len() + 8);
+                                out.extend_from_slice(qb);
+                                out.extend_from_slice(b" = \x01'");
+                                let mut start = 0usize;
+                                for (i, &b) in vb.iter().enumerate() {
+                                    if b == b'\'' {
+                                        out.extend_from_slice(&vb[start..i]);
+                                        out.extend_from_slice(b"''");
+                                        start = i + 1;
+                                    }
+                                }
+                                out.extend_from_slice(&vb[start..]);
+                                out.extend_from_slice(b"'\x02");
+                                return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let av = [col, qcol, val];
+    call_orig_um_kw(UM_ORIG_REL_VALUE_PRED48, self_val, 3, av.as_ptr())
+}
+
+// ── W48-6: Cached AssociationProxy + RateLimiter + Params.wrap ───────────────
+
+#[derive(Clone, Copy)]
+struct AssocSlot48 {
+    loaded_iv: ID,
+    cache_iv: ID,
+    loaded_sym: VALUE,
+    cache_sym: VALUE,
+    reader_str: VALUE,
+    name_str: VALUE,
+}
+
+static mut ASSOC_SLOTS48: Option<HashMap<(VALUE, ID), AssocSlot48>> = None;
+static mut ASSOC_SLOTS_EPOCH48: u64 = u64::MAX;
+
+#[inline]
+unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
+    let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ASSOC_SLOTS_EPOCH48 != ep {
+        ASSOC_SLOTS_EPOCH48 = ep;
+        if let Some(ref mut m) = ASSOC_SLOTS48 {
+            m.clear();
+        }
+    }
+    let map = ASSOC_SLOTS48.get_or_insert_with(HashMap::new);
+    if let Some(&slot) = map.get(&(owner_cls, name_id)) {
+        return slot;
+    }
+    let ns = rb_sym2str(id2sym(name_id));
+    let nb = std::slice::from_raw_parts(rstring_ptr(ns), rstring_len(ns) as usize);
+
+    let (loaded_iv, cache_iv, reader_bytes): (ID, ID, Vec<u8>) = if nb.starts_with(b"rich_text_") {
+        let mut pred = Vec::with_capacity(nb.len() + 9);
+        pred.extend_from_slice(nb);
+        pred.extend_from_slice(b"_loaded?\0");
+        let pred_sym = id2sym(rb_intern(pred.as_ptr() as *const c_char));
+        if rtest(rb_funcallv(owner_cls, ID_METHOD_DEFINED_P48, 1, &pred_sym)) {
+            let attr = &nb[b"rich_text_".len()..];
+            let mut l = Vec::with_capacity(attr.len() + 21);
+            l.extend_from_slice(b"@__rich_text_");
+            l.extend_from_slice(attr);
+            l.extend_from_slice(b"_loaded\0");
+            let mut c = Vec::with_capacity(attr.len() + 14);
+            c.extend_from_slice(b"@__rich_text_");
+            c.extend_from_slice(attr);
+            c.push(0);
+            (
+                rb_intern(l.as_ptr() as *const c_char),
+                rb_intern(c.as_ptr() as *const c_char),
+                nb.to_vec(),
+            )
+        } else {
+            let mut l = Vec::with_capacity(nb.len() + 9);
+            l.push(b'@');
+            l.extend_from_slice(nb);
+            l.extend_from_slice(b"_loaded\0");
+            let mut c = Vec::with_capacity(nb.len() + 8);
+            c.push(b'@');
+            c.extend_from_slice(nb);
+            c.extend_from_slice(b"_cache\0");
+            (
+                rb_intern(l.as_ptr() as *const c_char),
+                rb_intern(c.as_ptr() as *const c_char),
+                nb.to_vec(),
+            )
+        }
+    } else {
+        let mut pred = Vec::with_capacity(nb.len() + 19);
+        pred.extend_from_slice(b"rich_text_");
+        pred.extend_from_slice(nb);
+        pred.extend_from_slice(b"_loaded?\0");
+        let pred_sym = id2sym(rb_intern(pred.as_ptr() as *const c_char));
+        if rtest(rb_funcallv(owner_cls, ID_METHOD_DEFINED_P48, 1, &pred_sym)) {
+            let mut l = Vec::with_capacity(nb.len() + 21);
+            l.extend_from_slice(b"@__rich_text_");
+            l.extend_from_slice(nb);
+            l.extend_from_slice(b"_loaded\0");
+            let mut c = Vec::with_capacity(nb.len() + 14);
+            c.extend_from_slice(b"@__rich_text_");
+            c.extend_from_slice(nb);
+            c.push(0);
+            let mut r = Vec::with_capacity(nb.len() + 10);
+            r.extend_from_slice(b"rich_text_");
+            r.extend_from_slice(nb);
+            (
+                rb_intern(l.as_ptr() as *const c_char),
+                rb_intern(c.as_ptr() as *const c_char),
+                r,
+            )
+        } else {
+            let mut l = Vec::with_capacity(nb.len() + 9);
+            l.push(b'@');
+            l.extend_from_slice(nb);
+            l.extend_from_slice(b"_loaded\0");
+            let mut c = Vec::with_capacity(nb.len() + 8);
+            c.push(b'@');
+            c.extend_from_slice(nb);
+            c.extend_from_slice(b"_cache\0");
+            (
+                rb_intern(l.as_ptr() as *const c_char),
+                rb_intern(c.as_ptr() as *const c_char),
+                nb.to_vec(),
+            )
+        }
+    };
+
+    let reader_str = pin_fstr(&reader_bytes);
+    let name_str = pin_fstr(nb);
+    let slot = AssocSlot48 {
+        loaded_iv,
+        cache_iv,
+        loaded_sym: id2sym(loaded_iv),
+        cache_sym: id2sym(cache_iv),
+        reader_str,
+        name_str,
+    };
+    if map.len() < 1024 {
+        map.insert((owner_cls, name_id), slot);
+    }
+    slot
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_assoc_loaded_p48(owner: VALUE, name_sym: VALUE) -> VALUE {
+    if ASSOC_INSTALLED48
+        && !special_const_p(owner)
+        && symbol_p(name_sym)
+        && !nil_p(C_AR_BASE44)
+        && stock_ruby_or_aot_active40(
+            C_AR_BASE44,
+            ID_ASSOCIATION48,
+            b"active_record_bang.rb",
+            ptr::addr_of_mut!(ASSOC_EPOCH48),
+            ptr::addr_of_mut!(ASSOC_FAST_OK48),
+        )
+        && rtest(rb_obj_is_kind_of(owner, C_AR_BASE44))
+    {
+        let cls = rb_obj_class(owner);
+        if rbasic_class(owner) == cls {
+            let slot = get_assoc_slot48(cls, rb_sym2id(name_sym));
+            return if rtest(rb_attr_get(owner, slot.loaded_iv)) { QTRUE } else { QFALSE };
+        }
+    }
+    QUNDEF
+}
+
+unsafe extern "C" fn rubun_ap_init48(self_val: VALUE, owner: VALUE, name: VALUE) -> VALUE {
+    if !special_const_p(owner) && (symbol_p(name) || exact_str_p(name)) {
+        let name_id = if symbol_p(name) {
+            rb_sym2id(name)
+        } else {
+            let ptr = rstring_ptr(name) as *const c_char;
+            let len = rstring_len(name) as c_long;
+            rb_intern2(ptr, len)
+        };
+        let cls = rb_obj_class(owner);
+        let slot = get_assoc_slot48(cls, name_id);
+        rb_ivar_set(self_val, IV_AP_OWNER48, owner);
+        rb_ivar_set(self_val, IV_AP_NAME48, slot.name_str);
+        rb_ivar_set(self_val, IV_AP_LOADED_IV48, slot.loaded_sym);
+        rb_ivar_set(self_val, IV_AP_CACHE_IV48, slot.cache_sym);
+        rb_ivar_set(self_val, IV_AP_READER48, slot.reader_str);
+        return self_val;
+    }
+    call_orig_um2(UM_ORIG_AP_INIT48, self_val, owner, name)
+}
+
+unsafe extern "C" fn rubun_ap_loaded48(self_val: VALUE) -> VALUE {
+    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
+    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
+    if !special_const_p(owner) && symbol_p(liv) {
+        return if rtest(rb_attr_get(owner, rb_sym2id(liv))) { QTRUE } else { QFALSE };
+    }
+    call_orig_um0(UM_ORIG_AP_LOADED48, self_val)
+}
+
+unsafe extern "C" fn rubun_ap_target48(self_val: VALUE) -> VALUE {
+    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
+    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
+    let civ = rb_attr_get(self_val, IV_AP_CACHE_IV48);
+    if !special_const_p(owner) && symbol_p(liv) && symbol_p(civ) {
+        return if rtest(rb_attr_get(owner, rb_sym2id(liv))) {
+            rb_attr_get(owner, rb_sym2id(civ))
+        } else {
+            QNIL
+        };
+    }
+    call_orig_um0(UM_ORIG_AP_TARGET48, self_val)
+}
+
+unsafe extern "C" fn rubun_ap_set_target48(self_val: VALUE, val: VALUE) -> VALUE {
+    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
+    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
+    let civ = rb_attr_get(self_val, IV_AP_CACHE_IV48);
+    if !special_const_p(owner) && symbol_p(liv) && symbol_p(civ) {
+        rb_ivar_set(owner, rb_sym2id(civ), val);
+        rb_ivar_set(owner, rb_sym2id(liv), QTRUE);
+        return val;
+    }
+    call_orig_um1(UM_ORIG_AP_SET_TARGET48, self_val, val)
+}
+
+unsafe extern "C" fn rubun_ap_reset48(self_val: VALUE) -> VALUE {
+    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
+    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
+    let civ = rb_attr_get(self_val, IV_AP_CACHE_IV48);
+    if !special_const_p(owner) && symbol_p(liv) && symbol_p(civ) {
+        rb_ivar_set(owner, rb_sym2id(liv), QFALSE);
+        rb_ivar_set(owner, rb_sym2id(civ), QNIL);
+        return QNIL;
+    }
+    call_orig_um0(UM_ORIG_AP_RESET48, self_val)
+}
+
+unsafe extern "C" fn rubun_rl_exceeded48(self_val: VALUE, store: VALUE, key: VALUE, within: VALUE, to: VALUE) -> VALUE {
+    if !special_const_p(store)
+        && !nil_p(C_MEMORY_STORE48)
+        && rbasic_class(store) == C_MEMORY_STORE48
+        && stock_ruby_or_aot_active40(
+            C_MEMORY_STORE48,
+            ID_INCREMENT48,
+            b"rails_cache.rb",
+            ptr::addr_of_mut!(MS_INCR_EPOCH48),
+            ptr::addr_of_mut!(MS_INCR_OK48),
+        )
+        && exact_str_p(key)
+        && fixnum_p(within)
+        && fixnum_p(to)
+    {
+        let cnt = rubun_ms_increment_str46(store, key, long2fix(1), within);
+        if nil_p(cnt) {
+            return QFALSE;
+        }
+        if fixnum_p(cnt) {
+            return if fix2long(cnt) > fix2long(to) { QTRUE } else { QFALSE };
+        }
+    }
+    let av = [store, key, within, to];
+    call_orig_um_kw(UM_ORIG_RL_EXCEEDED48, self_val, 4, av.as_ptr())
+}
+
+unsafe extern "C" fn rubun_params_wrap48(
+    self_val: VALUE,
+    params: VALUE,
+    request: VALUE,
+    key: VALUE,
+    use_include: VALUE,
+    include: VALUE,
+    exclude: VALUE,
+) -> VALUE {
+    if nil_p(request) {
+        return params;
+    }
+    if exact_hash_p(params) && rb_hash_lookup2(params, key, QUNDEF) != QUNDEF {
+        return params;
+    }
+    if !special_const_p(request) && rb_respond_to(request, ID_ENV48) != 0 {
+        let env = rb_funcallv(request, ID_ENV48, 0, ptr::null());
+        if exact_hash_p(env) {
+            let ct = rb_hash_lookup2(env, FSTR_CONTENT_TYPE48, QNIL);
+            if nil_p(ct) || (exact_str_p(ct) && rstring_len(ct) == 0) {
+                return params;
+            }
+        }
+    }
+    let av = [params, request, key, use_include, include, exclude];
+    call_orig_um_kw(UM_ORIG_PARAMS_WRAP48, self_val, 6, av.as_ptr())
+}
+
+unsafe fn install_wave48_fastpaths() {
+    // W48-3: ActiveRecord::Base SQL bind sanitizers + Relation#substitute_named_binds
+    if !fast_skipped("w48_sanitize_sql") && !nil_p(C_AR_BASE44) {
+        let sc_base = rb_singleton_class(C_AR_BASE44);
+        if stock_method(sc_base, rb_intern(c"_sanitize_sql_named".as_ptr()), b"active_record_bang.rb") {
+            install_own_hook(sc_base, C_AR_BASE44, true, false, b"_sanitize_sql_named\0", rubun_ar_sanitize_sql_named48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_NAMED48));
+        }
+        if stock_method(sc_base, rb_intern(c"sanitize_sql".as_ptr()), b"active_record_bang.rb") {
+            install_own_hook(sc_base, C_AR_BASE44, true, false, b"sanitize_sql\0", rubun_ar_sanitize_sql48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL48));
+        }
+        if stock_method(sc_base, rb_intern(c"sanitize_sql_array".as_ptr()), b"active_record_bang.rb") {
+            install_own_hook(sc_base, C_AR_BASE44, true, false, b"sanitize_sql_array\0", rubun_ar_sanitize_sql_ary48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL_ARY48));
+        }
+    }
+
+    // W48-5: ActiveRecord::Relation predicates & cast_schema_value
+    if !nil_p(M_ACTIVE_RECORD32) {
+        let id_rel = rb_intern(c"Relation".as_ptr());
+        if const_ready(M_ACTIVE_RECORD32, id_rel) {
+            let c_rel = rb_const_get_at(M_ACTIVE_RECORD32, id_rel);
+            if rb_type_p(c_rel, RUBY_T_CLASS) {
+                if !fast_skipped("w48_sanitize_sql")
+                    && stock_method(c_rel, rb_intern(c"substitute_named_binds".as_ptr()), b"active_record_relation_ext.rb")
+                {
+                    install_own_hook(c_rel, c_rel, false, false, b"substitute_named_binds\0", rubun_rel_subst_named_binds48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_SUBST_NAMED48));
+                }
+                if !fast_skipped("w48_relation") {
+                    if stock_method(c_rel, rb_intern(c"uuid_query_column?".as_ptr()), b"active_record/relation.rb") {
+                        install_own_hook(c_rel, c_rel, false, false, b"uuid_query_column?\0", rubun_rel_uuid_qcol48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_UUID_QCOL48));
+                    }
+                    if stock_method(c_rel, rb_intern(c"integer_query_limit".as_ptr()), b"active_record/relation.rb") {
+                        install_own_hook(c_rel, c_rel, false, false, b"integer_query_limit\0", rubun_rel_int_lim48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT_LIM48));
+                    }
+                    if stock_method(c_rel, rb_intern(c"cast_schema_value".as_ptr()), b"active_record/relation.rb") {
+                        install_own_hook(c_rel, c_rel, false, true, b"cast_schema_value\0", rubun_rel_cast_schema_val48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_CAST_SCHEMA48));
+                    }
+                    if stock_method(c_rel, rb_intern(c"value_predicate".as_ptr()), b"active_record/relation.rb") {
+                        install_own_hook(c_rel, c_rel, false, false, b"value_predicate\0", rubun_rel_value_pred48 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_VALUE_PRED48));
+                    }
+                }
+            }
+        }
+
+        // W48-6a: ActiveRecord::Associations::AssociationProxy
+        if !fast_skipped("w48_assoc_proxy") {
+            let id_assocs = rb_intern(c"Associations".as_ptr());
+            if const_ready(M_ACTIVE_RECORD32, id_assocs) {
+                let m_assocs = rb_const_get_at(M_ACTIVE_RECORD32, id_assocs);
+                let id_ap = rb_intern(c"AssociationProxy".as_ptr());
+                if const_ready(m_assocs, id_ap) {
+                    let c_ap = rb_const_get_at(m_assocs, id_ap);
+                    if rb_type_p(c_ap, RUBY_T_CLASS)
+                        && stock_method(c_ap, rb_intern(c"loaded?".as_ptr()), b"active_record_bang.rb")
+                    {
+                        install_own_hook(c_ap, c_ap, false, true, b"initialize\0", rubun_ap_init48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AP_INIT48));
+                        install_own_hook(c_ap, c_ap, false, false, b"loaded?\0", rubun_ap_loaded48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_LOADED48));
+                        install_own_hook(c_ap, c_ap, false, false, b"target\0", rubun_ap_target48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_TARGET48));
+                        install_own_hook(c_ap, c_ap, false, false, b"target=\0", rubun_ap_set_target48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AP_SET_TARGET48));
+                        install_own_hook(c_ap, c_ap, false, false, b"reset\0", rubun_ap_reset48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_RESET48));
+                        if !nil_p(C_AR_BASE44) && stock_method(C_AR_BASE44, ID_ASSOCIATION48, b"active_record_bang.rb") {
+                            ASSOC_EPOCH48 = rubun_epoch_for_id(ID_ASSOCIATION48);
+                            ASSOC_FAST_OK48 = true;
+                            ASSOC_INSTALLED48 = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // W48-6b: ActionController::RateLimiter.exceeded?
+    if !fast_skipped("w48_rate_limiter") && !nil_p(M_ACTION_CONTROLLER32) && !nil_p(C_MEMORY_STORE48) {
+        if stock_method(C_MEMORY_STORE48, ID_INCREMENT48, b"rails_cache.rb") {
+            MS_INCR_EPOCH48 = rubun_epoch_for_id(ID_INCREMENT48);
+            MS_INCR_OK48 = true;
+            let id_rl = rb_intern(c"RateLimiter".as_ptr());
+            if const_ready(M_ACTION_CONTROLLER32, id_rl) {
+                let m_rl = rb_const_get_at(M_ACTION_CONTROLLER32, id_rl);
+                let sc_rl = rb_singleton_class(m_rl);
+                if stock_method(sc_rl, rb_intern(c"exceeded?".as_ptr()), b"rate_limiter.rb") {
+                    install_own_hook(sc_rl, m_rl, true, false, b"exceeded?\0", rubun_rl_exceeded48 as *const c_void, 4, ptr::addr_of_mut!(UM_ORIG_RL_EXCEEDED48));
+                }
+            }
+        }
+    }
+
+    // W48-6c: Params.wrap
+    if !fast_skipped("w48_params_wrap") {
+        let id_params = rb_intern(c"Params".as_ptr());
+        if const_ready(rb_cObject, id_params) {
+            let m_params = rb_const_get_at(rb_cObject, id_params);
+            let sc_params = rb_singleton_class(m_params);
+            if stock_method(sc_params, rb_intern(c"wrap".as_ptr()), b"params.rb") {
+                install_own_hook(sc_params, m_params, true, false, b"wrap\0", rubun_params_wrap48 as *const c_void, 6, ptr::addr_of_mut!(UM_ORIG_PARAMS_WRAP48));
+            }
+        }
+    }
+
+    // W48-6d: ActionView::ViewHelpers.capture
+    if !fast_skipped("w48_vh_capture") {
+        let id_av = rb_intern(c"ActionView".as_ptr());
+        if const_ready(rb_cObject, id_av) {
+            let m_av = rb_const_get_at(rb_cObject, id_av);
+            let id_vh = rb_intern(c"ViewHelpers".as_ptr());
+            if const_ready(m_av, id_vh) {
+                let m_vh = rb_const_get_at(m_av, id_vh);
+                let sc_vh = rb_singleton_class(m_vh);
+                if stock_method(sc_vh, rb_intern(c"capture".as_ptr()), b"action_view/view_helpers_ext.rb") {
+                    install_own_hook(sc_vh, m_vh, true, false, b"capture\0", rubun_vh_capture48 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_CAPTURE48));
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn rubun_vh_capture48(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if argc != 0 || rb_block_given_p() == 0 {
+        return call_orig_um_kw(UM_ORIG_VH_CAPTURE48, self_val, argc, argv);
+    }
+    let val = rb_yield_values2(0, ptr::null());
+    if exact_str_p(val) {
+        return val;
+    }
+    if rtest(rb_obj_is_kind_of(val, rb_cString)) {
+        return rb_funcallv(val, rubun_id_to_s, 0, ptr::null());
+    }
+    rb_utf8_str_new(ptr::null(), 0)
 }

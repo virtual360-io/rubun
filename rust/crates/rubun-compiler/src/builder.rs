@@ -599,7 +599,55 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
             let (hints, _raw) = TypeHints::load_file(Path::new(p))?;
             if hints.is_empty() { None } else { Some(hints) }
         }
-        None => None,
+        None => {
+            // Wave 48-2: Automatically ingest `sig/**/*.rbs` when present in the project root
+            // (either `--rails-app <dir>/sig`, `--root <dir>/sig`, or a sibling `sig/` directory above the input files).
+            let mut found_sig: Option<PathBuf> = cfg
+                .rails_app_dir
+                .as_ref()
+                .or(cfg.root_dir.as_ref())
+                .map(|d| Path::new(d).join("sig"))
+                .filter(|p| p.is_dir());
+            if found_sig.is_none() {
+                let first_path = groups
+                    .get(&None)
+                    .and_then(|g| g.files.first())
+                    .map(|f| f.path.as_str())
+                    .or_else(|| {
+                        groups
+                            .values()
+                            .next()
+                            .and_then(|g| g.files.first())
+                            .map(|f| f.path.as_str())
+                    });
+                if let Some(first_src) = first_path {
+                    let canon = fs::canonicalize(first_src).unwrap_or_else(|_| PathBuf::from(first_src));
+                    let mut cur = canon.parent();
+                    for _ in 0..6 {
+                        let Some(dir) = cur else { break };
+                        let cand = dir.join("sig");
+                        if cand.is_dir() {
+                            found_sig = Some(cand);
+                            break;
+                        }
+                        cur = dir.parent();
+                    }
+                }
+            }
+            if let Some(sig_dir) = found_sig {
+                let hints = TypeHints::load_rbs_dir(&sig_dir);
+                if cfg.verbose && !hints.is_empty() {
+                    eprintln!(
+                        "[rubun] auto-loaded {} RBS classes from {}",
+                        hints.classes.len(),
+                        sig_dir.display()
+                    );
+                }
+                if hints.is_empty() { None } else { Some(hints) }
+            } else {
+                None
+            }
+        }
     };
     let schema_columns: HashSet<String> = match &cfg.rails_app_dir {
         Some(app_dir) => parse_schema_columns_from_rails_app(Path::new(app_dir)),

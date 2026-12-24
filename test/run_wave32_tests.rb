@@ -153,6 +153,10 @@ module ::Rails
         fetch(key, ttl.to_i > 0 ? { expires_in: ttl.to_i } : {}, &block)
       end
 
+      def increment(key, amount = 1, expires_in: nil)
+        increment_str(key, amount, expires_in.to_i)
+      end
+
       def increment_str(key, amount, ttl)
         k = key.to_s
         s = shard_of(k)
@@ -650,6 +654,24 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
         @__fallback_proj_width = (@__fallback_proj_width || 0) + 1
         sql.split(",").length
       end
+      def uuid_query_column?(col)
+        @__fallback_uuid = (@__fallback_uuid || 0) + 1
+        !col.include?(".") && @model.schema_uuid_columns.include?(col.to_sym)
+      end
+      def integer_query_limit(col)
+        @__fallback_int_lim = (@__fallback_int_lim || 0) + 1
+        return nil if col.include?(".")
+        @model.schema_integer_query_limits[col.to_sym]
+      end
+      def cast_schema_value(col, val)
+        @__fallback_cast = (@__fallback_cast || 0) + 1
+        val
+      end
+      def value_predicate(col, qcol, val)
+        @__fallback_val_pred = (@__fallback_val_pred || 0) + 1
+        return "#{qcol} IS NULL" if val.nil?
+        "#{qcol} = #{ActiveRecord.adapter.escape_value(val)}"
+      end
     end
   end
 RUBY
@@ -667,6 +689,10 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
         out = {}
         condition.each { |k, v| out[k == :owner ? :owner_id : k] = v }
         out
+      end
+      def substitute_named_binds(sql, binds)
+        @__fallback_subst_named = (@__fallback_subst_named || 0) + 1
+        ActiveRecord::Base._sanitize_sql_named(sql, binds)
       end
     end
   end
@@ -833,6 +859,10 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "action_view/view_helpers_ext.rb", 1)
       end
       def self.sanitize_to_id(name)
         name.to_s.delete("]").gsub(/[^a-zA-Z0-9\-:.]/, "_")
+      end
+      def self.capture
+        @__fallback_capture = (@__fallback_capture || 0) + 1
+        yield.to_s
       end
     end
   end
@@ -1110,10 +1140,77 @@ eval <<~'RUBY', binding, "runtime/active_record_bang.rb", 2376
         super
       end
     end
+    module Associations
+      class AssociationProxy
+        def initialize(owner, name)
+          @__fallback_ap_init = true
+          @owner = owner
+          @name = name
+        end
+        def loaded?
+          @__fallback_ap_loaded = true
+          @owner.instance_variable_get(:"@__assoc_loaded_#{@name}") == true
+        end
+        def target
+          @owner.instance_variable_get(:"@__assoc_target_#{@name}")
+        end
+        def target=(val)
+          @owner.instance_variable_set(:"@__assoc_target_#{@name}", val)
+          @owner.instance_variable_set(:"@__assoc_loaded_#{@name}", true)
+          val
+        end
+        def reset
+          @owner.instance_variable_set(:"@__assoc_target_#{@name}", nil)
+          @owner.instance_variable_set(:"@__assoc_loaded_#{@name}", false)
+          nil
+        end
+      end
+    end
     class Base
       def self._rh_snapshot_from_row(raw)
         allocate._hydrate_from_row_cols(raw)._attributes_snapshot
       end
+      def association(name)
+        ActiveRecord::Associations::AssociationProxy.new(self, name)
+      end
+      def self._sanitize_sql_named(sql, binds)
+        @__fallback_sanitize_named = (@__fallback_sanitize_named || 0) + 1
+        sql.gsub(/:([a-zA-Z_]\w*)/) { ActiveRecord.adapter.escape_value(binds[$1.to_sym]) }
+      end
+      def self.sanitize_sql(ary)
+        @__fallback_sanitize_sql = (@__fallback_sanitize_sql || 0) + 1
+        sanitize_sql_array(ary)
+      end
+      def self.sanitize_sql_array(ary)
+        @__fallback_sanitize_ary = (@__fallback_sanitize_ary || 0) + 1
+        return ary unless ary.is_a?(Array)
+        sql = ary[0]
+        return _sanitize_sql_named(sql, ary[1]) if ary.length == 2 && ary[1].is_a?(Hash)
+        idx = 1
+        sql.gsub("?") { v = ary[idx]; idx += 1; ActiveRecord.adapter.escape_value(v) }
+      end
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/rate_limiter.rb", 1
+  module ::ActionController
+    module RateLimiter
+      def self.exceeded?(store, key, within, to)
+        @__fallback_rl = (@__fallback_rl || 0) + 1
+        count = store.increment(key, 1, expires_in: within)
+        return false if count.nil?
+        count > to
+      end
+    end
+  end
+RUBY
+
+eval <<~'RUBY', binding, "runtime/params.rb", 1
+  module ::Params
+    def self.wrap(params, request, key, use_include, include_list, exclude_list)
+      @__fallback_params_wrap = (@__fallback_params_wrap || 0) + 1
+      params
     end
   end
 RUBY
@@ -1526,6 +1623,12 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         io << "<div#{ActionView::ViewHelpers.tag_attr("class", cls)}#{ActionView::ViewHelpers.nested_tag_attr("data-id", cid)}#{ActionView::ViewHelpers.nested_tag_attr("data-ok", flag)}>ok</div>"
       end
 
+      def self.w48_stream_binary_string_new(title)
+        buf = String.new
+        buf << ActionView::ViewHelpers.html_escape(title.to_s)
+        buf
+      end
+
       def self.w47_inlined_blocks(arr, h)
         s1 = arr.sum { |x| x * 2 }
         s2 = arr.sum(10) { |x| x }
@@ -1561,8 +1664,74 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
       def self.read_partial_body(m)
         m.body
       end
+
+      # Wave 48-1/2: _kwfast devirtualization, frozen empty kwrest, outer-span loop + nested inlined block
+      def self.w48_kw_target(a, b = 10, req:, opt: "def", **extra)
+        total = a + b
+        out = "#{total}:#{req}:#{opt}"
+        out = "#{out}:#{extra.size}" unless extra.empty?
+        out
+      end
+
+      def self.w48_kw_mut_extra(a, opt: 1, **extra)
+        extra[:added] = a + opt
+        extra[:added]
+      end
+
+      def self.w48_call_kwfast_self(a, r)
+        s1 = w48_kw_target(a, req: r)
+        s2 = w48_kw_target(a, 5, req: r, opt: "hi")
+        s3 = w48_kw_mut_extra(a, opt: 3)
+        [s1, s2, s3]
+      end
+
+      def self.w48_with_span(tag)
+        yield(tag)
+      end
+
+      def self.w48_outer_span_loop(items, prefix)
+        out = []
+        w48_with_span(prefix) do |span_tag|
+          items.each do |x|
+            out << "#{span_tag}:#{x * 2}"
+          end
+        end
+        out
+      end
+
+      def self.w48_assoc_loaded_check(rec)
+        rec.association(:items).loaded?
+      end
+
+      class W48TypedItem
+        attr_reader :label, :score
+        def initialize(label, score)
+          @label = label
+          @score = score
+        end
+        def format_tag(prefix:, suffix: "!")
+          "#{prefix}-#{@label}-#{@score}#{suffix}"
+        end
+      end
+
+      def self.w48_render_typed_item(item, pfx)
+        item.format_tag(prefix: pfx)
+      end
     end
   RUBY
+
+  sig_dir = File.join(tmp, "sig")
+  FileUtils.mkdir_p(sig_dir)
+  File.write(File.join(sig_dir, "w35_fixture.rbs"), <<~'RBS')
+    module W35Fixture
+      class W48TypedItem
+        attr_reader label: String
+        attr_reader score: Integer
+        def format_tag: (prefix: String, ?suffix: String) -> String
+      end
+      def self.w48_render_typed_item: (W35Fixture::W48TypedItem item, String pfx) -> String
+    end
+  RBS
 
   require src_file
   ok = system(COMPILER, "compile", "--patch-bundle", "--bundle-name", "w35_fixture", "-o", bundle_file, src_file)
@@ -2620,6 +2789,74 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   # W47-5: ViewHelpers.tag_attr & nested_tag_attr zero-alloc view buffer streaming
   assert_eq('<div class="a &amp; b" data-id="99" data-ok="true">ok</div>', W35Fixture.w47_stream_attrs(+"", "a & b", 99, true), "W47 view stream tag_attr + nested_tag_attr")
   assert_eq('<div>ok</div>', W35Fixture.w47_stream_attrs(+"", nil, nil, nil), "W47 view stream nil tag_attr skipped")
+  assert_eq("Bench &amp; Co · UTF-8", W35Fixture.w48_stream_binary_string_new("Bench & Co · UTF-8"), "W48 html_escape_append preserves ASCII-8BIT String.new fallback & UTF-8 upgrade")
+
+  # W48-1/2: _kwfast devirt, RBS auto-ingestion, outer-span loop + nested inlined block
+  assert_eq(["14:ok:def", "9:ok:hi", 7], W35Fixture.w48_call_kwfast_self(4, "ok"), "W48 _kwfast devirt + optional pos/kw + mutable kwrest")
+  assert_eq("9:ok:def:1", W35Fixture.w48_kw_target(4, 5, req: "ok", extra_key: 1), "W48 _kwfast target with extra kwrest")
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture.method(:w48_outer_span_loop)), "W48 outer-span loop promoted to NativeKernelMethod")
+  assert_eq(["p:2", "p:4", "p:6"], W35Fixture.w48_outer_span_loop([1, 2, 3], "p"), "W48 outer-span + nested inlined block Array fastpath")
+  assert_eq(["q:20", "q:40"], W35Fixture.w48_outer_span_loop(W35Fixture::CustomEach.new([10, 20]), "q"), "W48 outer-span + nested inlined block cold fallback")
+  t_item48 = W35Fixture::W48TypedItem.new("alpha", 7)
+  assert_eq("go-alpha-7!", W35Fixture.w48_render_typed_item(t_item48, "go"), "W48 auto-RBS typed receiver _kwfast call")
+  # Verify monkey-patch deopt on _kwfast typed receiver
+  orig_ft48 = W35Fixture::W48TypedItem.instance_method(:format_tag)
+  begin
+    W35Fixture::W48TypedItem.define_method(:format_tag) { |prefix:, suffix: "?"| "PATCHED:#{prefix}:#{suffix}" }
+    assert_eq("PATCHED:go:?", W35Fixture.w48_render_typed_item(t_item48, "go"), "W48 _kwfast monkey-patch deopt")
+  ensure
+    W35Fixture::W48TypedItem.define_method(:format_tag, orig_ft48)
+  end
+
+  # W48-3: Single-pass UTF-8-safe SQL bind sanitizer
+  assert_eq("SELECT * FROM t WHERE a = 1 AND b = 'x''y' AND c::text = ':skip' AND d IN (1, 2)",
+    ActiveRecord::Base._sanitize_sql_named("SELECT * FROM t WHERE a = :a AND b = :b AND c::text = ':skip' AND d IN (:d)", { a: 1, b: "x'y", d: [1, 2] }),
+    "W48 _sanitize_sql_named quotes, PG cast, Array IN")
+  assert_eq("SELECT * FROM t WHERE id = 42 AND tag = 'ação'",
+    ActiveRecord::Base.sanitize_sql(["SELECT * FROM t WHERE id = ? AND tag = ?", 42, "ação"]),
+    "W48 sanitize_sql positional UTF-8")
+  assert_eq("SELECT * FROM t WHERE id = 7 AND ok = 1",
+    ActiveRecord::Base.sanitize_sql_array(["SELECT * FROM t WHERE id = :id AND ok = :ok", { id: 7, ok: true }]),
+    "W48 sanitize_sql_array named Hash")
+  assert_eq(nil, ActiveRecord::Base.instance_variable_get(:@__fallback_sanitize_named), "W48 _sanitize_sql_named bypassed Ruby")
+  assert_eq("SELECT 1 WHERE k = 'v'", rel47.substitute_named_binds("SELECT 1 WHERE k = :k", { k: "v" }), "W48 Relation#substitute_named_binds")
+  assert_eq(nil, rel47.instance_variable_get(:@__fallback_subst_named), "W48 substitute_named_binds bypassed Ruby")
+
+  # W48-5: Native Relation predicates & cast_schema_value
+  assert_eq(false, rel47.uuid_query_column?("id"), "W48 uuid_query_column? miss")
+  assert_eq(8, rel47.integer_query_limit("id"), "W48 integer_query_limit hit")
+  assert_eq(0, rel47.integer_query_limit("name"), "W48 integer_query_limit miss returns 0")
+  assert_eq("\"items\".\"id\" = \x019\x02", rel47.value_predicate("id", '"items"."id"', 9), "W48 value_predicate int")
+  assert_eq('"items"."name" IS NULL', rel47.value_predicate("name", '"items"."name"', nil), "W48 value_predicate nil")
+  assert_eq("\"items\".\"name\" = \x01'o''k'\x02", rel47.value_predicate("name", '"items"."name"', "o'k"), "W48 value_predicate escaped string")
+  assert_eq(nil, rel47.instance_variable_get(:@__fallback_val_pred), "W48 value_predicate bypassed Ruby")
+
+  # W48-6a: Cached AssociationProxy + rubun_assoc_loaded_p48 peephole
+  ap_rec = w47_rel_model.allocate
+  assert_eq(false, W35Fixture.w48_assoc_loaded_check(ap_rec), "W48 association(:items).loaded? false before load")
+  ap = ap_rec.association(:items)
+  assert_eq(false, ap.loaded?, "W48 AssociationProxy#loaded? false")
+  ap.target = [1, 2]
+  assert_eq(true, ap.loaded?, "W48 AssociationProxy#loaded? true after target=")
+  assert_eq([1, 2], ap.target, "W48 AssociationProxy#target")
+  assert_eq(true, W35Fixture.w48_assoc_loaded_check(ap_rec), "W48 association(:items).loaded? true peephole")
+  ap.reset
+  assert_eq(false, ap.loaded?, "W48 AssociationProxy#reset clears loaded?")
+  assert_eq(nil, ap.target, "W48 AssociationProxy#reset clears target")
+  assert_eq(nil, ap.instance_variable_get(:@__fallback_ap_init), "W48 AssociationProxy bypassed Ruby init")
+  custom_assoc_rec = Struct.new(:flag) do
+    def association(_name) = Struct.new(:f) { def loaded? = f }.new(flag)
+  end
+  assert_eq(true, W35Fixture.w48_assoc_loaded_check(custom_assoc_rec.new(true)), "W48 association.loaded? peephole falls back on non-AR class")
+
+  # W48-6b/c/d: RateLimiter.exceeded?, Params.wrap, ViewHelpers.capture
+  rl_store = Rails::MemoryStore.new
+  assert_eq(false, ActionController::RateLimiter.exceeded?(rl_store, "rl:k1", 60, 2), "W48 RateLimiter 1/2 allowed")
+  assert_eq(false, ActionController::RateLimiter.exceeded?(rl_store, "rl:k1", 60, 2), "W48 RateLimiter 2/2 allowed")
+  assert_eq(true, ActionController::RateLimiter.exceeded?(rl_store, "rl:k1", 60, 2), "W48 RateLimiter 3/2 exceeded")
+  assert_eq(nil, ActionController::RateLimiter.instance_variable_get(:@__fallback_rl), "W48 RateLimiter bypassed Ruby")
+  assert_eq("captured!", ActionView::ViewHelpers.capture { "captured!" }, "W48 ViewHelpers.capture fastpath")
+  assert_eq(nil, ActionView::ViewHelpers.instance_variable_get(:@__fallback_capture), "W48 ViewHelpers.capture bypassed Ruby")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

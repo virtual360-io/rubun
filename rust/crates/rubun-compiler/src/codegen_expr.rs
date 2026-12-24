@@ -2405,6 +2405,9 @@ impl<'a> Codegen<'a> {
             return self.emit_chunked_caller_locations_find(ctx, node, &cl_call, &bnode);
         }
         if node.block().is_none() && !node.is_safe_navigation() {
+            if let Some(res) = self.try_emit_wave48_assoc_loaded(ctx, node) {
+                return res;
+            }
             if let Some(res) = self.try_emit_wave36_data_new_kw(ctx, node) {
                 return res;
             }
@@ -2540,6 +2543,11 @@ impl<'a> Codegen<'a> {
 
         if !has_splat && !has_kw {
             if let Some(devirt) = self.try_emit_devirt_call(ctx, node, recv, &name, &args) {
+                return devirt;
+            }
+        }
+        if !has_splat && has_kw && node.block().is_none() {
+            if let Some(devirt) = self.try_emit_devirt_kw_call(ctx, node, recv, &name, &args) {
                 return devirt;
             }
         }
@@ -3905,6 +3913,289 @@ impl<'a> Codegen<'a> {
                 t, guard, target_cname, vals.len(), av, recv, recv, mid, vals.len(), av
             );
         }
+        Some(t)
+    }
+
+    /// Wave 48-6: Zero-alloc `<owner>.association(:sym).loaded?` peephole.
+    /// Reads `@__assoc_loaded_<sym>` directly via `rubun_assoc_loaded_p48` without allocating
+    /// an `ActiveRecord::Associations::AssociationProxy` object, falling back to CRuby if
+    /// `association` was overridden or receiver is not a Roundhouse `ActiveRecord::Base`.
+    fn try_emit_wave48_assoc_loaded(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if cid_str(&node.name()) != "loaded?" || node.arguments().is_some() {
+            return None;
+        }
+        let inner = node.receiver()?.as_call_node()?;
+        if cid_str(&inner.name()) != "association"
+            || inner.block().is_some()
+            || inner.is_safe_navigation()
+        {
+            return None;
+        }
+        let iargs = inner.arguments()?;
+        if iargs.arguments().len() != 1 {
+            return None;
+        }
+        let sym = iargs.arguments().first()?.as_symbol_node()?;
+        let assoc_name = bytes_string(sym.unescaped());
+        if assoc_name.is_empty() {
+            return None;
+        }
+        let owner_raw = match inner.receiver() {
+            Some(r) => self.emit_expr(ctx, &r),
+            None => ctx.self_expr.clone(),
+        };
+        let owner = self.bind_tmp(ctx, &owner_raw);
+        let aid = self.intern_id(&assoc_name);
+        let id_assoc = self.intern_id("association");
+        let id_loaded = self.intern_id("loaded?");
+        let t = self.next_tmp();
+        let _ = writeln!(
+            ctx.out,
+            "    let mut {t}: VALUE = rubun_assoc_loaded_p48({owner}, id2sym({aid}));"
+        );
+        let _ = writeln!(ctx.out, "    if {t} == QUNDEF {{");
+        let _ = writeln!(ctx.out, "        let _asym: VALUE = id2sym({aid});");
+        let _ = writeln!(
+            ctx.out,
+            "        let _ap: VALUE = rb_funcallv({owner}, {id_assoc}, 1, &_asym);"
+        );
+        let _ = writeln!(
+            ctx.out,
+            "        {t} = rb_funcallv(_ap, {id_loaded}, 0, core::ptr::null());"
+        );
+        ctx.out.push_str("    }\n");
+        Some(t)
+    }
+
+    /// Wave 48-2: Zero-Hash static keyword devirtualization (`<target>_kwfast`).
+    /// For calls with static Symbol keyword keys to a resolved AOT keyword method, passes
+    /// positional and keyword values directly in C registers with zero Ruby Hash allocation
+    /// and zero `rb_get_kwargs` overhead, guarded by `ov_sym == 0` (+ `rubun_direct_matches`
+    /// on `expected_mt_fn` for patch-mode self/typed calls).
+    fn try_emit_devirt_kw_call(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        recv: &str,
+        name: &str,
+        args: &[Node<'a>],
+    ) -> Option<String> {
+        let last = args.last()?;
+        let kw_hash = last.as_keyword_hash_node()?;
+        let pos_args = &args[..args.len() - 1];
+        if pos_args.iter().any(|a| a.as_keyword_hash_node().is_some() || a.as_splat_node().is_some()) {
+            return None;
+        }
+        // Extract literal Symbol keyword entries in caller source order.
+        let mut passed_kws: Vec<(String, Node<'a>)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for elem in kw_hash.elements().iter() {
+            let assoc = elem.as_assoc_node()?;
+            let sym = assoc.key().as_symbol_node()?;
+            let kname = bytes_string(sym.unescaped());
+            if !seen_keys.insert(kname.clone()) {
+                return None;
+            }
+            passed_kws.push((kname, assoc.value()));
+        }
+        if passed_kws.is_empty() {
+            return None;
+        }
+
+        let self_call = node.receiver().is_none()
+            || node.receiver().as_ref().is_some_and(|r| r.as_self_node().is_some());
+        let mut typed_recv_devirt = false;
+        let target = if self_call {
+            self.method_info(ctx).and_then(|mi| {
+                if mi.is_singleton {
+                    self.sema.resolve_static_singleton_kw(&mi.owner_path, name)
+                } else {
+                    let found = self.sema.resolve_static_instance_kw(&mi.owner_path, name)?;
+                    if self.patch_mode()
+                        && (found.owner_path != mi.owner_path
+                            || (found.visibility != Visibility::Private
+                                && self.sema.subclasses.contains_key(&mi.owner_path)))
+                    {
+                        return None;
+                    }
+                    Some(found)
+                }
+            })
+        } else if let Some(rnode) = node.receiver() {
+            if Self::static_const_path(&rnode) {
+                let cpath = resolve_const_path_str(
+                    ctx.nesting_names.last().map(std::slice::from_ref).unwrap_or_default(),
+                    &rnode,
+                );
+                let mut found = cpath
+                    .as_deref()
+                    .and_then(|cp| self.sema.resolve_static_singleton_kw(cp, name));
+                if found.is_none() && !ctx.nesting_names.is_empty() {
+                    if let Some(bare) = resolve_const_path_str(&[], &rnode) {
+                        found = self.sema.resolve_static_singleton_kw(&bare, name);
+                    }
+                }
+                found
+            } else if self.type_hints.is_some() {
+                let cls = self
+                    .infer_expr_type(ctx, &rnode)
+                    .and_then(|t| t.concrete_class().map(|s| s.to_string()));
+                let found = cls.as_deref().and_then(|c| {
+                    self.sema
+                        .resolve_static_instance_kw(c, name)
+                        .filter(|m| m.visibility == Visibility::Public && !m.needs_cfunc_frame)
+                });
+                if found.is_some() {
+                    typed_recv_devirt = true;
+                }
+                found
+            } else {
+                None
+            }
+        } else {
+            None
+        }?;
+
+        if self.patch_mode() && target.owner_path.is_empty() {
+            return None;
+        }
+        let total_pos = target.kwfast_req_pos + target.kwfast_opt_pos;
+        if pos_args.len() < target.kwfast_req_pos || pos_args.len() > total_pos {
+            return None;
+        }
+        // Map every passed keyword to its slot in `target.kwfast_kw_names`.
+        // Reject unknown keys (even if target has `**kwrest`) or missing required keywords.
+        let mut kw_slot_for_passed: Vec<usize> = Vec::with_capacity(passed_kws.len());
+        let mut slot_filled: Vec<bool> = vec![false; target.kwfast_kw_names.len()];
+        for (kname, _) in &passed_kws {
+            let slot = target.kwfast_kw_names.iter().position(|k| k == kname)?;
+            slot_filled[slot] = true;
+            kw_slot_for_passed.push(slot);
+        }
+        for (slot, &is_req) in target.kwfast_req_kws.iter().enumerate() {
+            if is_req && !slot_filled[slot] {
+                return None;
+            }
+        }
+
+        let target_ov = target.ov_sym.clone();
+        let kwfast_name = format!("{}_kwfast", target.c_name);
+        let has_nokw = target.has_nokw_fast_entry;
+        let expected_mt_fn = if has_nokw {
+            format!("{}_nokw", target.c_name)
+        } else {
+            target.c_name.clone()
+        };
+        let nokw_arity = target.fixed_arity;
+        let kw_count = target.kwfast_kw_names.len();
+        let target_part = self.file_part(target.file_id);
+        let needs_direct_guard = (self.patch_mode() && self_call) || typed_recv_devirt;
+
+        if target_part != ctx.part {
+            self.part_needed_externs
+                .insert(format!("pub static mut {}: u8;", target_ov));
+            let mut sig_parts = vec!["self_val: VALUE".to_string()];
+            for i in 0..total_pos {
+                sig_parts.push(format!("p_{}: VALUE", i));
+            }
+            for i in 0..kw_count {
+                sig_parts.push(format!("k_{}: VALUE", i));
+            }
+            self.part_needed_externs.insert(format!(
+                "pub fn {}({}) -> VALUE;",
+                kwfast_name,
+                sig_parts.join(", ")
+            ));
+            if needs_direct_guard {
+                let mt_proto = if has_nokw {
+                    let mut sp = vec!["self_val: VALUE".to_string()];
+                    for i in 0..nokw_arity {
+                        sp.push(format!("p_{}: VALUE", i));
+                    }
+                    format!("pub fn {}({}) -> VALUE;", expected_mt_fn, sp.join(", "))
+                } else {
+                    format!(
+                        "pub fn {}(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE;",
+                        expected_mt_fn
+                    )
+                };
+                self.part_needed_externs.insert(mt_proto);
+            }
+        }
+
+        // Evaluate positional args and keyword value expressions ONCE in exact Ruby source order!
+        let pos_vals: Vec<String> = pos_args
+            .iter()
+            .map(|a| {
+                let v = self.emit_expr(ctx, a);
+                self.bind_tmp(ctx, &v)
+            })
+            .collect();
+        let mut kw_vals_in_order: Vec<(String, String)> = Vec::with_capacity(passed_kws.len());
+        let mut kw_slot_vars: Vec<String> = vec!["QUNDEF".to_string(); kw_count];
+        for ((kname, vnode), &slot) in passed_kws.iter().zip(kw_slot_for_passed.iter()) {
+            let v = self.emit_expr(ctx, vnode);
+            let vt = self.bind_tmp(ctx, &v);
+            kw_slot_vars[slot] = vt.clone();
+            kw_vals_in_order.push((kname.clone(), vt));
+        }
+
+        let mid = self.intern_id(name);
+        let t = self.next_tmp();
+        let guard = if needs_direct_guard {
+            let cache = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    static mut {cache}: RubunDirectCache = RubunDirectCache::new();"
+            );
+            format!(
+                "{target_ov} == 0 && rubun_direct_matches(core::ptr::addr_of_mut!({cache}), {recv}, {mid}, {expected_mt_fn} as *mut c_void)"
+            )
+        } else {
+            format!("{target_ov} == 0")
+        };
+
+        let mut fast_args = Vec::with_capacity(1 + total_pos + kw_count);
+        fast_args.push(recv.to_string());
+        for i in 0..total_pos {
+            if i < pos_vals.len() {
+                fast_args.push(pos_vals[i].clone());
+            } else {
+                fast_args.push("QUNDEF".to_string());
+            }
+        }
+        for kv in &kw_slot_vars {
+            fast_args.push(kv.clone());
+        }
+
+        let _ = writeln!(ctx.out, "    let {t}: VALUE = if {guard} {{");
+        let _ = writeln!(ctx.out, "        {kwfast_name}({})", fast_args.join(", "));
+        ctx.out.push_str("    } else {\n");
+        let kh = self.next_tmp();
+        let _ = writeln!(
+            ctx.out,
+            "        let {kh}: VALUE = rb_hash_new_capa({} as c_long);",
+            kw_vals_in_order.len()
+        );
+        for (kname, vt) in &kw_vals_in_order {
+            let kid = self.intern_id(kname);
+            let _ = writeln!(ctx.out, "        rb_hash_aset({kh}, id2sym({kid}), {vt});");
+        }
+        let mut slow_args = pos_vals;
+        slow_args.push(kh);
+        let av = self.next_tmp();
+        let _ = writeln!(
+            ctx.out,
+            "        let {av}: [VALUE; {}] = [{}];",
+            slow_args.len(),
+            slow_args.join(", ")
+        );
+        let _ = writeln!(
+            ctx.out,
+            "        rb_funcallv_kw({recv}, {mid}, {}, {av}.as_ptr(), RB_PASS_KEYWORDS)",
+            slow_args.len()
+        );
+        ctx.out.push_str("    };\n");
         Some(t)
     }
 

@@ -447,7 +447,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                         );
                     }
                 } else {
-                    let original = if pe.cruby_arity == -1 && pe.fast_arity != -1 {
+                    let original = if pe.cruby_arity == -1 {
                         rb_funcallv(target, pid_imeth, 1, &id2sym(mid))
                     } else { QNIL };
                     rubun_install_method_by_id(
@@ -496,7 +496,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                 // NativeKernelMethod: contains a super-linear / allocation-eliminating native Rust
                 // kernel (e.g. chunked caller_locations.find, fused each_line/strip/split pipelines)
                 // that beats YJIT decisively; install as CFUNC even under rubun_yjit_dual.
-                let original = if pe.cruby_arity == -1 && pe.fast_arity != -1 {
+                let original = if pe.cruby_arity == -1 {
                     rb_funcallv(target, pid_imeth, 1, &id2sym(mid))
                 } else { QNIL };
                 rubun_install_method_by_id(
