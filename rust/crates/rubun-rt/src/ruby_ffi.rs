@@ -62,6 +62,19 @@ extern "C" {
         out_etag: *mut c_char,
     ) -> c_int;
     pub fn rubun_shim_root_cached_const(holder: *mut VALUE, value: VALUE, epoch: *const u64);
+    pub fn rubun_shim_typeddata_type(obj: VALUE) -> *const c_void;
+    pub fn rubun_shim_typeddata_data(obj: VALUE) -> *mut c_void;
+    pub fn rubun_shim_has_default_internal_enc() -> c_int;
+    pub fn rubun_shim_time_cmp(a: VALUE, b: VALUE) -> c_int;
+    pub fn rubun_shim_data_new(cls: VALUE, n: c_long, vals: *const VALUE) -> VALUE;
+    pub fn rubun_shim_time_utc_p(t: VALUE) -> c_int;
+    pub fn rubun_shim_stamp_embedded_shape(
+        obj: VALUE,
+        expected_root_sid: u32,
+        proto_sid: u32,
+        num_fields: c_long,
+        template_vals: *const VALUE,
+    ) -> c_int;
     pub fn rubun_shim_qualified_constant(namespace: VALUE, id: ID, defined: *mut c_int) -> VALUE;
     pub fn rubun_shim_file_stat_if_exists(path: VALUE) -> VALUE;
     pub fn rubun_shim_stat_mtime(
@@ -531,6 +544,13 @@ extern "C" {
     pub fn rb_enc_get_index(obj: VALUE) -> c_int;
     pub fn rb_enc_associate_index(obj: VALUE, encidx: c_int) -> VALUE;
     pub fn rb_enc_copy(dst: VALUE, src: VALUE);
+    pub fn rb_enc_compatible(str1: VALUE, str2: VALUE) -> *mut c_void;
+    pub fn rb_obj_dup(obj: VALUE) -> VALUE;
+    pub fn rb_obj_clone(obj: VALUE) -> VALUE;
+    pub fn rb_time_utc_offset(t: VALUE) -> VALUE;
+    pub fn rb_struct_aset(st: VALUE, k: VALUE, v: VALUE) -> VALUE;
+    pub fn rb_thread_check_ints();
+    pub fn rb_ll2inum(v: i64) -> VALUE;
 
     /* Arrays */
     pub fn rb_ary_new() -> VALUE;
@@ -581,6 +601,7 @@ extern "C" {
     pub fn rb_reg_new(s: *const c_char, len: c_long, options: c_int) -> VALUE;
     pub fn rb_reg_new_str(s: VALUE, options: c_int) -> VALUE;
     pub fn rb_reg_match(re: VALUE, s: VALUE) -> VALUE;
+    pub fn rb_reg_search(re: VALUE, s: VALUE, pos: c_long, dir: c_int) -> c_long;
     pub fn rb_backref_get() -> VALUE;
     pub fn rb_backref_set(val: VALUE);
     pub fn rb_thread_alone() -> c_int;

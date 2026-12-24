@@ -1281,17 +1281,56 @@ impl<'a> Codegen<'a> {
                         );
                     }
                     ctx.out.push_str("            }\n");
-                } else {
-                    let cv = self.emit_expr(ctx, &cond);
-                    if let Some(ref p) = pred {
+                } else if let Some(ref p) = pred {
+                    // Wave 36: Zero-alloc String / Symbol / Fixnum `when` literal matching!
+                    // Never `rb_str_dup` a `when "lit"` literal even without frozen_string_literal!
+                    if let Some(sn) = cond.as_string_node() {
+                        let b = sn.unescaped();
+                        if std::str::from_utf8(b).is_ok() {
+                            let lit = Self::rs_bytes(b);
+                            let fstr = self.intern_fstr(b);
+                            let id_eqq = self.intern_id("===");
+                            let _ = writeln!(
+                                ctx.out,
+                                "            if exact_str_p({p}) && rb_method_basic_definition_p(rb_cString, {id_eqq}) != 0 && (string_encoding_index({p}) == rb_utf8_encindex() || string_encoding_index({p}) == rb_usascii_encindex()) {{ if rubun_str_eq_bytes({p}, {lit}.as_ptr(), {}) != 0 {{ {matched} = true; }} }} else if rtest(rubun_case_eq({fstr}, {p})) {{ {matched} = true; }}",
+                                b.len()
+                            );
+                        } else {
+                            let cv = self.emit_expr(ctx, &cond);
+                            let _ = writeln!(
+                                ctx.out,
+                                "            if rtest(rubun_case_eq({}, {})) {{ {} = true; }}",
+                                cv, p, matched
+                            );
+                        }
+                    } else if let Some(sym) = cond.as_symbol_node() {
+                        let sid = self.intern_id(&bytes_string(sym.unescaped()));
+                        let id_eqq = self.intern_id("===");
+                        let _ = writeln!(
+                            ctx.out,
+                            "            if symbol_p({p}) && rb_method_basic_definition_p(rb_cSymbol, {id_eqq}) != 0 {{ if {p} == id2sym({sid}) {{ {matched} = true; }} }} else if rtest(rubun_case_eq(id2sym({sid}), {p})) {{ {matched} = true; }}"
+                        );
+                    } else if let Some(iv) = cond
+                        .as_integer_node()
+                        .and_then(|n| integer_to_i64(&n.value()))
+                        .filter(|&v| fixable_i64(v))
+                    {
+                        let id_eqq = self.intern_id("===");
+                        let _ = writeln!(
+                            ctx.out,
+                            "            if fixnum_p({p}) && rb_method_basic_definition_p(rb_cInteger, {id_eqq}) != 0 {{ if {p} == long2fix({iv}i64) {{ {matched} = true; }} }} else if rtest(rubun_case_eq(long2fix({iv}i64), {p})) {{ {matched} = true; }}"
+                        );
+                    } else {
+                        let cv = self.emit_expr(ctx, &cond);
                         let _ = writeln!(
                             ctx.out,
                             "            if rtest(rubun_case_eq({}, {})) {{ {} = true; }}",
                             cv, p, matched
                         );
-                    } else {
-                        let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = true; }}", cv, matched);
                     }
+                } else {
+                    let cv = self.emit_expr(ctx, &cond);
+                    let _ = writeln!(ctx.out, "            if rtest({}) {{ {} = true; }}", cv, matched);
                 }
                 ctx.out.push_str("        }\n");
             }
@@ -2365,6 +2404,17 @@ impl<'a> Codegen<'a> {
         if let Some((cl_call, bnode)) = match_chunked_caller_locations_find(node) {
             return self.emit_chunked_caller_locations_find(ctx, node, &cl_call, &bnode);
         }
+        if node.block().is_none() && !node.is_safe_navigation() {
+            if let Some(res) = self.try_emit_wave36_data_new_kw(ctx, node) {
+                return res;
+            }
+            if let Some(res) = self.try_emit_wave36_str_scan_nobackref(ctx, node) {
+                return res;
+            }
+            if let Some(res) = self.try_emit_wave37_as_blank_call(ctx, node) {
+                return res;
+            }
+        }
         if self.sealed_builtins {
             if let Some(fk) = match_fused_string_kernel(node) {
                 if let Some(res) = self.try_emit_fused_string_kernel(ctx, node, fk) {
@@ -2379,6 +2429,9 @@ impl<'a> Codegen<'a> {
                     return res;
                 }
                 if let Some(res) = self.try_emit_wave23_pattern(ctx, node) {
+                    return res;
+                }
+                if let Some(res) = self.try_emit_wave35_const_array_include(ctx, node) {
                     return res;
                 }
             }
@@ -3092,6 +3145,218 @@ impl<'a> Codegen<'a> {
         false
     }
 
+    /// Wave 36: Zero-Hash `SomeData.new(k1: v1, ...)` positional rewrite with inline cache.
+    fn try_emit_wave36_data_new_kw(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if !crate::sema::is_wave36_data_new_kw(node) {
+            return None;
+        }
+        let recv_node = node.receiver()?;
+        let kh = node.arguments()?.arguments().first()?.as_keyword_hash_node()?;
+        let elems: Vec<Node<'a>> = kh.elements().iter().collect();
+        let n = elems.len();
+        let recv_v = self.emit_expr(ctx, &recv_node);
+        let mut kids = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        for e in &elems {
+            let assoc = e.as_assoc_node()?;
+            let sym = assoc.key().as_symbol_node()?;
+            let s = bytes_string(sym.unescaped());
+            kids.push(self.intern_id(&s));
+            vals.push(self.emit_expr(ctx, &assoc.value()));
+        }
+        let cvar = self.next_tmp();
+        let kvar = self.next_tmp();
+        let vvar = self.next_tmp();
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    static mut {cvar}: RubunDataKwCache = RubunDataKwCache::new();");
+        let _ = writeln!(ctx.out, "    let {kvar}: [ID; {n}] = [{}];", kids.join(", "));
+        let _ = writeln!(ctx.out, "    let {vvar}: [VALUE; {n}] = [{}];", vals.join(", "));
+        let _ = writeln!(
+            ctx.out,
+            "    let {t}: VALUE = rubun_data_new_kw(core::ptr::addr_of_mut!({cvar}), {recv_v}, {kvar}.as_ptr(), {vvar}.as_ptr(), {n});"
+        );
+        Some(t)
+    }
+
+    /// Wave 36: `str.scan(re)` without `$~` MatchData allocation when enclosing method never reads backref.
+    fn try_emit_wave36_str_scan_nobackref(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if !crate::sema::is_wave36_str_scan_call(node) {
+            return None;
+        }
+        let reads_backref = self.method_info(ctx).map_or(true, |mi| mi.reads_backref);
+        if reads_backref {
+            return None;
+        }
+        let recv_node = node.receiver()?;
+        let pat_node = node.arguments()?.arguments().first()?;
+        let recv_v = self.emit_expr(ctx, &recv_node);
+        let pat_v = self.emit_expr(ctx, &pat_node);
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {t}: VALUE = rubun_str_scan_nobackref({recv_v}, {pat_v});");
+        Some(t)
+    }
+
+    /// Wave 37: Direct inline `ActiveSupport.blank?(x)` / `ActiveSupport.present?(x)` / `ActiveSupport.presence(x)`
+    /// (guarded at runtime by exact `ActiveSupport` module pointer + hook epoch).
+    fn try_emit_wave37_as_blank_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        let helper = match cid_str(&node.name()) {
+            "blank?" => "rubun_as_blank_p_aot",
+            "present?" => "rubun_as_present_p_aot",
+            "presence" => "rubun_as_presence_aot",
+            _ => return None,
+        };
+        let recv_node = node.receiver()?;
+        let is_as = if let Some(cr) = recv_node.as_constant_read_node() {
+            cid_str(&cr.name()) == "ActiveSupport"
+        } else if let Some(cp) = recv_node.as_constant_path_node() {
+            cp.parent().is_none() && cp.name().map_or(false, |n| cid_str(&n) == "ActiveSupport")
+        } else {
+            false
+        };
+        if !is_as {
+            return None;
+        }
+        let args = node.arguments()?;
+        let elems: Vec<Node<'a>> = args.arguments().iter().collect();
+        if elems.len() != 1
+            || elems[0].as_splat_node().is_some()
+            || elems[0].as_keyword_hash_node().is_some()
+        {
+            return None;
+        }
+        let recv_v = self.emit_expr(ctx, &recv_node);
+        let arg_v = self.emit_expr(ctx, &elems[0]);
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {t}: VALUE = {helper}({recv_v}, {arg_v});");
+        Some(t)
+    }
+
+    /// Wave 35: Zero-allocation `%w[a b c].include?(x)` / `%i[a b c].include?(x)` / `[1,2,3].include?(x)`.
+    fn try_emit_wave35_const_array_include(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if !crate::sema::is_wave35_const_array_include(node) {
+            return None;
+        }
+        let recv_node = node.receiver()?;
+        let ary_node = if let Some(a) = recv_node.as_array_node() {
+            a
+        } else {
+            recv_node.as_call_node()?.receiver()?.as_array_node()?
+        };
+        let elems: Vec<Node<'a>> = ary_node.elements().iter().collect();
+        let arg_node = node.arguments()?.arguments().first()?;
+        let arg_v = self.emit_expr(ctx, &arg_node);
+        let t = self.next_tmp();
+        let id_inc = self.intern_id("include?");
+        let id_eq = self.intern_id("==");
+
+        let all_str = elems.iter().all(|e| e.as_string_node().is_some());
+        let all_sym = elems.iter().all(|e| e.as_symbol_node().is_some());
+        let all_int = elems.iter().all(|e| {
+            e.as_integer_node()
+                .and_then(|n| crate::ast_util::integer_to_i64(&n.value()))
+                .is_some_and(crate::ast_util::fixable_i64)
+        });
+
+        let _ = writeln!(ctx.out, "    let {t}: VALUE = if rb_method_basic_definition_p(rb_cArray, {id_inc}) != 0 {{");
+        if all_str {
+            let mut conds = Vec::with_capacity(elems.len());
+            for e in &elems {
+                let sn = e.as_string_node().unwrap();
+                let b = sn.unescaped();
+                let lit = Self::rs_bytes(b);
+                conds.push(format!("rubun_str_eq_bytes({arg_v}, {lit}.as_ptr(), {}) != 0", b.len()));
+            }
+            let _ = writeln!(ctx.out, "        if exact_str_p({arg_v}) && rb_method_basic_definition_p(rb_cString, {id_eq}) != 0 && (string_encoding_index({arg_v}) == rb_utf8_encindex() || string_encoding_index({arg_v}) == rb_usascii_encindex()) {{");
+            let _ = writeln!(ctx.out, "            if {} {{ QTRUE }} else {{ QFALSE }}", conds.join(" || "));
+            let _ = writeln!(ctx.out, "        }} else {{");
+            let fb_recv = self.emit_expr(ctx, &recv_node);
+            let _ = writeln!(ctx.out, "            rb_funcallv({fb_recv}, {id_inc}, 1, &{arg_v})");
+            let _ = writeln!(ctx.out, "        }}");
+        } else if all_sym {
+            let mut conds = Vec::with_capacity(elems.len());
+            for e in &elems {
+                let sn = e.as_symbol_node().unwrap();
+                let s = std::str::from_utf8(sn.unescaped()).ok()?.to_string();
+                let sym_id = self.intern_id(&s);
+                conds.push(format!("{arg_v} == id2sym({sym_id})"));
+            }
+            let _ = writeln!(ctx.out, "        if symbol_p({arg_v}) && rb_method_basic_definition_p(rb_cSymbol, {id_eq}) != 0 {{");
+            let _ = writeln!(ctx.out, "            if {} {{ QTRUE }} else {{ QFALSE }}", conds.join(" || "));
+            let _ = writeln!(ctx.out, "        }} else {{");
+            let fb_recv = self.emit_expr(ctx, &recv_node);
+            let _ = writeln!(ctx.out, "            rb_funcallv({fb_recv}, {id_inc}, 1, &{arg_v})");
+            let _ = writeln!(ctx.out, "        }}");
+        } else if all_int {
+            let mut conds = Vec::with_capacity(elems.len());
+            for e in &elems {
+                let iv = crate::ast_util::integer_to_i64(&e.as_integer_node().unwrap().value())?;
+                conds.push(format!("{arg_v} == long2fix({iv}i64)"));
+            }
+            let _ = writeln!(ctx.out, "        if fixnum_p({arg_v}) && rb_method_basic_definition_p(rb_cInteger, {id_eq}) != 0 {{");
+            let _ = writeln!(ctx.out, "            if {} {{ QTRUE }} else {{ QFALSE }}", conds.join(" || "));
+            let _ = writeln!(ctx.out, "        }} else {{");
+            let fb_recv = self.emit_expr(ctx, &recv_node);
+            let _ = writeln!(ctx.out, "            rb_funcallv({fb_recv}, {id_inc}, 1, &{arg_v})");
+            let _ = writeln!(ctx.out, "        }}");
+        } else {
+            return None;
+        }
+        let _ = writeln!(ctx.out, "    }} else {{");
+        let fb_recv2 = self.emit_expr(ctx, &recv_node);
+        let _ = writeln!(ctx.out, "        rb_funcallv({fb_recv2}, {id_inc}, 1, &{arg_v})");
+        let _ = writeln!(ctx.out, "    }};");
+        Some(t)
+    }
+
+    fn extract_vh_html_escape_call<'b>(n: &'b Node<'a>) -> Option<(Node<'a>, Node<'a>, bool)> {
+        let c = n.as_call_node()?;
+        if cid_str(&c.name()) != "html_escape" || c.block().is_some() || c.is_safe_navigation() {
+            return None;
+        }
+        let rnode = c.receiver()?;
+        if !Self::static_const_path(&rnode) {
+            return None;
+        }
+        let cp = resolve_const_path_str(&[], &rnode)?;
+        if cp != "ActionView::ViewHelpers" {
+            return None;
+        }
+        let eargs: Vec<Node<'a>> = c.arguments()?.arguments().iter().collect();
+        if eargs.len() != 1 || eargs[0].as_splat_node().is_some() || eargs[0].as_keyword_hash_node().is_some() {
+            return None;
+        }
+        // Unwrap trailing `.to_s` if present so Fixnum/nil/Symbol/SafeString skip `.to_s` allocation!
+        if let Some(ic) = eargs[0].as_call_node() {
+            if cid_str(&ic.name()) == "to_s"
+                && ic.arguments().is_none()
+                && ic.block().is_none()
+                && !ic.is_safe_navigation()
+            {
+                if let Some(ir) = ic.receiver() {
+                    return Some((rnode, ir, true));
+                }
+            }
+        }
+        Some((rnode, eargs.into_iter().next().unwrap(), false))
+    }
+
+    fn emit_append_lit_to_exact_str(&mut self, ctx: &mut Ctx, recv: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.iter().all(|&b| b < 0x80) {
+            let lit = Self::rs_bytes(bytes);
+            let _ = writeln!(
+                ctx.out,
+                "        rb_str_cat({recv}, {lit}.as_ptr() as *const c_char, {} as c_long);",
+                bytes.len()
+            );
+        } else {
+            let fstr = self.intern_fstr(bytes);
+            let _ = writeln!(ctx.out, "        rb_str_buf_append({recv}, {fstr});");
+        }
+    }
+
     fn try_emit_fused_html_escape(
         &mut self,
         ctx: &mut Ctx,
@@ -3100,7 +3365,170 @@ impl<'a> Codegen<'a> {
         name: &str,
         args: &[Node<'a>],
     ) -> Option<String> {
-        if self.type_hints.is_none() || args.len() != 1 {
+        if args.len() != 1 {
+            return None;
+        }
+        // Wave 35: Zero-alloc view streaming (active even WITHOUT --type-hints!)
+        if name == "<<" {
+            // Form W35-A: `io << ActionView::ViewHelpers.html_escape(expr[.to_s])`
+            if let Some((vh_rnode, inner_node, had_to_s)) = Self::extract_vh_html_escape_call(&args[0]) {
+                let vh_rv = self.emit_expr(ctx, &vh_rnode);
+                let inner_v = self.emit_expr(ctx, &inner_node);
+                let t = self.next_tmp();
+                let mid_he = self.intern_id("html_escape");
+                let mid_tos = self.intern_id("to_s");
+                let _ = writeln!(ctx.out, "    let {t}: VALUE = if rubun_vh_html_escape_append({recv}, {vh_rv}, {inner_v}) != 0 {{");
+                let _ = writeln!(ctx.out, "        {recv}");
+                let _ = writeln!(ctx.out, "    }} else {{");
+                if had_to_s {
+                    let _ = writeln!(ctx.out, "        let _tos_{t}: VALUE = rb_funcallv({inner_v}, {mid_tos}, 0, core::ptr::null());");
+                    let _ = writeln!(ctx.out, "        let _esc_{t}: VALUE = rb_funcallv({vh_rv}, {mid_he}, 1, &_tos_{t});");
+                } else {
+                    let _ = writeln!(ctx.out, "        let _esc_{t}: VALUE = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
+                }
+                let _ = writeln!(ctx.out, "        rubun_lshift({recv}, _esc_{t})");
+                ctx.out.push_str("    };\n");
+                return Some(t);
+            }
+
+            // Form W35-B: `io << "literal"` or `io << "literal".freeze`
+            let plain_lit: Option<(Vec<u8>, bool)> = if let Some(sn) = args[0].as_string_node() {
+                let b = sn.unescaped();
+                if std::str::from_utf8(b).is_ok() { Some((b.to_vec(), false)) } else { None }
+            } else if let Some(fc) = args[0].as_call_node() {
+                if cid_str(&fc.name()) == "freeze" && fc.arguments().is_none() && fc.block().is_none() {
+                    fc.receiver().and_then(|r| r.as_string_node()).and_then(|sn| {
+                        let b = sn.unescaped();
+                        if std::str::from_utf8(b).is_ok() { Some((b.to_vec(), true)) } else { None }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((ref bytes, is_explicit_freeze)) = plain_lit {
+                let t = self.next_tmp();
+                let id_ls = self.intern_id("<<");
+                let _ = writeln!(ctx.out, "    let {t}: VALUE = if exact_str_p({recv}) && !obj_frozen({recv}) && rb_method_basic_definition_p(rb_cString, {id_ls}) != 0 {{");
+                self.emit_append_lit_to_exact_str(ctx, recv, bytes);
+                let _ = writeln!(ctx.out, "        {recv}");
+                let _ = writeln!(ctx.out, "    }} else {{");
+                let lit_v = if is_explicit_freeze {
+                    self.intern_fstr(bytes)
+                } else {
+                    self.emit_string_literal(ctx, bytes)
+                };
+                let _ = writeln!(ctx.out, "        rubun_lshift({recv}, {lit_v})");
+                ctx.out.push_str("    };\n");
+                return Some(t);
+            }
+
+            // Form W35-C: `io << "lit1 #{e1} lit2 #{e2}"` — evaluate all embedded exprs FIRST
+            // (preserving 100% exact Ruby evaluation order & exception safety), then stream
+            // directly into `io` with zero intermediate String / SafeString allocations!
+            if let Some(isn) = args[0].as_interpolated_string_node() {
+                let parts: Vec<Node<'a>> = isn.parts().iter().collect();
+                let all_ok = !parts.is_empty()
+                    && parts.iter().all(|p| {
+                        if let Some(sn) = p.as_string_node() {
+                            std::str::from_utf8(sn.unescaped()).is_ok()
+                        } else {
+                            p.as_embedded_statements_node().is_some()
+                        }
+                    });
+                if all_ok {
+                    enum StreamPart {
+                        Lit(Vec<u8>),
+                        VhEscape { vh_rv: String, inner_v: String, had_to_s: bool },
+                        Expr(String),
+                    }
+                    let mut evaled: Vec<StreamPart> = Vec::with_capacity(parts.len());
+                    for p in &parts {
+                        if let Some(sn) = p.as_string_node() {
+                            let b = sn.unescaped();
+                            if !b.is_empty() {
+                                evaled.push(StreamPart::Lit(b.to_vec()));
+                            }
+                        } else if let Some(es) = p.as_embedded_statements_node() {
+                            if let Some(stmts) = es.statements() {
+                                let body_nodes: Vec<Node<'a>> = stmts.body().iter().collect();
+                                if body_nodes.len() == 1 {
+                                    if let Some((vh_rnode, inner_node, had_to_s)) =
+                                        Self::extract_vh_html_escape_call(&body_nodes[0])
+                                    {
+                                        let vh_rv = self.emit_expr(ctx, &vh_rnode);
+                                        let inner_v = self.emit_expr(ctx, &inner_node);
+                                        evaled.push(StreamPart::VhEscape { vh_rv, inner_v, had_to_s });
+                                        continue;
+                                    }
+                                }
+                                let v = self.emit_expr(ctx, &stmts.as_node());
+                                // Preserve exact left-to-right `to_s` side-effect order for custom objects
+                                // without allocating for Strings / Fixnums / nil / booleans / Symbols!
+                                let vc = self.next_tmp();
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "    let {vc}: VALUE = if exact_str_p({v}) || fixnum_p({v}) || nil_p({v}) || symbol_p({v}) || {v} == QTRUE || {v} == QFALSE {{ {v} }} else {{ rubun_interpolation_part({v}) }};"
+                                );
+                                evaled.push(StreamPart::Expr(vc));
+                            }
+                        }
+                    }
+                    let t = self.next_tmp();
+                    let id_ls = self.intern_id("<<");
+                    let mid_he = self.intern_id("html_escape");
+                    let mid_tos = self.intern_id("to_s");
+                    let _ = writeln!(ctx.out, "    let {t}: VALUE = if exact_str_p({recv}) && !obj_frozen({recv}) && rb_method_basic_definition_p(rb_cString, {id_ls}) != 0 {{");
+                    for sp in &evaled {
+                        match sp {
+                            StreamPart::Lit(b) => self.emit_append_lit_to_exact_str(ctx, recv, b),
+                            StreamPart::VhEscape { vh_rv, inner_v, had_to_s } => {
+                                let _ = writeln!(ctx.out, "        if rubun_vh_html_escape_append({recv}, {vh_rv}, {inner_v}) == 0 {{");
+                                if *had_to_s {
+                                    let _ = writeln!(ctx.out, "            let _tos = rb_funcallv({inner_v}, {mid_tos}, 0, core::ptr::null());");
+                                    let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &_tos);");
+                                } else {
+                                    let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
+                                }
+                                let _ = writeln!(ctx.out, "            rubun_str_append_obj({recv}, _esc);");
+                                let _ = writeln!(ctx.out, "        }}");
+                            }
+                            StreamPart::Expr(v) => {
+                                let _ = writeln!(ctx.out, "        rubun_str_append_obj({recv}, {v});");
+                            }
+                        }
+                    }
+                    let _ = writeln!(ctx.out, "        {recv}");
+                    let _ = writeln!(ctx.out, "    }} else {{");
+                    let _ = writeln!(ctx.out, "        let _is_{t}: VALUE = rb_utf8_str_new(c\"\".as_ptr(), 0);");
+                    for sp in &evaled {
+                        match sp {
+                            StreamPart::Lit(b) => self.emit_append_lit_to_exact_str(ctx, &format!("_is_{t}"), b),
+                            StreamPart::VhEscape { vh_rv, inner_v, had_to_s } => {
+                                let _ = writeln!(ctx.out, "        if rubun_vh_html_escape_append(_is_{t}, {vh_rv}, {inner_v}) == 0 {{");
+                                if *had_to_s {
+                                    let _ = writeln!(ctx.out, "            let _tos = rb_funcallv({inner_v}, {mid_tos}, 0, core::ptr::null());");
+                                    let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &_tos);");
+                                } else {
+                                    let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
+                                }
+                                let _ = writeln!(ctx.out, "            rubun_str_append_obj(_is_{t}, _esc);");
+                                let _ = writeln!(ctx.out, "        }}");
+                            }
+                            StreamPart::Expr(v) => {
+                                let _ = writeln!(ctx.out, "        rubun_str_append_obj(_is_{t}, {v});");
+                            }
+                        }
+                    }
+                    let _ = writeln!(ctx.out, "        rubun_lshift({recv}, _is_{t})");
+                    ctx.out.push_str("    };\n");
+                    return Some(t);
+                }
+            }
+        }
+
+        if self.type_hints.is_none() {
             return None;
         }
         // Form A: Zero-allocation `out << ERB::Escape.html_escape(x.to_s)` / `out << CGI.escapeHTML(x.to_s)`
@@ -3742,7 +4170,7 @@ impl<'a> Codegen<'a> {
         } else {
             bctx.env_var = None;
         }
-        bctx.block_locals.extend(b_locals.iter().cloned());
+        bctx.block_locals = b_locals.clone();
         bctx.block_locals.retain(|lv| !bctx.captured_map.contains_key(lv));
 
         bctx.out.push_str("    let b_self: VALUE = rubun_env_get(data, 0);\n");
@@ -4074,59 +4502,110 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_inlined_fallback(&mut self, ctx: &mut Ctx, node: &CallNode<'a>, recv: &str, bound: Option<&str>) -> String {
-        let lazy_vars: Vec<String> = if ctx.env_var.is_none() {
-            self.method_info(ctx)
-                .map(|mi| {
-                    let mut v: Vec<String> = mi.inlined_captured_locals.iter().cloned().collect();
-                    v.sort();
-                    v
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if !lazy_vars.is_empty() {
-            let mut lazy_map = HashMap::new();
-            for (i, lv) in lazy_vars.iter().enumerate() {
-                lazy_map.insert(lv.clone(), (0usize, i + 1));
+        let mut pack_vars: Vec<String> = ctx
+            .block_locals
+            .iter()
+            .filter(|lv| !ctx.captured_map.contains_key(*lv))
+            .cloned()
+            .collect();
+        if !ctx.in_c_block {
+            if let Some(mi) = self.method_info(ctx) {
+                for lv in &mi.inlined_captured_locals {
+                    if !ctx.captured_map.contains_key(lv) {
+                        pack_vars.push(lv.clone());
+                    }
+                }
             }
-            let lenv = self.next_tmp();
-            let _ = writeln!(
-                ctx.out,
-                "        let {}: VALUE = rubun_env_new({}, {});",
-                lenv,
-                lazy_vars.len() + 1,
-                ctx.self_expr
-            );
-            for lv in &lazy_vars {
+        }
+        pack_vars.sort();
+        pack_vars.dedup();
+
+        if !pack_vars.is_empty() {
+            if ctx.env_var.is_none() {
+                let mut lazy_map = HashMap::new();
+                for (i, lv) in pack_vars.iter().enumerate() {
+                    lazy_map.insert(lv.clone(), (0usize, i + 1));
+                }
+                let lenv = self.next_tmp();
                 let _ = writeln!(
                     ctx.out,
-                    "        rubun_env_set({}, {}, {});",
+                    "        let {}: VALUE = rubun_env_new({}, {});",
                     lenv,
-                    lazy_map[lv].1,
-                    self.lvar_lvalue(ctx, lv)
+                    pack_vars.len() + 1,
+                    ctx.self_expr
                 );
-            }
-            let saved_env = ctx.env_var.replace(lenv.clone());
-            let saved_depth = ctx.env_depth;
-            ctx.env_depth = 0;
-            let saved_map = std::mem::replace(&mut ctx.captured_map, lazy_map.clone());
-            let fb = self.emit_general_block_call_with_recv(ctx, node, recv, bound);
-            ctx.env_var = saved_env;
-            ctx.env_depth = saved_depth;
-            ctx.captured_map = saved_map;
-            for lv in &lazy_vars {
-                let w = self.emit_lvar_write(
-                    ctx,
-                    lv,
-                    &format!("rubun_env_get({}, {})", lenv, lazy_map[lv].1),
+                for lv in &pack_vars {
+                    let _ = writeln!(
+                        ctx.out,
+                        "        rubun_env_set({}, {}, {});",
+                        lenv,
+                        lazy_map[lv].1,
+                        self.lvar_lvalue(ctx, lv)
+                    );
+                }
+                let saved_env = ctx.env_var.replace(lenv.clone());
+                let saved_depth = ctx.env_depth;
+                ctx.env_depth = 0;
+                let saved_map = std::mem::replace(&mut ctx.captured_map, lazy_map.clone());
+                let fb = self.emit_general_block_call_with_recv(ctx, node, recv, bound);
+                ctx.env_var = saved_env;
+                ctx.env_depth = saved_depth;
+                ctx.captured_map = saved_map;
+                for lv in &pack_vars {
+                    let w = self.emit_lvar_write(
+                        ctx,
+                        lv,
+                        &format!("rubun_env_get({}, {})", lenv, lazy_map[lv].1),
+                    );
+                    let _ = writeln!(ctx.out, "        {};", w);
+                }
+                return fb;
+            } else {
+                // Enclosing scope already has a closure env; wrap live Rust locals in a child env!
+                let saved_env = ctx.env_var.clone();
+                let saved_depth = ctx.env_depth;
+                let saved_map = ctx.captured_map.clone();
+                let lenv = self.next_tmp();
+                let parent_expr = ctx.env_var.as_deref().unwrap_or("QNIL");
+                let _ = writeln!(
+                    ctx.out,
+                    "        let {}: VALUE = rubun_env_new({}, {});",
+                    lenv,
+                    pack_vars.len() + 2,
+                    ctx.self_expr
                 );
-                let _ = writeln!(ctx.out, "        {};", w);
+                let _ = writeln!(ctx.out, "        rubun_env_set({}, 1, {});", lenv, parent_expr);
+                let new_depth = ctx.env_depth + 1;
+                for (i, lv) in pack_vars.iter().enumerate() {
+                    let _ = writeln!(
+                        ctx.out,
+                        "        rubun_env_set({}, {}, {});",
+                        lenv,
+                        i + 2,
+                        self.lvar_lvalue(ctx, lv)
+                    );
+                }
+                ctx.env_var = Some(lenv.clone());
+                ctx.env_depth = new_depth;
+                for (i, lv) in pack_vars.iter().enumerate() {
+                    ctx.captured_map.insert(lv.clone(), (new_depth, i + 2));
+                }
+                let fb = self.emit_general_block_call_with_recv(ctx, node, recv, bound);
+                ctx.env_var = saved_env;
+                ctx.env_depth = saved_depth;
+                ctx.captured_map = saved_map;
+                for (i, lv) in pack_vars.iter().enumerate() {
+                    let w = self.emit_lvar_write(
+                        ctx,
+                        lv,
+                        &format!("rubun_env_get({}, {})", lenv, i + 2),
+                    );
+                    let _ = writeln!(ctx.out, "        {};", w);
+                }
+                return fb;
             }
-            fb
-        } else {
-            self.emit_general_block_call_with_recv(ctx, node, recv, bound)
         }
+        self.emit_general_block_call_with_recv(ctx, node, recv, bound)
     }
 
     fn emit_inlined_times(
@@ -4268,6 +4747,7 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
         let _ = writeln!(ctx.out, "        let _len: isize = rarray_len({});", recv);
         let mut has_cnt = false;
+        let uniq_seen = if m == "uniq" { Some(self.next_tmp()) } else { None };
         match m {
             "map" | "collect" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new_capa(_len as c_long);", res);
@@ -4275,8 +4755,15 @@ impl<'a> Codegen<'a> {
             "filter_map" | "select" | "filter" | "reject" | "flat_map" | "collect_concat" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
             }
+            "uniq" => {
+                let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
+                let _ = writeln!(ctx.out, "        let {}: VALUE = rb_hash_new();", uniq_seen.as_ref().unwrap());
+            }
             "group_by" => {
                 let _ = writeln!(ctx.out, "        {} = rb_hash_new();", res);
+            }
+            "to_h" => {
+                let _ = writeln!(ctx.out, "        {} = rb_hash_new_capa(_len as c_long);", res);
             }
             "count" => {
                 has_cnt = true;
@@ -4382,7 +4869,52 @@ impl<'a> Codegen<'a> {
         } else {
             None
         };
-        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        let mut fused_to_h = false;
+        if m == "to_h" {
+            if let Some(body) = bnode.body() {
+                let has_next = crate::ast_util::collect_all_descendants_pred(&body, |n| n.as_next_node().is_some());
+                if !has_next {
+                    let (prefix_stmts, last_node_opt): (Vec<Node<'a>>, Option<Node<'a>>) =
+                        if let Some(stmts) = body.as_statements_node() {
+                            let mut all: Vec<Node<'a>> = stmts.body().iter().collect();
+                            let last = all.pop();
+                            (all, last)
+                        } else {
+                            (Vec::new(), Some(body))
+                        };
+                    if let Some(last_n) = last_node_opt {
+                        if let Some(an) = last_n.as_array_node() {
+                            let els: Vec<Node<'a>> = an.elements().iter().collect();
+                            if els.len() == 2 && els.iter().all(|e| e.as_splat_node().is_none()) {
+                                fused_to_h = true;
+                                let old_bl = ctx.block_locals.clone();
+                                ctx.block_locals.extend(b_locals.iter().cloned());
+                                ctx.loop_stack.push(LoopEntry {
+                                    is_while: false,
+                                    res_var: res.to_string(),
+                                    elem_res_var: er.clone(),
+                                    break_label: brk_lbl.clone(),
+                                    next_label: nxt_lbl.clone(),
+                                });
+                                let _ = writeln!(ctx.out, "            {}: {{", nxt_lbl);
+                                for ps in &prefix_stmts {
+                                    let _ = self.emit_expr(ctx, ps);
+                                }
+                                let kv = self.emit_expr(ctx, &els[0]);
+                                let vv = self.emit_expr(ctx, &els[1]);
+                                let _ = writeln!(ctx.out, "                rb_hash_aset({res}, {kv}, {vv});");
+                                ctx.out.push_str("            }\n");
+                                ctx.loop_stack.pop();
+                                ctx.block_locals = old_bl;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !fused_to_h {
+            self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        }
         if let Some(saved) = saved_iter_tys {
             for (k, prev) in saved {
                 if let Some(ty) = prev {
@@ -4432,6 +4964,18 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(
                     ctx.out,
                     "            let _gb = rb_hash_lookup2({res}, {er}, QUNDEF); if _gb != QUNDEF {{ rb_ary_push(_gb, _el); }} else {{ let _nb = rb_ary_new_from_values(1, &_el); rb_hash_aset({res}, {er}, _nb); }}"
+                );
+            }
+            "to_h" => {
+                if !fused_to_h {
+                    let _ = writeln!(ctx.out, "            rubun_to_h_store({res}, {er});");
+                }
+            }
+            "uniq" => {
+                let us = uniq_seen.as_ref().unwrap();
+                let _ = writeln!(
+                    ctx.out,
+                    "            if rb_hash_lookup2({us}, {er}, QUNDEF) == QUNDEF {{ rb_hash_aset({us}, {er}, QTRUE); rb_ary_push({res}, _el); }}"
                 );
             }
             _ => {
@@ -5059,7 +5603,7 @@ impl<'a> Codegen<'a> {
         bctx.in_rescue_cb = false;
         bctx.in_c_block = true;
         bctx.in_lambda = is_lambda;
-        bctx.block_locals.extend(b_locals.iter().cloned());
+        bctx.block_locals = b_locals.clone();
         bctx.block_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
         if self.type_hints.is_some() {
             for lv in &b_locals {

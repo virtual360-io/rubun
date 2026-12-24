@@ -30,8 +30,463 @@ use libc::{c_char, c_int, c_void};
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/* ============================================================================
+ * Wave 34: Portable Direct C libsqlite3 Statement Drain API
+ *
+ * Obtains the official `sqlite3_api_routines` dispatch table captured when
+ * SQLite loads `rubun_sqlite_ext` (portable across statically-linked sqlite3
+ * gems on macOS & Linux — zero hardcoded symbol linking!).
+ *
+ * A self-verifying boot-time `:memory:` probe dynamically confirms:
+ *   - `RTYPEDDATA_TYPE(SQLite3::Statement)` pointer identity
+ *   - `ctx->st` pointer at offset 0
+ *   - `ctx->done_p` offset via `0 -> 0 -> 1 -> 0` state transitions across
+ *     `step` / `step` / `reset!` and direct `pApi->step` / `column_*` checks
+ *
+ * Opt-out: `RUBUN_DISABLE_DIRECT_SQLITE=1`.
+ * Automatically bails cleanly to Ruby if any DB defines custom Ruby SQLite
+ * functions/collations/hooks/statement_timeout, if `Encoding.default_internal`
+ * is set, or if `sqlite3_step` returns anything other than `SQLITE_ROW`/`DONE`.
+ * ============================================================================ */
+
+pub(crate) const SQLITE_OK: c_int = 0;
+pub(crate) const SQLITE_ROW: c_int = 100;
+pub(crate) const SQLITE_DONE: c_int = 101;
+pub(crate) const SQLITE_INTEGER: c_int = 1;
+pub(crate) const SQLITE_FLOAT: c_int = 2;
+pub(crate) const SQLITE_TEXT: c_int = 3;
+pub(crate) const SQLITE_BLOB: c_int = 4;
+pub(crate) const SQLITE_NULL: c_int = 5;
+
+#[repr(C)]
+pub(crate) struct Sqlite3ApiRoutines {
+    _pad0: [*const c_void; 7],
+    pub bind_parameter_count: Option<unsafe extern "C" fn(*mut c_void) -> c_int>, // 7
+    _pad1: [*const c_void; 11],                                                   // 8..18
+    pub column_blob: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void>, // 19
+    pub column_bytes: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,  // 20
+    _pad2: [*const c_void; 1],                                                    // 21
+    pub column_count: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,         // 22
+    _pad3: [*const c_void; 4],                                                    // 23..26
+    pub column_double: Option<unsafe extern "C" fn(*mut c_void, c_int) -> f64>,   // 27
+    _pad4: [*const c_void; 1],                                                    // 28
+    pub column_int64: Option<unsafe extern "C" fn(*mut c_void, c_int) -> i64>,    // 29
+    pub column_name: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char>, // 30
+    _pad5: [*const c_void; 5],                                                    // 31..35
+    pub column_text: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *const u8>, // 36
+    _pad6: [*const c_void; 1],                                                    // 37
+    pub column_type: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,   // 38
+    pub column_value: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void>, // 39
+    _pad7: [*const c_void; 12],                                                   // 40..51
+    pub errcode: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,              // 52
+    _pad8: [*const c_void; 24],                                                   // 53..76
+    pub reset: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,                // 77
+    _pad9: [*const c_void; 16],                                                   // 78..93
+    pub step: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,                 // 94
+    _pad10a: [*const c_void; 7],                                                  // 95..101
+    pub value_blob: Option<unsafe extern "C" fn(*mut c_void) -> *const c_void>,   // 102
+    pub value_bytes: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,          // 103
+    _pad10b: [*const c_void; 1],                                                  // 104
+    pub value_double: Option<unsafe extern "C" fn(*mut c_void) -> f64>,           // 105
+    _pad10c: [*const c_void; 1],                                                  // 106
+    pub value_int64: Option<unsafe extern "C" fn(*mut c_void) -> i64>,            // 107
+    _pad10d: [*const c_void; 1],                                                  // 108
+    pub value_text: Option<unsafe extern "C" fn(*mut c_void) -> *const u8>,       // 109
+    _pad10e: [*const c_void; 3],                                                  // 110..112
+    pub value_type: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,           // 113
+    _pad10f: [*const c_void; 4],                                                  // 114..117
+    pub clear_bindings: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,       // 118
+    _pad11: [*const c_void; 34],                                                  // 119..152
+    pub sql: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,          // 153
+    _pad12: [*const c_void; 30],                                                  // 154..183
+    pub stmt_busy: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,            // 184
+    pub stmt_readonly: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,        // 185
+}
+
+static DIRECT_SQLITE_READY: AtomicBool = AtomicBool::new(false);
+static ANY_DB_HAS_RB_CB: AtomicBool = AtomicBool::new(false);
+static mut DIRECT_API: *const Sqlite3ApiRoutines = ptr::null();
+static mut PROBED_STMT_TYPE: *const c_void = ptr::null();
+static mut PROBED_DONE_OFFSET: usize = 0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectStmt {
+    api: &'static Sqlite3ApiRoutines,
+    st: *mut c_void,
+    done_ptr: *mut c_int,
+}
+
+impl DirectStmt {
+    #[inline(always)]
+    pub(crate) unsafe fn step(&self) -> c_int {
+        (self.api.step.unwrap_unchecked())(self.st)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_count(&self) -> c_int {
+        (self.api.column_count.unwrap_unchecked())(self.st)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_type(&self, col: c_int) -> c_int {
+        (self.api.column_type.unwrap_unchecked())(self.st, col)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_int64(&self, col: c_int) -> i64 {
+        (self.api.column_int64.unwrap_unchecked())(self.st, col)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_double(&self, col: c_int) -> f64 {
+        (self.api.column_double.unwrap_unchecked())(self.st, col)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_text_bytes(&self, col: c_int) -> (*const u8, c_int) {
+        let p = (self.api.column_text.unwrap_unchecked())(self.st, col);
+        let n = (self.api.column_bytes.unwrap_unchecked())(self.st, col);
+        (p, n)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_blob_bytes(&self, col: c_int) -> (*const c_void, c_int) {
+        let p = (self.api.column_blob.unwrap_unchecked())(self.st, col);
+        let n = (self.api.column_bytes.unwrap_unchecked())(self.st, col);
+        (p, n)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_name(&self, col: c_int) -> *const c_char {
+        (self.api.column_name.unwrap_unchecked())(self.st, col)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn mark_done(&self) {
+        *self.done_ptr = 1;
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn reset_and_clear_done(&self) -> c_int {
+        let rc = (self.api.reset.unwrap_unchecked())(self.st);
+        *self.done_ptr = 0;
+        rc
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn bind_parameter_count(&self) -> c_int {
+        (self.api.bind_parameter_count.unwrap_unchecked())(self.st)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn clear_bindings(&self) -> c_int {
+        (self.api.clear_bindings.unwrap_unchecked())(self.st)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_value(&self, col: c_int) -> *mut c_void {
+        (self.api.column_value.unwrap_unchecked())(self.st, col)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn value_type(&self, val: *mut c_void) -> c_int {
+        (self.api.value_type.unwrap_unchecked())(val)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn value_int64(&self, val: *mut c_void) -> i64 {
+        (self.api.value_int64.unwrap_unchecked())(val)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn value_double(&self, val: *mut c_void) -> f64 {
+        (self.api.value_double.unwrap_unchecked())(val)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn value_text_bytes(&self, val: *mut c_void) -> (*const u8, c_int) {
+        let p = (self.api.value_text.unwrap_unchecked())(val);
+        let n = (self.api.value_bytes.unwrap_unchecked())(val);
+        (p, n)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn value_blob_bytes(&self, val: *mut c_void) -> (*const c_void, c_int) {
+        let p = (self.api.value_blob.unwrap_unchecked())(val);
+        let n = (self.api.value_bytes.unwrap_unchecked())(val);
+        (p, n)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_value_rb(&self, col: c_int) -> VALUE {
+        // Wave 36: Single `column_value` call (1 db mutex lock instead of 3!),
+        // followed by 100% lock-free `sqlite3_value_*` reads.
+        let v = self.column_value(col);
+        if v.is_null() {
+            return QNIL;
+        }
+        match self.value_type(v) {
+            SQLITE_NULL => QNIL,
+            SQLITE_INTEGER => {
+                let n = self.value_int64(v);
+                if n >= -(1i64 << 62) && n < (1i64 << 62) {
+                    long2fix(n)
+                } else {
+                    rb_ll2inum(n)
+                }
+            }
+            SQLITE_TEXT => {
+                let (p, len) = self.value_text_bytes(v);
+                let s = if p.is_null() || len <= 0 {
+                    rb_utf8_str_new(c"".as_ptr(), 0)
+                } else {
+                    rb_utf8_str_new(p as *const c_char, len as libc::c_long)
+                };
+                rb_obj_freeze(s);
+                s
+            }
+            SQLITE_FLOAT => rb_float_new(self.value_double(v)),
+            SQLITE_BLOB => {
+                let (p, len) = self.value_blob_bytes(v);
+                let s = if p.is_null() || len <= 0 {
+                    rb_str_new(c"".as_ptr(), 0)
+                } else {
+                    rb_str_new(p as *const c_char, len as libc::c_long)
+                };
+                rb_obj_freeze(s);
+                s
+            }
+            _ => QNIL,
+        }
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn direct_sqlite_stmt(stmt_rb: VALUE) -> Option<DirectStmt> {
+    if !DIRECT_SQLITE_READY.load(Ordering::Relaxed)
+        || ANY_DB_HAS_RB_CB.load(Ordering::Relaxed)
+        || rubun_shim_has_default_internal_enc() != 0
+    {
+        return None;
+    }
+    if rubun_shim_typeddata_type(stmt_rb) != PROBED_STMT_TYPE {
+        return None;
+    }
+    let ctx = rubun_shim_typeddata_data(stmt_rb) as *mut u8;
+    if ctx.is_null() {
+        return None;
+    }
+    let st = *(ctx as *const *mut c_void);
+    let db = *(ctx.add(std::mem::size_of::<*mut c_void>()) as *const *mut c_void);
+    if st.is_null() || db.is_null() {
+        return None;
+    }
+    let done_ptr = ctx.add(PROBED_DONE_OFFSET) as *mut c_int;
+    if *done_ptr != 0 {
+        return None;
+    }
+    Some(DirectStmt {
+        api: &*DIRECT_API,
+        st,
+        done_ptr,
+    })
+}
+
+#[inline]
+pub(crate) fn direct_sqlite_ready() -> bool {
+    DIRECT_SQLITE_READY.load(Ordering::Relaxed)
+}
+
+unsafe extern "C" fn rubun_sq3_mark_rb_cb(_self: VALUE) -> VALUE {
+    ANY_DB_HAS_RB_CB.store(true, Ordering::Relaxed);
+    QNIL
+}
+
+unsafe extern "C" fn rubun_sq3_probe_direct(_self: VALUE, stmt_rb: VALUE) -> VALUE {
+    if std::env::var_os("RUBUN_DISABLE_DIRECT_SQLITE").is_some() {
+        return QFALSE;
+    }
+    let Some(ext_path) = materialize_sqlite_ext() else {
+        return QFALSE;
+    };
+    let mut cpath = Vec::with_capacity(ext_path.len() + 1);
+    cpath.extend_from_slice(ext_path.as_bytes());
+    cpath.push(0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let handle = {
+        let h = libc::dlopen(cpath.as_ptr() as *const c_char, libc::RTLD_NOLOAD | libc::RTLD_NOW);
+        if h.is_null() {
+            libc::dlopen(cpath.as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_LOCAL)
+        } else {
+            h
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let handle: *mut c_void = ptr::null_mut();
+    if handle.is_null() {
+        return QFALSE;
+    }
+    let sym = libc::dlsym(handle, c"rubun_sqlite_ext_api".as_ptr());
+    if sym.is_null() {
+        return QFALSE;
+    }
+    let getter: unsafe extern "C" fn() -> *const Sqlite3ApiRoutines = std::mem::transmute(sym);
+    let api_ptr = getter();
+    if api_ptr.is_null() {
+        return QFALSE;
+    }
+    let api = &*api_ptr;
+    if api.step.is_none()
+        || api.reset.is_none()
+        || api.clear_bindings.is_none()
+        || api.bind_parameter_count.is_none()
+        || api.column_count.is_none()
+        || api.column_type.is_none()
+        || api.column_value.is_none()
+        || api.column_int64.is_none()
+        || api.column_double.is_none()
+        || api.column_text.is_none()
+        || api.column_bytes.is_none()
+        || api.column_blob.is_none()
+        || api.column_name.is_none()
+        || api.value_type.is_none()
+        || api.value_int64.is_none()
+        || api.value_double.is_none()
+        || api.value_text.is_none()
+        || api.value_bytes.is_none()
+        || api.value_blob.is_none()
+        || api.stmt_readonly.is_none()
+    {
+        return QFALSE;
+    }
+
+    let dtype = rubun_shim_typeddata_type(stmt_rb);
+    let ctx = rubun_shim_typeddata_data(stmt_rb) as *mut u8;
+    if dtype.is_null() || ctx.is_null() {
+        return QFALSE;
+    }
+    let st = *(ctx as *const *mut c_void);
+    let db = *(ctx.add(std::mem::size_of::<*mut c_void>()) as *const *mut c_void);
+    if st.is_null() || db.is_null() {
+        return QFALSE;
+    }
+    // Verify SQLite statement is the exact probe SELECT 42 AS a, 'hello' AS b, 3.5 AS c, NULL AS d
+    if (api.column_count.unwrap_unchecked())(st) != 4 {
+        return QFALSE;
+    }
+    if (api.bind_parameter_count.unwrap_unchecked())(st) != 0 {
+        return QFALSE;
+    }
+    if (api.stmt_readonly.unwrap_unchecked())(st) == 0 {
+        return QFALSE;
+    }
+    let cname0 = (api.column_name.unwrap_unchecked())(st, 0);
+    if cname0.is_null() || libc::strcmp(cname0, c"a".as_ptr()) != 0 {
+        return QFALSE;
+    }
+
+    // Dynamically discover done_p offset (expected: 2 * sizeof(void*) = 16 on 64-bit)
+    let id_step = rb_intern(c"step".as_ptr());
+    let id_reset = rb_intern(c"reset!".as_ptr());
+    let id_done_p = rb_intern(c"done?".as_ptr());
+    let ptr_sz = std::mem::size_of::<*mut c_void>();
+    let candidate_offsets: [usize; 3] = [ptr_sz * 2, ptr_sz * 2 + 4, ptr_sz * 3];
+    let mut snap0 = [0i32; 3];
+    for (k, &off) in candidate_offsets.iter().enumerate() {
+        snap0[k] = *(ctx.add(off) as *const c_int);
+    }
+    let row1 = rb_funcallv(stmt_rb, id_step, 0, ptr::null());
+    if !exact_ary_p(row1) || rarray_len(row1) != 4 {
+        return QFALSE;
+    }
+    let mut snap1 = [0i32; 3];
+    for (k, &off) in candidate_offsets.iter().enumerate() {
+        snap1[k] = *(ctx.add(off) as *const c_int);
+    }
+    let row2 = rb_funcallv(stmt_rb, id_step, 0, ptr::null());
+    if !nil_p(row2) {
+        return QFALSE;
+    }
+    let mut snap2 = [0i32; 3];
+    for (k, &off) in candidate_offsets.iter().enumerate() {
+        snap2[k] = *(ctx.add(off) as *const c_int);
+    }
+    let _ = rb_funcallv(stmt_rb, id_reset, 0, ptr::null());
+    let mut snap3 = [0i32; 3];
+    for (k, &off) in candidate_offsets.iter().enumerate() {
+        snap3[k] = *(ctx.add(off) as *const c_int);
+    }
+    let mut found_off: Option<usize> = None;
+    for (k, &off) in candidate_offsets.iter().enumerate() {
+        if snap0[k] == 0 && snap1[k] == 0 && snap2[k] == 1 && snap3[k] == 0 {
+            if found_off.is_some() {
+                return QFALSE; // Ambiguous
+            }
+            found_off = Some(off);
+        }
+    }
+    let Some(done_off) = found_off else {
+        return QFALSE;
+    };
+
+    // Exercise direct C step + column_* + mark_done + reset end-to-end
+    if (api.step.unwrap_unchecked())(st) != SQLITE_ROW {
+        return QFALSE;
+    }
+    if (api.column_type.unwrap_unchecked())(st, 0) != SQLITE_INTEGER
+        || (api.column_int64.unwrap_unchecked())(st, 0) != 42
+    {
+        return QFALSE;
+    }
+    if (api.column_type.unwrap_unchecked())(st, 1) != SQLITE_TEXT {
+        return QFALSE;
+    }
+    let tp = (api.column_text.unwrap_unchecked())(st, 1);
+    let tn = (api.column_bytes.unwrap_unchecked())(st, 1);
+    if tp.is_null() || tn != 5 || std::slice::from_raw_parts(tp, 5) != b"hello" {
+        return QFALSE;
+    }
+    if (api.column_type.unwrap_unchecked())(st, 2) != SQLITE_FLOAT
+        || ((api.column_double.unwrap_unchecked())(st, 2) - 3.5).abs() > 1e-12
+    {
+        return QFALSE;
+    }
+    if (api.column_type.unwrap_unchecked())(st, 3) != SQLITE_NULL {
+        return QFALSE;
+    }
+    // Wave 36: Also verify lock-free sqlite3_column_value + sqlite3_value_* slots end-to-end
+    let v0 = (api.column_value.unwrap_unchecked())(st, 0);
+    let v1 = (api.column_value.unwrap_unchecked())(st, 1);
+    let v2 = (api.column_value.unwrap_unchecked())(st, 2);
+    let v3 = (api.column_value.unwrap_unchecked())(st, 3);
+    if v0.is_null() || v1.is_null() || v2.is_null() || v3.is_null() {
+        return QFALSE;
+    }
+    if (api.value_type.unwrap_unchecked())(v0) != SQLITE_INTEGER
+        || (api.value_int64.unwrap_unchecked())(v0) != 42
+    {
+        return QFALSE;
+    }
+    if (api.value_type.unwrap_unchecked())(v1) != SQLITE_TEXT {
+        return QFALSE;
+    }
+    let vtp = (api.value_text.unwrap_unchecked())(v1);
+    let vtn = (api.value_bytes.unwrap_unchecked())(v1);
+    if vtp.is_null() || vtn != 5 || std::slice::from_raw_parts(vtp, 5) != b"hello" {
+        return QFALSE;
+    }
+    if (api.value_type.unwrap_unchecked())(v2) != SQLITE_FLOAT
+        || ((api.value_double.unwrap_unchecked())(v2) - 3.5).abs() > 1e-12
+    {
+        return QFALSE;
+    }
+    if (api.value_type.unwrap_unchecked())(v3) != SQLITE_NULL {
+        return QFALSE;
+    }
+    if (api.step.unwrap_unchecked())(st) != SQLITE_DONE {
+        return QFALSE;
+    }
+    *(ctx.add(done_off) as *mut c_int) = 1;
+    if !rtest(rb_funcallv(stmt_rb, id_done_p, 0, ptr::null())) {
+        return QFALSE;
+    }
+    let _ = (api.reset.unwrap_unchecked())(st);
+    *(ctx.add(done_off) as *mut c_int) = 0;
+    if rtest(rb_funcallv(stmt_rb, id_done_p, 0, ptr::null())) {
+        return QFALSE;
+    }
+
+    DIRECT_API = api_ptr;
+    PROBED_STMT_TYPE = dtype;
+    PROBED_DONE_OFFSET = done_off;
+    DIRECT_SQLITE_READY.store(true, Ordering::Release);
+    QTRUE
+}
 
 static SQLITE_EXT_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/librubun_sqlite_ext.bin"));
 static SQLITE_EXT_PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -121,6 +576,18 @@ pub unsafe fn rubun_install_fast_sqlite() {
         rubun_rb_sqlite_ext_path as *const c_void,
         0,
     );
+    rb_define_singleton_method(
+        m_rubun,
+        c"__sq3_probe_direct".as_ptr(),
+        rubun_sq3_probe_direct as *const c_void,
+        1,
+    );
+    rb_define_singleton_method(
+        m_rubun,
+        c"__sq3_mark_rb_cb".as_ptr(),
+        rubun_sq3_mark_rb_cb as *const c_void,
+        0,
+    );
     install_sqlite_conn_pool(m_rubun);
 
     let _ = ptr::null::<c_void>();
@@ -138,11 +605,33 @@ pub unsafe fn rubun_install_fast_sqlite() {
       begin
         if probe.respond_to?(:enable_load_extension) && probe.respond_to?(:load_extension)
           probe.enable_load_extension(true)
-          probe.load_extension(path, "rubun_sqlite3_like_init")
+          probe.load_extension(path)
           probe.enable_load_extension(false)
+          # Self-verifying direct C libsqlite3 probe on the same :memory: DB
+          p_stmt = probe.prepare("SELECT 42 AS a, 'hello' AS b, 3.5 AS c, NULL AS d")
+          begin
+            ::Rubun.__sq3_probe_direct(p_stmt)
+          ensure
+            p_stmt.close rescue nil
+          end
         end
       ensure
         probe.close rescue nil
+      end
+      # Track if ANY SQLite3::Database registers custom Ruby callbacks/hooks/timeout
+      unless defined?(::Rubun::SqliteCallbackGuard)
+        module ::Rubun::SqliteCallbackGuard
+          %i[define_function define_function_with_flags define_aggregator define_aggregator2
+             collation trace busy_handler progress_handler statement_timeout=
+             wal_hook update_hook commit_hook rollback_hook].each do |m|
+            next unless ::SQLite3::Database.method_defined?(m)
+            define_method(m) do |*a, **kw, &b|
+              ::Rubun.__sq3_mark_rb_cb
+              kw.empty? ? super(*a, &b) : super(*a, **kw, &b)
+            end
+          end
+        end
+        ::SQLite3::Database.prepend(::Rubun::SqliteCallbackGuard)
       end
       # Also attach to any already-open ActiveRecord SQLite3 pool connections (no ObjectSpace heap scan!)
       if defined?(::ActiveRecord::Base) && ::ActiveRecord::Base.respond_to?(:connection_handler)
@@ -154,7 +643,7 @@ pub unsafe fn rubun_install_fast_sqlite() {
             next unless raw.is_a?(::SQLite3::Database) && !(raw.closed? rescue true)
             begin
               raw.enable_load_extension(true)
-              raw.load_extension(path, "rubun_sqlite3_like_init")
+              raw.load_extension(path)
             rescue StandardError
             ensure
               raw.enable_load_extension(false) rescue nil

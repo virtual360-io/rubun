@@ -6,6 +6,9 @@
  * POSIX stat/mtime helpers, and OS-native synchronous file event watchers
  * (kqueue EVFILT_VNODE on macOS, inotify on Linux).
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <ruby.h>
 #include <ruby/encoding.h>
 #include <ruby/io.h>
@@ -599,4 +602,113 @@ int rubun_fswatch_poll(void *ptr) {
 #else
     return 1;
 #endif
+}
+
+/* Wave 34: Ruby 4.0 portable TypedData accessors & default_internal_encoding check */
+const void *rubun_shim_typeddata_type(VALUE obj) {
+    if (RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != T_DATA) return NULL;
+    if (!RTYPEDDATA_P(obj)) return NULL;
+    return (const void *)RTYPEDDATA_TYPE(obj);
+}
+
+void *rubun_shim_typeddata_data(VALUE obj) {
+    if (RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != T_DATA) return NULL;
+    if (!RTYPEDDATA_P(obj)) return NULL;
+    return RTYPEDDATA_DATA(obj);
+}
+
+int rubun_shim_has_default_internal_enc(void) {
+    return rb_default_internal_encoding() != NULL ? 1 : 0;
+}
+
+/* Wave 36: Fast Time comparison via public rb_time_timespec() (0 Ruby calls).
+ * Returns -1, 0, or 1 when both arguments are exact ::Time; returns 2 otherwise. */
+int rubun_shim_time_cmp(VALUE a, VALUE b) {
+    if (RB_SPECIAL_CONST_P(a) || RB_SPECIAL_CONST_P(b)) return 2;
+    if (RBASIC_CLASS(a) != rb_cTime || RBASIC_CLASS(b) != rb_cTime) return 2;
+    struct timespec ta = rb_time_timespec(a);
+    struct timespec tb = rb_time_timespec(b);
+    if (ta.tv_sec < tb.tv_sec) return -1;
+    if (ta.tv_sec > tb.tv_sec) return 1;
+    if (ta.tv_nsec < tb.tv_nsec) return -1;
+    if (ta.tv_nsec > tb.tv_nsec) return 1;
+    return 0;
+}
+
+/* Wave 37: Direct Data.define subclass constructor (0 Ruby dispatch / 0 Data#initialize).
+ * Caller MUST verify stock Data#initialize & T_STRUCT layout with RSTRUCT_LEN == n first. */
+VALUE rubun_shim_data_new(VALUE cls, long n, const VALUE *vals) {
+    VALUE obj = rb_obj_alloc(cls);
+    for (long i = 0; i < n; i++) {
+        rb_struct_aset(obj, LONG2FIX(i), vals[i]);
+    }
+    rb_obj_freeze(obj);
+    return obj;
+}
+
+/* Wave 37: Fast Time#utc? predicate with O(1) non-zero utc_offset rejection. */
+int rubun_shim_time_utc_p(VALUE t) {
+    if (RB_SPECIAL_CONST_P(t) || RBASIC_CLASS(t) != rb_cTime) return 0;
+    if (rb_time_utc_offset(t) != INT2FIX(0)) return 0;
+    static ID id_utc_p = 0;
+    if (!id_utc_p) id_utc_p = rb_intern("utc?");
+    return RTEST(rb_funcallv(t, id_utc_p, 0, NULL)) ? 1 : 0;
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+#endif
+
+/* Wave 38: Zero-shape-walk embedded RObject stamping for AR hydration.
+ * Stamps a freshly rb_obj_alloc()'d embedded T_OBJECT from expected_root_sid directly
+ * to proto_sid, initializing all num_fields embedded slots from template_vals (which
+ * contain only immediate or GC-pinned VALUEs). Zero allocations occur between slot
+ * writes and shape_id update, so GC cannot observe a partially initialized object.
+ * Dynamically resolves rb_gc_obj_slot_size() once via dlsym() to verify exact
+ * embedded slot capacity before writing — zero private headers, 100% memory-safe!
+ * Returns 1 on success, 0 on any mismatch or unsupported Ruby (caller falls back). */
+typedef size_t (*rubun_slot_size_fn)(VALUE);
+static rubun_slot_size_fn rubun_resolved_slot_size_fn = NULL;
+static int rubun_slot_size_probed = 0;
+
+int rubun_shim_stamp_embedded_shape(
+    VALUE obj,
+    uint32_t expected_root_sid,
+    uint32_t proto_sid,
+    long num_fields,
+    const VALUE *template_vals
+) {
+    if (!rubun_slot_size_probed) {
+        rubun_slot_size_probed = 1;
+#if defined(__APPLE__) || defined(__linux__)
+        rubun_resolved_slot_size_fn = (rubun_slot_size_fn)dlsym(RTLD_DEFAULT, "rb_gc_obj_slot_size");
+#endif
+    }
+    if (!rubun_resolved_slot_size_fn) return 0;
+    if (RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != RUBY_T_OBJECT) return 0;
+    if (RB_FL_TEST_RAW(obj, ROBJECT_HEAP)) return 0;
+    if (num_fields < 0) return 0;
+    size_t ssz = rubun_resolved_slot_size_fn(obj);
+    if (ssz < sizeof(struct RBasic) + (size_t)num_fields * sizeof(VALUE)) return 0;
+    uint32_t cur_sid;
+#if defined(RBASIC_SHAPE_ID_FIELD) && RBASIC_SHAPE_ID_FIELD
+    cur_sid = (uint32_t)RBASIC(obj)->shape_id;
+#else
+    cur_sid = (uint32_t)((uint64_t)RBASIC(obj)->flags >> 32);
+#endif
+    if (cur_sid != expected_root_sid) return 0;
+    VALUE *fields = ROBJECT_FIELDS(obj);
+    for (long i = 0; i < num_fields; i++) {
+        VALUE v = template_vals[i];
+        fields[i] = v;
+        if (!RB_SPECIAL_CONST_P(v)) {
+            RB_OBJ_WRITTEN(obj, Qundef, v);
+        }
+    }
+#if defined(RBASIC_SHAPE_ID_FIELD) && RBASIC_SHAPE_ID_FIELD
+    RBASIC(obj)->shape_id = (VALUE)proto_sid;
+#else
+    RBASIC(obj)->flags = (RBASIC(obj)->flags & (VALUE)0xFFFFFFFFULL) | ((VALUE)proto_sid << 32);
+#endif
+    return 1;
 }

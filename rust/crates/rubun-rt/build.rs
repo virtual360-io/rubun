@@ -121,4 +121,7 @@ fn main() {
     } else {
         println!("cargo:rustc-link-lib=static={}-static", so_name);
     }
+    if cfg!(target_os = "linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
 }

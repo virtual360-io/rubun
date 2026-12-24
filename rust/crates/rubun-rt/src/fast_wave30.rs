@@ -42,12 +42,12 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 
 #[inline(always)]
-unsafe fn const_ready(parent: VALUE, id: ID) -> bool {
+pub(crate) unsafe fn const_ready(parent: VALUE, id: ID) -> bool {
     rb_const_defined_at(parent, id) != 0 && nil_p(rb_autoload_p(parent, id))
 }
 
 #[inline]
-unsafe fn pin_fstr(bytes: &[u8]) -> VALUE {
+pub(crate) unsafe fn pin_fstr(bytes: &[u8]) -> VALUE {
     let v = rb_str_new_frozen(rb_utf8_str_new(
         bytes.as_ptr() as *const c_char,
         bytes.len() as c_long,
@@ -57,18 +57,40 @@ unsafe fn pin_fstr(bytes: &[u8]) -> VALUE {
 }
 
 #[inline]
-unsafe fn is_ascii_str(v: VALUE, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn is_ascii_str(v: VALUE, bytes: &[u8]) -> bool {
     rb_enc_coderange(v) == RUBY_ENC_CODERANGE_7BIT || bytes.iter().all(|&b| b < 0x80)
 }
 
 #[inline]
-fn monotonic_secs() -> f64 {
+pub(crate) fn monotonic_secs() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9
+}
+
+#[inline]
+pub(crate) fn realtime_secs() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9
+}
+
+#[inline]
+pub(crate) fn monotonic_nanos() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as i64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as i64)
 }
 
 /* ============================================================================
@@ -112,30 +134,30 @@ unsafe fn find_own_instance_method(target: VALUE, mid: ID) -> VALUE {
 }
 
 #[inline]
-unsafe fn call_orig_um0(um: VALUE, self_val: VALUE) -> VALUE {
+pub(crate) unsafe fn call_orig_um0(um: VALUE, self_val: VALUE) -> VALUE {
     rb_funcallv(um, ID_BIND_CALL, 1, &self_val)
 }
 
 #[inline]
-unsafe fn call_orig_um1(um: VALUE, self_val: VALUE, a0: VALUE) -> VALUE {
+pub(crate) unsafe fn call_orig_um1(um: VALUE, self_val: VALUE, a0: VALUE) -> VALUE {
     let av = [self_val, a0];
     rb_funcallv(um, ID_BIND_CALL, 2, av.as_ptr())
 }
 
 #[inline]
-unsafe fn call_orig_um2(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE) -> VALUE {
+pub(crate) unsafe fn call_orig_um2(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE) -> VALUE {
     let av = [self_val, a0, a1];
     rb_funcallv(um, ID_BIND_CALL, 3, av.as_ptr())
 }
 
 #[inline]
-unsafe fn call_orig_um3(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE, a2: VALUE) -> VALUE {
+pub(crate) unsafe fn call_orig_um3(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE, a2: VALUE) -> VALUE {
     let av = [self_val, a0, a1, a2];
     rb_funcallv(um, ID_BIND_CALL, 4, av.as_ptr())
 }
 
 #[inline]
-unsafe fn call_orig_um4(
+pub(crate) unsafe fn call_orig_um4(
     um: VALUE,
     self_val: VALUE,
     a0: VALUE,
@@ -148,7 +170,7 @@ unsafe fn call_orig_um4(
 }
 
 #[inline]
-unsafe fn call_orig_um_kw(um: VALUE, self_val: VALUE, argc: c_int, argv: *const VALUE) -> VALUE {
+pub(crate) unsafe fn call_orig_um_kw(um: VALUE, self_val: VALUE, argc: c_int, argv: *const VALUE) -> VALUE {
     let n = argc.max(0) as usize;
     if n <= 15 {
         let mut buf = [QNIL; 16];
@@ -177,7 +199,7 @@ unsafe fn call_orig_um_kw(um: VALUE, self_val: VALUE, argc: c_int, argv: *const 
     }
 }
 
-unsafe fn install_own_hook(
+pub(crate) unsafe fn install_own_hook(
     target: VALUE,
     define_on: VALUE,
     is_singleton: bool,
@@ -1814,7 +1836,7 @@ unsafe extern "C" fn rubun_ms_increment_str(
                 if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                     let amount = fix2long(amount_v);
                     let ttl = fix2long(ttl_v);
-                    let now = monotonic_secs();
+                    let now = realtime_secs();
                     let entry = rb_hash_lookup2(shard, key_v, QNIL);
 
                     let mut handled = false;
@@ -1908,29 +1930,29 @@ unsafe extern "C" fn rubun_ms_increment_str(
  * ============================================================================ */
 
 static mut UM_ORIG_DB_STEP: VALUE = QNIL;
-static mut DB_QC_CAPTURE_ROWS: isize = 16;
+pub(crate) static mut DB_QC_CAPTURE_ROWS: isize = 16;
 static mut ID_STMT_STEP: ID = 0;
-static mut ID_DB_FLUSH_TIMING: ID = 0;
+pub(crate) static mut ID_DB_FLUSH_TIMING: ID = 0;
 static mut ID_DB_STMT_FAILED: ID = 0;
 static mut FSTR_STEP_OP: VALUE = QNIL;
-static mut SYM_DB_REPLAY: VALUE = QNIL;
-static mut SYM_DB_POS: VALUE = QNIL;
-static mut SYM_DB_ROWS: VALUE = QNIL;
-static mut SYM_DB_ROW: VALUE = QNIL;
-static mut SYM_DB_EOF: VALUE = QNIL;
-static mut SYM_DB_STALE: VALUE = QNIL;
-static mut SYM_DB_STEPPED: VALUE = QNIL;
-static mut SYM_DB_SQL: VALUE = QNIL;
-static mut SYM_DB_STMT: VALUE = QNIL;
-static mut SYM_DB_SQL_SPENT: VALUE = QNIL;
-static mut SYM_DB_CAPTURE: VALUE = QNIL;
+pub(crate) static mut SYM_DB_REPLAY: VALUE = QNIL;
+pub(crate) static mut SYM_DB_POS: VALUE = QNIL;
+pub(crate) static mut SYM_DB_ROWS: VALUE = QNIL;
+pub(crate) static mut SYM_DB_ROW: VALUE = QNIL;
+pub(crate) static mut SYM_DB_EOF: VALUE = QNIL;
+pub(crate) static mut SYM_DB_STALE: VALUE = QNIL;
+pub(crate) static mut SYM_DB_STEPPED: VALUE = QNIL;
+pub(crate) static mut SYM_DB_SQL: VALUE = QNIL;
+pub(crate) static mut SYM_DB_STMT: VALUE = QNIL;
+pub(crate) static mut SYM_DB_SQL_SPENT: VALUE = QNIL;
+pub(crate) static mut SYM_DB_CAPTURE: VALUE = QNIL;
 
 unsafe extern "C" fn db_call_stmt_step_cb(stmt: VALUE) -> VALUE {
     rb_funcallv(stmt, ID_STMT_STEP, 0, ptr::null())
 }
 
 #[inline]
-fn is_plain_select_sql(b: &[u8]) -> bool {
+pub(crate) fn is_plain_select_sql(b: &[u8]) -> bool {
     b.len() >= 7
         && (b[0] | 0x20) == b's'
         && (b[1] | 0x20) == b'e'
@@ -1941,7 +1963,7 @@ fn is_plain_select_sql(b: &[u8]) -> bool {
         && matches!(b[6], b' ' | b'\t' | b'\n' | b'\r')
 }
 
-unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) -> VALUE {
+pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) -> VALUE {
     if !exact_hash_p(handle) {
         return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
     }
@@ -1990,34 +2012,112 @@ unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) -> VALUE {
         return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
     }
 
+    // Wave 34: Direct C libsqlite3 step fastpath (bails cleanly to Ruby on BUSY/LOCKED/ERROR)
+    if let Some(ds) = crate::fast_sqlite::direct_sqlite_stmt(stmt) {
+        let spent_v = rb_hash_lookup2(handle, SYM_DB_SQL_SPENT, QNIL);
+        let t0_ns = if rtest(spent_v) && fixnum_p(spent_v) {
+            monotonic_nanos()
+        } else {
+            0
+        };
+        let t0_f = if rtest(spent_v) && !fixnum_p(spent_v) && rb_float_type_p(spent_v) {
+            monotonic_secs()
+        } else {
+            0.0
+        };
+        let rc = ds.step();
+        if rc == crate::fast_sqlite::SQLITE_ROW || rc == crate::fast_sqlite::SQLITE_DONE {
+            let row = if rc == crate::fast_sqlite::SQLITE_ROW {
+                let ncols = ds.column_count();
+                let ary = rb_ary_new_capa(ncols as c_long);
+                for i in 0..ncols {
+                    rb_ary_push(ary, ds.column_value_rb(i));
+                }
+                rb_obj_freeze(ary);
+                ary
+            } else {
+                ds.mark_done();
+                QNIL
+            };
+            if rtest(spent_v) {
+                if fixnum_p(spent_v) {
+                    let dt = monotonic_nanos().wrapping_sub(t0_ns);
+                    rb_hash_aset(handle, SYM_DB_SQL_SPENT, long2fix(fix2long(spent_v).wrapping_add(dt)));
+                } else if rb_float_type_p(spent_v) {
+                    let dt = monotonic_secs() - t0_f;
+                    rb_hash_aset(handle, SYM_DB_SQL_SPENT, rb_float_new(rfloat_value(spent_v) + dt));
+                }
+                if nil_p(row) {
+                    rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
+                }
+            }
+            rb_hash_aset(handle, SYM_DB_ROW, row);
+            let cap = rb_hash_lookup2(handle, SYM_DB_CAPTURE, QNIL);
+            if exact_hash_p(cap) {
+                if nil_p(row) {
+                    rb_hash_aset(cap, SYM_DB_EOF, QTRUE);
+                } else {
+                    let rows = rb_hash_lookup2(cap, SYM_DB_ROWS, QNIL);
+                    if exact_ary_p(rows) {
+                        if rarray_len(rows) >= DB_QC_CAPTURE_ROWS {
+                            rb_hash_aset(handle, SYM_DB_CAPTURE, QNIL);
+                        } else {
+                            rb_ary_push(rows, row);
+                        }
+                    }
+                }
+            }
+            return if nil_p(row) { QFALSE } else { QTRUE };
+        } else {
+            let _ = ds.reset_and_clear_done();
+            // Fall through to Ruby stmt.step so busy_handler / SQLite3::Exception works identically
+        }
+    }
+
     let spent_v = rb_hash_lookup2(handle, SYM_DB_SQL_SPENT, QNIL);
     let mut state: c_int = 0;
     let row = if rtest(spent_v) {
-        if !rb_float_type_p(spent_v) && !fixnum_p(spent_v) {
+        if fixnum_p(spent_v) {
+            let prev_ns = fix2long(spent_v);
+            let t0 = monotonic_nanos();
+            let r = rb_protect(db_call_stmt_step_cb, stmt, &mut state);
+            let dt = monotonic_nanos().wrapping_sub(t0);
+            rb_hash_aset(handle, SYM_DB_SQL_SPENT, long2fix(prev_ns.wrapping_add(dt)));
+            if state != 0 {
+                let err = rb_errinfo();
+                if rb_obj_is_kind_of(err, rb_eStandardError) == QTRUE {
+                    rb_set_errinfo(QNIL);
+                    let av = [handle, FSTR_STEP_OP, err];
+                    return rb_funcallv(self_val, ID_DB_STMT_FAILED, 3, av.as_ptr());
+                }
+                rb_jump_tag(state);
+            }
+            if nil_p(r) {
+                rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
+            }
+            r
+        } else if rb_float_type_p(spent_v) {
+            let prev_spent = rfloat_value(spent_v);
+            let t0 = monotonic_secs();
+            let r = rb_protect(db_call_stmt_step_cb, stmt, &mut state);
+            let dt = monotonic_secs() - t0;
+            rb_hash_aset(handle, SYM_DB_SQL_SPENT, rb_float_new(prev_spent + dt));
+            if state != 0 {
+                let err = rb_errinfo();
+                if rb_obj_is_kind_of(err, rb_eStandardError) == QTRUE {
+                    rb_set_errinfo(QNIL);
+                    let av = [handle, FSTR_STEP_OP, err];
+                    return rb_funcallv(self_val, ID_DB_STMT_FAILED, 3, av.as_ptr());
+                }
+                rb_jump_tag(state);
+            }
+            if nil_p(r) {
+                rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
+            }
+            r
+        } else {
             return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
         }
-        let prev_spent = if rb_float_type_p(spent_v) {
-            rfloat_value(spent_v)
-        } else {
-            fix2long(spent_v) as f64
-        };
-        let t0 = monotonic_secs();
-        let r = rb_protect(db_call_stmt_step_cb, stmt, &mut state);
-        let dt = monotonic_secs() - t0;
-        rb_hash_aset(handle, SYM_DB_SQL_SPENT, rb_float_new(prev_spent + dt));
-        if state != 0 {
-            let err = rb_errinfo();
-            if rb_obj_is_kind_of(err, rb_eStandardError) == QTRUE {
-                rb_set_errinfo(QNIL);
-                let av = [handle, FSTR_STEP_OP, err];
-                return rb_funcallv(self_val, ID_DB_STMT_FAILED, 3, av.as_ptr());
-            }
-            rb_jump_tag(state);
-        }
-        if nil_p(r) {
-            rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
-        }
-        r
     } else {
         let r = rb_protect(db_call_stmt_step_cb, stmt, &mut state);
         if state != 0 {
@@ -2241,12 +2341,12 @@ unsafe extern "C" fn rubun_db_write_sql_p(self_val: VALUE, sql_v: VALUE) -> VALU
 
 static mut UM_ORIG_AS_PARSE_DB_TIME: VALUE = QNIL;
 static mut UM_ORIG_AS_PRESENT_IN_ZONE: VALUE = QNIL;
-static mut C_AS_TZDATA: VALUE = QNIL;
-static mut A_AS_DEFAULT_ZONE: VALUE = QNIL;
-static mut ID_TH_RH_TIME_ZONE: ID = 0;
-static mut IV_RH_ZONE: ID = 0;
-static mut IV_RH_TIME_ZONE_NAME: ID = 0;
-static mut AS_TAG_TIME_ZONE_NAME: bool = false;
+pub(crate) static mut C_AS_TZDATA: VALUE = QNIL;
+pub(crate) static mut A_AS_DEFAULT_ZONE: VALUE = QNIL;
+pub(crate) static mut ID_TH_RH_TIME_ZONE: ID = 0;
+pub(crate) static mut IV_RH_ZONE: ID = 0;
+pub(crate) static mut IV_RH_TIME_ZONE_NAME: ID = 0;
+pub(crate) static mut AS_TAG_TIME_ZONE_NAME: bool = false;
 static mut IV_TZ_NAME: ID = 0;
 static mut IV_TZ_TRANSITIONS: ID = 0;
 static mut IV_TZ_OFFSETS: ID = 0;
@@ -2349,7 +2449,7 @@ fn is_utc_zone_name_bytes(b: &[u8]) -> bool {
 /// `Some((c_int::MAX - 1, name_v))` for UTC, `Some((offset_sec, name_v))` for fixed offset,
 /// `None` to fall back to Ruby.
 #[inline]
-unsafe fn resolve_tzdata_offset(zone: VALUE, epoch: i64) -> Option<(c_int, VALUE)> {
+pub(crate) unsafe fn resolve_tzdata_offset(zone: VALUE, epoch: i64) -> Option<(c_int, VALUE)> {
     if special_const_p(zone) || rbasic_class(zone) != C_AS_TZDATA {
         return None;
     }
@@ -2426,7 +2526,34 @@ unsafe fn resolve_tzdata_offset(zone: VALUE, epoch: i64) -> Option<(c_int, VALUE
     Some((off_i64 as c_int, name_v))
 }
 
-unsafe extern "C" fn rubun_as_parse_db_time(self_val: VALUE, str_v: VALUE) -> VALUE {
+#[inline]
+pub(crate) unsafe fn parse_db_time_bytes_fast(b: &[u8]) -> Option<VALUE> {
+    if b.is_empty() {
+        return Some(QNIL);
+    }
+    let (epoch, nsec) = parse_bare_db_timestamp(b)?;
+    let th_zone = rb_thread_local_aref(rb_thread_current(), ID_TH_RH_TIME_ZONE);
+    let zone = if !nil_p(th_zone) {
+        th_zone
+    } else if exact_ary_p(A_AS_DEFAULT_ZONE) && rarray_len(A_AS_DEFAULT_ZONE) > 0 {
+        rarray_aref(A_AS_DEFAULT_ZONE, 0)
+    } else {
+        QNIL
+    };
+    let (off, name_v) = resolve_tzdata_offset(zone, epoch)?;
+    let ts = libc::timespec {
+        tv_sec: epoch as libc::time_t,
+        tv_nsec: nsec as libc::c_long,
+    };
+    let res = rb_time_timespec_new(&ts, off);
+    rb_ivar_set(res, IV_RH_ZONE, zone);
+    if AS_TAG_TIME_ZONE_NAME && !nil_p(name_v) {
+        rb_ivar_set(res, IV_RH_TIME_ZONE_NAME, name_v);
+    }
+    Some(res)
+}
+
+pub(crate) unsafe extern "C" fn rubun_as_parse_db_time(self_val: VALUE, str_v: VALUE) -> VALUE {
     if nil_p(str_v) {
         return QNIL;
     }
@@ -2436,34 +2563,73 @@ unsafe extern "C" fn rubun_as_parse_db_time(self_val: VALUE, str_v: VALUE) -> VA
             return QNIL;
         }
         let b = std::slice::from_raw_parts(rstring_ptr(str_v), len);
-        if let Some((epoch, nsec)) = parse_bare_db_timestamp(b) {
-            let th_zone = rb_thread_local_aref(rb_thread_current(), ID_TH_RH_TIME_ZONE);
-            let zone = if !nil_p(th_zone) {
-                th_zone
-            } else if exact_ary_p(A_AS_DEFAULT_ZONE) && rarray_len(A_AS_DEFAULT_ZONE) > 0 {
-                rarray_aref(A_AS_DEFAULT_ZONE, 0)
-            } else {
-                QNIL
-            };
-            if let Some((off, name_v)) = resolve_tzdata_offset(zone, epoch) {
-                let ts = libc::timespec {
-                    tv_sec: epoch as libc::time_t,
-                    tv_nsec: nsec as libc::c_long,
-                };
-                let res = rb_time_timespec_new(&ts, off);
-                rb_ivar_set(res, IV_RH_ZONE, zone);
-                if AS_TAG_TIME_ZONE_NAME && !nil_p(name_v) {
-                    rb_ivar_set(res, IV_RH_TIME_ZONE_NAME, name_v);
-                }
-                return res;
-            }
+        if let Some(res) = parse_db_time_bytes_fast(b) {
+            return res;
         }
     }
     call_orig_um1(UM_ORIG_AS_PARSE_DB_TIME, self_val, str_v)
 }
 
-unsafe extern "C" fn rubun_as_present_in_zone(self_val: VALUE, t_v: VALUE, zone_v: VALUE) -> VALUE {
+static mut ID_UTC_P38: ID = 0;
+static mut IC_TIME_UTC_P38: crate::core_rt::RubunIC = crate::core_rt::RubunIC::new();
+
+#[inline(always)]
+pub(crate) unsafe fn fast_time_utc_p(t: VALUE) -> bool {
+    if rb_time_utc_offset(t) != long2fix(0) {
+        return false;
+    }
+    if ID_UTC_P38 == 0 {
+        ID_UTC_P38 = rb_intern(c"utc?".as_ptr());
+    }
+    rtest(crate::core_rt::rubun_ic_call0(
+        ptr::addr_of_mut!(IC_TIME_UTC_P38),
+        t,
+        ID_UTC_P38,
+    ))
+}
+
+pub(crate) unsafe extern "C" fn rubun_as_present_in_zone(self_val: VALUE, t_v: VALUE, zone_v: VALUE) -> VALUE {
     if !special_const_p(t_v) && rbasic_class(t_v) == rb_cTime {
+        // Wave 37+38: Zero-alloc UTC identity fast-path via 2ns direct CFUNC IC.
+        if !special_const_p(zone_v) && rbasic_class(zone_v) == C_AS_TZDATA {
+            let name_v = rb_ivar_get(zone_v, IV_TZ_NAME);
+            if exact_str_p(name_v) {
+                let nb = std::slice::from_raw_parts(rstring_ptr(name_v), rstring_len(name_v) as usize);
+                if is_utc_zone_name_bytes(nb) {
+                    if rtest(rb_ivar_defined(t_v, IV_RH_ZONE))
+                        && rb_ivar_get(t_v, IV_RH_ZONE) == zone_v
+                    {
+                        let name_ok = if !AS_TAG_TIME_ZONE_NAME {
+                            true
+                        } else if rtest(rb_ivar_defined(t_v, IV_RH_TIME_ZONE_NAME)) {
+                            let tn = rb_ivar_get(t_v, IV_RH_TIME_ZONE_NAME);
+                            tn == name_v
+                                || (exact_str_p(tn)
+                                    && rstring_len(tn) == rstring_len(name_v)
+                                    && libc::memcmp(
+                                        rstring_ptr(tn) as *const c_void,
+                                        rstring_ptr(name_v) as *const c_void,
+                                        nb.len(),
+                                    ) == 0)
+                        } else {
+                            false
+                        };
+                        if name_ok && fast_time_utc_p(t_v) {
+                            return t_v;
+                        }
+                    }
+                    let mut sec: i64 = 0;
+                    let mut nsec: i64 = 0;
+                    rubun_shim_time_timespec(t_v, &mut sec, &mut nsec);
+                    let res = rubun_shim_time_utc_new(sec, nsec);
+                    rb_ivar_set(res, IV_RH_ZONE, zone_v);
+                    if AS_TAG_TIME_ZONE_NAME {
+                        rb_ivar_set(res, IV_RH_TIME_ZONE_NAME, name_v);
+                    }
+                    return res;
+                }
+            }
+        }
         let mut sec: i64 = 0;
         let mut nsec: i64 = 0;
         rubun_shim_time_timespec(t_v, &mut sec, &mut nsec);

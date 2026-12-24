@@ -381,7 +381,8 @@ unsafe fn rubun_install_as_blank_fastpaths() {
     if rb_method_boundp(rb_cString, rubun_id_blank_p, 0) != 0
         && rb_method_boundp(rb_cObject, rubun_id_present_p, 0) != 0
         && rb_method_boundp(rb_cNilClass, rubun_id_blank_p, 0) != 0
-        && rb_const_defined(rb_cString, rb_intern(c"BLANK_RE".as_ptr())) != 0
+        && (rb_const_defined(rb_cString, rb_intern(c"BLANK_RE".as_ptr())) != 0
+            || crate::fast_rails::stock_method(rb_cString, rubun_id_blank_p, b"/active_support_core_ext.rb"))
     {
         done_as_blank = true;
         id_orig_string_blank = rb_intern(c"__rubun_orig_string_blank?".as_ptr());

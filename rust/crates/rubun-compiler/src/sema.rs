@@ -76,6 +76,7 @@ pub struct MethodInfo<'a> {
     pub has_native_kernel: bool,
     pub has_small_str_kernel: bool,
     pub has_byte_loop_kernel: bool,
+    pub view_stream_count: usize,
     pub needs_cfunc_frame: bool,
 }
 
@@ -137,6 +138,8 @@ pub fn is_inline_block_method(name: &str) -> bool {
             | "flat_map"
             | "collect_concat"
             | "group_by"
+            | "to_h"
+            | "uniq"
             | "times"
             | "upto"
             | "downto"
@@ -1120,6 +1123,7 @@ impl<'a> Sema<'a> {
             has_native_kernel: false,
             has_small_str_kernel: false,
             has_byte_loop_kernel: false,
+            view_stream_count: 0,
             needs_cfunc_frame: false,
         };
 
@@ -1338,14 +1342,15 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     }
 
     if abi_cost_model {
-        let abi_fb = if !info.captured_locals.is_empty() {
+        let abi_fb = if !info.captured_locals.is_empty() && info.view_stream_count < 10 {
             Some("abi_cost:closure_env")
         } else if info.has_block_param
             && info.forward_only_block_param.is_none()
             && !info.anon_forward_block
+            && info.view_stream_count < 10
         {
             Some("abi_cost:block_param")
-        } else if info.has_non_inlined_block {
+        } else if info.has_non_inlined_block && info.view_stream_count < 10 {
             Some("abi_cost:block_call")
         } else if info.has_rescue && info.hoist_guard_count == 0 {
             Some("abi_cost:rescue_setjmp")
@@ -1640,6 +1645,11 @@ fn scan_body<'a>(
         fn visit_numbered_reference_read_node(&mut self, _n: &ruby_prism::NumberedReferenceReadNode<'pr>) {
             self.info.reads_backref = true;
         }
+        fn visit_global_variable_read_node(&mut self, n: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            if matches!(cid_str(&n.name()), "$~" | "$LAST_MATCH_INFO") {
+                self.info.reads_backref = true;
+            }
+        }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             if self.fallback.is_some() {
                 return;
@@ -1676,6 +1686,21 @@ fn scan_body<'a>(
             }
             if is_wave23_native_kernel_call(n) {
                 self.info.has_native_kernel = true;
+            }
+            if is_wave35_const_array_include(n)
+                || is_wave35_fused_to_h(n)
+                || is_wave36_data_new_kw(n)
+                || is_wave36_str_scan_call(n)
+            {
+                if !self.info.uses_keywords {
+                    self.info.has_native_kernel = true;
+                }
+            }
+            if is_wave35_view_stream_append(n) {
+                self.info.view_stream_count += 1;
+                if self.info.view_stream_count >= 3 && !self.info.uses_keywords {
+                    self.info.has_native_kernel = true;
+                }
             }
             if matches!(cid_str(&n.name()), "getbyte" | "setbyte" | "casecmp" | "casecmp?") {
                 self.info.has_byte_loop_kernel = true;
@@ -1955,7 +1980,12 @@ fn scan_block_body<'a>(
                 return;
             }
             if self.outer_block_locals.contains(name) {
-                self.fallback = Some("nested_block_capture".to_string());
+                if self.non_inlined {
+                    self.fallback = Some("nested_block_capture".to_string());
+                    return;
+                }
+                // Both outer and current blocks are inlined in the same Rust frame;
+                // emit_inlined_fallback packs ctx.block_locals lazily if the cold else runs.
                 return;
             }
             if !self.cur_block_locals.contains(name) && self.info.all_locals.iter().any(|l| l == name)
@@ -2119,6 +2149,11 @@ fn scan_block_body<'a>(
         fn visit_numbered_reference_read_node(&mut self, _n: &ruby_prism::NumberedReferenceReadNode<'pr>) {
             self.info.reads_backref = true;
         }
+        fn visit_global_variable_read_node(&mut self, n: &ruby_prism::GlobalVariableReadNode<'pr>) {
+            if matches!(cid_str(&n.name()), "$~" | "$LAST_MATCH_INFO") {
+                self.info.reads_backref = true;
+            }
+        }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             if self.fallback.is_some() {
                 return;
@@ -2157,6 +2192,21 @@ fn scan_block_body<'a>(
             }
             if is_wave23_native_kernel_call(n) {
                 self.info.has_native_kernel = true;
+            }
+            if is_wave35_const_array_include(n)
+                || is_wave35_fused_to_h(n)
+                || is_wave36_data_new_kw(n)
+                || is_wave36_str_scan_call(n)
+            {
+                if !self.info.uses_keywords {
+                    self.info.has_native_kernel = true;
+                }
+            }
+            if is_wave35_view_stream_append(n) {
+                self.info.view_stream_count += 1;
+                if self.info.view_stream_count >= 3 && !self.info.uses_keywords {
+                    self.info.has_native_kernel = true;
+                }
             }
             if matches!(cid_str(&n.name()), "getbyte" | "setbyte" | "casecmp" | "casecmp?") {
                 self.info.has_byte_loop_kernel = true;
@@ -3008,6 +3058,154 @@ pub fn is_wave23_native_kernel_call(call: &CallNode<'_>) -> bool {
         }
     }
     false
+}
+
+pub fn is_wave35_view_stream_append(call: &CallNode<'_>) -> bool {
+    if cid_str(&call.name()) != "<<"
+        || call.is_safe_navigation()
+        || call.block().is_some()
+        || call.receiver().is_none()
+    {
+        return false;
+    }
+    let Some(args) = call.arguments() else { return false; };
+    let list: Vec<Node<'_>> = args.arguments().iter().collect();
+    if list.len() != 1 {
+        return false;
+    }
+    let arg = &list[0];
+    if arg.as_string_node().is_some() || arg.as_interpolated_string_node().is_some() {
+        return true;
+    }
+    if let Some(c) = arg.as_call_node() {
+        let nm = cid_str(&c.name());
+        if nm == "freeze" && c.arguments().is_none() && c.block().is_none() {
+            if let Some(r) = c.receiver() {
+                if r.as_string_node().is_some() {
+                    return true;
+                }
+            }
+        }
+        if nm == "html_escape" && c.block().is_none() && !c.is_safe_navigation() {
+            if let (Some(r), Some(a)) = (c.receiver(), c.arguments()) {
+                if a.arguments().len() == 1 {
+                    if let Some(cp) = crate::ast_util::resolve_const_path_str(&[], &r) {
+                        if cp == "ActionView::ViewHelpers" || cp == "ERB::Escape" {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_wave35_const_array_include(call: &CallNode<'_>) -> bool {
+    if cid_str(&call.name()) != "include?"
+        || call.is_safe_navigation()
+        || call.block().is_some()
+    {
+        return false;
+    }
+    let Some(recv) = call.receiver() else { return false; };
+    let Some(args) = call.arguments() else { return false; };
+    let alist: Vec<Node<'_>> = args.arguments().iter().collect();
+    if alist.len() != 1
+        || alist[0].as_splat_node().is_some()
+        || alist[0].as_keyword_hash_node().is_some()
+    {
+        return false;
+    }
+    let ary_node = if let Some(a) = recv.as_array_node() {
+        a
+    } else if let Some(fc) = recv.as_call_node() {
+        if cid_str(&fc.name()) == "freeze" && fc.arguments().is_none() && fc.block().is_none() {
+            match fc.receiver().and_then(|r| r.as_array_node()) {
+                Some(a) => a,
+                None => return false,
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    let elems: Vec<Node<'_>> = ary_node.elements().iter().collect();
+    if elems.is_empty() || elems.len() > 32 {
+        return false;
+    }
+    let all_str = elems.iter().all(|e| {
+        e.as_string_node()
+            .map_or(false, |s| std::str::from_utf8(s.unescaped()).is_ok())
+    });
+    let all_sym = elems.iter().all(|e| e.as_symbol_node().is_some());
+    let all_int = elems.iter().all(|e| {
+        e.as_integer_node().map_or(false, |iv| {
+            integer_to_i64(&iv.value()).map_or(false, |n| n >= -(1i64 << 61) && n <= (1i64 << 61))
+        })
+    });
+    all_str || all_sym || all_int
+}
+
+pub fn is_wave35_fused_to_h(call: &CallNode<'_>) -> bool {
+    if cid_str(&call.name()) != "to_h" || !can_inline_block_call(call) {
+        return false;
+    }
+    let Some(bnode) = call.block().and_then(|b| b.as_block_node()) else { return false; };
+    let Some(body) = bnode.body() else { return false; };
+    let last_expr = if let Some(stmts) = body.as_statements_node() {
+        match stmts.body().last() {
+            Some(l) => l,
+            None => return false,
+        }
+    } else {
+        body
+    };
+    if let Some(an) = last_expr.as_array_node() {
+        let els: Vec<Node<'_>> = an.elements().iter().collect();
+        return els.len() == 2 && els.iter().all(|e| e.as_splat_node().is_none());
+    }
+    false
+}
+
+pub fn is_wave36_data_new_kw(call: &CallNode<'_>) -> bool {
+    if cid_str(&call.name()) != "new"
+        || call.is_safe_navigation()
+        || call.block().is_some()
+        || call.receiver().is_none()
+    {
+        return false;
+    }
+    let Some(args) = call.arguments() else { return false; };
+    let list: Vec<Node<'_>> = args.arguments().iter().collect();
+    if list.len() != 1 {
+        return false;
+    }
+    let Some(kh) = list[0].as_keyword_hash_node() else { return false; };
+    let elems: Vec<Node<'_>> = kh.elements().iter().collect();
+    if elems.len() < 2 || elems.len() > 24 {
+        return false;
+    }
+    elems.iter().all(|e| {
+        e.as_assoc_node()
+            .is_some_and(|a| a.key().as_symbol_node().is_some())
+    })
+}
+
+pub fn is_wave36_str_scan_call(call: &CallNode<'_>) -> bool {
+    if cid_str(&call.name()) != "scan"
+        || call.is_safe_navigation()
+        || call.block().is_some()
+        || call.receiver().is_none()
+    {
+        return false;
+    }
+    let Some(args) = call.arguments() else { return false; };
+    let list: Vec<Node<'_>> = args.arguments().iter().collect();
+    list.len() == 1
+        && list[0].as_splat_node().is_none()
+        && list[0].as_keyword_hash_node().is_none()
 }
 
 pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {
