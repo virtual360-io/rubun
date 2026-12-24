@@ -3425,6 +3425,38 @@ impl<'a> Codegen<'a> {
         Some((rnode, eargs.into_iter().next().unwrap(), false))
     }
 
+    fn extract_vh_tag_attr_call<'b>(n: &'b Node<'a>) -> Option<(Node<'a>, Node<'a>, Node<'a>, bool)> {
+        let c = n.as_call_node()?;
+        let is_nested = match cid_str(&c.name()) {
+            "tag_attr" => false,
+            "nested_tag_attr" => true,
+            _ => return None,
+        };
+        if c.block().is_some() || c.is_safe_navigation() {
+            return None;
+        }
+        let rnode = c.receiver()?;
+        if !Self::static_const_path(&rnode) {
+            return None;
+        }
+        let cp = resolve_const_path_str(&[], &rnode)?;
+        if cp != "ActionView::ViewHelpers" {
+            return None;
+        }
+        let eargs: Vec<Node<'a>> = c.arguments()?.arguments().iter().collect();
+        if eargs.len() != 2
+            || eargs
+                .iter()
+                .any(|a| a.as_splat_node().is_some() || a.as_keyword_hash_node().is_some())
+        {
+            return None;
+        }
+        let mut it = eargs.into_iter();
+        let k = it.next().unwrap();
+        let v = it.next().unwrap();
+        Some((rnode, k, v, is_nested))
+    }
+
     fn emit_append_lit_to_exact_str(&mut self, ctx: &mut Ctx, recv: &str, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -3526,6 +3558,7 @@ impl<'a> Codegen<'a> {
                     enum StreamPart {
                         Lit(Vec<u8>),
                         VhEscape { vh_rv: String, inner_v: String, had_to_s: bool },
+                        VhTagAttr { vh_rv: String, key_v: String, val_v: String, is_nested: bool },
                         Expr(String),
                     }
                     let mut evaled: Vec<StreamPart> = Vec::with_capacity(parts.len());
@@ -3547,6 +3580,15 @@ impl<'a> Codegen<'a> {
                                         evaled.push(StreamPart::VhEscape { vh_rv, inner_v, had_to_s });
                                         continue;
                                     }
+                                    if let Some((vh_rnode, key_node, val_node, is_nested)) =
+                                        Self::extract_vh_tag_attr_call(&body_nodes[0])
+                                    {
+                                        let vh_rv = self.emit_expr(ctx, &vh_rnode);
+                                        let key_v = self.emit_expr(ctx, &key_node);
+                                        let val_v = self.emit_expr(ctx, &val_node);
+                                        evaled.push(StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested });
+                                        continue;
+                                    }
                                 }
                                 let v = self.emit_expr(ctx, &stmts.as_node());
                                 // Preserve exact left-to-right `to_s` side-effect order for custom objects
@@ -3563,6 +3605,8 @@ impl<'a> Codegen<'a> {
                     let t = self.next_tmp();
                     let id_ls = self.intern_id("<<");
                     let mid_he = self.intern_id("html_escape");
+                    let mid_ta = self.intern_id("tag_attr");
+                    let mid_nta = self.intern_id("nested_tag_attr");
                     let mid_tos = self.intern_id("to_s");
                     let _ = writeln!(ctx.out, "    let {t}: VALUE = if exact_str_p({recv}) && !obj_frozen({recv}) && rb_method_basic_definition_p(rb_cString, {id_ls}) != 0 {{");
                     for sp in &evaled {
@@ -3577,6 +3621,15 @@ impl<'a> Codegen<'a> {
                                     let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
                                 }
                                 let _ = writeln!(ctx.out, "            rubun_str_append_obj({recv}, _esc);");
+                                let _ = writeln!(ctx.out, "        }}");
+                            }
+                            StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested } => {
+                                let helper = if *is_nested { "rubun_vh_nested_tag_attr_append47" } else { "rubun_vh_tag_attr_append47" };
+                                let mid_attr = if *is_nested { &mid_nta } else { &mid_ta };
+                                let _ = writeln!(ctx.out, "        if {helper}({recv}, {vh_rv}, {key_v}, {val_v}) == 0 {{");
+                                let _ = writeln!(ctx.out, "            let _ta_av: [VALUE; 2] = [{key_v}, {val_v}];");
+                                let _ = writeln!(ctx.out, "            let _ta_s = rb_funcallv({vh_rv}, {mid_attr}, 2, _ta_av.as_ptr());");
+                                let _ = writeln!(ctx.out, "            rubun_str_append_obj({recv}, _ta_s);");
                                 let _ = writeln!(ctx.out, "        }}");
                             }
                             StreamPart::Expr(v) => {
@@ -3599,6 +3652,15 @@ impl<'a> Codegen<'a> {
                                     let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
                                 }
                                 let _ = writeln!(ctx.out, "            rubun_str_append_obj(_is_{t}, _esc);");
+                                let _ = writeln!(ctx.out, "        }}");
+                            }
+                            StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested } => {
+                                let helper = if *is_nested { "rubun_vh_nested_tag_attr_append47" } else { "rubun_vh_tag_attr_append47" };
+                                let mid_attr = if *is_nested { &mid_nta } else { &mid_ta };
+                                let _ = writeln!(ctx.out, "        if {helper}(_is_{t}, {vh_rv}, {key_v}, {val_v}) == 0 {{");
+                                let _ = writeln!(ctx.out, "            let _ta_av: [VALUE; 2] = [{key_v}, {val_v}];");
+                                let _ = writeln!(ctx.out, "            let _ta_s = rb_funcallv({vh_rv}, {mid_attr}, 2, _ta_av.as_ptr());");
+                                let _ = writeln!(ctx.out, "            rubun_str_append_obj(_is_{t}, _ta_s);");
                                 let _ = writeln!(ctx.out, "        }}");
                             }
                             StreamPart::Expr(v) => {
@@ -3771,14 +3833,20 @@ impl<'a> Codegen<'a> {
         }
 
         let target_ov = target.ov_sym.clone();
-        let target_cname = target.c_name.clone();
+        let target_is_nokw = target.arity_kind == ArityKind::CrubyFrame && target.has_nokw_fast_entry;
+        let target_cname = if target_is_nokw {
+            format!("{}_nokw", target.c_name)
+        } else {
+            target.c_name.clone()
+        };
         let target_ak = target.arity_kind;
         let target_fixed_arity = target.fixed_arity;
         let target_part = self.file_part(target.file_id);
+        let is_fixed_call = matches!(target_ak, ArityKind::Fixed | ArityKind::MemoIvarReader) || target_is_nokw;
         if target_part != ctx.part {
             self.part_needed_externs
                 .insert(format!("pub static mut {}: u8;", target_ov));
-            let proto = if matches!(target_ak, ArityKind::Fixed | ArityKind::MemoIvarReader) {
+            let proto = if is_fixed_call {
                 let mut sig_parts = vec!["self_val: VALUE".to_string()];
                 for i in 0..target_fixed_arity {
                     sig_parts.push(format!("p_{}: VALUE", i));
@@ -3803,7 +3871,7 @@ impl<'a> Codegen<'a> {
         } else {
             format!("{target_ov} == 0")
         };
-        if matches!(target_ak, ArityKind::Fixed | ArityKind::MemoIvarReader) {
+        if is_fixed_call {
             let mut cargs = vec![recv.to_string()];
             cargs.extend(vals.iter().cloned());
             let slow = if vals.is_empty() {
@@ -4397,7 +4465,9 @@ impl<'a> Codegen<'a> {
         if node.is_safe_navigation() {
             let _ = writeln!(ctx.out, "    if !nil_p({}) {{", recv);
         }
-        let arg0 = if matches!(m.as_str(), "upto" | "downto" | "each_with_object") {
+        let arg0 = if matches!(m.as_str(), "upto" | "downto" | "each_with_object" | "reduce" | "inject")
+            || (m == "sum" && node.arguments().is_some())
+        {
             let a0_raw = self.emit_expr(ctx, &node.arguments().unwrap().arguments().first().unwrap());
             let a0 = self.next_tmp();
             let _ = writeln!(ctx.out, "    let {}: VALUE = {};", a0, a0_raw);
@@ -4420,6 +4490,12 @@ impl<'a> Codegen<'a> {
                 &b_locals,
                 &res,
             ),
+            "tap" | "then" | "yield_self" => {
+                self.emit_inlined_tap_then(ctx, node, &bnode, &recv, &m, p0_name, &b_locals, &res)
+            }
+            "each_key" | "each_value" | "transform_values" => {
+                self.emit_inlined_hash_iter(ctx, node, &bnode, &recv, &m, p0_name, &b_locals, &res)
+            }
             _ => self.emit_inlined_array_iter(
                 ctx,
                 node,
@@ -4811,6 +4887,119 @@ impl<'a> Codegen<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_inlined_tap_then(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+        recv: &str,
+        m: &str,
+        p0_name: Option<&str>,
+        b_locals: &HashSet<String>,
+        res: &str,
+    ) {
+        let brk_lbl = self.next_label("ttbrk");
+        let nxt_lbl = self.next_label("ttnxt");
+        let er = self.next_tmp();
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        let mid = self.intern_id(m);
+        let _ = writeln!(ctx.out, "    if rb_method_basic_definition_p(rb_mKernel, {mid}) != 0 {{");
+        let _ = writeln!(ctx.out, "        {res} = {recv};");
+        let _ = writeln!(ctx.out, "        {brk_lbl}: {{");
+        for lv in &bl_sorted {
+            let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
+        if let Some(p0) = p0_name {
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, recv));
+        }
+        let _ = writeln!(ctx.out, "            let mut {er}: VALUE = QNIL;");
+        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        Self::pop_inlined_iter_env(ctx, saved_ienv);
+        if m != "tap" {
+            let _ = writeln!(ctx.out, "            {res} = {er};");
+        } else {
+            let _ = writeln!(ctx.out, "            let _ = {er};");
+        }
+        ctx.out.push_str("        }\n    } else {\n");
+        let fb = self.emit_inlined_fallback(ctx, node, recv, None);
+        let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inlined_hash_iter(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+        recv: &str,
+        m: &str,
+        p0_name: Option<&str>,
+        b_locals: &HashSet<String>,
+        res: &str,
+    ) {
+        let brk_lbl = self.next_label("hbrk");
+        let nxt_lbl = self.next_label("hnxt");
+        let er = self.next_tmp();
+        let snap = self.next_tmp();
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        let mid = self.intern_id(m);
+        let _ = writeln!(
+            ctx.out,
+            "    if exact_hash_p({recv}) && rb_method_basic_definition_p(rb_cHash, {mid}) != 0 {{"
+        );
+        match m {
+            "each_key" => {
+                let _ = writeln!(ctx.out, "        let {snap}: VALUE = rubun_hash_keys_flat47({recv});");
+                let _ = writeln!(ctx.out, "        {res} = {recv};");
+            }
+            "each_value" => {
+                let _ = writeln!(ctx.out, "        let {snap}: VALUE = rubun_hash_vals_flat47({recv});");
+                let _ = writeln!(ctx.out, "        {res} = {recv};");
+            }
+            _ => {
+                let _ = writeln!(ctx.out, "        let {snap}: VALUE = rubun_hash_pairs_flat47({recv});");
+                let _ = writeln!(ctx.out, "        {res} = rb_hash_new_capa((rarray_len({snap}) / 2) as c_long);");
+            }
+        }
+        let step = if m == "transform_values" { 2 } else { 1 };
+        let _ = writeln!(ctx.out, "        let _hlen: isize = rarray_len({snap});");
+        let _ = writeln!(ctx.out, "        let mut _hi: isize = 0;");
+        let _ = writeln!(ctx.out, "        {brk_lbl}: {{");
+        let _ = writeln!(ctx.out, "        while _hi < _hlen {{");
+        for lv in &bl_sorted {
+            let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
+        if m == "transform_values" {
+            let _ = writeln!(ctx.out, "            let _hk: VALUE = rarray_aref({snap}, _hi);");
+            let _ = writeln!(ctx.out, "            let _hv: VALUE = rarray_aref({snap}, _hi + 1);");
+            if let Some(p0) = p0_name {
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_hv"));
+            }
+        } else {
+            let _ = writeln!(ctx.out, "            let _hel: VALUE = rarray_aref({snap}, _hi);");
+            if let Some(p0) = p0_name {
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_hel"));
+            }
+        }
+        let _ = writeln!(ctx.out, "            let mut {er}: VALUE = QNIL;");
+        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        Self::pop_inlined_iter_env(ctx, saved_ienv);
+        if m == "transform_values" {
+            let _ = writeln!(ctx.out, "            rb_hash_aset({res}, _hk, {er});");
+        } else {
+            let _ = writeln!(ctx.out, "            let _ = {er};");
+        }
+        let _ = writeln!(ctx.out, "            _hi += {step};");
+        ctx.out.push_str("        }\n        }\n    } else {\n");
+        let fb = self.emit_inlined_fallback(ctx, node, recv, None);
+        let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_inlined_array_iter(
         &mut self,
         ctx: &mut Ctx,
@@ -4830,10 +5019,20 @@ impl<'a> Codegen<'a> {
         bl_sorted.sort();
         let mid = self.intern_id(m);
         let each_id = self.intern_id("each");
-        let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+        if m == "index_by" {
+            let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+        } else {
+            let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+        }
         let _ = writeln!(ctx.out, "        let _len: isize = rarray_len({});", recv);
         let mut has_cnt = false;
         let uniq_seen = if m == "uniq" { Some(self.next_tmp()) } else { None };
+        let sort_keys = if m == "sort_by" { Some(self.next_tmp()) } else { None };
+        let min_max_vars = if matches!(m, "min_by" | "max_by") {
+            Some((self.next_tmp(), self.next_tmp()))
+        } else {
+            None
+        };
         let part_pair = if m == "partition" {
             Some((self.next_tmp(), self.next_tmp()))
         } else {
@@ -4860,8 +5059,25 @@ impl<'a> Codegen<'a> {
             "group_by" => {
                 let _ = writeln!(ctx.out, "        {} = rb_hash_new();", res);
             }
-            "to_h" => {
+            "to_h" | "index_by" => {
                 let _ = writeln!(ctx.out, "        {} = rb_hash_new_capa(_len as c_long);", res);
+            }
+            "sum" => {
+                let _ = writeln!(ctx.out, "        {} = {};", res, memo.unwrap_or("int2fix(0)"));
+            }
+            "reduce" | "inject" => {
+                let _ = writeln!(ctx.out, "        {} = {};", res, memo.unwrap());
+            }
+            "min_by" | "max_by" => {
+                let (mb_has, mb_best) = min_max_vars.as_ref().unwrap();
+                let _ = writeln!(ctx.out, "        {res} = QNIL;");
+                let _ = writeln!(ctx.out, "        let mut {mb_has}: bool = false;");
+                let _ = writeln!(ctx.out, "        let mut {mb_best}: VALUE = QNIL;");
+            }
+            "sort_by" => {
+                let sk = sort_keys.as_ref().unwrap();
+                let _ = writeln!(ctx.out, "        let {sk}: VALUE = rb_ary_new_capa(_len as c_long);");
+                let _ = writeln!(ctx.out, "        {res} = QNIL;");
             }
             "count" => {
                 has_cnt = true;
@@ -4888,7 +5104,14 @@ impl<'a> Codegen<'a> {
         }
         let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
         let _ = writeln!(ctx.out, "            let _el: VALUE = rarray_aref({}, _i);", recv);
-        if m == "each_with_index" || memo.is_some() {
+        if matches!(m, "reduce" | "inject") {
+            if let Some(p0) = req_names.first() {
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, res));
+            }
+            if let Some(p1) = req_names.get(1) {
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p1, "_el"));
+            }
+        } else if m == "each_with_index" || m == "each_with_object" {
             if let Some(p0) = req_names.first() {
                 let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_el"));
             }
@@ -5062,6 +5285,35 @@ impl<'a> Codegen<'a> {
                     "            if rtest({er}) {{ rb_ary_push({pt_t}, _el); }} else {{ rb_ary_push({pt_f}, _el); }}"
                 );
             }
+            "index_by" => {
+                let _ = writeln!(ctx.out, "            rb_hash_aset({res}, {er}, _el);");
+            }
+            "sum" => {
+                let id_plus = self.intern_id("+");
+                let _ = writeln!(
+                    ctx.out,
+                    "            if fixnum_p({res}) && fixnum_p({er}) && rb_method_basic_definition_p(rb_cInteger, {id_plus}) != 0 {{ if let Some(_sm) = fix2long({res}).checked_add(fix2long({er})) {{ {res} = long2num(_sm); }} else {{ {res} = rb_funcallv({res}, {id_plus}, 1, &{er}); }} }} else {{ {res} = rb_funcallv({res}, {id_plus}, 1, &{er}); }}"
+                );
+            }
+            "reduce" | "inject" => {
+                let _ = writeln!(ctx.out, "            {res} = {er};");
+            }
+            "min_by" | "max_by" => {
+                let (mb_has, mb_best) = min_max_vars.as_ref().unwrap();
+                let id_cmp = self.intern_id("<=>");
+                let op = if m == "min_by" { "<" } else { ">" };
+                let _ = writeln!(ctx.out, "            if !{mb_has} {{ {mb_has} = true; {mb_best} = {er}; {res} = _el; }} else {{");
+                let _ = writeln!(
+                    ctx.out,
+                    "                let _better = if fixnum_p({er}) && fixnum_p({mb_best}) && rb_method_basic_definition_p(rb_cInteger, {id_cmp}) != 0 {{ fix2long({er}) {op} fix2long({mb_best}) }} else {{ rb_cmpint(rb_funcallv({er}, {id_cmp}, 1, &{mb_best}), {er}, {mb_best}) {op} 0 }};"
+                );
+                let _ = writeln!(ctx.out, "                if _better {{ {mb_best} = {er}; {res} = _el; }}");
+                ctx.out.push_str("            }\n");
+            }
+            "sort_by" => {
+                let sk = sort_keys.as_ref().unwrap();
+                let _ = writeln!(ctx.out, "            rb_ary_push({sk}, {er});");
+            }
             _ => {
                 let _ = writeln!(ctx.out, "            let _ = {};", er);
             }
@@ -5069,6 +5321,9 @@ impl<'a> Codegen<'a> {
         ctx.out.push_str("            _i += 1;\n        }\n");
         if has_cnt {
             let _ = writeln!(ctx.out, "        {} = long2num(_cnt);", res);
+        }
+        if let Some(sk) = sort_keys {
+            let _ = writeln!(ctx.out, "        {res} = rubun_sort_by_finish47({recv}, {sk});");
         }
         ctx.out.push_str("        }\n    } else {\n");
         let fb = self.emit_inlined_fallback(ctx, node, recv, memo);

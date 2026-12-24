@@ -1444,7 +1444,8 @@ impl<'a> Codegen<'a> {
             let needs_cfunc_frame = info.needs_cfunc_frame;
 
             if arity_kind == ArityKind::MemoIvarReader {
-                let is_ts_kernel = self.sema.methods[midx].timestamp_ivar_reader.is_some();
+                let is_ts_kernel = self.sema.methods[midx].timestamp_ivar_reader.is_some()
+                    || self.sema.methods[midx].date_ivar_reader.is_some();
                 let fast_fn = self.emit_memo_ivar_function(midx, ctx.part);
                 self.patch_entries.push(PatchEntry {
                     kind: if is_ts_kernel {
@@ -1927,7 +1928,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_memo_ivar_function(&mut self, midx: usize, part: usize) -> String {
-        let (c_name, ov_sym, memo_iv, guarded, ts_reader, mname) = {
+        let (c_name, ov_sym, memo_iv, guarded, ts_reader, date_reader, mname) = {
             let info = &self.sema.methods[midx];
             (
                 info.c_name.clone(),
@@ -1935,6 +1936,7 @@ impl<'a> Codegen<'a> {
                 info.memo_ivar_name.clone(),
                 info.guarded_ivar_reader.clone(),
                 info.timestamp_ivar_reader.clone(),
+                info.date_ivar_reader.clone(),
                 info.name.clone(),
             )
         };
@@ -1963,6 +1965,19 @@ impl<'a> Codegen<'a> {
                 s,
                 "    rubun_ar_ts_ivar_read45(self_val, {}, {}, {})",
                 col_expr, cid, rid
+            );
+        } else if let Some((missing_col, raw_iv)) = date_reader {
+            let rid = self.intern_id(&raw_iv);
+            let col_expr = if let Some(col_name) = missing_col {
+                let col_id = self.intern_id(&col_name);
+                format!("id2sym({})", col_id)
+            } else {
+                "QNIL".to_string()
+            };
+            let _ = writeln!(
+                s,
+                "    rubun_ar_date_ivar_read47(self_val, {}, {})",
+                col_expr, rid
             );
         } else if let Some((guard_iv, val_iv, when_truthy, missing_col)) = guarded {
             let gid = self.intern_id(&guard_iv);
@@ -2026,6 +2041,7 @@ impl<'a> Codegen<'a> {
         let uses_super = info.uses_super;
         let uses_yield = info.uses_yield;
         let unboxed_int_fn = info.unboxed_int_fn;
+        let has_nokw_fast_entry = info.has_nokw_fast_entry;
         let arity_kind = info.arity_kind;
         let fixed_arity = info.fixed_arity;
         let hoist_guard_count = info.hoist_guard_count;
@@ -2291,6 +2307,106 @@ impl<'a> Codegen<'a> {
 
         self.part_defs[part].push_str(&header);
         self.part_defs[part].push_str(&mctx.out);
+
+        if has_nokw_fast_entry {
+            let nokw_name = format!("{}_nokw", c_name);
+            let mut sig_parts = vec!["self_val: VALUE".to_string()];
+            for i in 0..fixed_arity {
+                sig_parts.push(format!("p_{}: VALUE", i));
+            }
+            let nokw_hdr = format!(
+                "\n#[no_mangle]\npub unsafe extern \"C\" fn {}({}) -> VALUE {{\n",
+                nokw_name,
+                sig_parts.join(", ")
+            );
+            let mut nctx = Ctx {
+                part,
+                file_id: Some(file_id),
+                rel_path: self.sema.files[file_id].rel_path.to_string(),
+                frozen_string_literal: frozen_lit,
+                method_idx: Some(midx),
+                self_expr: "self_val".to_string(),
+                nesting_vars: Vec::new(),
+                nesting_names: self.sema.methods[midx].nesting.clone(),
+                in_method: true,
+                has_frame: false,
+                env_var: if captured_map.is_empty() {
+                    None
+                } else {
+                    Some("rubun_env".to_string())
+                },
+                env_depth: 0,
+                captured_map: captured_map.clone(),
+                local_vars: self.sema.methods[midx].all_locals.clone(),
+                block_locals: HashSet::new(),
+                loop_stack: Vec::new(),
+                in_lambda: false,
+                in_c_block: false,
+                in_rescue_cb: false,
+                prev_exc_var: None,
+                no_block_variant: false,
+                in_erb: false,
+                erb_rel_path: None,
+                erb_bare_locals: None,
+                erb_uses_local_assigns: false,
+                var_types: mctx.var_types.clone(),
+                cur_visibility: Visibility::Public,
+                in_sclass,
+                out: String::new(),
+            };
+            if may_clobber_backref {
+                nctx.out.push_str("    let _rubun_backref_guard = RubunBackrefGuard::save();\n");
+            }
+            for lv in &non_captured_locals {
+                let _ = writeln!(nctx.out, "    let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+            }
+            if !captured_map.is_empty() {
+                let _ = writeln!(
+                    nctx.out,
+                    "    let rubun_env: VALUE = rubun_env_new({}, self_val);",
+                    captured_map.len() + 1
+                );
+            }
+            if let Some(ref p) = params {
+                let mut arg_idx = 0usize;
+                for r in p.requireds().iter() {
+                    if let Some(rp) = r.as_required_parameter_node() {
+                        let w = self.emit_lvar_write(&nctx, cid_str(&rp.name()), &format!("p_{}", arg_idx));
+                        let _ = writeln!(nctx.out, "    {};", w);
+                        arg_idx += 1;
+                    }
+                }
+                for o in p.optionals().iter() {
+                    if let Some(op) = o.as_optional_parameter_node() {
+                        let w = self.emit_lvar_write(&nctx, cid_str(&op.name()), &format!("p_{}", arg_idx));
+                        let _ = writeln!(nctx.out, "    {};", w);
+                        arg_idx += 1;
+                    }
+                }
+                if let Some(kwr) = p.keyword_rest().and_then(|k| k.as_keyword_rest_parameter_node()) {
+                    if let Some(nm) = kwr.name() {
+                        let w = self.emit_lvar_write(&nctx, cid_str(&nm), "rb_hash_new()");
+                        let _ = writeln!(nctx.out, "    {};", w);
+                    }
+                }
+                for kw in p.keywords().iter() {
+                    if let Some(k) = kw.as_optional_keyword_parameter_node() {
+                        let def_v = self.emit_expr(&mut nctx, &k.value());
+                        let w = self.emit_lvar_write(&nctx, &cid_string(k.name()), &def_v);
+                        let _ = writeln!(nctx.out, "    {};", w);
+                    }
+                }
+            }
+            let nres = match node.body() {
+                Some(b) => self.emit_expr(&mut nctx, &b),
+                None => "QNIL".to_string(),
+            };
+            let _ = writeln!(nctx.out, "    {}\n}}", nres);
+            self.part_defs[part].push_str(&nokw_hdr);
+            self.part_defs[part].push_str(&nctx.out);
+            return (c_name, cruby_arity, nokw_name, fixed_arity as i8);
+        }
+
         (c_name.clone(), cruby_arity, c_name, fast_arity)
     }
 
@@ -2783,7 +2899,11 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(ctx.out, "    let kw_rest = if nil_p(kw_hash) {{ {empty} }} else {{ rb_hash_dup(kw_hash) }};");
             let _ = writeln!(ctx.out, "    let mut kw_values = [QUNDEF; {count}];");
             let _ = writeln!(ctx.out, "    let kw_ids: [ID; {count}] = [{}];", ids.join(", "));
-            let _ = writeln!(ctx.out, "    rb_get_kwargs(kw_rest, kw_ids.as_ptr(), {}, {optional_count}, kw_values.as_mut_ptr());", required.len());
+            if required.is_empty() {
+                let _ = writeln!(ctx.out, "    if !nil_p(kw_hash) {{ rb_get_kwargs(kw_rest, kw_ids.as_ptr(), 0, {optional_count}, kw_values.as_mut_ptr()); }}");
+            } else {
+                let _ = writeln!(ctx.out, "    rb_get_kwargs(kw_rest, kw_ids.as_ptr(), {}, {optional_count}, kw_values.as_mut_ptr());", required.len());
+            }
             for (index, name) in required.iter().chain(&optional).enumerate() {
                 let expression = if index < required.len() { format!("kw_values[{index}]") }
                     else { format!("if kw_values[{index}] == QUNDEF {{ QNIL }} else {{ kw_values[{index}] }}") };

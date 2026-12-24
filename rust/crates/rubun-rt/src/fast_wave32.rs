@@ -56,7 +56,7 @@ use crate::fast_wave30::{
 };
 use crate::ruby_ffi::*;
 use libc::{c_char, c_int, c_long, c_void};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10657,6 +10657,29 @@ unsafe extern "C" fn rubun_rel_col_bound42(self_val: VALUE, col: VALUE, val: VAL
             return val;
         }
     }
+    // Wave 47-3: Avoid per-call schema_column_types Hash allocation for Strings & Booleans
+    if exact_str_p(col) {
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                let col_b = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+                if !col_b.contains(&b'.') {
+                    if val == QTRUE {
+                        return if sc.is_int(col_b) { long2fix(1) } else { QTRUE };
+                    }
+                    if val == QFALSE {
+                        return if sc.is_int(col_b) { long2fix(0) } else { QFALSE };
+                    }
+                    // String value: only boolean columns need ActiveSupport.cast_boolean
+                    if !sc.is_bool(col_b) {
+                        return val;
+                    }
+                } else {
+                    return val;
+                }
+            }
+        }
+    }
     call_orig_um2(UM_ORIG_REL_COL_BOUND42, self_val, col, val)
 }
 
@@ -11031,13 +11054,20 @@ static mut AR_MISSING_ATTR_LAST_CLS44: VALUE = QUNDEF;
 static mut AR_MISSING_ATTR_LAST_OK44: bool = false;
 static mut AR_MISSING_ATTR_CLS_MAP44: Option<HashMap<VALUE, bool>> = None;
 
-#[inline]
+#[inline(always)]
 unsafe fn unloaded_ary_allows_sym44(unloaded: VALUE, col_sym: VALUE) -> Option<bool> {
     if !exact_ary_p(unloaded) || !symbol_p(col_sym) {
         return None;
     }
     let len = rarray_len(unloaded) as usize;
     let ptr = rarray_const_ptr(unloaded);
+    if len == 1 {
+        let e = *ptr;
+        if e == col_sym {
+            return Some(false);
+        }
+        return if symbol_p(e) { Some(true) } else { None };
+    }
     for i in 0..len {
         let e = *ptr.add(i);
         if e == col_sym {
@@ -15602,5 +15632,1588 @@ pub unsafe fn install() {
         }
     }
 
+    // =========================================================================
+    // Wave 47 Hook Installations & Helpers
+    // =========================================================================
+    install_wave47_fastpaths();
+
     rubun_installing = prev;
+}
+
+/* ============================================================================
+ * Wave 47:
+ *   - W47-1 runtime helpers: flat Hash key/val/pair extraction, GC-safe sort_by,
+ *     stock ActiveSupport `index_by` detector
+ *   - W47-2: Self-verifying `ArefPlan47` for `Model#[]` & `read_attribute`,
+ *     plus exported `rubun_ar_date_ivar_read47` for `DateIvarReader`
+ *   - W47-3: `RelationModelSchema47`, native `coded_column?` / `enum_column?` /
+ *     `boolean_column?` / `integer_column?` / `list_predicate` / `_association_proxy`
+ *   - W47-4b: Generic sibling Hash-spec deduplication on `Model.preload_associations`
+ *   - W47-5: Exported zero-alloc `rubun_vh_tag_attr_append47` & `rubun_vh_nested_tag_attr_append47`
+ *   - W47-6: Native `ActionDispatch::Flash#[]`
+ * ============================================================================ */
+
+static mut ID_SUBCLASSES47: ID = 0;
+static mut ID_SCHEMA_CODED47: ID = 0;
+static mut ID_SCHEMA_ENUM47: ID = 0;
+static mut ID_SCHEMA_UUID47: ID = 0;
+static mut ID_SCHEMA_INT_LIMITS47: ID = 0;
+static mut ID_AREF47: ID = 0;
+static mut ID_INDEX_BY47: ID = 0;
+static mut ID_PRELOAD_ASSOCS47: ID = 0;
+static mut ID_PRELOAD_BT_GROUP0_47: ID = 0;
+static mut ID_VH_TAG_ATTR47: ID = 0;
+static mut ID_VH_NESTED_ATTR47: ID = 0;
+static mut ID_PARSE_DB_DATE47: ID = 0;
+static mut ID_EQL47: ID = 0;
+
+static mut IV_ASSOC_OWNER47: ID = 0;
+static mut IV_ASSOC_NAME47: ID = 0;
+static mut IV_FLASH_NOTICE47: ID = 0;
+static mut IV_FLASH_ALERT47: ID = 0;
+static mut IV_FLASH_OTHERS47: ID = 0;
+
+static mut SYM_NOTICE47: VALUE = QNIL;
+static mut SYM_ALERT47: VALUE = QNIL;
+static mut SYM_ID47: VALUE = QNIL;
+static mut FSTR_1_EQ_0_47: VALUE = QNIL;
+
+static mut C_AR_COLLECTION_PROXY47: VALUE = QNIL;
+static mut C_AR_EAGER_FILTER47: VALUE = QNIL;
+static mut C_AD_FLASH47: VALUE = QNIL;
+
+static mut UM_ORIG_AR_READ_ATTR47: VALUE = QNIL;
+static mut UM_ORIG_REL_CODED47: VALUE = QNIL;
+static mut UM_ORIG_REL_ENUM47: VALUE = QNIL;
+static mut UM_ORIG_REL_BOOL47: VALUE = QNIL;
+static mut UM_ORIG_REL_INT47: VALUE = QNIL;
+static mut UM_ORIG_REL_LIST_PRED47: VALUE = QNIL;
+static mut UM_ORIG_REL_ASSOC_PROXY47: VALUE = QNIL;
+static mut UM_ORIG_FLASH_AREF47: VALUE = QNIL;
+
+static mut VH_TAG_ATTR_HOOK_EPOCH47: u64 = u64::MAX;
+static mut VH_NESTED_ATTR_HOOK_EPOCH47: u64 = u64::MAX;
+static mut PARSE_DB_DATE_EPOCH47: u64 = u64::MAX;
+static mut PARSE_DB_DATE_HOOK_OK47: bool = false;
+
+static mut INDEX_BY_CACHE_EPOCH47: u64 = u64::MAX;
+static mut INDEX_BY_STOCK_OK47: bool = false;
+
+// ── W47-1: Exported Inlined-Block Runtime Helpers ────────────────────────────
+
+unsafe extern "C" fn hash_keys_flat47_cb(k: VALUE, _v: VALUE, ary: VALUE) -> c_int {
+    rb_ary_push(ary, k);
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn hash_vals_flat47_cb(_k: VALUE, v: VALUE, ary: VALUE) -> c_int {
+    rb_ary_push(ary, v);
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn hash_pairs_flat47_cb(k: VALUE, v: VALUE, ary: VALUE) -> c_int {
+    rb_ary_push(ary, k);
+    rb_ary_push(ary, v);
+    ST_CONTINUE
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_hash_keys_flat47(h: VALUE) -> VALUE {
+    let n = rhash_size(h) as c_long;
+    let out = rb_ary_new_capa(n);
+    if n > 0 {
+        rb_hash_foreach(h, hash_keys_flat47_cb, out);
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_hash_vals_flat47(h: VALUE) -> VALUE {
+    let n = rhash_size(h) as c_long;
+    let out = rb_ary_new_capa(n);
+    if n > 0 {
+        rb_hash_foreach(h, hash_vals_flat47_cb, out);
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_hash_pairs_flat47(h: VALUE) -> VALUE {
+    let n = rhash_size(h) as c_long;
+    let out = rb_ary_new_capa(n * 2);
+    if n > 0 {
+        rb_hash_foreach(h, hash_pairs_flat47_cb, out);
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_is_stock_index_by47() -> c_int {
+    if ID_INDEX_BY47 == 0 {
+        return 0;
+    }
+    let ep = rubun_epoch_for_id(ID_INDEX_BY47).wrapping_add(rubun_mixin_epoch);
+    if INDEX_BY_CACHE_EPOCH47 == ep {
+        return if INDEX_BY_STOCK_OK47 { 1 } else { 0 };
+    }
+    INDEX_BY_CACHE_EPOCH47 = ep;
+    let mut ok = false;
+    if rb_method_boundp(rb_cArray, ID_INDEX_BY47, 0) != 0 {
+        let sym = id2sym(ID_INDEX_BY47);
+        let um = rb_funcallv(rb_cArray, ID_INST_METHOD32, 1, &sym);
+        let loc = rb_funcallv(um, ID_SRCLOC32, 0, ptr::null());
+        if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+            let fp = rarray_aref(loc, 0);
+            if exact_str_p(fp) {
+                let fb = std::slice::from_raw_parts(rstring_ptr(fp), rstring_len(fp) as usize);
+                if fb.ends_with(b"active_support/core_ext/enumerable.rb")
+                    || fb.ends_with(b"active_support_core_ext.rb")
+                    || fb.ends_with(b"active_support/enumerable.rb")
+                {
+                    ok = true;
+                }
+            }
+        }
+    }
+    INDEX_BY_STOCK_OK47 = ok;
+    if ok { 1 } else { 0 }
+}
+
+/// GC-safe, exception-safe `Array#sort_by` finalizer.
+/// `elems` and `keys` are live Ruby Arrays on the caller's stack/frame so CRuby GC marks every VALUE.
+#[no_mangle]
+pub unsafe extern "C" fn rubun_sort_by_finish47(elems: VALUE, keys: VALUE) -> VALUE {
+    let n = rarray_len(keys) as usize;
+    if n <= 1 {
+        let out = rb_ary_new_capa(n as c_long);
+        if n == 1 {
+            rb_ary_push(out, rarray_aref(elems, 0));
+        }
+        return out;
+    }
+    let kptr = rarray_const_ptr(keys);
+    let mut all_fix = true;
+    let mut all_str = true;
+    for i in 0..n {
+        let k = *kptr.add(i);
+        if !fixnum_p(k) {
+            all_fix = false;
+        }
+        if !exact_str_p(k) {
+            all_str = false;
+        }
+        if !all_fix && !all_str {
+            break;
+        }
+    }
+    let mut idxs: Vec<usize> = (0..n).collect();
+    if all_fix && rb_method_basic_definition_p(rb_cInteger, ID_CMP36) != 0 {
+        idxs.sort_by_key(|&i| fix2long(*kptr.add(i)));
+    } else if all_str && rb_method_basic_definition_p(rb_cString, ID_CMP36) != 0 {
+        idxs.sort_by(|&a, &b| {
+            let ka = *kptr.add(a);
+            let kb = *kptr.add(b);
+            let ba = std::slice::from_raw_parts(rstring_ptr(ka), rstring_len(ka) as usize);
+            let bb = std::slice::from_raw_parts(rstring_ptr(kb), rstring_len(kb) as usize);
+            ba.cmp(bb)
+        });
+    } else {
+        // Generic Ruby `<=>` comparator with rb_protect so exceptions never unwind across Rust sort_by!
+        struct CmpArg47 {
+            a: VALUE,
+            b: VALUE,
+        }
+        unsafe extern "C" fn cmp_cb47(arg: VALUE) -> VALUE {
+            let p = &*(arg as *const CmpArg47);
+            let r = rb_funcallv(p.a, ID_CMP36, 1, &p.b);
+            let c = rb_cmpint(r, p.a, p.b);
+            long2fix(c as i64)
+        }
+        let mut failed_state: c_int = 0;
+        idxs.sort_by(|&a, &b| {
+            if failed_state != 0 {
+                return std::cmp::Ordering::Equal;
+            }
+            let ka = rarray_aref(keys, a as isize);
+            let kb = rarray_aref(keys, b as isize);
+            let mut st: c_int = 0;
+            let arg = CmpArg47 { a: ka, b: kb };
+            let r = rb_protect(cmp_cb47, &arg as *const CmpArg47 as VALUE, &mut st);
+            if st != 0 {
+                failed_state = st;
+                return std::cmp::Ordering::Equal;
+            }
+            let c = fix2long(r);
+            if c < 0 {
+                std::cmp::Ordering::Less
+            } else if c > 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        if failed_state != 0 {
+            rb_jump_tag(failed_state);
+        }
+    }
+    let out = rb_ary_new_capa(n as c_long);
+    for idx in idxs {
+        rb_ary_push(out, rarray_aref(elems, idx as isize));
+    }
+    out
+}
+
+// ── W47-2c: Exported DateIvarReader Helper ───────────────────────────────────
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
+    self_val: VALUE,
+    col_sym: VALUE,
+    raw_iv: ID,
+) -> VALUE {
+    if !nil_p(col_sym) {
+        let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+        if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
+            rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
+        }
+    }
+    let raw = rb_ivar_get(self_val, raw_iv);
+    if nil_p(raw) {
+        return QNIL;
+    }
+    if PARSE_DB_DATE_HOOK_OK47
+        && rubun_epoch_for_id(ID_PARSE_DB_DATE47) == PARSE_DB_DATE_EPOCH47
+        && !nil_p(M_ACTIVE_SUPPORT)
+    {
+        return rubun_as_parse_db_date44(M_ACTIVE_SUPPORT, raw);
+    }
+    if !nil_p(M_ACTIVE_SUPPORT) {
+        rb_funcallv(M_ACTIVE_SUPPORT, ID_PARSE_DB_DATE47, 1, &raw)
+    } else {
+        QNIL
+    }
+}
+
+// ── W47-2b: Self-Verifying `Model#[]` & `ActiveRecord::Base#read_attribute` ─
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArefKind47 {
+    DirectIntOrNil,
+    DirectStrOrNil,
+    DirectBoolOrNil,
+    DateRaw,
+    Fallback,
+}
+
+#[derive(Clone, Copy)]
+struct ArefCol47 {
+    ivar: ID,
+    slot: i32,
+    col_sym: VALUE,
+    is_pk: bool,
+    kind: ArefKind47,
+}
+
+struct ArefPlan47 {
+    orig_um: VALUE,
+    proto_sid: u32,
+    use_aliases_on_miss: bool,
+    mask: usize,
+    table: Vec<(ID, u16)>, // open-addressed: (sym_id, col_idx + 1), 0 = empty
+    cols: Vec<ArefCol47>,
+}
+
+static mut ORIG_MODEL_AREF47: Option<HashMap<VALUE, VALUE>> = None;
+static mut AREF_PLANS47: Option<HashMap<VALUE, Option<ArefPlan47>>> = None;
+static mut AREF_PLAN_EPOCH47: u64 = u64::MAX;
+static mut AREF_LAST_CLS47: VALUE = QUNDEF;
+static mut AREF_LAST_PLAN47: *const ArefPlan47 = ptr::null();
+static mut PROBING_AREF47: bool = false;
+
+impl ArefPlan47 {
+    #[inline(always)]
+    fn lookup_col(&self, id: ID) -> Option<&ArefCol47> {
+        if id == 0 || self.table.is_empty() {
+            return None;
+        }
+        let mut idx = ((id as usize) ^ ((id as usize) >> 16)) & self.mask;
+        loop {
+            let (k, v) = unsafe { *self.table.get_unchecked(idx) };
+            if k == id {
+                return Some(unsafe { self.cols.get_unchecked((v - 1) as usize) });
+            }
+            if v == 0 {
+                return None;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+unsafe fn build_aref_plan47(cls: VALUE, orig_um: VALUE) -> Option<ArefPlan47> {
+    if PROBING_AREF47 || fast_skipped("w47_model_aref") {
+        return None;
+    }
+    let fplan = get_full_model_plan(cls)?;
+    if rb_respond_to(cls, ID_SCHEMA_COLUMNS) == 0 || rb_respond_to(cls, ID_SCHEMA_COL_TYPES46) == 0 {
+        return None;
+    }
+    struct ProbeCall0 { cls: VALUE, mid: ID }
+    unsafe extern "C" fn pcall0(arg: VALUE) -> VALUE {
+        let a = &*(arg as *const ProbeCall0);
+        rb_funcallv(a.cls, a.mid, 0, ptr::null())
+    }
+    let mut st: c_int = 0;
+    let scols = rb_protect(pcall0, &ProbeCall0 { cls, mid: ID_SCHEMA_COLUMNS } as *const ProbeCall0 as VALUE, &mut st);
+    if st != 0 || !exact_ary_p(scols) { return None; }
+    let ctypes = rb_protect(pcall0, &ProbeCall0 { cls, mid: ID_SCHEMA_COL_TYPES46 } as *const ProbeCall0 as VALUE, &mut st);
+    if st != 0 || !exact_hash_p(ctypes) { return None; }
+    let n = rarray_len(scols) as usize;
+    if n == 0 || n != fplan.ncols {
+        return None;
+    }
+
+    // Build synthetic rec1 (non-null typed values) & rec0 (all-nil) using FullModelPlan directly
+    let rec1 = rb_obj_alloc(cls);
+    let rec0 = rb_obj_alloc(cls);
+    rb_ivar_set(rec1, IV_PERSISTED, QTRUE);
+    rb_ivar_set(rec1, IV_DESTROYED, QFALSE);
+    rb_ivar_set(rec0, IV_PERSISTED, QTRUE);
+    rb_ivar_set(rec0, IV_DESTROYED, QFALSE);
+
+    let mut row1: Vec<VALUE> = Vec::with_capacity(n);
+    for i in 0..n {
+        let col = rarray_aref(scols, i as isize);
+        let ty = rb_hash_lookup2(ctypes, col, QNIL);
+        let pv = if ty == SYM_T_INTEGER43 {
+            long2fix(200_000 + i as i64)
+        } else if ty == SYM_T_BOOLEAN {
+            long2fix(1)
+        } else if ty == SYM_T_FLOAT43 || ty == SYM_T_DECIMAL {
+            rb_float_new(500.25 + i as f64)
+        } else if ty == SYM_T_DATETIME || ty == SYM_T_TIMESTAMP46 {
+            let ts = format!("2026-02-03 04:05:06.{:06}", i);
+            rb_utf8_str_new(ts.as_ptr() as *const c_char, ts.len() as c_long)
+        } else if ty == SYM_T_DATE {
+            let ds = format!("2026-02-{:02}", (i % 28) + 1);
+            rb_utf8_str_new(ds.as_ptr() as *const c_char, ds.len() as c_long)
+        } else if ty == SYM_T_JSON46 || ty == SYM_T_JSONB46 {
+            let js = format!("{{\"__a\":{}}}", i);
+            rb_utf8_str_new(js.as_ptr() as *const c_char, js.len() as c_long)
+        } else {
+            let ss = format!("__rubun_a_{}__", i);
+            rb_utf8_str_new(ss.as_ptr() as *const c_char, ss.len() as c_long)
+        };
+        row1.push(pv);
+    }
+    for op in &fplan.ops {
+        let v1 = coerce_hydrate_val(op.kind, row1[op.idx as usize]);
+        let v0 = coerce_hydrate_val(op.kind, QNIL);
+        rb_ivar_set(rec1, op.ivar, v1);
+        rb_ivar_set(rec0, op.ivar, v0);
+    }
+
+    struct ProbeAref { um: VALUE, rec: VALUE, key: VALUE }
+    unsafe extern "C" fn paref_cb(arg: VALUE) -> VALUE {
+        let a = &*(arg as *const ProbeAref);
+        call_orig_um1(a.um, a.rec, a.key)
+    }
+
+    PROBING_AREF47 = true;
+    let mut cols: Vec<ArefCol47> = Vec::with_capacity(n);
+    let mut ids: Vec<ID> = Vec::with_capacity(n);
+    for i in 0..n {
+        let col = rarray_aref(scols, i as isize);
+        if !symbol_p(col) {
+            PROBING_AREF47 = false;
+            return None;
+        }
+        let col_id = rb_sym2id(col);
+        let ty = rb_hash_lookup2(ctypes, col, QNIL);
+        // Find primary HydrateOp for column index i (skip *_before_type_cast mirrors)
+        let mut matched_op: Option<&HydrateOp> = None;
+        for op in &fplan.ops {
+            if op.idx as usize == i {
+                matched_op = Some(op);
+                break;
+            }
+        }
+        let Some(op) = matched_op else {
+            PROBING_AREF47 = false;
+            return None;
+        };
+        let v1 = rb_protect(paref_cb, &ProbeAref { um: orig_um, rec: rec1, key: col } as *const ProbeAref as VALUE, &mut st);
+        let v0 = if st == 0 {
+            rb_protect(paref_cb, &ProbeAref { um: orig_um, rec: rec0, key: col } as *const ProbeAref as VALUE, &mut st)
+        } else {
+            QNIL
+        };
+        if st != 0 {
+            cols.push(ArefCol47 { ivar: op.ivar, slot: op.slot, col_sym: col, is_pk: col == SYM_ID47, kind: ArefKind47::Fallback });
+            ids.push(col_id);
+            continue;
+        }
+        let iv1 = rb_ivar_get(rec1, op.ivar);
+        let iv0 = rb_ivar_get(rec0, op.ivar);
+        let kind = if v1 == iv1 && v0 == iv0 {
+            if fixnum_p(iv1) {
+                ArefKind47::DirectIntOrNil
+            } else if exact_str_p(iv1) {
+                ArefKind47::DirectStrOrNil
+            } else if iv1 == QTRUE || iv1 == QFALSE {
+                ArefKind47::DirectBoolOrNil
+            } else {
+                ArefKind47::Fallback
+            }
+        } else if ty == SYM_T_DATE
+            && !nil_p(C_DATE32)
+            && !special_const_p(v1)
+            && rb_obj_class(v1) == C_DATE32
+            && nil_p(v0)
+            && exact_str_p(iv1)
+        {
+            ArefKind47::DateRaw
+        } else {
+            ArefKind47::Fallback
+        };
+        cols.push(ArefCol47 {
+            ivar: op.ivar,
+            slot: op.slot,
+            col_sym: col,
+            is_pk: col == SYM_ID47,
+            kind,
+        });
+        ids.push(col_id);
+    }
+
+    // Verify unknown key behavior (nil when @__selected_aliases is nil, alias value when present)
+    let probe_unk_sym = id2sym(rb_intern(c"__rubun_unknown_alias_probe__".as_ptr()));
+    let probe_unk_str = rb_utf8_str_new(c"__rubun_unknown_alias_probe__".as_ptr(), 29);
+    let u0 = rb_protect(paref_cb, &ProbeAref { um: orig_um, rec: rec0, key: probe_unk_sym } as *const ProbeAref as VALUE, &mut st);
+    let mut use_aliases_on_miss = false;
+    if st == 0 && nil_p(u0) {
+        let ah = rb_hash_new_capa(1);
+        rb_hash_aset(ah, probe_unk_str, long2fix(42));
+        rb_ivar_set(rec0, IV_SELECTED_ALIASES32, ah);
+        let u1 = rb_protect(paref_cb, &ProbeAref { um: orig_um, rec: rec0, key: probe_unk_sym } as *const ProbeAref as VALUE, &mut st);
+        if st == 0 && u1 == long2fix(42) {
+            use_aliases_on_miss = true;
+        }
+    }
+    PROBING_AREF47 = false;
+
+    let cap = (n * 2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut table = vec![(0 as ID, 0u16); cap];
+    for (ci, &cid) in ids.iter().enumerate() {
+        let mut idx = ((cid as usize) ^ ((cid as usize) >> 16)) & mask;
+        while table[idx].1 != 0 {
+            idx = (idx + 1) & mask;
+        }
+        table[idx] = (cid, (ci + 1) as u16);
+    }
+
+    Some(ArefPlan47 {
+        orig_um,
+        proto_sid: fplan.proto_sid,
+        use_aliases_on_miss,
+        mask,
+        table,
+        cols,
+    })
+}
+
+#[inline]
+unsafe fn get_aref_plan47(cls: VALUE) -> Option<&'static ArefPlan47> {
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_AREF47))
+        .wrapping_add(rubun_epoch_for_id(ID_MISSING_ATTR44));
+    if AREF_PLAN_EPOCH47 == ep {
+        if AREF_LAST_CLS47 == cls {
+            return if AREF_LAST_PLAN47.is_null() { None } else { Some(&*AREF_LAST_PLAN47) };
+        }
+    } else {
+        AREF_PLAN_EPOCH47 = ep;
+        AREF_LAST_CLS47 = QUNDEF;
+        AREF_LAST_PLAN47 = ptr::null();
+        if let Some(ref mut m) = AREF_PLANS47 {
+            m.clear();
+        }
+    }
+    let map = AREF_PLANS47.get_or_insert_with(HashMap::new);
+    if !map.contains_key(&cls) {
+        let orig_um = ORIG_MODEL_AREF47.as_ref().and_then(|m| m.get(&cls).copied());
+        let built = match orig_um {
+            Some(um) => build_aref_plan47(cls, um),
+            None => None,
+        };
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(cls, built);
+    }
+    let res = map.get(&cls).and_then(|o| o.as_ref());
+    AREF_LAST_CLS47 = cls;
+    AREF_LAST_PLAN47 = match res {
+        Some(p) => p as *const ArefPlan47,
+        None => ptr::null(),
+    };
+    res
+}
+
+#[inline(always)]
+unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALUE, check_unloaded: bool) -> VALUE {
+    let id: ID = if symbol_p(name_v) {
+        rb_sym2id(name_v)
+    } else if exact_str_p(name_v) {
+        let mut s = name_v;
+        rb_check_id(&mut s)
+    } else {
+        return call_orig_um1(plan.orig_um, self_val, name_v);
+    };
+
+    if let Some(col) = plan.lookup_col(id) {
+        if col.kind == ArefKind47::Fallback {
+            return call_orig_um1(plan.orig_um, self_val, name_v);
+        }
+        let val = if plan.proto_sid != 0 && col.slot >= 0 && rubun_obj_shape_id(self_val) == plan.proto_sid {
+            // Full-hydrated shape has NO @__unloaded_columns — zero unloaded check + O(1) slot read!
+            *robject_fields(self_val).offset(col.slot as isize)
+        } else {
+            if check_unloaded && !col.is_pk {
+                let unloaded = rb_attr_get(self_val, IV_UNLOADED_COLS);
+                if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col.col_sym) == 0 {
+                    return call_orig_um1(plan.orig_um, self_val, name_v);
+                }
+            }
+            rb_attr_get(self_val, col.ivar)
+        };
+        return match col.kind {
+            ArefKind47::DirectIntOrNil => {
+                if fixnum_p(val) || nil_p(val) {
+                    val
+                } else {
+                    call_orig_um1(plan.orig_um, self_val, name_v)
+                }
+            }
+            ArefKind47::DirectStrOrNil => {
+                if exact_str_p(val) || nil_p(val) {
+                    val
+                } else {
+                    call_orig_um1(plan.orig_um, self_val, name_v)
+                }
+            }
+            ArefKind47::DirectBoolOrNil => {
+                if val == QTRUE || val == QFALSE || nil_p(val) {
+                    val
+                } else {
+                    call_orig_um1(plan.orig_um, self_val, name_v)
+                }
+            }
+            ArefKind47::DateRaw => {
+                if nil_p(val) {
+                    QNIL
+                } else if PARSE_DB_DATE_HOOK_OK47
+                    && rubun_epoch_for_id(ID_PARSE_DB_DATE47) == PARSE_DB_DATE_EPOCH47
+                    && !nil_p(M_ACTIVE_SUPPORT)
+                {
+                    rubun_as_parse_db_date44(M_ACTIVE_SUPPORT, val)
+                } else {
+                    call_orig_um1(plan.orig_um, self_val, name_v)
+                }
+            }
+            ArefKind47::Fallback => call_orig_um1(plan.orig_um, self_val, name_v),
+        };
+    }
+
+    // Column miss (e.g. SQL SELECT alias like `card[:title_head]`): O(1) @__selected_aliases lookup!
+    if plan.use_aliases_on_miss {
+        let aliases = rb_attr_get(self_val, IV_SELECTED_ALIASES32);
+        if nil_p(aliases) {
+            return QNIL;
+        }
+        if exact_hash_p(aliases) {
+            let ks = if symbol_p(name_v) { rb_sym2str(name_v) } else { name_v };
+            return rb_hash_lookup2(aliases, ks, QNIL);
+        }
+    }
+    call_orig_um1(plan.orig_um, self_val, name_v)
+}
+
+unsafe extern "C" fn rubun_ar_model_aref47(self_val: VALUE, name_v: VALUE) -> VALUE {
+    let cls = rb_obj_class(self_val);
+    if let Some(plan) = get_aref_plan47(cls) {
+        return aref_eval_with_plan47(self_val, plan, name_v, true);
+    }
+    if let Some(orig) = ORIG_MODEL_AREF47.as_ref().and_then(|m| m.get(&cls).copied()) {
+        return call_orig_um1(orig, self_val, name_v);
+    }
+    // Subclass of a hooked model: walk superclass chain to find orig_um
+    let mut cur = cls;
+    while !special_const_p(cur) && cur != rb_cObject {
+        if let Some(orig) = ORIG_MODEL_AREF47.as_ref().and_then(|m| m.get(&cur).copied()) {
+            return call_orig_um1(orig, self_val, name_v);
+        }
+        cur = rb_class_superclass(cur);
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_ar_read_attribute47(self_val: VALUE, name_v: VALUE) -> VALUE {
+    if symbol_p(name_v) || exact_str_p(name_v) {
+        let cls = rb_obj_class(self_val);
+        if let Some(plan) = get_aref_plan47(cls) {
+            // read_attribute returns nil (not MissingAttributeError) when column is in @__unloaded_columns
+            if !(plan.proto_sid != 0 && rubun_obj_shape_id(self_val) == plan.proto_sid) {
+                let unloaded = rb_attr_get(self_val, IV_UNLOADED_COLS);
+                if rtest(unloaded) {
+                    let sym = if symbol_p(name_v) {
+                        name_v
+                    } else {
+                        let mut s = name_v;
+                        let id = rb_check_id(&mut s);
+                        if id == 0 { QNIL } else { id2sym(id) }
+                    };
+                    if !nil_p(sym) {
+                        match unloaded_ary_allows_sym44(unloaded, sym) {
+                            Some(false) => return QNIL,
+                            Some(true) => {}
+                            None => return call_orig_um1(UM_ORIG_AR_READ_ATTR47, self_val, name_v),
+                        }
+                    }
+                }
+            }
+            return aref_eval_with_plan47(self_val, plan, name_v, false);
+        }
+    }
+    call_orig_um1(UM_ORIG_AR_READ_ATTR47, self_val, name_v)
+}
+
+// ── W47-3: `RelationModelSchema47` + Native Relation Predicate & Proxy Engine
+
+struct RelationModelSchema47 {
+    table_prefix: Vec<u8>, // "<table_name>."
+    int_cols: HashMap<Vec<u8>, u8>, // col_name -> integer query limit (0 = int without limit, 4 or 8)
+    bool_cols: HashSet<Vec<u8>>,
+    coded_cols: HashSet<Vec<u8>>,
+    enum_cols: HashSet<Vec<u8>>,
+    uuid_cols: HashSet<Vec<u8>>,
+}
+
+impl RelationModelSchema47 {
+    #[inline]
+    fn is_int(&self, col: &[u8]) -> bool {
+        self.int_cols.contains_key(col)
+    }
+    #[inline]
+    fn is_bool(&self, col: &[u8]) -> bool {
+        self.bool_cols.contains(col)
+    }
+    #[inline]
+    fn is_coded(&self, col: &[u8]) -> bool {
+        self.coded_cols.contains(col)
+    }
+    #[inline]
+    fn is_enum(&self, col: &[u8]) -> bool {
+        self.enum_cols.contains(col)
+    }
+    #[inline]
+    fn is_uuid(&self, col: &[u8]) -> bool {
+        self.uuid_cols.contains(col)
+    }
+    #[inline]
+    fn int_limit(&self, col: &[u8]) -> u8 {
+        self.int_cols.get(col).copied().unwrap_or(0)
+    }
+    #[inline]
+    fn strip_own_prefix<'a>(&self, col: &'a [u8]) -> Option<&'a [u8]> {
+        let stripped = if !self.table_prefix.is_empty() && col.starts_with(&self.table_prefix) {
+            &col[self.table_prefix.len()..]
+        } else {
+            col
+        };
+        if stripped.contains(&b'.') { None } else { Some(stripped) }
+    }
+}
+
+static mut REL_SCHEMAS47: Option<HashMap<VALUE, Option<RelationModelSchema47>>> = None;
+static mut REL_SCHEMA_EPOCH47: u64 = u64::MAX;
+static mut REL_SCHEMA_LAST_CLS47: VALUE = QUNDEF;
+static mut REL_SCHEMA_LAST_PTR47: *const RelationModelSchema47 = ptr::null();
+
+unsafe extern "C" fn rel_schema_types_cb47(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let sc = &mut *(arg as *mut RelationModelSchema47);
+    let ks = if symbol_p(k) { rb_sym2str(k) } else if exact_str_p(k) { k } else { return ST_CONTINUE; };
+    let kb = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
+    if v == SYM_T_INTEGER43 {
+        sc.int_cols.entry(kb.to_vec()).or_insert(0);
+    } else if v == SYM_T_BOOLEAN {
+        sc.bool_cols.insert(kb.to_vec());
+    }
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn rel_schema_limits_cb47(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let sc = &mut *(arg as *mut RelationModelSchema47);
+    if !fixnum_p(v) {
+        return ST_CONTINUE;
+    }
+    let lim = fix2long(v);
+    if lim <= 0 || lim > 16 {
+        return ST_CONTINUE;
+    }
+    let ks = if symbol_p(k) { rb_sym2str(k) } else if exact_str_p(k) { k } else { return ST_CONTINUE; };
+    let kb = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
+    sc.int_cols.insert(kb.to_vec(), lim as u8);
+    ST_CONTINUE
+}
+
+unsafe fn collect_sym_ary_into_set47(ary: VALUE, set: &mut HashSet<Vec<u8>>) {
+    if !exact_ary_p(ary) {
+        return;
+    }
+    let len = rarray_len(ary);
+    for i in 0..len {
+        let e = rarray_aref(ary, i);
+        let es = if symbol_p(e) { rb_sym2str(e) } else if exact_str_p(e) { e } else { continue };
+        let eb = std::slice::from_raw_parts(rstring_ptr(es), rstring_len(es) as usize);
+        set.insert(eb.to_vec());
+    }
+}
+
+unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47> {
+    if rb_respond_to(model, ID_SCHEMA_COL_TYPES46) == 0 || rb_respond_to(model, ID_TABLE_NAME32) == 0 {
+        return None;
+    }
+    struct P0 { cls: VALUE, mid: ID }
+    unsafe extern "C" fn p0(arg: VALUE) -> VALUE {
+        let a = &*(arg as *const P0);
+        rb_funcallv(a.cls, a.mid, 0, ptr::null())
+    }
+    let mut st: c_int = 0;
+    let tn = rb_protect(p0, &P0 { cls: model, mid: ID_TABLE_NAME32 } as *const P0 as VALUE, &mut st);
+    if st != 0 || !exact_str_p(tn) { return None; }
+    let tnb = std::slice::from_raw_parts(rstring_ptr(tn), rstring_len(tn) as usize);
+    let mut table_prefix = Vec::with_capacity(tnb.len() + 1);
+    table_prefix.extend_from_slice(tnb);
+    table_prefix.push(b'.');
+
+    let ctypes = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_COL_TYPES46 } as *const P0 as VALUE, &mut st);
+    if st != 0 || !exact_hash_p(ctypes) { return None; }
+
+    let mut sc = RelationModelSchema47 {
+        table_prefix,
+        int_cols: HashMap::new(),
+        bool_cols: HashSet::new(),
+        coded_cols: HashSet::new(),
+        enum_cols: HashSet::new(),
+        uuid_cols: HashSet::new(),
+    };
+    rb_hash_foreach(ctypes, rel_schema_types_cb47, &mut sc as *mut RelationModelSchema47 as VALUE);
+
+    if rb_respond_to(model, ID_SCHEMA_INT_LIMITS47) != 0 {
+        let lims = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_INT_LIMITS47 } as *const P0 as VALUE, &mut st);
+        if st == 0 && exact_hash_p(lims) {
+            rb_hash_foreach(lims, rel_schema_limits_cb47, &mut sc as *mut RelationModelSchema47 as VALUE);
+        }
+    }
+    if rb_respond_to(model, ID_SCHEMA_CODED47) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_CODED47 } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.coded_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_ENUM47) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_ENUM47 } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.enum_cols); }
+    }
+    if rb_respond_to(model, ID_SCHEMA_UUID47) != 0 {
+        let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_UUID47 } as *const P0 as VALUE, &mut st);
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_cols); }
+    }
+    Some(sc)
+}
+
+#[inline]
+unsafe fn get_rel_model_schema47(model: VALUE) -> Option<&'static RelationModelSchema47> {
+    let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if REL_SCHEMA_EPOCH47 == ep {
+        if REL_SCHEMA_LAST_CLS47 == model {
+            return if REL_SCHEMA_LAST_PTR47.is_null() { None } else { Some(&*REL_SCHEMA_LAST_PTR47) };
+        }
+    } else {
+        REL_SCHEMA_EPOCH47 = ep;
+        REL_SCHEMA_LAST_CLS47 = QUNDEF;
+        REL_SCHEMA_LAST_PTR47 = ptr::null();
+        if let Some(ref mut m) = REL_SCHEMAS47 {
+            m.clear();
+        }
+    }
+    let map = REL_SCHEMAS47.get_or_insert_with(HashMap::new);
+    if !map.contains_key(&model) {
+        let built = build_rel_model_schema47(model);
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(model, built);
+    }
+    let res = map.get(&model).and_then(|o| o.as_ref());
+    REL_SCHEMA_LAST_CLS47 = model;
+    REL_SCHEMA_LAST_PTR47 = match res {
+        Some(p) => p as *const RelationModelSchema47,
+        None => ptr::null(),
+    };
+    res
+}
+
+unsafe extern "C" fn rubun_rel_coded_col47(self_val: VALUE, col: VALUE) -> VALUE {
+    if exact_str_p(col) {
+        let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+        if cb.contains(&b'.') {
+            return QFALSE;
+        }
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                return if sc.is_coded(cb) { QTRUE } else { QFALSE };
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_REL_CODED47, self_val, col)
+}
+
+unsafe extern "C" fn rubun_rel_enum_col47(self_val: VALUE, col: VALUE) -> VALUE {
+    if exact_str_p(col) {
+        let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+        if cb.contains(&b'.') {
+            return QFALSE;
+        }
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                return if sc.is_enum(cb) { QTRUE } else { QFALSE };
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_REL_ENUM47, self_val, col)
+}
+
+unsafe extern "C" fn rubun_rel_bool_col47(self_val: VALUE, col: VALUE) -> VALUE {
+    if exact_str_p(col) {
+        let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+        if cb.contains(&b'.') {
+            return QFALSE;
+        }
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                return if sc.is_bool(cb) { QTRUE } else { QFALSE };
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_REL_BOOL47, self_val, col)
+}
+
+unsafe extern "C" fn rubun_rel_int_col47(self_val: VALUE, col: VALUE) -> VALUE {
+    if exact_str_p(col) {
+        let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+        if cb.contains(&b'.') {
+            return QFALSE;
+        }
+        let model = rb_attr_get(self_val, IV_REL_MODEL);
+        if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            if let Some(sc) = get_rel_model_schema47(model) {
+                return if sc.is_int(cb) { QTRUE } else { QFALSE };
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_REL_INT47, self_val, col)
+}
+
+unsafe extern "C" fn rubun_rel_list_pred47(self_val: VALUE, col: VALUE, qcol: VALUE, val: VALUE) -> VALUE {
+    if exact_str_p(col) && exact_str_p(qcol) && exact_ary_p(val) && !nil_p(M_SQLITE_ADAPTER32) {
+        let len = rarray_len(val) as usize;
+        if len == 0 {
+            return FSTR_1_EQ_0_47;
+        }
+        let adapter = rb_funcallv(M_ACTIVE_RECORD32, ID_ADAPTER32, 0, ptr::null());
+        if adapter == M_SQLITE_ADAPTER32 {
+            let model = rb_attr_get(self_val, IV_REL_MODEL);
+            if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+                if let Some(sc) = get_rel_model_schema47(model) {
+                    let col_b = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
+                    let own_opt = sc.strip_own_prefix(col_b);
+                    let (limit, is_uuid, is_bool) = match own_opt {
+                        Some(own) => (sc.int_limit(own), sc.is_uuid(own), sc.is_bool(own)),
+                        None => (0u8, false, false),
+                    };
+                    if !is_uuid && !is_bool {
+                        let ptr = rarray_const_ptr(val);
+                        let qcol_b = std::slice::from_raw_parts(rstring_ptr(qcol), rstring_len(qcol) as usize);
+                        let first = *ptr;
+                        if fixnum_p(first) || (!special_const_p(first) && is_simple_id_model42(rbasic_class(first))) {
+                            // Fast path A: all Fixnums (or simple-id AR records) -> `"#{qcol} IN (1, 2, 3)"`
+                            let mut out = Vec::with_capacity(qcol_b.len() + 6 + len * 8);
+                            out.extend_from_slice(qcol_b);
+                            out.extend_from_slice(b" IN (");
+                            let mut ok = true;
+                            let mut nbuf = [0u8; 24];
+                            for i in 0..len {
+                                let el = *ptr.add(i);
+                                let num = if fixnum_p(el) {
+                                    fix2long(el)
+                                } else if !special_const_p(el)
+                                    && is_simple_id_model42(rbasic_class(el))
+                                    && !rtest(rb_attr_get(el, IV_UNLOADED_COLS))
+                                {
+                                    let idv = rb_attr_get(el, IV_ID42);
+                                    if fixnum_p(idv) {
+                                        fix2long(idv)
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                };
+                                if limit == 4 && (num >= 2_147_483_648 || num < -2_147_483_648) {
+                                    ok = false;
+                                    break;
+                                }
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                out.extend_from_slice(fmt_i64_stack(num, &mut nbuf));
+                            }
+                            if ok {
+                                out.push(b')');
+                                return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                            }
+                        } else if limit == 0 && exact_str_p(first) {
+                            // Fast path B: all UTF-8/US-ASCII Strings without NUL -> `"#{qcol} IN ('a', 'b')"`
+                            let utf8_enc = rb_utf8_encindex();
+                            let ascii_enc = rb_usascii_encindex();
+                            let mut est = qcol_b.len() + 6 + len * 8;
+                            let mut ok = true;
+                            for i in 0..len {
+                                let el = *ptr.add(i);
+                                if !exact_str_p(el) {
+                                    ok = false;
+                                    break;
+                                }
+                                let enc = string_encoding_index(el);
+                                if enc != utf8_enc && enc != ascii_enc {
+                                    ok = false;
+                                    break;
+                                }
+                                let eb = std::slice::from_raw_parts(rstring_ptr(el), rstring_len(el) as usize);
+                                if eb.contains(&0) {
+                                    ok = false;
+                                    break;
+                                }
+                                est += eb.len() + 4;
+                            }
+                            if ok {
+                                let mut out = Vec::with_capacity(est);
+                                out.extend_from_slice(qcol_b);
+                                out.extend_from_slice(b" IN (");
+                                for i in 0..len {
+                                    if i > 0 {
+                                        out.extend_from_slice(b", ");
+                                    }
+                                    let el = *ptr.add(i);
+                                    let eb = std::slice::from_raw_parts(rstring_ptr(el), rstring_len(el) as usize);
+                                    out.push(b'\'');
+                                    if eb.contains(&b'\'') {
+                                        for &b in eb {
+                                            if b == b'\'' {
+                                                out.extend_from_slice(b"''");
+                                            } else {
+                                                out.push(b);
+                                            }
+                                        }
+                                    } else {
+                                        out.extend_from_slice(eb);
+                                    }
+                                    out.push(b'\'');
+                                }
+                                out.push(b')');
+                                return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_orig_um3(UM_ORIG_REL_LIST_PRED47, self_val, col, qcol, val)
+}
+
+unsafe extern "C" fn rubun_rel_assoc_proxy47(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    // Signature: (model, fk_col, owner_id, owner, assoc_name, rows, cache_ivar, ...)
+    if argc >= 7 && !nil_p(C_AR_COLLECTION_PROXY47) {
+        let owner = *argv.add(3);
+        let assoc_name = *argv.add(4);
+        let rows = *argv.add(5);
+        if !special_const_p(rows)
+            && rbasic_class(rows) == C_AR_COLLECTION_PROXY47
+            && rb_attr_get(rows, IV_ASSOC_OWNER47) == owner
+            && rb_attr_get(rows, IV_ASSOC_NAME47) == assoc_name
+        {
+            return rows;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_REL_ASSOC_PROXY47, self_val, argc, argv)
+}
+
+// ── W47-4b: Generic Sibling Hash-Spec Batching on `Model.preload_associations`
+
+static mut ORIG_PRELOAD_ASSOCS47: Option<HashMap<VALUE, VALUE>> = None;
+
+struct PreloadHashCollect47 {
+    model_cls: VALUE,
+    ok: bool,
+    entries: Vec<(VALUE, VALUE)>, // (sym_key, nested_val)
+}
+
+unsafe extern "C" fn preload_hash_collect_cb47(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut PreloadHashCollect47);
+    if !symbol_p(k) {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    if !nil_p(C_AR_EAGER_FILTER47) && !special_const_p(v) && rb_obj_is_kind_of(v, C_AR_EAGER_FILTER47) == QTRUE {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    // Verify the model has a standard `_preload_<k>` setter (confirming `@<k>_cache` / `@<k>_loaded`)
+    let ks = rb_sym2str(k);
+    let kb = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
+    let mut mname = Vec::with_capacity(kb.len() + 10);
+    mname.extend_from_slice(b"_preload_");
+    mname.extend_from_slice(kb);
+    let mid = rb_intern2(mname.as_ptr() as *const c_char, mname.len() as c_long);
+    if rb_method_boundp(ctx.model_cls, mid, 0) == 0 {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    ctx.entries.push((k, v));
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn rubun_preload_assocs47(self_val: VALUE, records: VALUE, specs: VALUE) -> VALUE {
+    let orig_um = match ORIG_PRELOAD_ASSOCS47.as_ref().and_then(|m| m.get(&self_val).copied()) {
+        Some(um) => um,
+        None => return QNIL,
+    };
+    if !exact_ary_p(records) || rarray_len(records) == 0 || !exact_ary_p(specs) || rarray_len(specs) == 0 {
+        return call_orig_um2(orig_um, self_val, records, specs);
+    }
+    let slen = rarray_len(specs);
+    let mut has_multi_hash = false;
+    for i in 0..slen {
+        let sp = rarray_aref(specs, i);
+        if exact_hash_p(sp) && rhash_size(sp) >= 2 {
+            has_multi_hash = true;
+            break;
+        }
+    }
+    if !has_multi_hash {
+        return call_orig_um2(orig_um, self_val, records, specs);
+    }
+
+    // Decompose qualifying multi-key Hashes into bare top-level symbols (so Roundhouse's own
+    // `_preload_batch_bt_group_*` batches sibling belongs_to associations in 1 SQL query!)
+    // and collect nested specs to run once per unique `(target_cls, nested_spec)` union.
+    let bare_specs = rb_ary_new_capa((slen + 4) as c_long);
+    let mut nested_pairs: Vec<(VALUE, VALUE)> = Vec::new();
+    let mut any_decomposed = false;
+    for i in 0..slen {
+        let sp = rarray_aref(specs, i);
+        if exact_hash_p(sp) && rhash_size(sp) >= 2 {
+            let mut c = PreloadHashCollect47 {
+                model_cls: self_val,
+                ok: true,
+                entries: Vec::with_capacity(rhash_size(sp) as usize),
+            };
+            rb_hash_foreach(sp, preload_hash_collect_cb47, &mut c as *mut PreloadHashCollect47 as VALUE);
+            if c.ok && !c.entries.is_empty() {
+                any_decomposed = true;
+                for (k, v) in c.entries {
+                    rb_ary_push(bare_specs, k);
+                    if !nil_p(v) {
+                        nested_pairs.push((k, v));
+                    }
+                }
+                continue;
+            }
+        }
+        rb_ary_push(bare_specs, sp);
+    }
+    if !any_decomposed {
+        return call_orig_um2(orig_um, self_val, records, specs);
+    }
+
+    // Step 1: Load all top-level associations (hits `_preload_batch_bt_group_*` for sibling FKs!)
+    call_orig_um2(orig_um, self_val, records, bare_specs);
+
+    // Step 2: Group loaded child records by `(child_cls, nested_spec)` and deduplicate by VALUE!
+    let rlen = rarray_len(records);
+    let mut groups: Vec<(VALUE, VALUE, HashSet<VALUE>, VALUE)> = Vec::new();
+    for (key_sym, nested_v) in nested_pairs {
+        let ks = rb_sym2str(key_sym);
+        let kb = std::slice::from_raw_parts(rstring_ptr(ks), rstring_len(ks) as usize);
+        let mut iv_cache_nm = Vec::with_capacity(kb.len() + 8);
+        iv_cache_nm.push(b'@');
+        iv_cache_nm.extend_from_slice(kb);
+        iv_cache_nm.extend_from_slice(b"_cache");
+        let iv_cache = rb_intern2(iv_cache_nm.as_ptr() as *const c_char, iv_cache_nm.len() as c_long);
+
+        let mut iv_loaded_nm = Vec::with_capacity(kb.len() + 9);
+        iv_loaded_nm.push(b'@');
+        iv_loaded_nm.extend_from_slice(kb);
+        iv_loaded_nm.extend_from_slice(b"_loaded");
+        let iv_loaded = rb_intern2(iv_loaded_nm.as_ptr() as *const c_char, iv_loaded_nm.len() as c_long);
+
+        let mut push_child = |child: VALUE| {
+            if nil_p(child) || special_const_p(child) {
+                return;
+            }
+            let ccls = rb_obj_class(child);
+            if rb_respond_to(ccls, ID_PRELOAD_ASSOCS47) == 0 {
+                return;
+            }
+            for g in &mut groups {
+                if g.0 == ccls && (g.1 == nested_v || rtest(rb_funcallv(g.1, ID_EQL47, 1, &nested_v))) {
+                    if g.2.insert(child) {
+                        rb_ary_push(g.3, child);
+                    }
+                    return;
+                }
+            }
+            let mut seen = HashSet::new();
+            seen.insert(child);
+            let ary = rb_ary_new_capa(rlen as c_long);
+            rb_ary_push(ary, child);
+            groups.push((ccls, nested_v, seen, ary));
+        };
+
+        for ri in 0..rlen {
+            let rec = rarray_aref(records, ri);
+            if special_const_p(rec) || !rtest(rb_attr_get(rec, iv_loaded)) {
+                continue;
+            }
+            let cached = rb_attr_get(rec, iv_cache);
+            if nil_p(cached) {
+                continue;
+            }
+            if exact_ary_p(cached) {
+                let clen = rarray_len(cached);
+                for ci in 0..clen {
+                    push_child(rarray_aref(cached, ci));
+                }
+            } else if !nil_p(C_AR_COLLECTION_PROXY47) && !special_const_p(cached) && rbasic_class(cached) == C_AR_COLLECTION_PROXY47 {
+                let clen = rarray_len(cached);
+                for ci in 0..clen {
+                    push_child(rarray_aref(cached, ci));
+                }
+            } else {
+                push_child(cached);
+            }
+        }
+    }
+
+    // Step 3: Dispatch each deduplicated child group ONCE!
+    for (ccls, nested_v, _seen, child_ary) in groups {
+        if rarray_len(child_ary) > 0 {
+            let spec_ary = if exact_ary_p(nested_v) {
+                nested_v
+            } else {
+                let a = rb_ary_new_capa(1);
+                rb_ary_push(a, nested_v);
+                a
+            };
+            let av = [child_ary, spec_ary];
+            rb_funcallv(ccls, ID_PRELOAD_ASSOCS47, 2, av.as_ptr());
+        }
+    }
+    QNIL
+}
+
+// ── W47-5: Zero-Alloc Direct View Stream Helpers (`tag_attr` / `nested_tag_attr`)
+
+#[inline]
+unsafe fn append_attr_escaped47(io: VALUE, kb: &[u8], vb: &[u8]) {
+    let mut stack = [0u8; 512];
+    if !needs_html_escape(vb) && kb.len() + vb.len() + 4 <= 512 {
+        let mut w = 0usize;
+        stack[w] = b' ';
+        w += 1;
+        stack[w..w + kb.len()].copy_from_slice(kb);
+        w += kb.len();
+        stack[w] = b'=';
+        stack[w + 1] = b'"';
+        w += 2;
+        stack[w..w + vb.len()].copy_from_slice(vb);
+        w += vb.len();
+        stack[w] = b'"';
+        w += 1;
+        rb_str_cat(io, stack.as_ptr() as *const c_char, w as c_long);
+        return;
+    }
+    let mut out = Vec::with_capacity(kb.len() + vb.len() + 16);
+    out.push(b' ');
+    out.extend_from_slice(kb);
+    out.extend_from_slice(b"=\"");
+    for &b in vb {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+    rb_str_cat(io, out.as_ptr() as *const c_char, out.len() as c_long);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_vh_tag_attr_append47(
+    io: VALUE,
+    vh_mod: VALUE,
+    key_v: VALUE,
+    val_v: VALUE,
+) -> c_int {
+    if !exact_str_p(io)
+        || obj_frozen(io)
+        || vh_mod != M_VIEW_HELPERS32
+        || nil_p(M_VIEW_HELPERS32)
+        || rubun_epoch_for_id(ID_VH_TAG_ATTR47) != VH_TAG_ATTR_HOOK_EPOCH47
+        || rb_method_basic_definition_p(rb_cString, rubun_id_lshift) == 0
+    {
+        return 0;
+    }
+    if nil_p(val_v) {
+        return 1;
+    }
+    let key_s = if exact_str_p(key_v) {
+        key_v
+    } else if symbol_p(key_v) {
+        rb_sym2str(key_v)
+    } else {
+        return 0;
+    };
+    let kb = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+    let mut nbuf = [0u8; 24];
+    if fixnum_p(val_v) {
+        let nb = fmt_i64_stack(fix2long(val_v), &mut nbuf);
+        append_attr_escaped47(io, kb, nb);
+        return 1;
+    }
+    if exact_str_p(val_v) {
+        let enc = string_encoding_index(val_v);
+        if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            let vb = std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize);
+            append_attr_escaped47(io, kb, vb);
+            return 1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_vh_nested_tag_attr_append47(
+    io: VALUE,
+    vh_mod: VALUE,
+    key_v: VALUE,
+    val_v: VALUE,
+) -> c_int {
+    if !exact_str_p(io)
+        || obj_frozen(io)
+        || vh_mod != M_VIEW_HELPERS32
+        || nil_p(M_VIEW_HELPERS32)
+        || rubun_epoch_for_id(ID_VH_NESTED_ATTR47) != VH_NESTED_ATTR_HOOK_EPOCH47
+        || rb_method_basic_definition_p(rb_cString, rubun_id_lshift) == 0
+    {
+        return 0;
+    }
+    if nil_p(val_v) {
+        return 1;
+    }
+    let key_s = if exact_str_p(key_v) {
+        key_v
+    } else if symbol_p(key_v) {
+        rb_sym2str(key_v)
+    } else {
+        return 0;
+    };
+    let kb = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+    let is_aria = kb.starts_with(b"aria-");
+    let mut nbuf = [0u8; 24];
+    let vb: &[u8] = if exact_str_p(val_v) {
+        let enc = string_encoding_index(val_v);
+        if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize)
+        } else {
+            return 0;
+        }
+    } else if fixnum_p(val_v) {
+        fmt_i64_stack(fix2long(val_v), &mut nbuf)
+    } else if symbol_p(val_v) {
+        let ss = rb_sym2str(val_v);
+        std::slice::from_raw_parts(rstring_ptr(ss), rstring_len(ss) as usize)
+    } else if !is_aria && val_v == QTRUE {
+        b"true"
+    } else if !is_aria && val_v == QFALSE {
+        b"false"
+    } else {
+        return 0;
+    };
+    append_attr_escaped47(io, kb, vb);
+    1
+}
+
+// ── W47-6: Native `ActionDispatch::Flash#[]` ─────────────────────────────────
+
+unsafe extern "C" fn rubun_flash_aref47(self_val: VALUE, key_v: VALUE) -> VALUE {
+    if key_v == SYM_NOTICE47 {
+        return rb_attr_get(self_val, IV_FLASH_NOTICE47);
+    }
+    if key_v == SYM_ALERT47 {
+        return rb_attr_get(self_val, IV_FLASH_ALERT47);
+    }
+    let kstr = if symbol_p(key_v) {
+        rb_sym2str(key_v)
+    } else if exact_str_p(key_v) {
+        key_v
+    } else {
+        return call_orig_um1(UM_ORIG_FLASH_AREF47, self_val, key_v);
+    };
+    let kb = std::slice::from_raw_parts(rstring_ptr(kstr), rstring_len(kstr) as usize);
+    if kb == b"notice" {
+        return rb_attr_get(self_val, IV_FLASH_NOTICE47);
+    }
+    if kb == b"alert" {
+        return rb_attr_get(self_val, IV_FLASH_ALERT47);
+    }
+    let others = rb_attr_get(self_val, IV_FLASH_OTHERS47);
+    if nil_p(others) {
+        return QNIL;
+    }
+    if exact_hash_p(others) {
+        if rhash_size(others) == 0 {
+            return QNIL;
+        }
+        return rb_hash_lookup2(others, kstr, QNIL);
+    }
+    call_orig_um1(UM_ORIG_FLASH_AREF47, self_val, key_v)
+}
+
+unsafe fn collect_ar_subclasses47(cls: VALUE, out: &mut Vec<VALUE>) {
+    if rb_respond_to(cls, ID_SUBCLASSES47) == 0 {
+        return;
+    }
+    let subs = rb_funcallv(cls, ID_SUBCLASSES47, 0, ptr::null());
+    if !exact_ary_p(subs) {
+        return;
+    }
+    let len = rarray_len(subs);
+    for i in 0..len {
+        let sub = rarray_aref(subs, i);
+        if !special_const_p(sub) && rb_type_p(sub, RUBY_T_CLASS) {
+            out.push(sub);
+            collect_ar_subclasses47(sub, out);
+        }
+    }
+}
+
+unsafe fn install_wave47_fastpaths() {
+    if ID_SUBCLASSES47 == 0 {
+        ID_SUBCLASSES47 = rb_intern(c"subclasses".as_ptr());
+        ID_SCHEMA_CODED47 = rb_intern(c"schema_coded_columns".as_ptr());
+        ID_SCHEMA_ENUM47 = rb_intern(c"schema_enum_columns".as_ptr());
+        ID_SCHEMA_UUID47 = rb_intern(c"schema_uuid_columns".as_ptr());
+        ID_SCHEMA_INT_LIMITS47 = rb_intern(c"schema_integer_query_limits".as_ptr());
+        ID_AREF47 = rb_intern(c"[]".as_ptr());
+        ID_INDEX_BY47 = rb_intern(c"index_by".as_ptr());
+        ID_PRELOAD_ASSOCS47 = rb_intern(c"preload_associations".as_ptr());
+        ID_PRELOAD_BT_GROUP0_47 = rb_intern(c"_preload_batch_bt_group_0".as_ptr());
+        ID_VH_TAG_ATTR47 = rb_intern(c"tag_attr".as_ptr());
+        ID_VH_NESTED_ATTR47 = rb_intern(c"nested_tag_attr".as_ptr());
+        ID_PARSE_DB_DATE47 = rb_intern(c"parse_db_date".as_ptr());
+        ID_EQL47 = rb_intern(c"eql?".as_ptr());
+
+        IV_ASSOC_OWNER47 = rb_intern(c"@_assoc_owner".as_ptr());
+        IV_ASSOC_NAME47 = rb_intern(c"@_assoc_name".as_ptr());
+        IV_FLASH_NOTICE47 = rb_intern(c"@notice".as_ptr());
+        IV_FLASH_ALERT47 = rb_intern(c"@alert".as_ptr());
+        IV_FLASH_OTHERS47 = rb_intern(c"@others".as_ptr());
+
+        SYM_NOTICE47 = id2sym(rb_intern(c"notice".as_ptr()));
+        SYM_ALERT47 = id2sym(rb_intern(c"alert".as_ptr()));
+        SYM_ID47 = id2sym(rb_intern(c"id".as_ptr()));
+        FSTR_1_EQ_0_47 = pin_fstr(b"1=0");
+
+        rubun_aot_id_add(ID_AREF47);
+        rubun_aot_id_add(ID_INDEX_BY47);
+        rubun_aot_id_add(ID_VH_TAG_ATTR47);
+        rubun_aot_id_add(ID_VH_NESTED_ATTR47);
+        rubun_aot_id_add(ID_PARSE_DB_DATE47);
+    }
+
+    // Record epochs for Wave 47-2c DateIvarReader & Wave 47-5 ViewHelpers streaming
+    if !nil_p(M_ACTIVE_SUPPORT) && !nil_p(UM_ORIG_AS_PARSE_DB_DATE44) {
+        PARSE_DB_DATE_EPOCH47 = rubun_epoch_for_id(ID_PARSE_DB_DATE47);
+        PARSE_DB_DATE_HOOK_OK47 = true;
+    }
+    if !nil_p(M_VIEW_HELPERS32) {
+        if !nil_p(UM_ORIG_VH_TAG_ATTR) {
+            VH_TAG_ATTR_HOOK_EPOCH47 = rubun_epoch_for_id(ID_VH_TAG_ATTR47);
+        }
+        if !nil_p(UM_ORIG_VH_NESTED_ATTR46) {
+            VH_NESTED_ATTR_HOOK_EPOCH47 = rubun_epoch_for_id(ID_VH_NESTED_ATTR47);
+        }
+    }
+
+    // W47-3: ActiveRecord::Relation hooks + CollectionProxy / EagerFilter constants
+    if !nil_p(M_ACTIVE_RECORD32) {
+        let id_assocs = rb_intern(c"Associations".as_ptr());
+        if const_ready(M_ACTIVE_RECORD32, id_assocs) {
+            let m_assocs = rb_const_get_at(M_ACTIVE_RECORD32, id_assocs);
+            let id_cp = rb_intern(c"CollectionProxy".as_ptr());
+            if nil_p(C_AR_COLLECTION_PROXY47) && const_ready(m_assocs, id_cp) {
+                let c_cp = rb_const_get_at(m_assocs, id_cp);
+                if rb_type_p(c_cp, RUBY_T_CLASS) {
+                    C_AR_COLLECTION_PROXY47 = c_cp;
+                    rubun_gc_pin(C_AR_COLLECTION_PROXY47);
+                }
+            }
+        }
+        let id_ef = rb_intern(c"EagerFilter".as_ptr());
+        if nil_p(C_AR_EAGER_FILTER47) && const_ready(M_ACTIVE_RECORD32, id_ef) {
+            let c_ef = rb_const_get_at(M_ACTIVE_RECORD32, id_ef);
+            if rb_type_p(c_ef, RUBY_T_CLASS) {
+                C_AR_EAGER_FILTER47 = c_ef;
+                rubun_gc_pin(C_AR_EAGER_FILTER47);
+            }
+        }
+
+        let id_rel = rb_intern(c"Relation".as_ptr());
+        if !fast_skipped("w47_relation") && const_ready(M_ACTIVE_RECORD32, id_rel) {
+            let c_rel = rb_const_get_at(M_ACTIVE_RECORD32, id_rel);
+            if rb_type_p(c_rel, RUBY_T_CLASS) {
+                if stock_method(c_rel, rb_intern(c"coded_column?".as_ptr()), b"active_record/relation.rb") {
+                    install_own_hook(c_rel, c_rel, false, false, b"coded_column?\0", rubun_rel_coded_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_CODED47));
+                }
+                if stock_method(c_rel, rb_intern(c"enum_column?".as_ptr()), b"active_record/relation.rb") {
+                    install_own_hook(c_rel, c_rel, false, false, b"enum_column?\0", rubun_rel_enum_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_ENUM47));
+                }
+                if stock_method(c_rel, rb_intern(c"boolean_column?".as_ptr()), b"active_record/relation.rb") {
+                    install_own_hook(c_rel, c_rel, false, false, b"boolean_column?\0", rubun_rel_bool_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_BOOL47));
+                }
+                if stock_method(c_rel, rb_intern(c"integer_column?".as_ptr()), b"active_record/relation.rb") {
+                    install_own_hook(c_rel, c_rel, false, false, b"integer_column?\0", rubun_rel_int_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT47));
+                }
+                if stock_method(c_rel, rb_intern(c"list_predicate".as_ptr()), b"active_record/relation.rb") {
+                    install_own_hook(c_rel, c_rel, false, false, b"list_predicate\0", rubun_rel_list_pred47 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_LIST_PRED47));
+                }
+                let sc_rel = rb_singleton_class(c_rel);
+                if !nil_p(C_AR_COLLECTION_PROXY47)
+                    && stock_method(sc_rel, rb_intern(c"_association_proxy".as_ptr()), b"active_record_relation_ext.rb")
+                {
+                    install_own_hook(sc_rel, c_rel, true, false, b"_association_proxy\0", rubun_rel_assoc_proxy47 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_REL_ASSOC_PROXY47));
+                }
+            }
+        }
+    }
+
+    // W47-2b & W47-4b: ActiveRecord::Base#read_attribute + per-model `Model#[]` & `preload_associations`
+    if !nil_p(C_AR_BASE44) {
+        if !fast_skipped("w47_model_aref")
+            && stock_method(C_AR_BASE44, rb_intern(c"read_attribute".as_ptr()), b"active_record/connection.rb")
+        {
+            install_own_hook(C_AR_BASE44, C_AR_BASE44, false, false, b"read_attribute\0", rubun_ar_read_attribute47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_READ_ATTR47));
+        }
+
+        let mut models: Vec<VALUE> = Vec::new();
+        collect_ar_subclasses47(C_AR_BASE44, &mut models);
+
+        let orig_aref_map = ORIG_MODEL_AREF47.get_or_insert_with(HashMap::new);
+        let orig_pl_map = ORIG_PRELOAD_ASSOCS47.get_or_insert_with(HashMap::new);
+
+        for cls in models {
+            if !fast_skipped("w47_model_aref")
+                && !orig_aref_map.contains_key(&cls)
+                && rb_method_boundp(cls, ID_AREF47, 0) != 0
+                && rb_respond_to(cls, ID_SCHEMA_COLUMNS) != 0
+                && rb_respond_to(cls, ID_SCHEMA_COL_TYPES46) != 0
+            {
+                let sym = id2sym(ID_AREF47);
+                let um = rb_funcallv(cls, ID_INST_METHOD32, 1, &sym);
+                if rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == cls {
+                    let loc = rb_funcallv(um, ID_SRCLOC32, 0, ptr::null());
+                    if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+                        let fp = rarray_aref(loc, 0);
+                        if exact_str_p(fp) {
+                            let fb = std::slice::from_raw_parts(rstring_ptr(fp), rstring_len(fp) as usize);
+                            if fb.windows(b"/app/models/".len()).any(|w| w == b"/app/models/")
+                                || fb.starts_with(b"app/models/")
+                            {
+                                let mut slot: VALUE = QNIL;
+                                install_own_hook(cls, cls, false, false, b"[]\0", rubun_ar_model_aref47 as *const c_void, 1, &mut slot as *mut VALUE);
+                                if !nil_p(slot) {
+                                    orig_aref_map.insert(cls, slot);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !fast_skipped("w47_preload_dedup") && !orig_pl_map.contains_key(&cls) {
+                let sc = rb_singleton_class(cls);
+                if rb_method_boundp(sc, ID_PRELOAD_BT_GROUP0_47, 0) != 0
+                    && rb_method_boundp(sc, ID_PRELOAD_ASSOCS47, 0) != 0
+                {
+                    let sym = id2sym(ID_PRELOAD_ASSOCS47);
+                    let um = rb_funcallv(sc, ID_INST_METHOD32, 1, &sym);
+                    if rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == sc {
+                        let mut slot: VALUE = QNIL;
+                        install_own_hook(sc, cls, true, false, b"preload_associations\0", rubun_preload_assocs47 as *const c_void, 2, &mut slot as *mut VALUE);
+                        if !nil_p(slot) {
+                            orig_pl_map.insert(cls, slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // W47-6: ActionDispatch::Flash#[]
+    if !fast_skipped("w47_flash") {
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            let id_fl = rb_intern(c"Flash".as_ptr());
+            if const_ready(m_ad, id_fl) {
+                let c_fl = rb_const_get_at(m_ad, id_fl);
+                if rb_type_p(c_fl, RUBY_T_CLASS)
+                    && (stock_method(c_fl, ID_AREF47, b"action_dispatch/flash.rb")
+                        || stock_method(c_fl, ID_AREF47, b"flash_any_key.rb"))
+                {
+                    if nil_p(C_AD_FLASH47) {
+                        C_AD_FLASH47 = c_fl;
+                        rubun_gc_pin(C_AD_FLASH47);
+                    }
+                    install_own_hook(c_fl, c_fl, false, false, b"[]\0", rubun_flash_aref47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_FLASH_AREF47));
+                }
+            }
+        }
+    }
 }
