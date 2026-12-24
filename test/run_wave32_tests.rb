@@ -183,6 +183,27 @@ module ::ActiveSupport
 
   DEFAULT_ZONE = [TimeZoneData.new("UTC", [], [], 0, [], [])]
 
+  def self.current_zone
+    Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
+  end
+
+  def self.present(t)
+    present_in_zone(t, current_zone)
+  end
+
+  def self.present_db(t)
+    return nil if t.nil?
+    present(t)
+  end
+
+  def self.parse_db_time(str)
+    return nil if str.nil? || str.empty?
+    if (m = /\A(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(?:\.(\d+))?\z/.match(str))
+      usec = m[7] ? "#{m[7]}000000"[0, 6].to_i : 0
+      present(Time.utc(m[1].to_i, m[2].to_i, m[3].to_i, m[4].to_i, m[5].to_i, m[6].to_i, usec).freeze)
+    end
+  end
+
   def self.present_in_zone(t, data)
     off = data.offset_at(t.to_i)
     res = Time.at(t.to_i, t.nsec, :nsec).getlocal(off)
@@ -570,6 +591,327 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
       def self.lift_binds(sql)
         [sql, sql]
       end
+      def sql_projection_width(sql)
+        @__fallback_proj_width = (@__fallback_proj_width || 0) + 1
+        sql.split(",").length
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+  module ::ActiveRecord
+    class Relation
+      def integer_list_predicate(qcol, vals, limit)
+        @__fallback_int_list = (@__fallback_int_list || 0) + 1
+        "#{qcol} IN (#{vals.map(&:to_s).join(", ")})"
+      end
+      def resolve_belongs_to_conditions(condition)
+        @__fallback_resolve_bt = (@__fallback_resolve_bt || 0) + 1
+        return condition unless condition.is_a?(Hash) && !condition.empty?
+        out = {}
+        condition.each { |k, v| out[k == :owner ? :owner_id : k] = v }
+        out
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/connection.rb", 1)
+  module ::ActiveRecord
+    class Base
+      def self.schema_columns
+        [:id, :title, :body, :created_at, :archived_at].freeze
+      end
+      def self.schema_attribute_api_names
+        [:virtual_label].freeze
+      end
+      def has_attribute?(name)
+        return true if self.class.schema_attribute_api_names.include?(name)
+        return false unless self.class.schema_columns.include?(name)
+        unloaded = @__unloaded_columns
+        unloaded.nil? || !unloaded.include?(name)
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
+  module ::ActiveRecord
+    module DynamicSelectedAliases
+      def has_attribute?(name)
+        return true if super
+        selected = @__selected_aliases
+        !selected.nil? && selected.key?(name.to_s)
+      end
+    end
+    class Base
+      prepend DynamicSelectedAliases
+      @__rh_prepend_epoch = 0
+      class << self
+        def _rh_prepend_epoch
+          ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
+        end
+        def prepend(*mods)
+          ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
+          super
+        end
+        def _rh_direct_hydration_blocked?
+          epoch = ActiveRecord::Base._rh_prepend_epoch
+          return @__rh_direct_blocked if @__rh_direct_epoch == epoch
+          @__rh_direct_epoch = epoch
+          @__rh_direct_blocked = !ancestors.first.equal?(self)
+        end
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "db.rb", 1)
+  module ::SqliteAdapterQuoteOnce
+    def quote_column_name(name)
+      @__fallback_sqo = (@__fallback_sqo || 0) + 1
+      "\"#{name.to_s.gsub('"', '""')}\""
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_support_number_helper.rb", 1)
+  module ::I18n
+    @locale = :en
+    @leaves = {
+      "pt-BR.number.format.separator" => ",",
+      "pt-BR.number.format.delimiter" => ".",
+      "pt-BR.number.currency.format.unit" => "R$ ",
+      "pt-BR.number.currency.format.format" => "%u%n",
+      "pt-BR.number.currency.format.negative_format" => "-%u%n",
+      "pt-BR.number.currency.format.precision" => "2"
+    }.freeze
+    @opaque = {}.freeze
+    def self.locale; @locale; end
+    def self.locale=(v); @locale = v; end
+    def self.runtime_leaves; @leaves; end
+    def self.runtime_opaque; @opaque; end
+    def self.available_locales; [:en, :"pt-BR"]; end
+    def self.runtime_chain(loc); [loc.to_s]; end
+    def self.locale_name(loc); loc.to_s; end
+  end
+
+  module ::ActiveSupport
+    module NumberHelper
+      @locale_formats = {
+        en: {
+          format: { separator: ".", delimiter: "," },
+          currency: { unit: "$", format: "%u%n", negative_format: "-%u%n", separator: ".", delimiter: ",", precision: 2 },
+          percentage: { delimiter: "", format: "%n%", precision: 3 },
+          precision: { delimiter: "" }
+        },
+        :"pt-BR" => {
+          format: { separator: ",", delimiter: "." },
+          currency: { unit: "R$ ", format: "%u%n", negative_format: "-%u%n", separator: ",", delimiter: ".", precision: 2 },
+          percentage: { delimiter: "", format: "%n%", precision: 3 },
+          precision: { delimiter: "" }
+        }
+      }
+      @profile_calls = 0
+      def self.profile_calls; @profile_calls; end
+      def self.register_locale(loc, sep, delim, translations = {})
+        @locale_formats[loc.to_sym] = {
+          format: { separator: sep, delimiter: delim },
+          currency: { unit: "$", format: "%u%n", negative_format: "-%u%n", separator: sep, delimiter: delim, precision: 2 }.merge(translations[:currency] || {}),
+          percentage: { delimiter: "", format: "%n%", precision: 3 }.merge(translations[:percentage] || {}),
+          precision: { delimiter: "" }
+        }
+      end
+      def self.locale_profile(options = {})
+        @profile_calls += 1
+        loc = (options[:locale] || I18n.locale || :en).to_sym
+        @locale_formats[loc] || @locale_formats[:en]
+      end
+      def self.number_to_delimited(number, options = {})
+        return nil if number.nil?
+        @delim_fallbacks = (@delim_fallbacks || 0) + 1
+        "fallback_delim:#{number}"
+      end
+      def self.number_to_rounded(number, options = {})
+        return nil if number.nil?
+        @round_fallbacks = (@round_fallbacks || 0) + 1
+        "fallback_round:#{number}"
+      end
+      def self.number_to_currency(number, options = {})
+        return nil if number.nil?
+        @curr_fallbacks = (@curr_fallbacks || 0) + 1
+        "fallback_curr:#{number}"
+      end
+      def self.number_to_percentage(number, options = {})
+        return nil if number.nil?
+        @pct_fallbacks = (@pct_fallbacks || 0) + 1
+        "fallback_pct:#{number}"
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "action_view_number_helper.rb", 1)
+  module ::ActionView
+    module Helpers
+      module NumberHelper
+        def self.delegate_number_helper_method(method, number, options = {}, escape_output = true)
+          "fallback_av:#{method}:#{number}"
+        end
+        def self.template_number_helper(method, number, options = {})
+          delegate_number_helper_method(method, number, options, false)
+        end
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "action_view/view_helpers_ext.rb", 1)
+  module ::ActionView
+    module ViewHelpers
+      def self.number_helper_for_template(method, value, options = {})
+        ActionView::Helpers::NumberHelper.template_number_helper(method, value, options)
+      end
+      def self.number_with_delimiter(value, options = {})
+        number_helper_for_template(:number_with_delimiter, value, options)
+      end
+      def self.sanitize_to_id(name)
+        name.to_s.delete("]").gsub(/[^a-zA-Z0-9\-:.]/, "_")
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "action_view/view_helpers.rb", 1)
+  module ::ActionView
+    module ViewHelpers
+      def self.content_tag_name(name)
+        raise ArgumentError, "Invalid HTML5 tag name: #{name}" unless name.to_s.match?(/\A[a-zA-Z][^\s\/>]*\z/)
+        name
+      end
+      def self.content_tag(name, content = nil, opts = {})
+        n = content_tag_name(name.to_s)
+        "<#{n}#{render_attrs(opts.to_h)}>#{n == "textarea" ? "\n" : ""}#{html_escape(content.to_s)}</#{n}>"
+      end
+      def self.content_tag_html(name, html, opts = {})
+        n = content_tag_name(name.to_s)
+        "<#{n}#{render_attrs(opts.to_h)}>#{n == "textarea" ? "\n" : ""}#{html}</#{n}>"
+      end
+      def self.tag(name, opts = {}, open = false, escape = true)
+        n = content_tag_name(name.to_s)
+        "<#{n}#{opts.nil? ? "" : render_attrs(opts.to_h)}#{open ? ">" : " />"}"
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_support_ext.rb", 1)
+  module ::ActiveSupport
+    module JSON
+      UTC_ZONE_NAMES = ["UTC", "Etc/UTC", "Universal", "Etc/Universal", "Zulu", "Etc/Zulu", "UCT", "Etc/UCT"].freeze
+      def self.utc_zone_name?(name); UTC_ZONE_NAMES.include?(name); end
+      def self.utc_zone?
+        zone = ActiveSupport.current_zone
+        utc_zone_name?(zone.nil? ? "UTC" : zone.name)
+      end
+      def self.time_json(t)
+        zone = (t.zone == "UTC" || (t.utc_offset == 0 && utc_zone?) ? "Z" : t.strftime("%:z")) + ""
+        t.strftime("%Y-%m-%dT%H:%M:%S") + format(".%03d", t.usec / 1000) + zone
+      end
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_support_core_ext.rb", 1)
+  class ::Time
+    def as_json(_options = nil)
+      ActiveSupport::JSON.time_json(self)
+    end
+  end
+  class ::SafeString
+    def initialize(str = "")
+      super(str.to_s)
+      @html_safe = true
+    end
+    def html_safe?; @html_safe; end
+    def html_safe
+      return self if @html_safe
+      return dup.html_safe if frozen?
+      @html_safe = true
+      self
+    end
+    def <<(other)
+      return super unless html_safe?
+      super(ActionView::ViewHelpers.html_escape(other))
+    end
+  end
+  class ::String
+    def html_safe
+      SafeString.new(self)
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "action_controller_json_render_cruby.rb", 1)
+  module ::JsonBuilder
+    def self.escape_html_entities(json)
+      return json unless json.include?("<") || json.include?(">") || json.include?("&")
+      json.gsub("<", "\\u003c").gsub(">", "\\u003e").gsub("&", "\\u0026")
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "action_dispatch/router.rb", 1)
+  module ::ActionDispatch
+    module Router
+      class Route
+        attr_reader :verb, :pattern, :controller, :action, :req_format, :int_params,
+                    :pattern_parts, :seg_constraints, :part_count, :globbed, :lead, :guard, :defaults
+        def initialize(verb, pattern, controller, action, req_format = nil, int_params = +"", seg_constraints = +"", guard = -1, defaults = -1)
+          @verb = verb; @pattern = pattern; @controller = controller; @action = action
+          @req_format = req_format; @int_params = int_params; @seg_constraints = seg_constraints
+          @guard = guard; @defaults = defaults
+          @pattern_parts = pattern.split("/")
+          @part_count = @pattern_parts.length
+          @globbed = pattern.include?("/*")
+          first = @part_count > 1 ? @pattern_parts[1].to_s : +""
+          @lead = first.include?(":") || first.start_with?("*") ? +"" : first
+        end
+      end
+      class MatchResult
+        attr_reader :controller, :action, :path_params, :req_format, :index, :guard, :defaults
+        def initialize(controller, action, path_params, req_format = nil, index = -1, guard = -1, defaults = -1)
+          @controller = controller; @action = action; @path_params = path_params
+          @req_format = req_format; @index = index; @guard = guard; @defaults = defaults
+        end
+      end
+      def self.format_held_param_tail(_route); false; end
+      def self.match_parts(pattern_parts, path_parts, _int_params = +"", _format = +"", _seg_constraints = +"")
+        return nil unless pattern_parts.length == path_parts.length
+        params = {}
+        pattern_parts.each_with_index do |pp, i|
+          if pp.start_with?(":")
+            params[pp[1..]] = path_parts[i]
+          elsif pp != path_parts[i]
+            return nil
+          end
+        end
+        params
+      end
+      def self.scan_routes(method_upcase, path_parts, table, format, unpeeled, start)
+        @__fallback_scan = (@__fallback_scan || 0) + 1
+        i = start
+        while i < table.length
+          r = table[i]
+          if r.verb == method_upcase || (r.verb == "ANY" && method_upcase != "HEAD")
+            params = match_parts(r.pattern_parts, path_parts, r.int_params, format, r.seg_constraints)
+            return MatchResult.new(r.controller, r.action, params, r.req_format, i, r.guard, r.defaults) if params
+          end
+          i += 1
+        end
+        nil
+      end
     end
   end
 RUBY
@@ -893,13 +1235,15 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         text.to_enum(:scan, EXT_LINK_RE).to_a
       end
 
-      # 12. Wave 44-2: ActiveRecord::Base partial-select guarded ivar reader with `_missing_attribute`
+      # 12. Wave 44-2 & Wave 45-8: ActiveRecord::Base partial-select guarded ivar reader & TimestampIvarReader
       class PartialArModel < ::ActiveRecord::Base
-        def initialize(id, title, body, unloaded: nil)
+        def initialize(id, title, body, unloaded: nil, created_at_raw: nil, archived_at_raw: nil)
           @id = id
           @title = title
           @body = body
           @__unloaded_columns = unloaded
+          @created_at_raw = created_at_raw
+          @archived_at_raw = archived_at_raw
         end
         def title
           _missing_attribute(:title) if @__unloaded_columns
@@ -908,6 +1252,14 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         def body
           _missing_attribute(:body) if @__unloaded_columns
           @body
+        end
+        def created_at
+          _missing_attribute(:created_at) if @__unloaded_columns
+          ActiveSupport.present_db(@__t_created_at ||= ActiveSupport.parse_db_time(@created_at_raw))
+        end
+        def archived_at
+          _missing_attribute(:archived_at) if @__unloaded_columns
+          ActiveSupport.present_db(@__t_archived_at ||= ActiveSupport.parse_db_time(@archived_at_raw))
         end
       end
 
@@ -1690,6 +2042,130 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   r1.instance_variable_set(:@null, true)
   r1.unload_records
   assert_eq([], r1.instance_variable_get(:@records), "W44 unload_records sets [] when @null")
+
+  # ── Wave 45 Tests ──────────────────────────────────────────────────────────
+  # W45-1: ActiveSupport::NumberHelper + ActionView number formatters & profile cache
+  assert_eq(nil, ActiveSupport::NumberHelper.method(:number_to_delimited).source_location, "W45 NH.number_to_delimited C hook active")
+  assert_eq("1,234,567", ActiveSupport::NumberHelper.number_to_delimited(1_234_567), "W45 delimited int default")
+  assert_eq("1.234.567", ActiveSupport::NumberHelper.number_to_delimited(1_234_567, delimiter: "."), "W45 delimited int custom delimiter")
+  assert_eq("-12,345.67", ActiveSupport::NumberHelper.number_to_delimited(-12345.67), "W45 delimited neg float")
+  assert_eq("1.234,5", ActiveSupport::NumberHelper.number_to_delimited(1234.5, locale: :"pt-BR"), "W45 delimited pt-BR locale")
+  assert_eq("12.35", ActiveSupport::NumberHelper.number_to_rounded(12.345, precision: 2), "W45 rounded half_up")
+  assert_eq("0.00", ActiveSupport::NumberHelper.number_to_rounded(-0.001, precision: 2), "W45 rounded neg zero strips minus")
+  assert_eq("1", ActiveSupport::NumberHelper.number_to_rounded(0.6, precision: 0), "W45 rounded 0.6 prec 0")
+  assert_eq("1.0", ActiveSupport::NumberHelper.number_to_rounded(0.96, precision: 1), "W45 rounded 0.96 prec 1 carry")
+  assert_eq("0.1", ActiveSupport::NumberHelper.number_to_rounded(0.06, precision: 1), "W45 rounded 0.06 prec 1")
+  assert_eq("12.3", ActiveSupport::NumberHelper.number_to_rounded(12.300, precision: 3, strip_insignificant_zeros: true), "W45 rounded strip_insignificant_zeros")
+  assert_eq("1,234.50", ActiveSupport::NumberHelper.number_to_rounded(1234.5, precision: 2, delimiter: ","), "W45 rounded with delimiter")
+  assert_eq("1234.50", ActiveSupport::NumberHelper.number_to_rounded(1234.5, precision: 2), "W45 rounded default delimiter empty")
+  assert_eq("$1,234.50", ActiveSupport::NumberHelper.number_to_currency(1234.5), "W45 currency en")
+  assert_eq("-$42.00", ActiveSupport::NumberHelper.number_to_currency(-42), "W45 currency neg")
+  assert_eq("R$ 1.234,50", ActiveSupport::NumberHelper.number_to_currency(1234.5, locale: :"pt-BR"), "W45 currency pt-BR")
+  assert_eq("12.35%", ActiveSupport::NumberHelper.number_to_percentage(12.345, precision: 2), "W45 percentage")
+  assert_eq("9.876", ActionView::ViewHelpers.number_with_delimiter(9876, delimiter: "."), "W45 AV::VH.number_with_delimiter")
+  assert_eq("&lt;$&gt;10.00", ActionView::Helpers::NumberHelper.delegate_number_helper_method(:number_to_currency, 10, { unit: "<$>" }, true), "W45 AVNH escapes unit HTML")
+  # Verify locale_profile cache hits (not calling Ruby profile lookup on repeated calls)
+  c_before = ActiveSupport::NumberHelper.profile_calls
+  50.times { ActiveSupport::NumberHelper.number_to_delimited(12345) }
+  assert_eq(c_before, ActiveSupport::NumberHelper.profile_calls, "W45 locale_profile cached across 50 calls")
+  ActiveSupport::NumberHelper.register_locale(:custom_w45, ";", "_", currency: { unit: "X" })
+  assert_eq("X1_234;50", ActiveSupport::NumberHelper.number_to_currency(1234.5, locale: :custom_w45), "W45 register_locale invalidates cache")
+
+  # W45-2: SqliteAdapterQuoteOnce#quote_column_name hook
+  SqliteAdapter.singleton_class.prepend(SqliteAdapterQuoteOnce)
+  assert_eq('"board_id"', SqliteAdapter.quote_column_name(:board_id), "W45 SQO quote_column_name sym")
+  assert_eq('"title"', SqliteAdapter.quote_column_name("title"), "W45 SQO quote_column_name str")
+  assert_eq('"a""b"', SqliteAdapter.quote_column_name('a"b'), "W45 SQO quote_column_name embedded quote fallback")
+
+  # W45-3: ActiveSupport::JSON.time_json, utc_zone?, Time#as_json, JsonBuilder.escape_html_entities
+  assert_eq(nil, ActiveSupport::JSON.method(:time_json).source_location, "W45 AS::JSON.time_json C hook active")
+  t_utc = Time.utc(2026, 12, 24, 15, 30, 45, 123_999)
+  assert_eq("2026-12-24T15:30:45.123Z", ActiveSupport::JSON.time_json(t_utc), "W45 time_json UTC truncates usec to ms")
+  assert_eq("2026-12-24T15:30:45.123Z", t_utc.as_json, "W45 Time#as_json UTC")
+  t_brt = Time.new(2026, 12, 24, 12, 30, 45.789, "-03:00")
+  assert_eq("2026-12-24T12:30:45.789-03:00", ActiveSupport::JSON.time_json(t_brt), "W45 time_json -03:00")
+  assert_eq(true, ActiveSupport::JSON.utc_zone_name?("UTC"), "W45 utc_zone_name? UTC")
+  assert_eq(false, ActiveSupport::JSON.utc_zone_name?("America/Sao_Paulo"), "W45 utc_zone_name? non-UTC")
+  clean_json = '{"ok":1,"msg":"hello"}'
+  assert_true(JsonBuilder.escape_html_entities(clean_json).equal?(clean_json), "W45 JsonBuilder clean zero-alloc return")
+  assert_eq('{"h":"\u003cb\u003ea\u0026b\u003c/b\u003e"}', JsonBuilder.escape_html_entities('{"h":"<b>a&b</b>"}'), "W45 JsonBuilder escapes <>&")
+
+  # W45-4: Relation integer_list_predicate, sql_projection_width, resolve_belongs_to_conditions, has_attribute?, _rh_direct_hydration_blocked?
+  rel45 = ActiveRecord::Relation.new
+  rel45.instance_variable_set(:@model, W35Fixture::PartialArModel)
+  assert_eq('"cards"."id" IN (1, 2, 300)', rel45.integer_list_predicate('"cards"."id"', [1, 2, 300], 8), "W45 integer_list_predicate fast")
+  assert_eq(nil, rel45.instance_variable_get(:@__fallback_int_list), "W45 integer_list_predicate bypassed Ruby")
+  assert_eq(3, rel45.sql_projection_width('cards.id, substr(body, 1, 10) AS head, "cards"."tags"'), "W45 sql_projection_width ignores commas in parens/quotes")
+  assert_eq(nil, rel45.instance_variable_get(:@__fallback_proj_width), "W45 sql_projection_width bypassed Ruby")
+  cond_plain = { id: 1, title: "x" }
+  assert_true(rel45.resolve_belongs_to_conditions(cond_plain).equal?(cond_plain), "W45 resolve_belongs_to_conditions schema-column fast return")
+  assert_eq(nil, rel45.instance_variable_get(:@__fallback_resolve_bt), "W45 resolve_belongs_to_conditions bypassed Ruby")
+  assert_eq({ owner_id: 9 }, rel45.resolve_belongs_to_conditions({ owner: 9 }), "W45 resolve_belongs_to_conditions assoc falls back")
+  pm_ha = W35Fixture::PartialArModel.new(10, "T", "B", unloaded: [:body].freeze)
+  pm_ha.instance_variable_set(:@__selected_aliases, { "extra_col" => 42 })
+  assert_eq(true, pm_ha.has_attribute?(:title), "W45 has_attribute? loaded schema col")
+  assert_eq(false, pm_ha.has_attribute?(:body), "W45 has_attribute? unloaded schema col")
+  assert_eq(true, pm_ha.has_attribute?(:virtual_label), "W45 has_attribute? api_name")
+  assert_eq(true, pm_ha.has_attribute?("extra_col"), "W45 has_attribute? selected alias str")
+  assert_eq(true, pm_ha.has_attribute?(:extra_col), "W45 has_attribute? selected alias sym")
+  assert_eq(false, pm_ha.has_attribute?(:nonexistent), "W45 has_attribute? missing")
+  # _rh_direct_hydration_blocked? allows write-only callbacks, blocks initialize override
+  cb_cls = Class.new(ActiveRecord::Base)
+  cb_cls.prepend(Module.new { def after_create; end; def before_save; end; def after_destroy; end })
+  assert_eq(false, cb_cls._rh_direct_hydration_blocked?, "W45 _rh_direct_hydration_blocked? false for write-only callbacks")
+  init_cls = Class.new(ActiveRecord::Base)
+  init_cls.prepend(Module.new { def initialize(*); super; end })
+  assert_eq(true, init_cls._rh_direct_hydration_blocked?, "W45 _rh_direct_hydration_blocked? true for initialize prepend")
+
+  # W45-5: SafeString & ActionView::ViewHelpers tag/HTML helpers
+  ss = "hello".html_safe
+  assert_true(ss.is_a?(SafeString) && ss.html_safe?, "W45 String#html_safe returns SafeString")
+  ss << " <b>x</b>"
+  ss << SafeString.new("<i>ok</i>")
+  ss << 42
+  assert_eq("hello &lt;b&gt;x&lt;/b&gt;<i>ok</i>42", ss, "W45 SafeString#<< escapes plain and preserves SafeString")
+  assert_eq("div", ActionView::ViewHelpers.content_tag_name("div"), "W45 content_tag_name valid")
+  assert_raises(ArgumentError, "W45 content_tag_name invalid raises") { ActionView::ViewHelpers.content_tag_name("bad>tag") }
+  assert_eq('<span class="pill">a &amp; b</span>', ActionView::ViewHelpers.content_tag(:span, "a & b", { class: "pill" }), "W45 content_tag escapes content")
+  assert_eq('<textarea name="q">' + "\n" + 'hi</textarea>', ActionView::ViewHelpers.content_tag(:textarea, "hi", { name: "q" }), "W45 content_tag textarea newline")
+  assert_eq('<div id="x"><b>raw</b></div>', ActionView::ViewHelpers.content_tag_html(:div, "<b>raw</b>", { id: "x" }), "W45 content_tag_html")
+  assert_eq('<br />', ActionView::ViewHelpers.tag(:br), "W45 tag self-closing")
+  assert_eq('<input type="text">', ActionView::ViewHelpers.tag(:input, { type: "text" }, true), "W45 tag open")
+  assert_eq("tags_foo_0", ActionView::ViewHelpers.sanitize_to_id("tags[foo][0]"), "W45 sanitize_to_id")
+
+  # W45-6: ActionDispatch::Router.scan_routes O(1) bucket index
+  rt_tbl = [
+    ActionDispatch::Router::Route.new("GET", "/*legacy", :redir, :legacy),
+    ActionDispatch::Router::Route.new("GET", "/a", :c, :a),
+    ActionDispatch::Router::Route.new("GET", "/b", :c, :b),
+    ActionDispatch::Router::Route.new("GET", "/c", :c, :c),
+    ActionDispatch::Router::Route.new("GET", "/d", :c, :d),
+    ActionDispatch::Router::Route.new("POST", "/mcp", :mcp, :handle),
+    ActionDispatch::Router::Route.new("GET", "/boards/:slug", :boards, :show),
+    ActionDispatch::Router::Route.new("GET", "/boards/:slug/cards/:id", :cards, :show),
+    ActionDispatch::Router::Route.new("ANY", "/any/hit", :any_c, :hit),
+    ActionDispatch::Router::Route.new("GET", "/up", :health, :show)
+  ]
+  m_up = ActionDispatch::Router.scan_routes("GET", ["", "up"], rt_tbl, +"", false, 1)
+  assert_eq([:health, :show, 9, {}], [m_up.controller, m_up.action, m_up.index, m_up.path_params], "W45 router static /up")
+  m_mcp = ActionDispatch::Router.scan_routes("POST", ["", "mcp"], rt_tbl, +"", false, 0)
+  assert_eq([:mcp, :handle, 5], [m_mcp.controller, m_mcp.action, m_mcp.index], "W45 router POST /mcp")
+  m_dyn = ActionDispatch::Router.scan_routes("GET", ["", "boards", "alpha", "cards", "99"], rt_tbl, +"", false, 1)
+  assert_eq([:cards, :show, { "slug" => "alpha", "id" => "99" }], [m_dyn.controller, m_dyn.action, m_dyn.path_params], "W45 router dynamic params")
+  m_any = ActionDispatch::Router.scan_routes("DELETE", ["", "any", "hit"], rt_tbl, +"", false, 0)
+  assert_eq([:any_c, :hit], [m_any.controller, m_any.action], "W45 router ANY verb matches DELETE")
+  assert_eq(nil, ActionDispatch::Router.scan_routes("HEAD", ["", "any", "hit"], rt_tbl, +"", false, 0), "W45 router ANY skips HEAD pass")
+  assert_eq(nil, ActionDispatch::Router.instance_variable_get(:@__fallback_scan), "W45 router bypassed Ruby scan_routes")
+
+  # W45-8: AOT TimestampIvarReader direct C kernel
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture::PartialArModel.instance_method(:created_at)), "W45 TimestampIvarReader patched directly on class")
+  pm_ts = W35Fixture::PartialArModel.new(7, "T", "B", created_at_raw: "2026-12-24 10:20:30.500000", archived_at_raw: nil)
+  assert_eq(nil, pm_ts.archived_at, "W45 TimestampIvarReader nil raw -> nil")
+  t1 = pm_ts.created_at
+  assert_true(t1.is_a?(Time) && t1.year == 2026 && t1.month == 12 && t1.day == 24 && t1.usec == 500_000, "W45 TimestampIvarReader parses ISO timestamp")
+  assert_true(pm_ts.created_at.equal?(t1), "W45 TimestampIvarReader returns memoized Time on second read")
+  pm_ts_unl = W35Fixture::PartialArModel.new(8, "T", "B", unloaded: [:created_at].freeze, created_at_raw: "2026-12-24 10:20:30")
+  assert_raises(ActiveModel::MissingAttributeError, "W45 TimestampIvarReader raises on unloaded column") { pm_ts_unl.created_at }
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
