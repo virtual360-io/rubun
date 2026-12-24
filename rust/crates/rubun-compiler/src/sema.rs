@@ -70,11 +70,12 @@ pub struct MethodInfo<'a> {
     pub dual_entry: DualEntry,
     pub dual_ivar_name: Option<String>,
     pub memo_ivar_name: Option<String>,
-    pub guarded_ivar_reader: Option<(String, String, bool)>,
+    pub guarded_ivar_reader: Option<(String, String, bool, Option<String>)>,
     pub hoist_guard_count: usize,
     pub may_clobber_backref: bool,
     pub reads_backref: bool,
     pub has_native_kernel: bool,
+    pub has_to_enum_scan_kernel: bool,
     pub has_small_str_kernel: bool,
     pub has_byte_loop_kernel: bool,
     pub view_stream_count: usize,
@@ -1138,6 +1139,7 @@ impl<'a> Sema<'a> {
             may_clobber_backref: false,
             reads_backref: false,
             has_native_kernel: false,
+            has_to_enum_scan_kernel: false,
             has_small_str_kernel: false,
             has_byte_loop_kernel: false,
             view_stream_count: 0,
@@ -1366,7 +1368,8 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     }
 
     if abi_cost_model {
-        let abi_fb = if !info.captured_locals.is_empty() && info.view_stream_count < 10 {
+        let keep_block_kernel = info.view_stream_count >= 10 || info.has_to_enum_scan_kernel;
+        let abi_fb = if !info.captured_locals.is_empty() && !keep_block_kernel {
             Some("abi_cost:closure_env")
         } else if info.has_block_param
             && info.forward_only_block_param.is_none()
@@ -1374,7 +1377,7 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             && info.view_stream_count < 10
         {
             Some("abi_cost:block_param")
-        } else if info.has_non_inlined_block && info.view_stream_count < 10 {
+        } else if info.has_non_inlined_block && !keep_block_kernel {
             Some("abi_cost:block_call")
         } else if info.has_rescue && info.hoist_guard_count == 0 {
             Some("abi_cost:rescue_setjmp")
@@ -1717,6 +1720,12 @@ fn scan_body<'a>(
             }
             if is_wave23_native_kernel_call(n) {
                 self.info.has_native_kernel = true;
+            }
+            if is_wave44_to_enum_scan_chain(n).is_some() {
+                if !self.info.uses_keywords {
+                    self.info.has_native_kernel = true;
+                    self.info.has_to_enum_scan_kernel = true;
+                }
             }
             if is_wave35_const_array_include(n)
                 || is_wave35_fused_to_h(n)
@@ -2224,6 +2233,12 @@ fn scan_block_body<'a>(
             if is_wave23_native_kernel_call(n) {
                 self.info.has_native_kernel = true;
             }
+            if is_wave44_to_enum_scan_chain(n).is_some() {
+                if !self.info.uses_keywords {
+                    self.info.has_native_kernel = true;
+                    self.info.has_to_enum_scan_kernel = true;
+                }
+            }
             if is_wave35_const_array_include(n)
                 || is_wave35_fused_to_h(n)
                 || is_wave36_data_new_kw(n)
@@ -2548,10 +2563,11 @@ fn single_memo_ivar_name(def_node: &DefNode<'_>) -> Option<String> {
     Some(cid_string(ivor.name()))
 }
 
-/// Wave 42: Detect 0-arg guarded ivar reader methods for zero-frame AOT DualEntry:
-/// - Pattern A (checked column getter): `foo if @guard; @val` -> `(guard, val, false)`
-/// - Pattern B (cached association getter): `return @cache if @loaded; ...` -> `(loaded, cache, true)`
-fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, bool)> {
+/// Wave 42+44: Detect 0-arg guarded ivar reader methods for zero-frame AOT DualEntry:
+/// - Pattern A (checked column getter): `_missing_attribute(:col) if @guard; @val` -> `(guard, val, false, Some("col"))`
+///   or generic `<anything> if @guard; @val` -> `(guard, val, false, None)`
+/// - Pattern B (cached association getter): `return @cache if @loaded; ...` -> `(loaded, cache, true, None)`
+fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, bool, Option<String>)> {
     if let Some(recv) = def_node.receiver() {
         if recv.as_self_node().is_none() {
             return None;
@@ -2600,7 +2616,7 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
                     let mut ai = args.arguments().iter();
                     if let (Some(a0), None) = (ai.next(), ai.next()) {
                         if let Some(iv) = a0.as_instance_variable_read_node() {
-                            return Some((guard_iv, cid_string(iv.name()), true));
+                            return Some((guard_iv, cid_string(iv.name()), true, None));
                         }
                     }
                 }
@@ -2611,7 +2627,32 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
     // Pattern A: `<anything> if @guard; @val` (exactly 2 statements)
     if !has_third {
         if let Some(val_iv) = second.as_instance_variable_read_node() {
-            return Some((guard_iv, cid_string(val_iv.name()), false));
+            let mut missing_col: Option<String> = None;
+            if guard_iv == "@__unloaded_columns" {
+                if let Some(then_stmts) = ifn.statements() {
+                    let mut ti = then_stmts.body().iter();
+                    if let (Some(t0), None) = (ti.next(), ti.next()) {
+                        if let Some(call) = t0.as_call_node() {
+                            if call.receiver().is_none()
+                                && cid_str(&call.name()) == "_missing_attribute"
+                                && call.block().is_none()
+                            {
+                                if let Some(args) = call.arguments() {
+                                    let mut ai = args.arguments().iter();
+                                    if let (Some(a0), None) = (ai.next(), ai.next()) {
+                                        if let Some(sym) = a0.as_symbol_node() {
+                                            if let Ok(s) = std::str::from_utf8(sym.unescaped()) {
+                                                missing_col = Some(s.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((guard_iv, cid_string(val_iv.name()), false, missing_col));
         }
     }
 
@@ -3309,8 +3350,55 @@ pub fn is_wave36_str_scan_call(call: &CallNode<'_>) -> bool {
         && list[0].as_keyword_hash_node().is_none()
 }
 
+pub fn is_wave44_to_enum_scan_chain(node: &CallNode<'_>) -> Option<(i32, i32, bool, bool)> {
+    if node.is_safe_navigation() || node.arguments().is_some() {
+        return None;
+    }
+    let (outer_kind, expect_block, returns_self): (i32, bool, bool) = match cid_str(&node.name()) {
+        "map" => (0, true, false),
+        "collect" => (1, true, false),
+        "filter_map" => (2, true, false),
+        "flat_map" => (3, true, false),
+        "select" => (4, true, false),
+        "reject" => (5, true, false),
+        "to_a" => (6, false, false),
+        "each" => (7, true, true),
+        _ => return None,
+    };
+    if expect_block {
+        node.block()?.as_block_node()?;
+    } else if node.block().is_some() {
+        return None;
+    }
+    let inner = node.receiver()?.as_call_node()?;
+    if inner.is_safe_navigation() || inner.block().is_some() || inner.receiver().is_none() {
+        return None;
+    }
+    let is_enum_for = match cid_str(&inner.name()) {
+        "to_enum" => 0i32,
+        "enum_for" => 1i32,
+        _ => return None,
+    };
+    let inner_args: Vec<Node<'_>> = inner.arguments()?.arguments().iter().collect();
+    if inner_args.len() != 2
+        || inner_args[0].as_splat_node().is_some()
+        || inner_args[0].as_keyword_hash_node().is_some()
+        || inner_args[1].as_splat_node().is_some()
+        || inner_args[1].as_keyword_hash_node().is_some()
+    {
+        return None;
+    }
+    if !inner_args[0]
+        .as_symbol_node()
+        .is_some_and(|sym| sym.unescaped() == b"scan")
+    {
+        return None;
+    }
+    Some((outer_kind, is_enum_for, expect_block, returns_self))
+}
+
 pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {
-    if call_node.receiver().is_none() {
+    if call_node.receiver().is_none() || is_wave44_to_enum_scan_chain(call_node).is_some() {
         return false;
     }
     let name = cid_str(&call_node.name());

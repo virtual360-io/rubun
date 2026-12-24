@@ -1944,7 +1944,7 @@ impl<'a> Codegen<'a> {
             "\n#[no_mangle]\npub unsafe extern \"C\" fn {}(self_val: VALUE) -> VALUE {{",
             c_name
         );
-        if let Some((guard_iv, val_iv, when_truthy)) = guarded {
+        if let Some((guard_iv, val_iv, when_truthy, missing_col)) = guarded {
             let gid = self.intern_id(&guard_iv);
             let vid = self.intern_id(&val_iv);
             let ivc_g = self.next_ivc();
@@ -1956,8 +1956,17 @@ impl<'a> Codegen<'a> {
                 "    let g: VALUE = rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
                 ivc_g, gid
             );
-            let cond = if when_truthy { "rtest(g)" } else { "!rtest(g)" };
-            let _ = writeln!(s, "    if {} {{", cond);
+            if let Some(col_name) = missing_col {
+                let col_id = self.intern_id(&col_name);
+                let _ = writeln!(
+                    s,
+                    "    if !rtest(g) || rubun_unloaded_allows_col44(self_val, g, id2sym({})) != 0 {{",
+                    col_id
+                );
+            } else {
+                let cond = if when_truthy { "rtest(g)" } else { "!rtest(g)" };
+                let _ = writeln!(s, "    if {} {{", cond);
+            }
             let _ = writeln!(
                 s,
                 "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
