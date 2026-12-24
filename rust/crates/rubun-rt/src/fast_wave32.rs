@@ -14684,24 +14684,6 @@ pub unsafe fn install() {
         ID_STRFTIME44 = rb_intern(c"strftime".as_ptr());
         FSTR_DATE_FMT44 = pin_fstr(b"%Y-%m-%d");
         ID_SHARE_LISTS44 = rb_intern(c"share_lists".as_ptr());
-        rubun_aot_id_add(ID_LIFT_BINDS41);
-        rubun_aot_id_add(ID_MISSING_ATTR44);
-        rubun_aot_id_add(ID_SHARE_LISTS44);
-        rubun_aot_id_add(ID_CLONE37);
-        rubun_aot_id_add(ID_INIT_COPY36);
-        rubun_aot_id_add(ID_INIT_CLONE37);
-        rubun_aot_id_add(ID_AS_BLANK_P37);
-        rubun_aot_id_add(ID_AS_PRESENT_P37);
-        rubun_aot_id_add(ID_AS_PRESENCE37);
-        rubun_aot_id_add(ID_AS_CLOCK37);
-        rubun_aot_id_add(ID_TIME_NOW37);
-        rubun_aot_id_add(ID_CMP36);
-        rubun_aot_id_add(ID_VH_HTML_ESCAPE32);
-        rubun_aot_id_add(ID_RH_HYDRATE_SPECS);
-        rubun_aot_id_add(ID_SCHEMA_COLUMNS);
-        rubun_aot_id_add(ID_RH_LAZY_DIRTY_P);
-        rubun_aot_id_add(ID_RH_AFTER_INIT_P);
-        rubun_aot_id_add(ID_COLUMNS_SQL32);
         IV_REL_WHERES44 = rb_intern(c"@wheres".as_ptr());
         IV_REL_WHERE_COLS44 = rb_intern(c"@where_cols".as_ptr());
         IV_REL_WHERE_NULL44 = rb_intern(c"@where_null".as_ptr());
@@ -14751,9 +14733,6 @@ pub unsafe fn install() {
         ID_APPLICATION45 = rb_intern(c"application".as_ptr());
         ID_CONFIG_TZ45 = rb_intern(c"config_time_zone".as_ptr());
         ID_ZONE_NAME45 = rb_intern(c"@name".as_ptr());
-        rubun_aot_id_add(ID_PARSE_DB_TIME45);
-        rubun_aot_id_add(ID_PRESENT_DB45);
-        rubun_aot_id_add(ID_TIME_JSON45);
 
         ID_SCHEMA_ATTR_API_NAMES45 = rb_intern(c"schema_attribute_api_names".as_ptr());
         ID_ANCESTORS45 = rb_intern(c"ancestors".as_ptr());
@@ -14813,11 +14792,6 @@ pub unsafe fn install() {
         SYM_ALERT47 = id2sym(rb_intern(c"alert".as_ptr()));
         SYM_ID47 = id2sym(rb_intern(c"id".as_ptr()));
         FSTR_1_EQ_0_47 = pin_fstr(b"1=0");
-        rubun_aot_id_add(ID_AREF47);
-        rubun_aot_id_add(ID_INDEX_BY47);
-        rubun_aot_id_add(ID_VH_TAG_ATTR47);
-        rubun_aot_id_add(ID_VH_NESTED_ATTR47);
-        rubun_aot_id_add(ID_PARSE_DB_DATE47);
 
         let eh = rb_hash_new();
         rb_obj_freeze(eh);
@@ -14838,8 +14812,6 @@ pub unsafe fn install() {
         IV_AP_CACHE_IV48 = rb_intern(c"@cache_ivar".as_ptr());
         IV_AP_READER48 = rb_intern(c"@reader_name".as_ptr());
         FSTR_CONTENT_TYPE48 = pin_fstr(b"CONTENT_TYPE");
-        rubun_aot_id_add(ID_ASSOCIATION48);
-        rubun_aot_id_add(ID_INCREMENT48);
     }
 
     let id_rails_gate = rb_intern(c"Rails".as_ptr());
@@ -14847,6 +14819,39 @@ pub unsafe fn install() {
         && const_ready(rb_const_get_at(rb_cObject, id_rails_gate), rb_intern(c"AppPath".as_ptr()));
     if !is_standalone {
         return;
+    }
+
+    static mut STANDALONE_AOT_IDS_INIT48: bool = false;
+    if !STANDALONE_AOT_IDS_INIT48 {
+        STANDALONE_AOT_IDS_INIT48 = true;
+        rubun_aot_id_add(ID_LIFT_BINDS41);
+        rubun_aot_id_add(ID_MISSING_ATTR44);
+        rubun_aot_id_add(ID_SHARE_LISTS44);
+        rubun_aot_id_add(ID_CLONE37);
+        rubun_aot_id_add(ID_INIT_COPY36);
+        rubun_aot_id_add(ID_INIT_CLONE37);
+        rubun_aot_id_add(ID_AS_BLANK_P37);
+        rubun_aot_id_add(ID_AS_PRESENT_P37);
+        rubun_aot_id_add(ID_AS_PRESENCE37);
+        rubun_aot_id_add(ID_AS_CLOCK37);
+        rubun_aot_id_add(ID_TIME_NOW37);
+        rubun_aot_id_add(ID_CMP36);
+        rubun_aot_id_add(ID_VH_HTML_ESCAPE32);
+        rubun_aot_id_add(ID_RH_HYDRATE_SPECS);
+        rubun_aot_id_add(ID_SCHEMA_COLUMNS);
+        rubun_aot_id_add(ID_RH_LAZY_DIRTY_P);
+        rubun_aot_id_add(ID_RH_AFTER_INIT_P);
+        rubun_aot_id_add(ID_COLUMNS_SQL32);
+        rubun_aot_id_add(ID_PARSE_DB_TIME45);
+        rubun_aot_id_add(ID_PRESENT_DB45);
+        rubun_aot_id_add(ID_TIME_JSON45);
+        rubun_aot_id_add(ID_AREF47);
+        rubun_aot_id_add(ID_INDEX_BY47);
+        rubun_aot_id_add(ID_VH_TAG_ATTR47);
+        rubun_aot_id_add(ID_VH_NESTED_ATTR47);
+        rubun_aot_id_add(ID_PARSE_DB_DATE47);
+        rubun_aot_id_add(ID_ASSOCIATION48);
+        rubun_aot_id_add(ID_INCREMENT48);
     }
 
     let id_date = rb_intern(c"Date".as_ptr());

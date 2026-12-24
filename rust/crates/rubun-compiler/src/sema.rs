@@ -393,7 +393,7 @@ impl<'a> Sema<'a> {
                 }
                 if !has_loop
                     && (self.methods[idx].has_data_new_kw
-                        || (native_ops >= 18 && native_ops >= ext_calls * 2))
+                        || (native_ops >= 22 && native_ops * 2 >= ext_calls * 5))
                 {
                     self.methods[idx].has_native_kernel = true;
                     continue;
@@ -637,10 +637,6 @@ impl<'a> Sema<'a> {
             fn visit_hash_node(&mut self, n: &ruby_prism::HashNode<'pr>) {
                 self.native_ops += 3 + n.elements().len() * 2;
                 ruby_prism::visit_hash_node(self, n);
-            }
-            fn visit_keyword_hash_node(&mut self, n: &ruby_prism::KeywordHashNode<'pr>) {
-                self.native_ops += 2 + n.elements().len() * 2;
-                ruby_prism::visit_keyword_hash_node(self, n);
             }
             fn visit_array_node(&mut self, n: &ruby_prism::ArrayNode<'pr>) {
                 self.native_ops += 2 + n.elements().len();
