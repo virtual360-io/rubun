@@ -2436,6 +2436,11 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
+        if !node.is_safe_navigation() {
+            if let Some(res) = self.try_emit_wave44_to_enum_scan_prefilter(ctx, node) {
+                return res;
+            }
+        }
         if can_inline_block_call(node) {
             return self.emit_inlined_block_call(ctx, node);
         }
@@ -3208,6 +3213,53 @@ impl<'a> Codegen<'a> {
             ctx.out,
             "    let {t}: VALUE = rubun_data_new_kw(core::ptr::addr_of_mut!({cvar}), {recv_v}, {kvar}.as_ptr(), {vvar}.as_ptr(), {n});"
         );
+        Some(t)
+    }
+
+    /// Wave 44-1: Sound anchor-miss prefilter for `str.to_enum(:scan, pat).<map|collect|filter_map|flat_map|select|reject|to_a|each>`.
+    /// When the frozen Regexp's guaranteed ASCII anchor is absent from `str`, sets `$~ = nil` and returns
+    /// `[]` (or `str` for `.each`) without allocating an `Enumerator` or invoking Onigmo.
+    /// On anchor hit (or any non-standard receiver/pattern/monkey-patch), evaluates `s.to_enum(:scan, p)`
+    /// and invokes the outer call natively so CRuby `$~` (`Regexp.last_match`) is 100% preserved!
+    fn try_emit_wave44_to_enum_scan_prefilter(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        let (outer_kind, is_enum_for, expect_block, returns_self) =
+            crate::sema::is_wave44_to_enum_scan_chain(node)?;
+        let inner = node.receiver()?.as_call_node()?;
+        let inner_name = cid_str(&inner.name());
+        let str_node = inner.receiver()?;
+        let inner_args: Vec<Node<'a>> = inner.arguments()?.arguments().iter().collect();
+
+        let s_v = self.emit_expr(ctx, &str_node);
+        let p_v = self.emit_expr(ctx, &inner_args[1]);
+        let flags = (outer_kind << 1) | is_enum_for;
+        let id_te = self.intern_id(inner_name);
+        let id_scan = self.intern_id("scan");
+        let t = self.next_tmp();
+        let ev = self.next_tmp();
+        let av = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let mut {t}: VALUE = QNIL;");
+        let _ = writeln!(
+            ctx.out,
+            "    if rubun_str_scan_anchor_miss44({s_v}, {p_v}, {flags}) != 0 {{"
+        );
+        if returns_self {
+            let _ = writeln!(ctx.out, "        {t} = {s_v};");
+        } else {
+            let _ = writeln!(ctx.out, "        {t} = rb_ary_new();");
+        }
+        let _ = writeln!(ctx.out, "    }} else {{");
+        let _ = writeln!(ctx.out, "        let {av}: [VALUE; 2] = [id2sym({id_scan}), {p_v}];");
+        let _ = writeln!(
+            ctx.out,
+            "        let {ev}: VALUE = rb_funcallv({s_v}, {id_te}, 2, {av}.as_ptr());"
+        );
+        let fallback_res = if expect_block {
+            self.emit_general_block_call_with_recv(ctx, node, &ev, None)
+        } else {
+            self.emit_call_with_recv(ctx, node, &ev)
+        };
+        let _ = writeln!(ctx.out, "        {t} = {fallback_res};");
+        let _ = writeln!(ctx.out, "    }}");
         Some(t)
     }
 

@@ -419,6 +419,54 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "json_column.rb", 1)
   end
 RUBY
 
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_support_date_parsing.rb", 1)
+  module ::ActiveSupport
+    def self.parse_db_date(value)
+      return nil if value.nil? || value == ""
+      parts = Date._parse(value, false)
+      return nil if parts[:year].nil? || parts[:mon].nil? || parts[:mday].nil?
+      Date.new(parts[:year], parts[:mon], parts[:mday])
+    rescue ArgumentError
+      nil
+    end
+    def self.format_db_date(value)
+      return nil if value.nil?
+      return nil if value.is_a?(String) && value == ""
+      if value.is_a?(Date)
+        date = value.is_a?(DateTime) ? Date.new(value.year, value.month, value.day) : value
+        return date.strftime("%Y-%m-%d")
+      end
+      return Date.iso8601(value).iso8601 if value.is_a?(String)
+      raise TypeError, "expected Date, String, or nil"
+    end
+  end
+RUBY
+
+eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/connection.rb", 1)
+  module ::ActiveModel
+    class MissingAttributeError < NoMethodError; end
+  end
+  module ::ActiveRecord
+    class Base
+      def _missing_attribute(name)
+        @__fallback_missing_attr_calls = (@__fallback_missing_attr_calls || 0) + 1
+        unloaded = @__unloaded_columns
+        return nil if unloaded.nil? || !unloaded.include?(name)
+        raise ActiveModel::MissingAttributeError, "missing attribute '#{name}' for #{self.class.name}"
+      end
+      def _note_loaded(name)
+        unloaded = @__unloaded_columns
+        return nil if unloaded.nil?
+        return nil unless unloaded.include?(name)
+        unloaded = unloaded.dup if unloaded.frozen?
+        unloaded.delete(name)
+        @__unloaded_columns = unloaded.empty? ? nil : unloaded
+        nil
+      end
+    end
+  end
+RUBY
+
 eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/base.rb", 1)
   module ::ActiveRecord
     class Base
@@ -451,12 +499,76 @@ RUBY
 eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
   module ::ActiveRecord
     class Relation
+      def initialize
+        @null = false
+        @records = nil
+        @cache_keys = nil
+        @cache_versions = nil
+        @wheres = []
+        @where_cols = []
+        @where_null = []
+        @joins = []
+        @orders = []
+        @groups = []
+        @havings = []
+        @ctes = []
+        @includes = []
+        @references = []
+        @shared_wheres = false
+        @shared_joins = false
+        @shared_orders = false
+        @shared_groups = false
+        @shared_havings = false
+        @shared_ctes = false
+        @shared_includes = false
+        @shared_references = false
+      end
       def column_bound_value(col, val)
         return val if val.is_a?(Integer)
         return 1 if val == true && col == "flag_int"
         return 0 if val == false && col == "flag_int"
         return false if val == "false" && col == "flag_bool"
         val
+      end
+      def share_lists
+        @shared_wheres = @shared_joins = @shared_orders = @shared_groups = true
+        @shared_havings = @shared_ctes = @shared_includes = @shared_references = true
+        nil
+      end
+      def spawn
+        share_lists
+        clone
+      end
+      def unload_records
+        @records = @null ? [] : nil
+        @cache_keys = nil
+        @cache_versions = nil
+      end
+      def own_wheres
+        if @shared_wheres
+          @shared_wheres = false
+          @wheres = @wheres.dup
+          @where_cols = @where_cols.dup
+          @where_null = @where_null.dup
+        end
+        self
+      end
+      def own_orders
+        if @shared_orders
+          @shared_orders = false
+          @orders = @orders.dup
+        end
+        self
+      end
+      def own_includes
+        if @shared_includes
+          @shared_includes = false
+          @includes = @includes.dup
+        end
+        self
+      end
+      def self.lift_binds(sql)
+        [sql, sql]
       end
     end
   end
@@ -546,9 +658,6 @@ end
 module ::ActiveRecord
   def self.adapter = SqliteAdapter
   class Relation
-    def self.lift_binds(marked)
-      marked
-    end
     def escape_list(vals, separator = ", ")
       vals.map { |v| ActiveRecord.adapter.escape_value(v) }.join(separator)
     end
@@ -754,6 +863,59 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
 
       def self.read_guarded(m)
         [m.val, m.assoc]
+      end
+
+      # 11. Wave 44: AOT `to_enum(:scan, pat).<map|each|to_a>` anchor prefilter + `$~` parity
+      EXT_LINK_RE = /
+        https:\/\/example\.org\/   # extended comment
+        (?<kind>docs|issues)\/
+        (?<slug>[a-z0-9_-]+)
+      /ix.freeze
+
+      def self.extract_links_to_enum(texts, prefix)
+        texts.compact.flat_map do |text|
+          text.to_s.to_enum(:scan, EXT_LINK_RE).map do
+            m = Regexp.last_match
+            "#{prefix}:#{m[:kind].downcase}/#{m[:slug]}"
+          end
+        end
+      end
+
+      def self.scan_to_enum_each(text)
+        seen = []
+        ret = text.to_enum(:scan, EXT_LINK_RE).each do
+          seen << Regexp.last_match[:slug]
+        end
+        [ret, seen, Regexp.last_match ? Regexp.last_match[:slug] : nil]
+      end
+
+      def self.scan_to_enum_to_a(text)
+        text.to_enum(:scan, EXT_LINK_RE).to_a
+      end
+
+      # 12. Wave 44-2: ActiveRecord::Base partial-select guarded ivar reader with `_missing_attribute`
+      class PartialArModel < ::ActiveRecord::Base
+        def initialize(id, title, body, unloaded: nil)
+          @id = id
+          @title = title
+          @body = body
+          @__unloaded_columns = unloaded
+        end
+        def title
+          _missing_attribute(:title) if @__unloaded_columns
+          @title
+        end
+        def body
+          _missing_attribute(:body) if @__unloaded_columns
+          @body
+        end
+      end
+
+      def self.read_partial_title(m)
+        m.title
+      end
+      def self.read_partial_body(m)
+        m.body
       end
     end
   RUBY
@@ -1046,7 +1208,52 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
       assert_true(stmt1.equal?(stmt2), "W41 prepare_plain reuses cached SQLite3::Statement across timestamps")
       assert_eq(q2, h2[:sql], "W41 prepare_plain preserves original SQL on handle[:sql]")
 
-      # prepare_marked with mixed original ? binds + lifted timestamp literal
+      # Wave 44-3: Native Rust ActiveRecord::Relation.lift_binds + fused zero-alloc Db.prepare_marked
+      assert_eq(nil, ActiveRecord::Relation.method(:lift_binds).source_location, "W44 Relation.lift_binds C fastpath active")
+      lb_sql = "SELECT id FROM ts_events WHERE id = \x0142\x02 AND kind = \x01'o''k'\x02 AND note = \x01NULL\x02"
+      assert_eq(
+        [
+          "SELECT id FROM ts_events WHERE id = ? AND kind = ? AND note = NULL",
+          "SELECT id FROM ts_events WHERE id = 42 AND kind = 'o''k' AND note = NULL",
+          "i", "42", "s", "o'k"
+        ],
+        ActiveRecord::Relation.lift_binds(lb_sql),
+        "W44 lift_binds fast path (int + escaped string + NULL inline)"
+      )
+      lb_comment = "SELECT id FROM ts_events WHERE /* \x0199\x02 */ kind = \x01'a'\x02 -- \x01100\x02\n AND id > \x010\x02"
+      assert_eq(
+        [
+          "SELECT id FROM ts_events WHERE /* \x0199\x02 */ kind = ? -- \x01100\x02\n AND id > ?",
+          "SELECT id FROM ts_events WHERE /* \x0199\x02 */ kind = 'a' -- \x01100\x02\n AND id > 0",
+          "s", "a", "i", "0"
+        ],
+        ActiveRecord::Relation.lift_binds(lb_comment),
+        "W44 lift_binds scan path ignores marks inside comments"
+      )
+      lb_qident = %(SELECT "a--b" FROM ts_events WHERE kind = \x01'a'\x02)
+      assert_eq(
+        [
+          %(SELECT "a--b" FROM ts_events WHERE kind = ?),
+          %(SELECT "a--b" FROM ts_events WHERE kind = 'a'),
+          "s", "a"
+        ],
+        ActiveRecord::Relation.lift_binds(lb_qident),
+        "W44 lift_binds preserves -- inside quoted identifier"
+      )
+      # Fused zero-alloc Db.prepare_marked with real \x01...\x02 marks + timestamp lifting!
+      fm1 = Db.prepare_marked("SELECT id FROM ts_events WHERE at <= '2026-12-22 12:00:00' AND kind = \x01'a'\x02 ORDER BY id")
+      fr1 = []; while (r = fm1[:stmt].step); fr1 << r[0]; end
+      fs1 = fm1[:stmt]
+      Db.release_handle(fm1)
+      fm2 = Db.prepare_marked("SELECT id FROM ts_events WHERE at <= '2026-12-25 12:00:00' AND kind = \x01'b'\x02 ORDER BY id")
+      fr2 = []; while (r = fm2[:stmt].step); fr2 << r[0]; end
+      fs2 = fm2[:stmt]
+      Db.release_handle(fm2)
+      assert_eq([1, 2], fr1, "W44 fused prepare_marked query 1")
+      assert_eq([3], fr2, "W44 fused prepare_marked query 2")
+      assert_true(fs1.equal?(fs2), "W44 fused prepare_marked reuses prepared statement across ts + marked binds")
+
+      # prepare_marked with mixed original ? binds + lifted timestamp literal (monkey-patched lift_binds fallback)
       orig_lift = ActiveRecord::Relation.method(:lift_binds)
       ActiveRecord::Relation.define_singleton_method(:lift_binds) do |m|
         m.is_a?(Array) ? m : orig_lift.call(m)
@@ -1399,6 +1606,90 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     exp = i.even? ? %( id="row-#{i}" class="a b" data-idx="#{i}") : %( id="row-#{i}" class="a" data-idx="#{i}")
     assert_eq(exp, r, "W43 render_attrs reusable scratch iter #{i}") if i < 3 || i == 19
   end
+
+  # Wave 44-0a & 44-1: Sound AOT `to_enum(:scan, pat)` anchor prefilter + native CRuby `$~` parity
+  assert_eq(nil, String.instance_method(:scan).source_location, "W44 String#scan stays native CRuby C method (no global hook)")
+  "seed" =~ /(seed)/
+  assert_eq([], W35Fixture.extract_links_to_enum(["no links here", "still plain"], "p"), "W44 to_enum(:scan) miss returns []")
+  assert_eq(nil, $~, "W44 to_enum(:scan) miss clears $~")
+  mixed_texts = [
+    "nothing here",
+    "see https://example.org/docs/intro and HTTPS://EXAMPLE.ORG/issues/abc-9!",
+    "plain text again",
+    nil
+  ]
+  assert_eq(
+    ["ref:docs/intro", "ref:issues/abc-9"],
+    W35Fixture.extract_links_to_enum(mixed_texts, "ref"),
+    "W44 to_enum(:scan).map { Regexp.last_match } preserves $~ and captured outer locals"
+  )
+  assert_eq(["plain text", [], nil], W35Fixture.scan_to_enum_each("plain text"), "W44 to_enum(:scan).each miss returns self")
+  assert_eq(
+    ["go https://example.org/docs/hi", ["hi"], "hi"],
+    W35Fixture.scan_to_enum_each("go https://example.org/docs/hi"),
+    "W44 to_enum(:scan).each hit preserves $~"
+  )
+  assert_eq([], W35Fixture.scan_to_enum_to_a("nothing"), "W44 to_enum(:scan).to_a miss")
+  assert_eq([["docs", "x1"]], W35Fixture.scan_to_enum_to_a("https://example.org/docs/x1"), "W44 to_enum(:scan).to_a hit")
+  broken_utf8 = (+"\xFF\xFE no link").force_encoding("UTF-8")
+  assert_raises(ArgumentError, "W44 broken UTF-8 bails cleanly to CRuby ArgumentError") do
+    W35Fixture.extract_links_to_enum([broken_utf8], "x")
+  end
+
+  # Wave 44-2: ActiveRecord::Base#_missing_attribute + `_note_loaded` + AOT partial-SELECT guarded ivar reader
+  assert_eq(nil, ActiveRecord::Base.instance_method(:_missing_attribute).source_location, "W44 AR#_missing_attribute C hook active")
+  unl = [:body, :tags].freeze
+  pm = W35Fixture::PartialArModel.new(1, "Hello", "Secret", unloaded: unl)
+  assert_eq("Hello", W35Fixture.read_partial_title(pm), "W44 partial-SELECT loaded column reads fast")
+  assert_eq(nil, pm.instance_variable_get(:@__fallback_missing_attr_calls), "W44 partial-SELECT loaded column bypassed Ruby _missing_attribute")
+  assert_raises(ActiveModel::MissingAttributeError, "W44 partial-SELECT unloaded column raises MissingAttributeError") do
+    W35Fixture.read_partial_body(pm)
+  end
+  # Singleton override on one instance must still be respected!
+  pm_ov = W35Fixture::PartialArModel.new(2, "Ov", "Body", unloaded: unl)
+  ov_called = 0
+  pm_ov.define_singleton_method(:_missing_attribute) { |_n| ov_called += 1; nil }
+  assert_eq("Ov", W35Fixture.read_partial_title(pm_ov), "W44 singleton _missing_attribute override returns value")
+  assert_eq(1, ov_called, "W44 singleton _missing_attribute override was invoked")
+  # _note_loaded fast no-op when column is already loaded, delegates when unloaded
+  assert_eq(nil, pm._note_loaded(:title), "W44 _note_loaded already-loaded no-op")
+  assert_true(pm.instance_variable_get(:@__unloaded_columns).equal?(unl), "W44 _note_loaded preserved frozen array on no-op")
+  pm._note_loaded(:body)
+  assert_eq([:tags], pm.instance_variable_get(:@__unloaded_columns), "W44 _note_loaded CoW deletes newly-loaded column")
+
+  # Wave 44-4: ActiveSupport.parse_db_date & format_db_date
+  assert_eq(nil, ActiveSupport.method(:parse_db_date).source_location, "W44 AS.parse_db_date C hook active")
+  assert_eq(nil, ActiveSupport.parse_db_date(nil), "W44 parse_db_date nil")
+  assert_eq(nil, ActiveSupport.parse_db_date(""), "W44 parse_db_date empty")
+  assert_eq(Date.new(2026, 12, 24), ActiveSupport.parse_db_date("2026-12-24"), "W44 parse_db_date ISO")
+  assert_eq(Date.new(2024, 2, 29), ActiveSupport.parse_db_date("2024-02-29"), "W44 parse_db_date leap day")
+  assert_eq(nil, ActiveSupport.parse_db_date("2026-02-30"), "W44 parse_db_date invalid calendar day")
+  assert_eq(nil, ActiveSupport.parse_db_date("2026-13-01"), "W44 parse_db_date invalid month")
+  assert_eq(nil, ActiveSupport.parse_db_date("1582-10-10"), "W44 parse_db_date Julian reform gap falls back cleanly")
+  assert_eq(nil, ActiveSupport.format_db_date(nil), "W44 format_db_date nil")
+  assert_eq(nil, ActiveSupport.format_db_date(""), "W44 format_db_date empty")
+  assert_eq("2026-12-24", ActiveSupport.format_db_date(Date.new(2026, 12, 24)), "W44 format_db_date Date")
+  assert_eq("2026-12-24", ActiveSupport.format_db_date("2026-12-24"), "W44 format_db_date ISO String")
+
+  # Wave 44-5: ActiveRecord::Relation spawn, unload_records, own_* CoW
+  r0 = ActiveRecord::Relation.new
+  r0.instance_variable_get(:@wheres) << "a = 1"
+  r0.instance_variable_get(:@orders) << "id DESC"
+  r0.instance_variable_set(:@records, [:cached])
+  r1 = r0.spawn
+  r1.own_wheres
+  r1.instance_variable_get(:@wheres) << "b = 2"
+  assert_eq(["a = 1"], r0.instance_variable_get(:@wheres), "W44 spawn + own_wheres isolates parent")
+  assert_eq(["a = 1", "b = 2"], r1.instance_variable_get(:@wheres), "W44 spawn + own_wheres mutates fork")
+  assert_true(r0.instance_variable_get(:@orders).equal?(r1.instance_variable_get(:@orders)), "W44 untouched list stays shared")
+  r1.own_orders
+  r1.instance_variable_get(:@orders) << "pos ASC"
+  assert_eq(["id DESC"], r0.instance_variable_get(:@orders), "W44 own_orders isolates parent")
+  r1.unload_records
+  assert_eq(nil, r1.instance_variable_get(:@records), "W44 unload_records clears @records")
+  r1.instance_variable_set(:@null, true)
+  r1.unload_records
+  assert_eq([], r1.instance_variable_get(:@records), "W44 unload_records sets [] when @null")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
