@@ -203,6 +203,25 @@ impl DirectStmt {
         (p, n)
     }
     #[inline(always)]
+    pub(crate) unsafe fn column_names_rb(&self) -> VALUE {
+        let ncols = self.column_count();
+        let ary = rb_ary_new_capa(ncols as libc::c_long);
+        let cn_fn = self.api.column_name.unwrap_unchecked();
+        for i in 0..ncols {
+            let p = cn_fn(self.st, i);
+            let s = if p.is_null() {
+                rb_utf8_str_new(c"".as_ptr(), 0)
+            } else {
+                let len = libc::strlen(p);
+                rb_utf8_str_new(p, len as libc::c_long)
+            };
+            rb_obj_freeze(s);
+            rb_ary_push(ary, s);
+        }
+        rb_obj_freeze(ary);
+        ary
+    }
+    #[inline(always)]
     pub(crate) unsafe fn column_value_rb(&self, col: c_int) -> VALUE {
         // Wave 36: Single `column_value` call (1 db mutex lock instead of 3!),
         // followed by 100% lock-free `sqlite3_value_*` reads.
@@ -607,19 +626,21 @@ pub unsafe fn rubun_install_fast_sqlite() {
           probe.enable_load_extension(true)
           probe.load_extension(path)
           probe.enable_load_extension(false)
-          # Self-verifying direct C libsqlite3 probe on the same :memory: DB
-          p_stmt = probe.prepare("SELECT 42 AS a, 'hello' AS b, 3.5 AS c, NULL AS d")
-          begin
-            ::Rubun.__sq3_probe_direct(p_stmt)
-          ensure
-            p_stmt.close rescue nil
+          if defined?(::Db)
+            # Self-verifying direct C libsqlite3 probe on the same :memory: DB (standalone Db runtime only)
+            p_stmt = probe.prepare("SELECT 42 AS a, 'hello' AS b, 3.5 AS c, NULL AS d")
+            begin
+              ::Rubun.__sq3_probe_direct(p_stmt)
+            ensure
+              p_stmt.close rescue nil
+            end
           end
         end
       ensure
         probe.close rescue nil
       end
-      # Track if ANY SQLite3::Database registers custom Ruby callbacks/hooks/timeout
-      unless defined?(::Rubun::SqliteCallbackGuard)
+      # Track if ANY SQLite3::Database registers custom Ruby callbacks/hooks/timeout (only when direct Db drain is active)
+      if defined?(::Db) && !defined?(::Rubun::SqliteCallbackGuard)
         module ::Rubun::SqliteCallbackGuard
           %i[define_function define_function_with_flags define_aggregator define_aggregator2
              collation trace busy_handler progress_handler statement_timeout=

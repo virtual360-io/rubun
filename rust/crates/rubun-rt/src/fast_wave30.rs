@@ -2347,7 +2347,7 @@ pub(crate) static mut ID_TH_RH_TIME_ZONE: ID = 0;
 pub(crate) static mut IV_RH_ZONE: ID = 0;
 pub(crate) static mut IV_RH_TIME_ZONE_NAME: ID = 0;
 pub(crate) static mut AS_TAG_TIME_ZONE_NAME: bool = false;
-static mut IV_TZ_NAME: ID = 0;
+pub(crate) static mut IV_TZ_NAME: ID = 0;
 static mut IV_TZ_TRANSITIONS: ID = 0;
 static mut IV_TZ_OFFSETS: ID = 0;
 static mut IV_TZ_INITIAL_OFFSET: ID = 0;
@@ -2359,7 +2359,7 @@ fn is_leap_year(y: i64) -> bool {
 }
 
 #[inline]
-fn days_in_month_greg(y: i64, mo: u32) -> u32 {
+pub(crate) fn days_in_month_greg(y: i64, mo: u32) -> u32 {
     match mo {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -2369,7 +2369,7 @@ fn days_in_month_greg(y: i64, mo: u32) -> u32 {
 }
 
 #[inline]
-fn days_from_civil(y: i64, mo: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, mo: u32, d: u32) -> i64 {
     let y = y - if mo <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u32;
@@ -2438,11 +2438,22 @@ fn parse_bare_db_timestamp(b: &[u8]) -> Option<(i64, i64)> {
 }
 
 #[inline]
-fn is_utc_zone_name_bytes(b: &[u8]) -> bool {
+pub(crate) fn is_utc_zone_name_bytes(b: &[u8]) -> bool {
     matches!(
         b,
         b"UTC" | b"Etc/UTC" | b"Universal" | b"Etc/Universal" | b"Zulu" | b"Etc/Zulu" | b"UCT" | b"Etc/UCT"
     )
+}
+
+/// Resolves signed UTC offset in seconds for `TimeZoneData` at `epoch` (0 for UTC).
+#[inline]
+pub(crate) unsafe fn resolve_tzdata_offset_sec(zone: VALUE, epoch: i64) -> Option<i64> {
+    let (off, _) = resolve_tzdata_offset(zone, epoch)?;
+    if off == c_int::MAX - 1 {
+        Some(0)
+    } else {
+        Some(off as i64)
+    }
 }
 
 /// Resolves `TimeZoneData` presentation offset for `epoch` and its `@name` String:

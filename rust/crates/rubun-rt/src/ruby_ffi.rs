@@ -786,6 +786,7 @@ extern "C" {
         passed_proc: VALUE,
     ) -> VALUE;
     pub fn rb_current_receiver() -> VALUE;
+    pub fn rb_cmpint(val: VALUE, a: VALUE, b: VALUE) -> c_int;
     pub fn rb_protect(
         proc_fn: unsafe extern "C" fn(VALUE) -> VALUE,
         data: VALUE,

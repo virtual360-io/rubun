@@ -158,10 +158,122 @@ module ::ActiveSupport
     "#{str[0, stop]}#{om}"
   end
 
+  class TimeZoneData
+    attr_reader :name
+    def initialize(name, transitions, offsets, initial_offset, rule, dsts)
+      @name = name
+      @transitions = transitions
+      @offsets = offsets
+      @initial_offset = initial_offset
+      @rule = rule
+      @dsts = dsts
+    end
+
+    def offset_at(epoch)
+      return @initial_offset if @transitions.empty? || epoch < @transitions[0]
+      return @offsets[-1] if epoch >= @transitions[-1]
+      lo = 0; hi = @transitions.length - 1
+      while lo < hi
+        mid = (lo + hi + 1) / 2
+        if @transitions[mid] <= epoch then lo = mid else hi = mid - 1 end
+      end
+      @offsets[lo]
+    end
+  end
+
+  DEFAULT_ZONE = [TimeZoneData.new("UTC", [], [], 0, [], [])]
+
+  def self.present_in_zone(t, data)
+    off = data.offset_at(t.to_i)
+    res = Time.at(t.to_i, t.nsec, :nsec).getlocal(off)
+    res.instance_variable_set(:@__rh_zone, data)
+    res
+  end
+
+  def self.resolve_zone_local(data, y, mo, d, h, mi, s, nsec)
+    guess = Time.utc(y, mo, d, h, mi, s).to_i
+    epoch = guess - data.offset_at(guess - data.offset_at(guess))
+    present_in_zone(Time.at(epoch, nsec, :nsec), data)
+  end
+
+  class TimeZone
+    attr_reader :name
+    def initialize(name, data)
+      @name = name
+      @data = data
+    end
+    def local(*args)
+      t = Time.utc(*args)
+      ActiveSupport.resolve_zone_local(@data, t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec)
+    end
+  end
+
   module Notifications
-    @subscribers = []
-    def self.listening?(name) = @subscribers.any? { |s| s == name }
+    SUBSCRIBERS = []
+    @__rubun_test_notif_stock = true
+
+    class Subscriber
+      attr_reader :pattern, :listener, :monotonic
+      def initialize(pattern, listener, monotonic = false)
+        @pattern = pattern; @listener = listener; @monotonic = monotonic
+      end
+      def matches?(name) = @pattern === name
+    end
+
+    class Event
+      attr_reader :name, :time, :end, :transaction_id, :payload, :span, :cpu_time, :gc_time
+      def initialize(name, start, ending, transaction_id, payload, span = nil, cpu_time = 0.0, gc_time = 0.0)
+        @name = name; @time = start; @end = ending; @transaction_id = transaction_id
+        @payload = payload; @span = span.to_f; @cpu_time = cpu_time; @gc_time = gc_time
+      end
+      def duration = @span * 1000.0
+    end
+
+    class LazySqlPayload < Hash
+      def initialize(raw_sql = nil)
+        super()
+        @__rh_raw_sql = raw_sql
+        @__rh_binds_pending = true
+      end
+      def initialize_copy(orig)
+        super
+        @__rh_raw_sql = orig.instance_variable_get(:@__rh_raw_sql)
+        @__rh_binds_pending = orig.instance_variable_get(:@__rh_binds_pending)
+      end
+      def __rh_materialize_hash
+        return self unless @__rh_binds_pending
+        @__rh_binds_pending = false
+        Hash.instance_method(:[]=).bind_call(self, :binds, [])
+        self
+      end
+      private :__rh_materialize_hash
+      def [](k)
+        if k == :binds && @__rh_binds_pending
+          @__rh_binds_pending = false
+          Hash.instance_method(:[]=).bind_call(self, :binds, [])
+          return []
+        end
+        super
+      end
+      def []=(k, v)
+        @__rh_binds_pending = false if k == :binds
+        super
+      end
+      alias store []=
+      def fetch(k, *a, &b) = (k == :binds && @__rh_binds_pending) ? self[:binds] : super
+      def dig(k, *r) = (k == :binds && @__rh_binds_pending) ? (r.empty? ? self[:binds] : self[:binds].dig(*r)) : super
+      def slice(*ks) = __rh_materialize_hash.slice(*ks)
+      def except(*ks) = Hash.instance_method(:except).bind_call(self, *ks)
+      def values_at(*ks) = __rh_materialize_hash.values_at(*ks)
+      def fetch_values(*ks, &b) = __rh_materialize_hash.fetch_values(*ks, &b)
+      def assoc(k) = super
+      def delete(k, &b) = super
+      def to_h = Hash.instance_method(:to_h).bind_call(__rh_materialize_hash)
+    end
+
+    def self.listening?(name) = SUBSCRIBERS.any? { |s| s.matches?(name) }
     def self.publish(name, started, finished, payload) = nil
+    def self.sql(statement, spent = 0.0) = nil
   end
 end
 
@@ -663,7 +775,72 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     db.close
   end
 
-  # ── 9. Wave 37-38 Data.new + MemoryStore GC.compact safety ──────────────────
+  # ── 9. Wave 37-39 Data.new + GC.compact + Array#sort_by + Notif SQL + TZ#local ──
+  assert_eq(Array, Array.instance_method(:sort_by).owner, "W39 Array#sort_by actively installed on Array")
+  assert_eq([], [].sort_by { |x| x }, "W39 sort_by empty")
+  one_seen = 0
+  assert_eq([42], [42].sort_by { |x| one_seen += 1; x }, "W39 sort_by single element")
+  assert_eq(1, one_seen, "W39 sort_by single element yields once")
+  assert_eq([1, 2], [2, 1].sort_by { |x| x }, "W39 sort_by 2 elements")
+  assert_eq([1, 2, 3], [3, 1, 2].sort_by { |x| x }, "W39 sort_by 3 elements")
+  sub_ary_cls = Class.new(Array)
+  assert_eq([1, 2, 3], sub_ary_cls.new([3, 1, 2]).sort_by { |x| x }, "W39 sort_by Array subclass preserves block")
+  assert_true([3, 1, 2].sort_by.is_a?(Enumerator), "W39 sort_by without block returns Enumerator")
+
+  # Wave 39-1: ActiveSupport::Notifications.sql + LazySqlPayload lazy SQL normalization
+  seen_events = []
+  sub = ActiveSupport::Notifications::Subscriber.new("sql.active_record", ->(ev) { seen_events << ev })
+  ActiveSupport::Notifications::SUBSCRIBERS << sub
+  begin
+    Thread.current[:__rh_sql_query_name] = "Widget Load"
+    Thread.current[:__rh_sql_wildcard_cols] = '"widgets"."id", "widgets"."title"'
+    Thread.current[:__rh_sql_wildcard_table] = "widgets"
+    raw_q = 'SELECT "widgets"."id", "widgets"."title" FROM widgets WHERE "widgets"."id" IN (10, 20, -30) AND "widgets"."kind" = 7'
+    ActiveSupport::Notifications.sql(raw_q, 0.0125)
+    assert_eq(1, seen_events.size, "W39 Notifications.sql delivered event")
+    ev = seen_events.last
+    assert_eq("sql.active_record", ev.name, "W39 event name")
+    assert_true((ev.duration - 12.5).abs < 0.01, "W39 event duration ms")
+    assert_eq("Widget Load", ev.payload[:name], "W39 event payload :name from TLS")
+    assert_eq(
+      'SELECT "widgets".* FROM "widgets" WHERE "widgets"."id" IN (?, ?, ?) AND "widgets"."kind" = ?',
+      ev.payload[:sql],
+      "W39 LazySqlPayload normalized SQL on read"
+    )
+    # Test dup + COUNT(*) normalization + to_h materialization
+    Thread.current[:__rh_sql_wildcard_cols] = nil
+    Thread.current[:__rh_sql_wildcard_table] = nil
+    ActiveSupport::Notifications.sql('SELECT COUNT(*) AS n FROM items WHERE "items"."board_id" = 99', 0.002)
+    ev2 = seen_events.last
+    dup_p = ev2.payload.dup
+    assert_eq('SELECT COUNT(*) FROM "items" WHERE "items"."board_id" = ?', dup_p[:sql], "W39 dup preserves lazy SQL normalization")
+    assert_eq('SELECT COUNT(*) FROM "items" WHERE "items"."board_id" = ?', ev2.payload.to_h[:sql], "W39 to_h normalizes SQL")
+  ensure
+    ActiveSupport::Notifications::SUBSCRIBERS.delete(sub)
+    Thread.current[:__rh_sql_query_name] = nil
+    Thread.current[:__rh_sql_wildcard_cols] = nil
+    Thread.current[:__rh_sql_wildcard_table] = nil
+  end
+
+  # Wave 39-2: ActiveSupport::TimeZone#local & TimeZoneData#offset_at (fixed, UTC, DST gap, DST fold)
+  tz_brt_data = ActiveSupport::TimeZoneData.new("America/Sao_Paulo", [0], [-10800], -10800, [], [false])
+  tz_brt = ActiveSupport::TimeZone.new("America/Sao_Paulo", tz_brt_data)
+  lt = tz_brt.local(2026, 12, 24)
+  assert_eq(-10800, lt.utc_offset, "W39 TimeZone#local BRT utc_offset")
+  assert_eq(Time.utc(2026, 12, 24, 3, 0, 0).to_i, lt.to_i, "W39 TimeZone#local BRT epoch")
+  assert_eq(tz_brt_data, lt.instance_variable_get(:@__rh_zone), "W39 TimeZone#local sets @__rh_zone")
+  # Synthetic DST transitions: spring forward at 2026-03-08 07:00 UTC (-5h -> -4h, 02:00..02:59 gap)
+  # and fall back at 2026-11-01 06:00 UTC (-4h -> -5h, 01:00..01:59 repeated)
+  t_spring = Time.utc(2026, 3, 8, 7, 0, 0).to_i
+  t_fall   = Time.utc(2026, 11, 1, 6, 0, 0).to_i
+  tz_dst_data = ActiveSupport::TimeZoneData.new("America/TestDST", [t_spring, t_fall], [-14400, -18000], -18000, [], [true, false])
+  tz_dst = ActiveSupport::TimeZone.new("America/TestDST", tz_dst_data)
+  gap_t = tz_dst.local(2026, 3, 8, 2, 30, 0)
+  assert_eq(-14400, gap_t.utc_offset, "W39 TimeZone#local DST spring-forward gap offset")
+  assert_eq(3, gap_t.hour, "W39 TimeZone#local DST spring-forward advances 02:30 -> 03:30")
+  fold_t = tz_dst.local(2026, 11, 1, 1, 30, 0)
+  assert_eq(-14400, fold_t.utc_offset, "W39 TimeZone#local DST fall-back prefers earlier (daylight) instant")
+
   if GC.respond_to?(:compact)
     pts = Array.new(200) { |i| W35Fixture.make_point("p#{i}", i + 1, i) }
     GC.compact
