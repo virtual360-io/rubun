@@ -45,7 +45,7 @@ use crate::fast_sqlite::{
     SQLITE_NULL, SQLITE_ROW, SQLITE_TEXT,
 };
 use crate::fast_wave30::{
-    call_orig_um0, call_orig_um1, call_orig_um2, call_orig_um4, call_orig_um_kw, const_ready,
+    call_orig_um0, call_orig_um1, call_orig_um2, call_orig_um3, call_orig_um4, call_orig_um_kw, const_ready,
     days_from_civil, days_in_month_greg, fast_time_utc_p, install_own_hook, is_plain_select_sql,
     monotonic_nanos, parse_db_time_bytes_fast, pin_fstr, realtime_secs, resolve_tzdata_offset,
     resolve_tzdata_offset_sec, rubun_as_parse_db_time, rubun_as_present_in_zone, rubun_db_step_p,
@@ -1643,6 +1643,49 @@ unsafe extern "C" fn rubun_vh_html_escape(self_val: VALUE, s: VALUE) -> VALUE {
     call_orig_um1(UM_ORIG_VH_HTML_ESCAPE, self_val, s)
 }
 
+unsafe extern "C" fn rubun_vh_attr_escape41(self_val: VALUE, s: VALUE) -> VALUE {
+    if nil_p(s) {
+        return FSTR_EMPTY32;
+    }
+    if fixnum_p(s) {
+        let mut buf = [0u8; 24];
+        let sl = fmt_i64_stack(fix2long(s), &mut buf);
+        return rb_utf8_str_new(sl.as_ptr() as *const c_char, sl.len() as c_long);
+    }
+    if !special_const_p(s) {
+        let cls = rbasic_class(s);
+        if cls == C_SAFE_STRING {
+            let len = rstring_len(s) as usize;
+            if len == 0 {
+                return s;
+            }
+            let bytes = std::slice::from_raw_parts(rstring_ptr(s), len);
+            if libc::memchr(bytes.as_ptr() as *const c_void, b'"' as c_int, len).is_null() {
+                return s;
+            }
+            return call_orig_um1(UM_ORIG_VH_ATTR_ESCAPE41, self_val, s);
+        }
+        if cls == rb_cString {
+            let len = rstring_len(s) as usize;
+            if len == 0 {
+                return s;
+            }
+            let bytes = std::slice::from_raw_parts(rstring_ptr(s), len);
+            if !needs_html_escape(bytes) {
+                return s;
+            }
+            // html_escape already encodes `"` as `&quot;`, so no second quote pass is needed!
+            let out = rb_str_buf_new((len + 16) as c_long);
+            if rubun_erb_html_escape_into(out, s) != 0 {
+                return out;
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_VH_ATTR_ESCAPE41, self_val, s)
+}
+
+static mut UM_ORIG_VH_ATTR_ESCAPE41: VALUE = QNIL;
+
 unsafe extern "C" fn rubun_vh_escape_segment(self_val: VALUE, s: VALUE) -> VALUE {
     if fixnum_p(s) {
         let mut buf = [0u8; 24];
@@ -2551,6 +2594,10 @@ static mut SCAN_CACHE36: Option<HashMap<VALUE, ScanCacheEntry>> = None;
 
 #[inline]
 unsafe fn get_scan_cache_entry(pat_v: VALUE) -> Option<&'static ScanCacheEntry> {
+    if ID_RE_SOURCE32 == 0 {
+        ID_RE_SOURCE32 = rb_intern(c"source".as_ptr());
+        ID_RE_OPTIONS32 = rb_intern(c"options".as_ptr());
+    }
     let map = SCAN_CACHE36.get_or_insert_with(HashMap::new);
     if !map.contains_key(&pat_v) {
         if map.len() >= 128 {
@@ -2922,6 +2969,19 @@ pub unsafe extern "C" fn rubun_data_new_kw(
     vals: *const VALUE,
     n: usize,
 ) -> VALUE {
+    if ID_NEW32 == 0 {
+        ID_NEW32 = rb_intern(c"new".as_ptr());
+        ID_INITIALIZE36 = rb_intern(c"initialize".as_ptr());
+        ID_MEMBERS36 = rb_intern(c"members".as_ptr());
+        ID_INST_METHOD32 = rb_intern(c"instance_method".as_ptr());
+        ID_OWNER32 = rb_intern(c"owner".as_ptr());
+        ID_SRCLOC32 = rb_intern(c"source_location".as_ptr());
+        let id_data = rb_intern(c"Data".as_ptr());
+        if const_ready(rb_cObject, id_data) {
+            C_RUBY_DATA32 = rb_const_get_at(rb_cObject, id_data);
+            rubun_gc_pin(C_RUBY_DATA32);
+        }
+    }
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_NEW32))
@@ -4772,6 +4832,118 @@ unsafe extern "C" fn rubun_sa_escape_val(self_val: VALUE, v: VALUE) -> VALUE {
 
 static mut QUOTE_COL_CACHE: Option<HashMap<Vec<u8>, VALUE>> = None;
 
+static mut UM_ORIG_NOTIF_RENDER_START41: VALUE = QNIL;
+static mut UM_ORIG_NOTIF_RENDER_FINISH41: VALUE = QNIL;
+static mut IV_NOTIF_RENDER_LISTENING41: ID = 0;
+static mut IV_NOTIF_PROCESS_LISTENING41: ID = 0;
+static mut ID_TH_RENDER_DEPTH41: ID = 0;
+static mut ID_TH_PROCESS_STACK41: ID = 0;
+static mut ID_TH_RENDER_COLL_DEPTHS41: ID = 0;
+static mut ID_TH_RENDER_COLL_COUNTS41: ID = 0;
+static mut SYM_VIEW_MS41: VALUE = QNIL;
+static mut SYM_RENDERED_VIEW41: VALUE = QNIL;
+static mut SYM_IDENTIFIER41: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_notif_render_start41(self_val: VALUE) -> VALUE {
+    if !rtest(rb_ivar_get(self_val, IV_NOTIF_RENDER_LISTENING41))
+        && !rtest(rb_ivar_get(self_val, IV_NOTIF_PROCESS_LISTENING41))
+    {
+        return rb_float_new(0.0);
+    }
+    let th = rb_thread_current();
+    let depth_v = rb_thread_local_aref(th, ID_TH_RENDER_DEPTH41);
+    let depth = if fixnum_p(depth_v) {
+        fix2long(depth_v)
+    } else if nil_p(depth_v) {
+        0
+    } else {
+        return call_orig_um0(UM_ORIG_NOTIF_RENDER_START41, self_val);
+    };
+    rb_thread_local_aset(th, ID_TH_RENDER_DEPTH41, long2fix(depth + 1));
+    rb_float_new(crate::fast_wave30::monotonic_secs())
+}
+
+unsafe extern "C" fn rubun_notif_render_finish41(
+    self_val: VALUE,
+    name_v: VALUE,
+    ident_v: VALUE,
+    started_v: VALUE,
+) -> VALUE {
+    let started = if flonum_p(started_v) || (!special_const_p(started_v) && rb_type_p(started_v, RUBY_T_FLOAT)) {
+        rb_float_value(started_v)
+    } else if fixnum_p(started_v) {
+        fix2long(started_v) as f64
+    } else {
+        return call_orig_um3(UM_ORIG_NOTIF_RENDER_FINISH41, self_val, name_v, ident_v, started_v);
+    };
+    if started == 0.0 {
+        return QNIL;
+    }
+    let th = rb_thread_current();
+    let depth_v = rb_thread_local_aref(th, ID_TH_RENDER_DEPTH41);
+    let depth = if fixnum_p(depth_v) {
+        fix2long(depth_v)
+    } else if nil_p(depth_v) {
+        1
+    } else {
+        return call_orig_um3(UM_ORIG_NOTIF_RENDER_FINISH41, self_val, name_v, ident_v, started_v);
+    };
+    rb_thread_local_aset(th, ID_TH_RENDER_DEPTH41, long2fix(depth - 1));
+    let finish = crate::fast_wave30::monotonic_secs();
+    if depth == 1 && rtest(rb_ivar_get(self_val, IV_NOTIF_PROCESS_LISTENING41)) {
+        let stack = rb_thread_local_aref(th, ID_TH_PROCESS_STACK41);
+        if exact_ary_p(stack) {
+            let slen = rarray_len(stack);
+            if slen > 0 {
+                let frame = rarray_aref(stack, slen - 1);
+                if exact_hash_p(frame) {
+                    let cur = rb_hash_lookup2(frame, SYM_VIEW_MS41, QNIL);
+                    let cur_f = if flonum_p(cur) || (!special_const_p(cur) && rb_type_p(cur, RUBY_T_FLOAT)) {
+                        rb_float_value(cur)
+                    } else if fixnum_p(cur) {
+                        fix2long(cur) as f64
+                    } else {
+                        0.0
+                    };
+                    rb_hash_aset(frame, SYM_VIEW_MS41, rb_float_new(cur_f + (finish - started) * 1000.0));
+                    rb_hash_aset(frame, SYM_RENDERED_VIEW41, QTRUE);
+                }
+            }
+        }
+    }
+    if !rtest(rb_ivar_get(self_val, IV_NOTIF_RENDER_LISTENING41)) {
+        return QNIL;
+    }
+    let items = rb_thread_local_aref(th, ID_TH_RENDER_COLL_DEPTHS41);
+    if exact_ary_p(items) {
+        let ilen = rarray_len(items);
+        if ilen > 0 && rarray_aref(items, ilen - 1) == long2fix(depth) {
+            let counts = rb_thread_local_aref(th, ID_TH_RENDER_COLL_COUNTS41);
+            if exact_ary_p(counts) {
+                let clen = rarray_len(counts);
+                if clen > 0 {
+                    let prev = rarray_aref(counts, clen - 1);
+                    if fixnum_p(prev) {
+                        rb_ary_store(counts, (clen - 1) as c_long, long2fix(fix2long(prev) + 1));
+                        return QNIL;
+                    }
+                }
+            }
+        }
+    }
+    // Check if any subscriber matches before allocating payload Hash!
+    if exact_str_p(name_v) {
+        if let Some(mask) = notif_match_mask40(name_v) {
+            if mask == 0 {
+                return QNIL;
+            }
+        }
+    }
+    let payload = rb_hash_new_capa(1);
+    rb_hash_aset(payload, SYM_IDENTIFIER41, ident_v);
+    rubun_notif_publish(self_val, name_v, started_v, rb_float_new(finish), payload)
+}
+
 unsafe extern "C" fn rubun_sa_quote_col(self_val: VALUE, name_v: VALUE) -> VALUE {
     let s = if exact_str_p(name_v) {
         name_v
@@ -4815,12 +4987,300 @@ unsafe extern "C" fn call_conn_prepare_cb(arg: VALUE) -> VALUE {
     rb_funcallv(pa.conn, ID_CONN_PREPARE, 1, &pa.sql)
 }
 
+/* ── Wave 41-1: Auto-lift ISO-8601 Timestamp Literals for Prepared Statement Cache Reuse ── */
+
+static mut UM_ORIG_DB_PREPARE_MARKED41: VALUE = QNIL;
+static mut C_AR_RELATION41: VALUE = QNIL;
+static mut ID_LIFT_BINDS41: ID = 0;
+static mut ID_BIND_PARAM41: ID = 0;
+static mut ID_DB_BIND_INT41: ID = 0;
+static mut ID_DB_BIND_TEXT41: ID = 0;
+static mut ID_TO_I41: ID = 0;
+static mut IV_RH_SELECTED_PLANS41: ID = 0;
+static mut IV_STMT_SEL_MODEL41: ID = 0;
+static mut IV_STMT_SEL_GEN41: ID = 0;
+static mut IV_STMT_SEL_COLS41: ID = 0;
+static mut IV_STMT_SEL_PLAN41: ID = 0;
+
+#[inline]
+fn is_iso_timestamp_lit41(b: &[u8]) -> bool {
+    let n = b.len();
+    if n < 19 || n > 29 {
+        return false;
+    }
+    // Strict `YYYY-MM-DD HH:MM:SS` or `YYYY-MM-DDTHH:MM:SS` with optional `.f{1,9}` and optional `Z`
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b' ' && b[10] != b'T')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let digits_ok = |s: usize, e: usize| b[s..e].iter().all(|c| c.is_ascii_digit());
+    if !digits_ok(0, 4)
+        || !digits_ok(5, 7)
+        || !digits_ok(8, 10)
+        || !digits_ok(11, 13)
+        || !digits_ok(14, 16)
+        || !digits_ok(17, 19)
+    {
+        return false;
+    }
+    let yr = (b[0] - b'0') as u32 * 1000
+        + (b[1] - b'0') as u32 * 100
+        + (b[2] - b'0') as u32 * 10
+        + (b[3] - b'0') as u32;
+    let mo = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let dy = (b[8] - b'0') * 10 + (b[9] - b'0');
+    let hr = (b[11] - b'0') * 10 + (b[12] - b'0');
+    let mi = (b[14] - b'0') * 10 + (b[15] - b'0');
+    let sc = (b[17] - b'0') * 10 + (b[18] - b'0');
+    if yr < 1900 || yr > 2999 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59 {
+        return false;
+    }
+    if n == 19 {
+        return true;
+    }
+    if n == 20 {
+        return b[19] == b'Z';
+    }
+    if b[19] != b'.' {
+        return false;
+    }
+    let end_digits = if b[n - 1] == b'Z' { n - 1 } else { n };
+    if end_digits <= 20 || end_digits - 20 > 9 {
+        return false;
+    }
+    digits_ok(20, end_digits)
+}
+
+#[inline]
+fn prev_token_allows_ts_lift41(sql: &[u8], quote_pos: usize) -> bool {
+    let mut i = quote_pos;
+    while i > 0 && is_ascii_ws(sql[i - 1]) {
+        i -= 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let c = sql[i - 1];
+    if matches!(c, b'=' | b'<' | b'>' | b',' | b'(') {
+        return true;
+    }
+    if c.is_ascii_alphabetic() {
+        let end = i;
+        while i > 0 && (sql[i - 1].is_ascii_alphanumeric() || sql[i - 1] == b'_') {
+            i -= 1;
+        }
+        let w = &sql[i..end];
+        return w.eq_ignore_ascii_case(b"between") || w.eq_ignore_ascii_case(b"and");
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum BindSlot41 {
+    Orig(usize),
+    Ts(usize, usize),
+}
+
+fn lift_sql_timestamps41(sql: &[u8]) -> Option<(Vec<u8>, Vec<BindSlot41>)> {
+    let n = sql.len();
+    if n < 24 {
+        return None;
+    }
+    let mut s0 = 0usize;
+    while s0 < n && is_ascii_ws(sql[s0]) {
+        s0 += 1;
+    }
+    let rest = &sql[s0..];
+    let is_read = (rest.len() > 7 && rest[..7].eq_ignore_ascii_case(b"select "))
+        || (rest.len() > 5 && rest[..5].eq_ignore_ascii_case(b"with "));
+    if !is_read {
+        return None;
+    }
+    // Fast SIMD-backed memchr precheck: must contain both `'` and `:`
+    unsafe {
+        if libc::memchr(sql.as_ptr() as *const c_void, b'\'' as c_int, n).is_null()
+            || libc::memchr(sql.as_ptr() as *const c_void, b':' as c_int, n).is_null()
+        {
+            return None;
+        }
+    }
+    let mut norm: Vec<u8> = Vec::new();
+    let mut slots: Vec<BindSlot41> = Vec::new();
+    let mut orig_idx: usize = 0;
+    let mut ts_count: usize = 0;
+    let mut last_copied: usize = 0;
+    let mut i = 0usize;
+    while i < n {
+        let b = sql[i];
+        if b == b'\'' {
+            let q0 = i;
+            i += 1;
+            let mut has_esc = false;
+            while i < n {
+                if sql[i] == b'\'' {
+                    if i + 1 < n && sql[i + 1] == b'\'' {
+                        has_esc = true;
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            if i >= n {
+                return None; // Unterminated string literal
+            }
+            let q1 = i;
+            i += 1;
+            if !has_esc
+                && ts_count < 32
+                && is_iso_timestamp_lit41(&sql[q0 + 1..q1])
+                && prev_token_allows_ts_lift41(sql, q0)
+            {
+                if norm.is_empty() {
+                    norm.reserve(n);
+                }
+                norm.extend_from_slice(&sql[last_copied..q0]);
+                norm.push(b'?');
+                last_copied = q1 + 1;
+                slots.push(BindSlot41::Ts(q0 + 1, q1));
+                ts_count += 1;
+            }
+        } else if b == b'"' || b == b'`' {
+            let delim = b;
+            i += 1;
+            while i < n {
+                if sql[i] == delim {
+                    if i + 1 < n && sql[i + 1] == delim {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if b == b'-' && i + 1 < n && sql[i + 1] == b'-' {
+            i += 2;
+            while i < n && sql[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < n && sql[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(sql[i] == b'*' && sql[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+        } else if b == b'?' {
+            // Do not handle numbered `?123` placeholders to avoid index shifting ambiguity.
+            if i + 1 < n && sql[i + 1].is_ascii_digit() {
+                return None;
+            }
+            slots.push(BindSlot41::Orig(orig_idx));
+            orig_idx += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if ts_count == 0 {
+        return None;
+    }
+    norm.extend_from_slice(&sql[last_copied..n]);
+    Some((norm, slots))
+}
+
+unsafe fn prepare_stmt_handle_inner41(
+    self_val: VALUE,
+    cache_sql_v: VALUE,
+    handle_sql_v: VALUE,
+    capture_qcache: bool,
+) -> Option<VALUE> {
+    let inst = rtest(rb_funcallv(self_val, ID_DB_SQL_INST, 0, ptr::null()));
+    let t0_ns = if inst { monotonic_nanos() } else { 0 };
+    let conn = rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null());
+    rb_funcallv(self_val, ID_DB_BEGIN_SNAPSHOT, 1, &conn);
+
+    let cache = rb_ivar_get(conn, IV_CONN_STMT_CACHE);
+    let recent = rb_ivar_get(conn, IV_CONN_STMT_RECENT);
+    if !exact_hash_p(cache) || !exact_hash_p(recent) {
+        return None;
+    }
+    let mut open = rb_ivar_get(conn, IV_CONN_OPEN);
+    if !exact_hash_p(open) {
+        open = rb_funcallv(self_val, ID_DB_OPEN_STMTS, 1, &conn);
+        if !exact_hash_p(open) {
+            return None;
+        }
+    }
+
+    let mut stmt = rb_hash_lookup2(cache, cache_sql_v, QNIL);
+    let mut cached = true;
+    if !nil_p(stmt) && rb_hash_lookup2(open, stmt, QUNDEF) != QUNDEF {
+        let mut state: c_int = 0;
+        let pa = PrepArgs { conn, sql: cache_sql_v };
+        stmt = rb_protect(call_conn_prepare_cb, &pa as *const PrepArgs as VALUE, &mut state);
+        if state != 0 {
+            rb_jump_tag(state);
+        }
+        cached = false;
+    } else if nil_p(stmt) {
+        if (rhash_size(cache) as usize) >= DB_STMT_CACHE_CAP {
+            return None;
+        }
+        let mut state: c_int = 0;
+        let pa = PrepArgs { conn, sql: cache_sql_v };
+        stmt = rb_protect(call_conn_prepare_cb, &pa as *const PrepArgs as VALUE, &mut state);
+        if state != 0 {
+            rb_jump_tag(state);
+        }
+        let frozen_sql = rb_str_new_frozen(cache_sql_v);
+        rb_hash_aset(cache, frozen_sql, stmt);
+        rb_hash_aset(recent, stmt, frozen_sql);
+    } else if (rhash_size(cache) as usize) * 4 >= DB_STMT_CACHE_CAP * 3 {
+        let kept = rb_funcallv(recent, ID_HASH_DELETE, 1, &stmt);
+        rb_hash_aset(recent, stmt, if nil_p(kept) { rb_str_new_frozen(cache_sql_v) } else { kept });
+    }
+
+    let handle = rb_hash_new_capa(7);
+    rb_hash_aset(handle, SYM_H_STMT, stmt);
+    rb_hash_aset(handle, SYM_H_ROW, QNIL);
+    rb_hash_aset(handle, SYM_H_CACHED, if cached { QTRUE } else { QFALSE });
+    rb_hash_aset(handle, SYM_H_CAPTURE, QNIL);
+    rb_hash_aset(handle, SYM_H_OPEN, open);
+    rb_hash_aset(handle, SYM_H_SQL, handle_sql_v);
+    if inst {
+        rb_hash_aset(handle, SYM_H_SQL_SPENT, long2fix(monotonic_nanos().wrapping_sub(t0_ns)));
+    }
+    rb_hash_aset(open, stmt, handle);
+    if capture_qcache {
+        let cap = rb_hash_new_capa(6);
+        rb_hash_aset(cap, SYM_C_ROWS, rb_ary_new());
+        rb_hash_aset(cap, SYM_C_NAMES, rb_funcallv(stmt, ID_STMT_COLUMNS, 0, ptr::null()));
+        let types = if rb_respond_to(stmt, ID_STMT_TYPES) != 0 {
+            rb_funcallv(stmt, ID_STMT_TYPES, 0, ptr::null())
+        } else {
+            QNIL
+        };
+        rb_hash_aset(cap, SYM_C_TYPES, types);
+        rb_hash_aset(cap, SYM_C_EOF, QFALSE);
+        rb_hash_aset(cap, SYM_H_SQL, handle_sql_v);
+        rb_hash_aset(cap, SYM_C_GEN, rb_funcallv(self_val, ID_DB_QC_GEN, 0, ptr::null()));
+        rb_hash_aset(handle, SYM_H_CAPTURE, cap);
+    }
+    Some(handle)
+}
+
 unsafe extern "C" fn rubun_db_prepare_plain(self_val: VALUE, sql_v: VALUE) -> VALUE {
     if !exact_str_p(sql_v) {
         return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
     }
     let slen = rstring_len(sql_v) as usize;
-    // Leave huge > 16KB dynamic IN (...) queries and active query_log to original Ruby path.
+    // Leave huge > 64KB dynamic IN (...) queries and active query_log to original Ruby path.
     if slen > RUBUN_STMT_CACHE_MAX_SQL_BYTES || !nil_p(rb_ivar_get(self_val, IV_DB_QUERY_LOG)) {
         return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
     }
@@ -4841,70 +5301,190 @@ unsafe extern "C" fn rubun_db_prepare_plain(self_val: VALUE, sql_v: VALUE) -> VA
         }
     }
 
-    let inst = rtest(rb_funcallv(self_val, ID_DB_SQL_INST, 0, ptr::null()));
-    let t0_ns = if inst { monotonic_nanos() } else { 0 };
-    let conn = rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null());
-    rb_funcallv(self_val, ID_DB_BEGIN_SNAPSHOT, 1, &conn);
-
-    let cache = rb_ivar_get(conn, IV_CONN_STMT_CACHE);
-    let recent = rb_ivar_get(conn, IV_CONN_STMT_RECENT);
-    if !exact_hash_p(cache) || !exact_hash_p(recent) {
-        return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
-    }
-    let mut open = rb_ivar_get(conn, IV_CONN_OPEN);
-    if !exact_hash_p(open) {
-        open = rb_funcallv(self_val, ID_DB_OPEN_STMTS, 1, &conn);
-        if !exact_hash_p(open) {
-            return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
+    // Wave 41-1: Auto-lift ISO-8601 timestamp literals in non-parameterized SELECT/WITH queries
+    // so repeated timestamped queries hit @rh_stmt_cache instead of re-preparing every request!
+    if !parameterized {
+        if let Some((norm_bytes, slots)) = lift_sql_timestamps41(sb) {
+            let norm_sql_v = rb_utf8_str_new(norm_bytes.as_ptr() as *const c_char, norm_bytes.len() as c_long);
+            if let Some(handle) = prepare_stmt_handle_inner41(self_val, norm_sql_v, sql_v, !nil_p(qcache)) {
+                let stmt = rb_hash_lookup2(handle, SYM_H_STMT, QNIL);
+                let ds_opt = crate::fast_sqlite::direct_sqlite_stmt(stmt);
+                for (pos, slot) in slots.iter().enumerate() {
+                    if let BindSlot41::Ts(ts_s, ts_e) = *slot {
+                        let sb_now = std::slice::from_raw_parts(rstring_ptr(sql_v), slen);
+                        let ts_b = &sb_now[ts_s..ts_e];
+                        let idx = (pos + 1) as c_int;
+                        let bound_ok = if let Some(ds) = ds_opt {
+                            ds.bind_text(idx, ts_b) == crate::fast_sqlite::SQLITE_OK
+                        } else {
+                            false
+                        };
+                        if !bound_ok {
+                            let ts_v = rb_utf8_str_new(ts_b.as_ptr() as *const c_char, ts_b.len() as c_long);
+                            let av = [long2fix(idx as i64), ts_v];
+                            rb_funcallv(stmt, ID_BIND_PARAM41, 2, av.as_ptr());
+                        }
+                    }
+                }
+                return handle;
+            }
         }
     }
 
-    let mut stmt = rb_hash_lookup2(cache, sql_v, QNIL);
-    let mut cached = true;
-    if !nil_p(stmt) && rb_hash_lookup2(open, stmt, QUNDEF) != QUNDEF {
-        // Nested open reader of identical SQL -> transient statement
-        let mut state: c_int = 0;
-        let pa = PrepArgs { conn, sql: sql_v };
-        stmt = rb_protect(call_conn_prepare_cb, &pa as *const PrepArgs as VALUE, &mut state);
-        if state != 0 {
-            rb_jump_tag(state);
+    if let Some(handle) = prepare_stmt_handle_inner41(self_val, sql_v, sql_v, !nil_p(qcache) && !parameterized) {
+        return handle;
+    }
+    call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v)
+}
+
+unsafe extern "C" fn rubun_db_prepare_marked41(self_val: VALUE, marked_v: VALUE) -> VALUE {
+    if !exact_str_p(marked_v)
+        || nil_p(C_AR_RELATION41)
+        || !nil_p(rb_ivar_get(self_val, IV_DB_QUERY_LOG))
+    {
+        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+    }
+    let binds = rb_funcallv(C_AR_RELATION41, ID_LIFT_BINDS41, 1, &marked_v);
+    if !exact_ary_p(binds) {
+        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+    }
+    let blen = rarray_len(binds) as usize;
+    if blen < 2 {
+        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+    }
+    let sql_v = rarray_aref(binds, 0);
+    let key_v = rarray_aref(binds, 1);
+    if !exact_str_p(sql_v) || !exact_str_p(key_v) {
+        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+    }
+    if blen <= 2 {
+        return rubun_db_prepare_plain(self_val, key_v);
+    }
+    let slen = rstring_len(sql_v) as usize;
+    if slen > RUBUN_STMT_CACHE_MAX_SQL_BYTES {
+        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+    }
+    let klen = rstring_len(key_v) as usize;
+    let kb = std::slice::from_raw_parts(rstring_ptr(key_v), klen);
+    let qcache = rb_funcallv(self_val, ID_DB_OWN_QCACHE, 0, ptr::null());
+    let cacheable = !nil_p(qcache) && !kb.contains(&b'?');
+    if cacheable && exact_hash_p(qcache) {
+        let hit = rb_hash_lookup2(qcache, key_v, QNIL);
+        if rtest(hit) {
+            if rtest(rb_funcallv(self_val, ID_DB_SQL_INST, 0, ptr::null()))
+                && !nil_p(M_AS_NOTIF32)
+                && rb_respond_to(M_AS_NOTIF32, ID_SQL_CACHED) != 0
+            {
+                rb_funcallv(M_AS_NOTIF32, ID_SQL_CACHED, 1, &key_v);
+            }
+            let av = [hit, key_v];
+            return rb_funcallv(self_val, ID_DB_REPLAY_HANDLE, 2, av.as_ptr());
         }
-        cached = false;
-    } else if nil_p(stmt) {
-        if (rhash_size(cache) as usize) >= DB_STMT_CACHE_CAP {
-            // Let original Ruby handle LRU eviction & eviction error quarantine safely.
-            return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
+    }
+
+    let sb = std::slice::from_raw_parts(rstring_ptr(sql_v), slen);
+    let num_orig = (blen - 2) / 2;
+    let lifted = lift_sql_timestamps41(sb);
+    // Validate that placeholder count matches lifted orig count if we lifted timestamps!
+    let use_lifted = match &lifted {
+        Some((_, slots)) => {
+            let mut orig_seen = 0usize;
+            for sl in slots {
+                if matches!(sl, BindSlot41::Orig(_)) {
+                    orig_seen += 1;
+                }
+            }
+            orig_seen == num_orig
         }
-        let mut state: c_int = 0;
-        let pa = PrepArgs { conn, sql: sql_v };
-        stmt = rb_protect(call_conn_prepare_cb, &pa as *const PrepArgs as VALUE, &mut state);
-        if state != 0 {
-            // Re-run via original on error if instrumenting so SQL error notification fires, else propagate.
-            rb_jump_tag(state);
-        }
-        let frozen_sql = rb_str_new_frozen(sql_v);
-        rb_hash_aset(cache, frozen_sql, stmt);
-        rb_hash_aset(recent, stmt, frozen_sql);
+        None => false,
+    };
+
+    let cache_sql_v = if use_lifted {
+        let (ref norm_bytes, _) = *lifted.as_ref().unwrap();
+        rb_utf8_str_new(norm_bytes.as_ptr() as *const c_char, norm_bytes.len() as c_long)
     } else {
-        // Cache hit: maintain LRU recency when approaching cap
-        if (rhash_size(cache) as usize) * 4 >= DB_STMT_CACHE_CAP * 3 {
-            let kept = rb_funcallv(recent, ID_HASH_DELETE, 1, &stmt);
-            rb_hash_aset(recent, stmt, if nil_p(kept) { rb_str_new_frozen(sql_v) } else { kept });
+        sql_v
+    };
+
+    let Some(handle) = prepare_stmt_handle_inner41(self_val, cache_sql_v, key_v, false) else {
+        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+    };
+    let stmt = rb_hash_lookup2(handle, SYM_H_STMT, QNIL);
+    let ds_opt = crate::fast_sqlite::direct_sqlite_stmt(stmt);
+
+    let bind_orig = |pos_idx: c_int, orig_k: usize| {
+        let kind_v = rarray_aref(binds, (2 + orig_k * 2) as isize);
+        let val_v = rarray_aref(binds, (3 + orig_k * 2) as isize);
+        let is_int = exact_str_p(kind_v)
+            && rstring_len(kind_v) == 1
+            && *rstring_ptr(kind_v) == b'i';
+        if is_int {
+            let mut iv_ok = false;
+            let mut iv: i64 = 0;
+            if fixnum_p(val_v) {
+                iv = fix2long(val_v);
+                iv_ok = true;
+            } else if exact_str_p(val_v) {
+                let b = std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize);
+                if let Ok(s) = std::str::from_utf8(b) {
+                    if let Ok(n) = s.trim().parse::<i64>() {
+                        iv = n;
+                        iv_ok = true;
+                    }
+                }
+            }
+            if iv_ok {
+                if let Some(ds) = ds_opt {
+                    if ds.bind_int64(pos_idx, iv) == crate::fast_sqlite::SQLITE_OK {
+                        return;
+                    }
+                }
+            }
+            let av = [handle, long2fix(pos_idx as i64), if iv_ok { long2fix(iv) } else { rb_funcallv(val_v, ID_TO_I41, 0, ptr::null()) }];
+            rb_funcallv(self_val, ID_DB_BIND_INT41, 3, av.as_ptr());
+        } else {
+            if exact_str_p(val_v) {
+                if let Some(ds) = ds_opt {
+                    let b = std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize);
+                    if ds.bind_text(pos_idx, b) == crate::fast_sqlite::SQLITE_OK {
+                        return;
+                    }
+                }
+            }
+            let av = [handle, long2fix(pos_idx as i64), val_v];
+            rb_funcallv(self_val, ID_DB_BIND_TEXT41, 3, av.as_ptr());
+        }
+    };
+
+    if use_lifted {
+        let (_, ref slots) = *lifted.as_ref().unwrap();
+        for (pos, slot) in slots.iter().enumerate() {
+            let pos_idx = (pos + 1) as c_int;
+            match *slot {
+                BindSlot41::Orig(ok) => bind_orig(pos_idx, ok),
+                BindSlot41::Ts(ts_s, ts_e) => {
+                    let sb_now = std::slice::from_raw_parts(rstring_ptr(sql_v), slen);
+                    let ts_b = &sb_now[ts_s..ts_e];
+                    let bound_ok = if let Some(ds) = ds_opt {
+                        ds.bind_text(pos_idx, ts_b) == crate::fast_sqlite::SQLITE_OK
+                    } else {
+                        false
+                    };
+                    if !bound_ok {
+                        let ts_v = rb_utf8_str_new(ts_b.as_ptr() as *const c_char, ts_b.len() as c_long);
+                        let av = [handle, long2fix(pos_idx as i64), ts_v];
+                        rb_funcallv(self_val, ID_DB_BIND_TEXT41, 3, av.as_ptr());
+                    }
+                }
+            }
+        }
+    } else {
+        for ok in 0..num_orig {
+            bind_orig((ok + 1) as c_int, ok);
         }
     }
 
-    let handle = rb_hash_new_capa(7);
-    rb_hash_aset(handle, SYM_H_STMT, stmt);
-    rb_hash_aset(handle, SYM_H_ROW, QNIL);
-    rb_hash_aset(handle, SYM_H_CACHED, if cached { QTRUE } else { QFALSE });
-    rb_hash_aset(handle, SYM_H_CAPTURE, QNIL);
-    rb_hash_aset(handle, SYM_H_OPEN, open);
-    rb_hash_aset(handle, SYM_H_SQL, sql_v);
-    if inst {
-        rb_hash_aset(handle, SYM_H_SQL_SPENT, long2fix(monotonic_nanos().wrapping_sub(t0_ns)));
-    }
-    rb_hash_aset(open, stmt, handle);
-    if !nil_p(qcache) && !parameterized {
+    if cacheable {
         let cap = rb_hash_new_capa(6);
         rb_hash_aset(cap, SYM_C_ROWS, rb_ary_new());
         rb_hash_aset(cap, SYM_C_NAMES, rb_funcallv(stmt, ID_STMT_COLUMNS, 0, ptr::null()));
@@ -4915,7 +5495,7 @@ unsafe extern "C" fn rubun_db_prepare_plain(self_val: VALUE, sql_v: VALUE) -> VA
         };
         rb_hash_aset(cap, SYM_C_TYPES, types);
         rb_hash_aset(cap, SYM_C_EOF, QFALSE);
-        rb_hash_aset(cap, SYM_H_SQL, sql_v);
+        rb_hash_aset(cap, SYM_H_SQL, key_v);
         rb_hash_aset(cap, SYM_C_GEN, rb_funcallv(self_val, ID_DB_QC_GEN, 0, ptr::null()));
         rb_hash_aset(handle, SYM_H_CAPTURE, cap);
     }
@@ -5941,6 +6521,7 @@ unsafe fn get_raw_row_model_plan(model_cls: VALUE) -> Option<&'static RawRowMode
 
 unsafe extern "C" fn raw_row_drain_body_cb(arg: VALUE) -> VALUE {
     let ctx = &mut *(arg as *mut RawRowDrainCtx);
+    let mut hyd_ic = RubunIC::new();
     if exact_hash_p(ctx.stmt) {
         let hit = rb_hash_lookup2(ctx.stmt, SYM_DB_REPLAY, QNIL);
         if exact_hash_p(hit) {
@@ -5955,7 +6536,7 @@ unsafe extern "C" fn raw_row_drain_body_cb(arg: VALUE) -> VALUE {
                         return QNIL;
                     }
                     let rec = rb_obj_alloc(ctx.model_cls);
-                    rb_funcallv(rec, ID_HYDRATE_FROM_ROW38, 1, &raw);
+                    rubun_ic_call1(ptr::addr_of_mut!(hyd_ic), rec, ID_HYDRATE_FROM_ROW38, raw);
                     rb_ary_push(ctx.results, rec);
                 }
                 rb_hash_aset(ctx.stmt, SYM_DB_POS, long2fix(n as i64));
@@ -5988,14 +6569,9 @@ unsafe extern "C" fn raw_row_drain_body_cb(arg: VALUE) -> VALUE {
                     return QNIL;
                 }
             }
-            let raw = rb_ary_new_capa(ncols as c_long);
-            for c in 0..ncols {
-                let rv = ds.column_value_rb(c);
-                rb_ary_push(raw, rv);
-            }
-            rb_obj_freeze(raw);
+            let raw = ds.read_row_frozen_rb(ncols as usize);
             let rec = rb_obj_alloc(ctx.model_cls);
-            rb_funcallv(rec, ID_HYDRATE_FROM_ROW38, 1, &raw);
+            rubun_ic_call1(ptr::addr_of_mut!(hyd_ic), rec, ID_HYDRATE_FROM_ROW38, raw);
             rb_ary_push(ctx.results, rec);
             if exact_ary_p(cap_rows) {
                 if rarray_len(cap_rows) < DB_QC_CAPTURE_ROWS {
@@ -6461,17 +7037,41 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 rb_ary_push(cap_rows, raw0);
             }
         }
-        let cols = ds.column_names_rb();
-        let dt_direct = ds.column_decltypes_rb();
-        let types = if !nil_p(dt_direct) {
-            dt_direct
-        } else if rb_respond_to(M_DB32, ID_DB_STMT_TYPES) != 0 {
-            rb_funcallv(M_DB32, ID_DB_STMT_TYPES, 1, &ctx.stmt)
+        // Wave 41-2: Per-statement cached selected plan (zero cols/types alloc & zero _rh_selected_plan Ruby dispatch)
+        let stmt_obj = rb_hash_lookup2(ctx.stmt, SYM_H_STMT, QNIL);
+        let is_cached_stmt = rb_hash_lookup2(ctx.stmt, SYM_H_CACHED, QNIL) == QTRUE;
+        let model_gen = rb_ivar_get(ctx.model_cls, IV_RH_SELECTED_PLANS41);
+        let (cols, plan_v) = if is_cached_stmt
+            && !special_const_p(stmt_obj)
+            && !nil_p(model_gen)
+            && rb_ivar_get(stmt_obj, IV_STMT_SEL_MODEL41) == ctx.model_cls
+            && rb_ivar_get(stmt_obj, IV_STMT_SEL_GEN41) == model_gen
+        {
+            (
+                rb_ivar_get(stmt_obj, IV_STMT_SEL_COLS41),
+                rb_ivar_get(stmt_obj, IV_STMT_SEL_PLAN41),
+            )
         } else {
-            QNIL
+            let cols = ds.column_names_rb();
+            let dt_direct = ds.column_decltypes_rb();
+            let types = if !nil_p(dt_direct) {
+                dt_direct
+            } else if rb_respond_to(M_DB32, ID_DB_STMT_TYPES) != 0 {
+                rb_funcallv(M_DB32, ID_DB_STMT_TYPES, 1, &ctx.stmt)
+            } else {
+                QNIL
+            };
+            let av = [cols, types];
+            let plan_v = rb_funcallv(ctx.model_cls, ID_RH_SELECTED_PLAN, 2, av.as_ptr());
+            let new_gen = rb_ivar_get(ctx.model_cls, IV_RH_SELECTED_PLANS41);
+            if is_cached_stmt && !special_const_p(stmt_obj) && !nil_p(new_gen) {
+                rb_ivar_set(stmt_obj, IV_STMT_SEL_MODEL41, ctx.model_cls);
+                rb_ivar_set(stmt_obj, IV_STMT_SEL_GEN41, new_gen);
+                rb_ivar_set(stmt_obj, IV_STMT_SEL_COLS41, cols);
+                rb_ivar_set(stmt_obj, IV_STMT_SEL_PLAN41, plan_v);
+            }
+            (cols, plan_v)
         };
-        let av = [cols, types];
-        let plan_v = rb_funcallv(ctx.model_cls, ID_RH_SELECTED_PLAN, 2, av.as_ptr());
         let sp_opt = get_selected_plan(ctx.model_cls, plan_v);
         let unloaded = rarray_aref(plan_v, 2);
         let mut try_stamp = sp_opt.map(|s| s.stamp_enabled).unwrap_or(false);
@@ -6585,7 +7185,7 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                 if all_present {
                     let raw = rb_ary_new_from_values(n as c_long, raw_buf.as_ptr());
                     rb_obj_freeze(raw);
-                    let rptr = rarray_const_ptr(raw);
+                    let mut rearm_plan = false;
                     let rec = if !nil_p(plan.proto) {
                         let r = if plan.stamp_enabled {
                             let obj = rb_obj_alloc(self_val);
@@ -6603,9 +7203,7 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                                     && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
                                     && rubun_obj_shape_id(obj) != plan.stamp_root_sid
                                 {
-                                    if let Some(ref mut m) = FULL_MODEL_PLANS {
-                                        m.remove(&self_val);
-                                    }
+                                    rearm_plan = true;
                                 }
                                 rb_obj_clone(plan.proto)
                             }
@@ -6613,14 +7211,15 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                             rb_obj_clone(plan.proto)
                         };
                         if rubun_obj_shape_id(r) == plan.proto_sid {
-                            let fields = robject_fields(r);
                             for op in &plan.ops {
-                                let rv = *rptr.add(op.idx as usize);
+                                let rv = rarray_aref(raw, op.idx);
                                 let val = coerce_hydrate_val(op.kind, rv);
                                 if !nil_p(val) {
+                                    let fields = robject_fields(r);
                                     rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
                                 }
                             }
+                            let fields = robject_fields(r);
                             rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
                             r
                         } else {
@@ -6628,7 +7227,7 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                             rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                             rb_ivar_set(r2, IV_DESTROYED, QFALSE);
                             for op in &plan.ops {
-                                let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
+                                let val = coerce_hydrate_val(op.kind, rarray_aref(raw, op.idx));
                                 rb_ivar_set(r2, op.ivar, val);
                             }
                             rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
@@ -6639,7 +7238,7 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                         rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                         rb_ivar_set(r2, IV_DESTROYED, QFALSE);
                         for op in &plan.ops {
-                            let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
+                            let val = coerce_hydrate_val(op.kind, rarray_aref(raw, op.idx));
                             rb_ivar_set(r2, op.ivar, val);
                         }
                         rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
@@ -6647,6 +7246,11 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                     };
                     if hlen > n {
                         rb_ivar_set(rec, IV_SELECTED_ALIASES32, row_v);
+                    }
+                    if rearm_plan {
+                        if let Some(ref mut m) = FULL_MODEL_PLANS {
+                            m.remove(&self_val);
+                        }
                     }
                     return rec;
                 }
@@ -7912,6 +8516,13 @@ pub unsafe fn install() {
         return;
     }
 
+    let id_rails_gate = rb_intern(c"Rails".as_ptr());
+    let is_standalone = const_ready(rb_cObject, id_rails_gate)
+        && const_ready(rb_const_get_at(rb_cObject, id_rails_gate), rb_intern(c"AppPath".as_ptr()));
+    if !is_standalone {
+        return;
+    }
+
     static mut IDS_INIT: bool = false;
     if !IDS_INIT {
         IDS_INIT = true;
@@ -8114,6 +8725,25 @@ pub unsafe fn install() {
         ID_SCHEMA_DATE_COLS = rb_intern(c"schema_date_columns".as_ptr());
         ID_SCHEMA_DEC_COLS = rb_intern(c"schema_decimal_columns".as_ptr());
         ID_TO_F_PLUCK = rb_intern(c"to_f".as_ptr());
+        ID_LIFT_BINDS41 = rb_intern(c"lift_binds".as_ptr());
+        ID_BIND_PARAM41 = rb_intern(c"bind_param".as_ptr());
+        ID_DB_BIND_INT41 = rb_intern(c"bind_int".as_ptr());
+        ID_DB_BIND_TEXT41 = rb_intern(c"bind_text".as_ptr());
+        ID_TO_I41 = rb_intern(c"to_i".as_ptr());
+        IV_RH_SELECTED_PLANS41 = rb_intern(c"@__rh_selected_plans".as_ptr());
+        IV_STMT_SEL_MODEL41 = rb_intern(c"@__rubun_sel_model41".as_ptr());
+        IV_STMT_SEL_GEN41 = rb_intern(c"@__rubun_sel_gen41".as_ptr());
+        IV_STMT_SEL_COLS41 = rb_intern(c"@__rubun_sel_cols41".as_ptr());
+        IV_STMT_SEL_PLAN41 = rb_intern(c"@__rubun_sel_plan41".as_ptr());
+        IV_NOTIF_RENDER_LISTENING41 = rb_intern(c"@render_listening".as_ptr());
+        IV_NOTIF_PROCESS_LISTENING41 = rb_intern(c"@process_listening".as_ptr());
+        ID_TH_RENDER_DEPTH41 = rb_intern(c"active_support_render_depth".as_ptr());
+        ID_TH_PROCESS_STACK41 = rb_intern(c"active_support_process_stack".as_ptr());
+        ID_TH_RENDER_COLL_DEPTHS41 = rb_intern(c"active_support_render_collection_depths".as_ptr());
+        ID_TH_RENDER_COLL_COUNTS41 = rb_intern(c"active_support_render_collection_counts".as_ptr());
+        SYM_VIEW_MS41 = id2sym(rb_intern(c"view_ms".as_ptr()));
+        SYM_RENDERED_VIEW41 = id2sym(rb_intern(c"rendered_view".as_ptr()));
+        SYM_IDENTIFIER41 = id2sym(rb_intern(c"identifier".as_ptr()));
         IV_REL_NULL = rb_intern(c"@null".as_ptr());
         IV_REL_MODEL = rb_intern(c"@model".as_ptr());
         IV_REL_SELECT_SQL = rb_intern(c"@select_sql".as_ptr());
@@ -8149,13 +8779,6 @@ pub unsafe fn install() {
             C_SAFE_STRING = v;
             rubun_gc_pin(C_SAFE_STRING);
         }
-    }
-
-    let id_rails_gate = rb_intern(c"Rails".as_ptr());
-    let is_standalone = const_ready(rb_cObject, id_rails_gate)
-        && const_ready(rb_const_get_at(rb_cObject, id_rails_gate), rb_intern(c"AppPath".as_ptr()));
-    if !is_standalone {
-        return;
     }
 
     let prev = rubun_installing;
@@ -8310,6 +8933,13 @@ pub unsafe fn install() {
                                 if NOTIF_EVENT_STOCK39 {
                                     install_own_hook(sc, m_notif, true, false, b"sql\0", rubun_notif_sql39 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_NOTIF_SQL39));
                                 }
+                                if !fast_skipped("w41_notif_render")
+                                    && (stock_method(sc, rb_intern(c"render_finish".as_ptr()), b"active_support_core_ext.rb")
+                                        || stock_method(sc, rb_intern(c"render_finish".as_ptr()), b"active_support_instrumentation.rb"))
+                                {
+                                    install_own_hook(sc, m_notif, true, false, b"render_start\0", rubun_notif_render_start41 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_NOTIF_RENDER_START41));
+                                    install_own_hook(sc, m_notif, true, false, b"render_finish\0", rubun_notif_render_finish41 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_NOTIF_RENDER_FINISH41));
+                                }
                             }
                         }
                     }
@@ -8381,6 +9011,9 @@ pub unsafe fn install() {
             if !nil_p(C_SAFE_STRING) {
                 install_own_hook(sc, m_vh, true, false, b"html_escape\0", rubun_vh_html_escape as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_HTML_ESCAPE));
                 VH_HE_HOOK_EPOCH = rubun_epoch_for_id(ID_VH_HTML_ESCAPE32);
+                if rb_method_boundp(sc, rb_intern(c"attr_escape".as_ptr()), 0) != 0 {
+                    install_own_hook(sc, m_vh, true, false, b"attr_escape\0", rubun_vh_attr_escape41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ATTR_ESCAPE41));
+                }
             }
             install_own_hook(sc, m_vh, true, false, b"escape_segment\0", rubun_vh_escape_segment as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ESCAPE_SEG));
             install_own_hook(sc, m_vh, true, false, b"tag_attr\0", rubun_vh_tag_attr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_TAG_ATTR));
@@ -8453,6 +9086,9 @@ pub unsafe fn install() {
         }
         if !fast_skipped("w32_db_prep") && rb_method_boundp(sc, ID_DB_OWN_QCACHE, 0) != 0 {
             install_own_hook(sc, m_db, true, false, b"prepare_plain\0", rubun_db_prepare_plain as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_PLAIN));
+            if !fast_skipped("w41_prep_marked") && rb_method_boundp(sc, rb_intern(c"prepare_marked".as_ptr()), 0) != 0 {
+                install_own_hook(sc, m_db, true, false, b"prepare_marked\0", rubun_db_prepare_marked41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_MARKED41));
+            }
             if rb_method_boundp(sc, ID_DB_FLUSH_TIMING, 0) != 0 {
                 install_own_hook(sc, m_db, true, false, b"flush_statement_timing\0", rubun_db_flush_statement_timing as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_FLUSH_TIMING));
             }
@@ -8579,6 +9215,10 @@ pub unsafe fn install() {
             let id_rel = rb_intern(c"Relation".as_ptr());
             if const_ready(m_ar, id_rel) {
                 let c_rel = rb_const_get_at(m_ar, id_rel);
+                if nil_p(C_AR_RELATION41) {
+                    C_AR_RELATION41 = c_rel;
+                    rubun_gc_pin(C_AR_RELATION41);
+                }
                 if rb_method_boundp(c_rel, ID_CRUBY_PLUCK_DEC, 0) != 0 {
                     install_own_hook(c_rel, c_rel, false, false, b"pluck\0", rubun_rel_pluck as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_REL_PLUCK));
                     install_own_hook(c_rel, c_rel, false, false, b"pluck_sql\0", rubun_rel_pluck_sql as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_PLUCK_SQL));

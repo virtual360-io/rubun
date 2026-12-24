@@ -3625,6 +3625,93 @@ pub unsafe fn rubun_str_neq_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8
     rb_funcallv(recv, rb_intern(c"!=".as_ptr()), 1, &argument)
 }
 
+static mut ID_ENC_W41: ID = 0;
+static mut ID_EQ_W41: ID = 0;
+static mut ID_NEQ_W41: ID = 0;
+static mut ID_INST_METH_W41: ID = 0;
+static mut ID_SRCLOC_W41: ID = 0;
+static mut C_ENC_W41: VALUE = QNIL;
+static mut ENC_OBJ_BIN_W41: VALUE = QNIL;
+static mut ENC_OBJ_UTF8_W41: VALUE = QNIL;
+static mut ENC_OBJ_ASCII_W41: VALUE = QNIL;
+static mut ENC_IDX_BIN_W41: c_int = -1;
+static mut ENC_IDX_UTF8_W41: c_int = -1;
+static mut ENC_IDX_ASCII_W41: c_int = -1;
+static mut ENC_EPOCH_W41: u64 = u64::MAX;
+static mut ENC_FAST_OK_W41: bool = false;
+
+#[cold]
+#[inline(never)]
+unsafe fn init_str_enc_w41() {
+    ID_ENC_W41 = rb_intern(c"encoding".as_ptr());
+    ID_EQ_W41 = rb_intern(c"==".as_ptr());
+    ID_NEQ_W41 = rb_intern(c"!=".as_ptr());
+    ID_INST_METH_W41 = rb_intern(c"instance_method".as_ptr());
+    ID_SRCLOC_W41 = rb_intern(c"source_location".as_ptr());
+    let c_enc = rb_const_get(rb_cObject, rb_intern(c"Encoding".as_ptr()));
+    C_ENC_W41 = c_enc;
+    ENC_OBJ_BIN_W41 = rb_const_get(c_enc, rb_intern(c"BINARY".as_ptr()));
+    ENC_OBJ_UTF8_W41 = rb_const_get(c_enc, rb_intern(c"UTF_8".as_ptr()));
+    ENC_OBJ_ASCII_W41 = rb_const_get(c_enc, rb_intern(c"US_ASCII".as_ptr()));
+    ENC_IDX_BIN_W41 = rb_ascii8bit_encindex();
+    ENC_IDX_UTF8_W41 = rb_utf8_encindex();
+    ENC_IDX_ASCII_W41 = rb_usascii_encindex();
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn refresh_str_enc_epoch_w41(ep: u64) -> bool {
+    let is_c_meth = |cls: VALUE, id: ID| -> bool {
+        let sym = id2sym(id);
+        let um = rb_funcallv(cls, ID_INST_METH_W41, 1, &sym);
+        nil_p(rb_funcallv(um, ID_SRCLOC_W41, 0, ptr::null()))
+    };
+    let ok = is_c_meth(rb_cString, ID_ENC_W41)
+        && is_c_meth(C_ENC_W41, ID_EQ_W41)
+        && is_c_meth(C_ENC_W41, ID_NEQ_W41);
+    ENC_FAST_OK_W41 = ok;
+    ENC_EPOCH_W41 = ep;
+    ok
+}
+
+/// Wave 41-6: Fast `s.encoding ==/!= Encoding::BINARY|UTF_8|US_ASCII` (zero dispatch when unmodified).
+#[inline]
+pub unsafe fn rubun_str_enc_cmp_const<const NEQ: bool, const TARGET_KIND: u8>(
+    recv: VALUE,
+    rhs: VALUE,
+) -> VALUE {
+    if ID_ENC_W41 == 0 {
+        init_str_enc_w41();
+    }
+    if exact_str_p(recv) {
+        let (exp_obj, exp_idx) = match TARGET_KIND {
+            0 => (ENC_OBJ_BIN_W41, ENC_IDX_BIN_W41),
+            1 => (ENC_OBJ_UTF8_W41, ENC_IDX_UTF8_W41),
+            _ => (ENC_OBJ_ASCII_W41, ENC_IDX_ASCII_W41),
+        };
+        if rhs == exp_obj {
+            let ep = rubun_epoch_for_id(ID_ENC_W41)
+                .wrapping_add(rubun_epoch_for_id(ID_EQ_W41))
+                .wrapping_add(rubun_epoch_for_id(ID_NEQ_W41));
+            let ok = if ep == ENC_EPOCH_W41 {
+                ENC_FAST_OK_W41
+            } else {
+                refresh_str_enc_epoch_w41(ep)
+            };
+            if ok {
+                let is_eq = rb_enc_get_index(recv) == exp_idx;
+                return if is_eq ^ NEQ { QTRUE } else { QFALSE };
+            }
+        }
+    }
+    let enc = rb_funcallv(recv, ID_ENC_W41, 0, ptr::null());
+    if NEQ {
+        rb_funcallv(enc, ID_NEQ_W41, 1, &rhs)
+    } else {
+        rb_funcallv(enc, ID_EQ_W41, 1, &rhs)
+    }
+}
+
 #[inline]
 pub unsafe fn rubun_length(v: VALUE) -> VALUE {
     if exact_str_p(v) {

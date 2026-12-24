@@ -329,11 +329,19 @@ class ::String
   def truncate(length, omission: "...") = ActiveSupport.truncate(self, length, omission)
 end
 
+class ::SafeString < ::String; end unless defined?(::SafeString)
+
 module ::ActionView
   module ViewHelpers
     ESCAPE_MAP = { "&" => "&amp;", "<" => "&lt;", ">" => "&gt;", '"' => "&quot;", "'" => "&#39;" }.freeze
     def self.html_escape(s)
+      return s if s.is_a?(::SafeString)
       s.to_s.gsub(/[&<>"']/, ESCAPE_MAP)
+    end
+    def self.attr_escape(s)
+      escaped = html_escape(s)
+      return escaped unless escaped.include?("\"")
+      escaped.gsub("\"", "&quot;")
     end
     def self.h(s) = html_escape(s)
     def self.tag_attr(name, val)
@@ -360,9 +368,55 @@ module ::ActionController
 end
 
 module ::Db
+  STMT_CACHE_CAP = 64
   def self.escape_int(v) = v.to_i.to_s
   def self.escape_string(s) = "'#{s.to_s.gsub("'", "''")}'"
   def self.escape_bool_opt(b) = b ? "1" : "0"
+  def self.dbh=(conn)
+    @dbh = conn
+  end
+  def self.current_dbh = @dbh
+  def self.own_qcache = nil
+  def self.sql_instrumenting? = false
+  def self.begin_snapshot(_conn) = nil
+  def self.open_statements(conn)
+    h = conn.instance_variable_get(:@rh_open)
+    return h unless h.nil?
+    h = {}.compare_by_identity
+    conn.instance_variable_set(:@rh_open, h)
+    h
+  end
+  def self.prepare_plain(sql)
+    conn = current_dbh
+    cache = conn.instance_variable_get(:@rh_stmt_cache)
+    stmt = cache[sql] || (cache[sql] = conn.prepare(sql))
+    open = open_statements(conn)
+    h = { stmt: stmt, row: nil, cached: true, capture: nil, open: open, sql: sql }
+    open[stmt] = h
+    h
+  end
+  def self.prepare_marked(marked)
+    binds = ActiveRecord::Relation.lift_binds(marked)
+    h = prepare_plain(binds[0])
+    i = 2
+    while i < binds.length
+      if binds[i] == "i"
+        bind_int(h, i / 2, binds[i + 1].to_i)
+      else
+        bind_text(h, i / 2, binds[i + 1])
+      end
+      i += 2
+    end
+    h
+  end
+  def self.bind_int(h, idx, val) = h[:stmt].bind_param(idx, val)
+  def self.bind_text(h, idx, val) = h[:stmt].bind_param(idx, val)
+  def self.release_handle(h)
+    stmt = h[:stmt]
+    h[:open].delete(stmt)
+    stmt.reset!
+    stmt.clear_bindings! if stmt.respond_to?(:clear_bindings!)
+  end
 end
 
 module ::SqliteAdapter
@@ -382,6 +436,9 @@ end
 module ::ActiveRecord
   def self.adapter = SqliteAdapter
   class Relation
+    def self.lift_binds(marked)
+      marked
+    end
     def escape_list(vals, separator = ", ")
       vals.map { |v| ActiveRecord.adapter.escape_value(v) }.join(separator)
     end
@@ -547,6 +604,16 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
       # 8. Wave 37 ActiveSupport.blank? / present? / presence AOT direct inline
       def self.check_as_helpers(v)
         [ActiveSupport.blank?(v), ActiveSupport.present?(v), ActiveSupport.presence(v)]
+      end
+
+      # 9. Wave 41-6 String#encoding ==/!= Encoding::BINARY|UTF_8|US_ASCII inline
+      def self.check_enc_fast(v)
+        [
+          v.encoding != ::Encoding::BINARY,
+          v.encoding == ::Encoding::BINARY,
+          v.encoding == ::Encoding::UTF_8,
+          v.encoding != ::Encoding::US_ASCII
+        ]
       end
     end
   RUBY
@@ -813,6 +880,73 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     # Custom Ruby define_function fallback safety
     db.define_function("my_double") { |x| x.to_i * 2 }
     assert_eq([[84]], db.execute("SELECT my_double(42)"), "W34 custom Ruby define_function fallback")
+
+    # Wave 41-1: SQLite timestamp literal lifting in Db.prepare_plain & Db.prepare_marked
+    db.execute("CREATE TABLE ts_events (id INTEGER PRIMARY KEY, kind TEXT, at TEXT)")
+    db.execute("INSERT INTO ts_events VALUES (1, 'a', '2026-12-20 10:00:00'), (2, 'a', '2026-12-22 10:00:00'), (3, 'b', '2026-12-24 10:00:00')")
+    db.instance_variable_set(:@rh_stmt_cache, {})
+    db.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+    db.instance_variable_set(:@rh_open, {}.compare_by_identity)
+    Db.dbh = db
+    begin
+      assert_eq(nil, Db.method(:prepare_plain).source_location, "W41 Db.prepare_plain C fastpath active")
+      assert_eq(nil, Db.method(:prepare_marked).source_location, "W41 Db.prepare_marked C fastpath active")
+      q1 = "SELECT id FROM ts_events WHERE at <= '2026-12-21 00:00:00.000000' ORDER BY id"
+      q2 = "SELECT id FROM ts_events WHERE at <= '2026-12-23 00:00:00.000000' ORDER BY id"
+      h1 = Db.prepare_plain(q1)
+      rows1 = []; while (r = h1[:stmt].step); rows1 << r[0]; end
+      stmt1 = h1[:stmt]
+      Db.release_handle(h1)
+      h2 = Db.prepare_plain(q2)
+      rows2 = []; while (r = h2[:stmt].step); rows2 << r[0]; end
+      stmt2 = h2[:stmt]
+      Db.release_handle(h2)
+      assert_eq([1], rows1, "W41 prepare_plain lifted ts query 1 result")
+      assert_eq([1, 2], rows2, "W41 prepare_plain lifted ts query 2 result")
+      assert_true(stmt1.equal?(stmt2), "W41 prepare_plain reuses cached SQLite3::Statement across timestamps")
+      assert_eq(q2, h2[:sql], "W41 prepare_plain preserves original SQL on handle[:sql]")
+
+      # prepare_marked with mixed original ? binds + lifted timestamp literal
+      orig_lift = ActiveRecord::Relation.method(:lift_binds)
+      ActiveRecord::Relation.define_singleton_method(:lift_binds) do |m|
+        m.is_a?(Array) ? m : orig_lift.call(m)
+      end
+      # Pass string so rubun_db_prepare_marked41 takes the fast path; encode payload via TLS
+      m_payload = nil
+      ActiveRecord::Relation.define_singleton_method(:lift_binds) { |_s| m_payload }
+      m_payload = [
+        "SELECT id FROM ts_events WHERE at <= '2026-12-22 12:00:00' AND kind = ? ORDER BY id",
+        "SELECT id FROM ts_events WHERE at <= '2026-12-22 12:00:00' AND kind = 'a' ORDER BY id",
+        "s", "a"
+      ]
+      hm1 = Db.prepare_marked("m1")
+      mr1 = []; while (r = hm1[:stmt].step); mr1 << r[0]; end
+      ms1 = hm1[:stmt]
+      Db.release_handle(hm1)
+      m_payload = [
+        "SELECT id FROM ts_events WHERE at <= '2026-12-25 12:00:00' AND kind = ? ORDER BY id",
+        "SELECT id FROM ts_events WHERE at <= '2026-12-25 12:00:00' AND kind = 'b' ORDER BY id",
+        "s", "b"
+      ]
+      hm2 = Db.prepare_marked("m2")
+      mr2 = []; while (r = hm2[:stmt].step); mr2 << r[0]; end
+      ms2 = hm2[:stmt]
+      Db.release_handle(hm2)
+      assert_eq([1, 2], mr1, "W41 prepare_marked mixed ts + ? bind query 1")
+      assert_eq([3], mr2, "W41 prepare_marked mixed ts + ? bind query 2")
+      assert_true(ms1.equal?(ms2), "W41 prepare_marked reuses cached statement across ts + ? binds")
+
+      # Safety: LIKE / AS / numbered ?1 must NOT lift timestamps!
+      q_like = "SELECT id FROM ts_events WHERE at LIKE '2026-12-20 10:00:00'"
+      hl = Db.prepare_plain(q_like)
+      rl = []; while (r = hl[:stmt].step); rl << r[0]; end
+      Db.release_handle(hl)
+      assert_eq([1], rl, "W41 LIKE timestamp not corrupted")
+      assert_true(db.instance_variable_get(:@rh_stmt_cache).key?(q_like), "W41 LIKE timestamp stays unlifted in cache")
+    ensure
+      db.instance_variable_get(:@rh_stmt_cache).each_value { |st| st.close unless st.closed? }
+      Db.dbh = nil
+    end
     db.close
   end
 
@@ -963,6 +1097,22 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   ts_b = Time.utc(2026, 1, 1, 0, 0, 0)
   sorted_pairs = [[ts_a, 1], [ts_b, 2], [ts_b, 1]].sort_by { |x| x }
   assert_eq([[ts_b, 1], [ts_b, 2], [ts_a, 1]], sorted_pairs, "W40b Time tuple sort_by after unrelated <=>")
+  # Wave 41: attr_escape + String#encoding inline comparison
+  assert_eq("", ActionView::ViewHelpers.attr_escape(nil), "W41 attr_escape nil")
+  assert_eq("42", ActionView::ViewHelpers.attr_escape(42), "W41 attr_escape Integer")
+  clean_s = "hello-world"
+  assert_true(ActionView::ViewHelpers.attr_escape(clean_s).equal?(clean_s), "W41 attr_escape clean String zero-alloc")
+  assert_eq("a&quot;b&lt;c&gt;", ActionView::ViewHelpers.attr_escape('a"b<c>'), "W41 attr_escape plain String escapes quotes & HTML")
+  safe_clean = SafeString.new("<b>ok</b>")
+  assert_true(ActionView::ViewHelpers.attr_escape(safe_clean).equal?(safe_clean), "W41 attr_escape SafeString without quote zero-alloc")
+  safe_q = SafeString.new('<a title="x">')
+  assert_eq('<a title=&quot;x&quot;>', ActionView::ViewHelpers.attr_escape(safe_q), "W41 attr_escape SafeString escapes double quotes")
+
+  assert_eq([true, false, true, true], W35Fixture.check_enc_fast("café".encode("UTF-8")), "W41 encoding inline UTF-8")
+  assert_eq([false, true, false, true], W35Fixture.check_enc_fast("raw".b), "W41 encoding inline BINARY")
+  assert_eq([true, false, false, false], W35Fixture.check_enc_fast("abc".encode("US-ASCII")), "W41 encoding inline US-ASCII")
+  custom_enc_obj = Class.new { def encoding = Encoding::BINARY }.new
+  assert_eq([false, true, false, true], W35Fixture.check_enc_fast(custom_enc_obj), "W41 encoding non-String fallback")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

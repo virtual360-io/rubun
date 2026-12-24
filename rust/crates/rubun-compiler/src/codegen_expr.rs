@@ -2621,6 +2621,39 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
+        // Pattern 1b (Wave 41-6): `s.encoding ==/!= ::Encoding::BINARY | ::Encoding::UTF_8 | ::Encoding::US_ASCII`
+        if matches!(name, "==" | "!=") {
+            if let Some(recv_node) = node.receiver() {
+                if let Some(rc) = recv_node.as_call_node() {
+                    if cid_str(&rc.name()) == "encoding"
+                        && rc.arguments().is_none()
+                        && rc.block().is_none()
+                        && !rc.is_safe_navigation()
+                    {
+                        if let Some(str_recv) = rc.receiver() {
+                            if let Some(cp) = crate::ast_util::resolve_const_path_str(&[], &args[0]) {
+                                let target_kind: Option<u8> = match cp.as_str() {
+                                    "Encoding::BINARY" | "Encoding::ASCII_8BIT" => Some(0),
+                                    "Encoding::UTF_8" => Some(1),
+                                    "Encoding::US_ASCII" => Some(2),
+                                    _ => None,
+                                };
+                                if let Some(tk) = target_kind {
+                                    let s_v = self.emit_expr(ctx, &str_recv);
+                                    let rhs_v = self.emit_expr(ctx, &args[0]);
+                                    let neq = name == "!=";
+                                    let expr = format!(
+                                        "rubun_str_enc_cmp_const::<{}, {}>({}, {})",
+                                        neq, tk, s_v, rhs_v
+                                    );
+                                    return Some(self.bind_tmp(ctx, &expr));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Pattern 2: `out << format("%02x", val)` / `out << sprintf("%02X", val)`
         if name == "<<" {
             if let (Some(recv_node), Some(fc)) = (node.receiver(), args[0].as_call_node()) {
