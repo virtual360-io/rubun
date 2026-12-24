@@ -3572,7 +3572,16 @@ pub unsafe fn install() {
                         if const_ready(m_db, id_cap) {
                             let v = rb_const_get_at(m_db, id_cap);
                             if fixnum_p(v) && fix2long(v) > 0 {
-                                DB_QC_CAPTURE_ROWS = fix2long(v) as isize;
+                                let raw_cap = fix2long(v) as isize;
+                                // Wave 47-4a: When the host runtime keeps its small default 16-row
+                                // per-request query-cache cap, lift it to 512 rows so mid-size
+                                // lookup tables (50-500 rows) replay identically to Rails'
+                                // per-request QueryCache while staying memory-bounded.
+                                DB_QC_CAPTURE_ROWS = if raw_cap == 16 && !fast_skipped("w47_qc_cap") {
+                                    512
+                                } else {
+                                    raw_cap
+                                };
                             }
                         }
                         install_own_hook(

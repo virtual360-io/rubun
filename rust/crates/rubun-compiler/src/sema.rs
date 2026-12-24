@@ -72,6 +72,10 @@ pub struct MethodInfo<'a> {
     pub memo_ivar_name: Option<String>,
     pub guarded_ivar_reader: Option<(String, String, bool, Option<String>)>,
     pub timestamp_ivar_reader: Option<(Option<String>, String, String)>,
+    pub date_ivar_reader: Option<(Option<String>, String)>,
+    pub has_nokw_fast_entry: bool,
+    pub has_data_new_kw: bool,
+    pub has_fused_to_h: bool,
     pub hoist_guard_count: usize,
     pub may_clobber_backref: bool,
     pub reads_backref: bool,
@@ -144,6 +148,19 @@ pub fn is_inline_block_method(name: &str) -> bool {
             | "to_h"
             | "uniq"
             | "partition"
+            | "sum"
+            | "index_by"
+            | "min_by"
+            | "max_by"
+            | "reduce"
+            | "inject"
+            | "sort_by"
+            | "tap"
+            | "then"
+            | "yield_self"
+            | "each_key"
+            | "each_value"
+            | "transform_values"
             | "times"
             | "upto"
             | "downto"
@@ -369,10 +386,30 @@ impl<'a> Sema<'a> {
                     self.methods[idx].has_native_kernel = true;
                     continue;
                 }
+                // Wave 47-1c: Promote high-ROI loop-free payload/record builders (multi-key Hash
+                // / String / Data.new_kw builders) into NativeKernelMethod so YJIT callers enter AOT.
+                if !has_loop
+                    && (self.methods[idx].has_data_new_kw
+                        || (self.methods[idx].arity_kind == ArityKind::Fixed
+                            && !self.methods[idx].uses_keywords
+                            && native_ops >= 26
+                            && native_ops >= ext_calls * 3))
+                {
+                    self.methods[idx].has_native_kernel = true;
+                    continue;
+                }
             }
-            let keyword_glue = self.methods[idx].uses_keywords && !has_loop && native_ops < 16;
+            let keyword_glue = self.methods[idx].uses_keywords
+                && !self.methods[idx].has_nokw_fast_entry
+                && !has_loop
+                && native_ops < 16;
             let profitable = if keyword_glue {
                 false
+            } else if self.methods[idx].has_nokw_fast_entry
+                && !has_loop
+                && (ext_calls <= 3 || native_ops >= ext_calls * 2)
+            {
+                true
             } else if has_loop {
                 native_ops >= ext_calls * 3
             } else if ext_calls == 0 {
@@ -425,6 +462,21 @@ impl<'a> Sema<'a> {
                 self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
                 self.methods[idx].fixed_arity = 0;
                 self.methods[idx].timestamp_ivar_reader = Some(ts_spec);
+                self.methods[idx].dual_entry = DualEntry::None;
+                self.methods[idx].has_native_kernel = true;
+                self.stats.aot_memo_ivar += 1;
+                continue;
+            }
+            if let Some(d_spec) = date_ivar_reader_spec(&self.methods[idx].def_node) {
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                    ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                    _ => {}
+                }
+                self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                self.methods[idx].fixed_arity = 0;
+                self.methods[idx].date_ivar_reader = Some(d_spec);
                 self.methods[idx].dual_entry = DualEntry::None;
                 self.methods[idx].has_native_kernel = true;
                 self.stats.aot_memo_ivar += 1;
@@ -739,12 +791,14 @@ impl<'a> Sema<'a> {
         if m.ambiguous
             || m.conditional
             || m.needs_cfunc_frame
-            || matches!(m.arity_kind, ArityKind::YarvFallback | ArityKind::CrubyFrame)
+            || m.arity_kind == ArityKind::YarvFallback
+            || (m.arity_kind == ArityKind::CrubyFrame && !m.has_nokw_fast_entry)
             || matches!(m.dual_entry, DualEntry::IvarReader | DualEntry::IvarWriter)
         {
             return None;
         }
-        if matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
+        if (matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
+            || m.has_nokw_fast_entry)
             && m.fixed_arity != argc
         {
             return None;
@@ -772,12 +826,14 @@ impl<'a> Sema<'a> {
                 if m.ambiguous
                     || m.conditional
                     || m.needs_cfunc_frame
-                    || matches!(m.arity_kind, ArityKind::YarvFallback | ArityKind::CrubyFrame)
+                    || m.arity_kind == ArityKind::YarvFallback
+                    || (m.arity_kind == ArityKind::CrubyFrame && !m.has_nokw_fast_entry)
                     || matches!(m.dual_entry, DualEntry::IvarReader | DualEntry::IvarWriter)
                 {
                     return None;
                 }
-                if matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
+                if (matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
+                    || m.has_nokw_fast_entry)
                     && m.fixed_arity != argc
                 {
                     return None;
@@ -1169,6 +1225,10 @@ impl<'a> Sema<'a> {
             memo_ivar_name: None,
             guarded_ivar_reader: None,
             timestamp_ivar_reader: None,
+            date_ivar_reader: None,
+            has_nokw_fast_entry: false,
+            has_data_new_kw: false,
+            has_fused_to_h: false,
             hoist_guard_count: 0,
             may_clobber_backref: false,
             reads_backref: false,
@@ -1285,6 +1345,11 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     let has_kw = params
         .as_ref()
         .map_or(false, |p| !p.keywords().is_empty() || p.keyword_rest().is_some());
+    let has_req_kw = params.as_ref().map_or(false, |p| {
+        p.keywords()
+            .iter()
+            .any(|k| k.as_required_keyword_parameter_node().is_some())
+    });
 
     let raw_block_param = params
         .as_ref()
@@ -1296,6 +1361,7 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     };
     let has_block_param = raw_block_param.is_some() && !unused_anon_block;
     let req_count = params.as_ref().map_or(0, |p| p.requireds().len());
+    let opt_count = params.as_ref().map_or(0, |p| p.optionals().len());
 
     if let Some(ref p) = params {
         if p.requireds()
@@ -1402,7 +1468,10 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     }
 
     if abi_cost_model {
-        let keep_block_kernel = info.view_stream_count >= 3 || info.has_to_enum_scan_kernel;
+        let keep_block_kernel = info.view_stream_count >= 3
+            || info.has_to_enum_scan_kernel
+            || info.has_data_new_kw
+            || info.has_fused_to_h;
         let abi_fb = if !info.captured_locals.is_empty() && !keep_block_kernel {
             Some("abi_cost:closure_env")
         } else if info.has_block_param
@@ -1450,6 +1519,23 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     if info.uses_keywords || info.uses_super || info.uses_yield || (info.has_block_param && !fwd_block)
     {
         info.arity_kind = ArityKind::CrubyFrame;
+        // Wave 47-1a: Methods taking required + optional positional args (total 0..=6, no *rest/posts)
+        // + optional kwargs / **kwrest get a zero-overhead positional `_nokw` companion for non-keyword
+        // IC & direct static calls supplying all positional slots (argc == req_count + opt_count).
+        let pos_count = req_count + opt_count;
+        if info.uses_keywords
+            && !info.uses_super
+            && !info.uses_yield
+            && !info.has_block_param
+            && !info.needs_cfunc_frame
+            && !info.has_rescue
+            && !has_rest
+            && pos_count <= 6
+            && !has_req_kw
+        {
+            info.has_nokw_fast_entry = true;
+            info.fixed_arity = pos_count;
+        }
     } else if !has_opt && !has_rest && req_count <= 6 {
         info.arity_kind = ArityKind::Fixed;
         info.fixed_arity = req_count;
@@ -1760,6 +1846,12 @@ fn scan_body<'a>(
                     self.info.has_native_kernel = true;
                     self.info.has_to_enum_scan_kernel = true;
                 }
+            }
+            if is_wave35_fused_to_h(n) {
+                self.info.has_fused_to_h = true;
+            }
+            if is_wave36_data_new_kw(n) {
+                self.info.has_data_new_kw = true;
             }
             if is_wave35_const_array_include(n)
                 || is_wave35_fused_to_h(n)
@@ -2272,6 +2364,12 @@ fn scan_block_body<'a>(
                     self.info.has_native_kernel = true;
                     self.info.has_to_enum_scan_kernel = true;
                 }
+            }
+            if is_wave35_fused_to_h(n) {
+                self.info.has_fused_to_h = true;
+            }
+            if is_wave36_data_new_kw(n) {
+                self.info.has_data_new_kw = true;
             }
             if is_wave35_const_array_include(n)
                 || is_wave35_fused_to_h(n)
@@ -2809,6 +2907,100 @@ fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>,
     }
     let raw_iv = cid_string(pa0.as_instance_variable_read_node()?.name());
     Some((missing_col, cache_iv, raw_iv))
+}
+
+/// Wave 47-2c: Match standalone date column getter pattern:
+///   `_missing_attribute(:col) if @__unloaded_columns` (optional)
+///   `ActiveSupport.parse_db_date(@col_raw)`
+/// Returns `Some((Option<col_sym_name>, raw_ivar_name))`.
+fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String)> {
+    if let Some(recv) = def_node.receiver() {
+        if recv.as_self_node().is_none() {
+            return None;
+        }
+    }
+    if let Some(p) = def_node.parameters() {
+        if !p.requireds().is_empty()
+            || !p.optionals().is_empty()
+            || p.rest().is_some()
+            || !p.posts().is_empty()
+            || !p.keywords().is_empty()
+            || p.keyword_rest().is_some()
+            || p.block().is_some()
+        {
+            return None;
+        }
+    }
+    let body = def_node.body()?;
+    let stmts = if let Some(s) = body.as_statements_node() {
+        s
+    } else if let Some(b) = body.as_begin_node() {
+        if b.rescue_clause().is_some() || b.ensure_clause().is_some() {
+            return None;
+        }
+        b.statements()?
+    } else {
+        return None;
+    };
+    let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
+    let (missing_col, expr_node) = match nodes.len() {
+        1 => (None, &nodes[0]),
+        2 => {
+            let ifn = nodes[0].as_if_node()?;
+            if ifn.subsequent().is_some() {
+                return None;
+            }
+            if cid_str(&ifn.predicate().as_instance_variable_read_node()?.name()) != "@__unloaded_columns" {
+                return None;
+            }
+            let then_stmts = ifn.statements()?;
+            let mut ti = then_stmts.body().iter();
+            let t0 = ti.next()?;
+            if ti.next().is_some() {
+                return None;
+            }
+            let call = t0.as_call_node()?;
+            if call.receiver().is_some()
+                || cid_str(&call.name()) != "_missing_attribute"
+                || call.block().is_some()
+            {
+                return None;
+            }
+            let args = call.arguments()?;
+            let mut ai = args.arguments().iter();
+            let a0 = ai.next()?;
+            if ai.next().is_some() {
+                return None;
+            }
+            let sym = a0.as_symbol_node()?;
+            let col = std::str::from_utf8(sym.unescaped()).ok()?.to_string();
+            (Some(col), &nodes[1])
+        }
+        _ => return None,
+    };
+    let parse_call = expr_node.as_call_node()?;
+    if cid_str(&parse_call.name()) != "parse_db_date" || parse_call.block().is_some() {
+        return None;
+    }
+    let parse_recv = parse_call.receiver()?;
+    let parse_recv_ok = if let Some(cr) = parse_recv.as_constant_read_node() {
+        cid_str(&cr.name()) == "ActiveSupport"
+    } else if let Some(cp) = parse_recv.as_constant_path_node() {
+        cp.parent().is_none() && cp.name().is_some_and(|n| cid_str(&n) == "ActiveSupport")
+    } else {
+        false
+    };
+    if !parse_recv_ok {
+        return None;
+    }
+    let parse_args = parse_call.arguments()?;
+    let mut pai = parse_args.arguments().iter();
+    let pa0 = pai.next()?;
+    if pai.next().is_some() {
+        return None;
+    }
+    let raw_iv = cid_string(pa0.as_instance_variable_read_node()?.name());
+    Some((missing_col, raw_iv))
 }
 
 fn count_hoistable_guards(def_node: &DefNode<'_>) -> usize {
@@ -3557,18 +3749,38 @@ pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {
     if !is_inline_block_method(name) {
         return false;
     }
-    let max_req = if matches!(name, "times" | "upto" | "downto") {
+    let max_req = if matches!(
+        name,
+        "times"
+            | "upto"
+            | "downto"
+            | "tap"
+            | "then"
+            | "yield_self"
+            | "each_key"
+            | "each_value"
+            | "transform_values"
+    ) {
         1
-    } else if matches!(name, "each_with_index" | "each_with_object") {
+    } else if matches!(name, "each_with_index" | "each_with_object" | "reduce" | "inject") {
         2
     } else {
         6
     };
     let argc = call_node.arguments().map_or(0, |a| a.arguments().len());
-    if matches!(name, "upto" | "downto" | "each_with_object") {
+    if matches!(name, "upto" | "downto" | "each_with_object" | "reduce" | "inject") {
         if argc != 1 || call_node.arguments().unwrap().arguments().iter().any(|arg| {
             arg.as_splat_node().is_some() || arg.as_keyword_hash_node().is_some()
         }) {
+            return false;
+        }
+    } else if name == "sum" {
+        if argc > 1
+            || (argc == 1
+                && call_node.arguments().unwrap().arguments().iter().any(|arg| {
+                    arg.as_splat_node().is_some() || arg.as_keyword_hash_node().is_some()
+                }))
+        {
             return false;
         }
     } else if argc != 0 {

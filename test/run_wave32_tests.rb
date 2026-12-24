@@ -624,6 +624,28 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
       def self.lift_binds(sql)
         [sql, sql]
       end
+      def self.sql_projection_width_stub = nil
+      def coded_column?(col)
+        @__fallback_coded = (@__fallback_coded || 0) + 1
+        !col.include?(".") && @model.schema_coded_columns.include?(col.to_sym)
+      end
+      def enum_column?(col)
+        @__fallback_enum = (@__fallback_enum || 0) + 1
+        !col.include?(".") && @model.schema_enum_columns.include?(col.to_sym)
+      end
+      def boolean_column?(col)
+        @__fallback_bool = (@__fallback_bool || 0) + 1
+        !col.include?(".") && @model.schema_column_types[col.to_sym] == :boolean
+      end
+      def integer_column?(col)
+        @__fallback_int = (@__fallback_int || 0) + 1
+        !col.include?(".") && @model.schema_column_types[col.to_sym] == :integer
+      end
+      def list_predicate(col, qcol, val)
+        @__fallback_list_pred = (@__fallback_list_pred || 0) + 1
+        return "1=0" if val.empty?
+        "#{qcol} IN (#{val.map { |v| v.is_a?(String) ? "'#{v.gsub("'", "''")}'" : v.to_s }.join(", ")})"
+      end
       def sql_projection_width(sql)
         @__fallback_proj_width = (@__fallback_proj_width || 0) + 1
         sql.split(",").length
@@ -1470,6 +1492,66 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         def archived_at
           _missing_attribute(:archived_at) if @__unloaded_columns
           ActiveSupport.present_db(@__t_archived_at ||= ActiveSupport.parse_db_time(@archived_at_raw))
+        end
+
+        def due_on
+          _missing_attribute(:due_on) if @__unloaded_columns
+          ActiveSupport.parse_db_date(@due_on_raw)
+        end
+      end
+
+      def self.w47_nokw_route(id, format: nil, **extra)
+        base = "/items/#{id}"
+        base = "#{base}.#{format}" if format
+        extra.empty? ? base : "#{base}?k=#{extra.keys.first}"
+      end
+
+      def self.w47_call_nokw(id)
+        w47_nokw_route(id)
+      end
+
+      def self.w47_nokw_opt_route(id = nil, format: nil, **extra)
+        id = extra.delete(:id) if id.nil? && extra.key?(:id)
+        id = "default" if id.nil?
+        base = "/items/#{id}"
+        base = "#{base}.#{format}" if format
+        extra.empty? ? base : "#{base}?k=#{extra.keys.first}"
+      end
+
+      def self.w47_call_nokw_opt(id)
+        w47_nokw_opt_route(id)
+      end
+
+      def self.w47_stream_attrs(io, cls, cid, flag)
+        io << "<div#{ActionView::ViewHelpers.tag_attr("class", cls)}#{ActionView::ViewHelpers.nested_tag_attr("data-id", cid)}#{ActionView::ViewHelpers.nested_tag_attr("data-ok", flag)}>ok</div>"
+      end
+
+      def self.w47_inlined_blocks(arr, h)
+        s1 = arr.sum { |x| x * 2 }
+        s2 = arr.sum(10) { |x| x }
+        r1 = arr.reduce(1) { |acc, x| acc * x }
+        mn = arr.min_by { |x| -x }
+        mx = arr.max_by { |x| x * 3 }
+        sb = arr.sort_by { |x| -x }
+        tp = +"a"
+        tp.tap { |s| s << "b" }
+        th = 7.then { |v| v * 6 }
+        ks = []
+        h.each_key { |k| ks << k }
+        vs = []
+        h.each_value { |v| vs << v }
+        tv = h.transform_values { |v| v + 1 }
+        [s1, s2, r1, mn, mx, sb, tp, th, ks, vs, tv]
+      end
+
+      def self.w47_sort_by_strings(arr)
+        arr.sort_by { |s| s.downcase }
+      end
+
+      def self.w47_sort_by_break(arr)
+        arr.sort_by do |x|
+          break :stopped if x == 3
+          -x
         end
       end
 
@@ -2479,6 +2561,65 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq([[2, 4, 6], [1, 3, 5]], W35Fixture.partition_evens([1, 2, 3, 4, 5, 6]), "W46 Array#partition inline")
   assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture.method(:render_kw_view)), "W46 keyword view_stream >= 3 promoted to NativeKernelMethod")
   assert_eq('<div class="row">a &amp; b:3</div>', W35Fixture.render_kw_view(+"", label: "a & b", count: 3), "W46 keyword view-stream executes cleanly")
+
+  # W47-1a: nokw positional fast companion + keyword parity + Method#parameters preserved
+  assert_eq("/items/42", W35Fixture.w47_call_nokw(42), "W47 nokw static devirt call")
+  assert_eq("/items/42", W35Fixture.w47_nokw_route(42), "W47 nokw direct call")
+  assert_eq("/items/42.json", W35Fixture.w47_nokw_route(42, format: "json"), "W47 nokw with optional kw")
+  assert_eq("/items/42?k=foo", W35Fixture.w47_nokw_route(42, foo: 1), "W47 nokw with kwrest")
+  assert_eq([[:req, :id], [:key, :format], [:keyrest, :extra]], W35Fixture.method(:w47_nokw_route).parameters, "W47 nokw preserves Method#parameters")
+  assert_eq("/items/42", W35Fixture.w47_call_nokw_opt(42), "W47 nokw optional-pos static devirt call")
+  assert_eq("/items/default", W35Fixture.w47_nokw_opt_route, "W47 nokw optional-pos 0-arg default fallback")
+  assert_eq("/items/42.json", W35Fixture.w47_nokw_opt_route(42, format: "json"), "W47 nokw optional-pos with optional kw")
+  assert_eq("/items/77", W35Fixture.w47_nokw_opt_route(id: 77), "W47 nokw optional-pos with kwrest :id")
+  assert_eq("/items/{a: 1}", W35Fixture.w47_nokw_opt_route({ a: 1 }), "W47 nokw optional-pos positional Hash semantics")
+  assert_eq([[:opt, :id], [:key, :format], [:keyrest, :extra]], W35Fixture.method(:w47_nokw_opt_route).parameters, "W47 nokw optional-pos preserves Method#parameters")
+
+  # W47-1b: New inlined block iterators (sum, reduce, min_by, max_by, sort_by, tap, then, each_key, each_value, transform_values)
+  assert_eq(
+    [20, 20, 24, 4, 4, [4, 3, 2, 1], "ab", 42, [:a, :b], [10, 20], { a: 11, b: 21 }],
+    W35Fixture.w47_inlined_blocks([1, 2, 3, 4], { a: 10, b: 20 }),
+    "W47 inlined block iterators (Array + Hash + Kernel)"
+  )
+  assert_eq(["Alpha", "beta", "Gamma"], W35Fixture.w47_sort_by_strings(["Gamma", "Alpha", "beta"]), "W47 sort_by String fast path")
+  assert_eq(:stopped, W35Fixture.w47_sort_by_break([1, 2, 3, 4]), "W47 sort_by break preserves value")
+
+  # W47-2c: DateIvarReader NativeKernelMethod
+  dm = W35Fixture::PartialArModel.allocate
+  dm.instance_variable_set(:@__unloaded_columns, [:body])
+  dm.instance_variable_set(:@due_on_raw, "2026-12-24")
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture::PartialArModel.instance_method(:due_on)), "W47 DateIvarReader promoted to NativeKernelMethod")
+  assert_eq(Date.new(2026, 12, 24), dm.due_on, "W47 DateIvarReader parses date")
+  dm.instance_variable_set(:@due_on_raw, nil)
+  assert_eq(nil, dm.due_on, "W47 DateIvarReader nil fastpath")
+
+  # W47-3: RelationModelSchema47 + native coded/enum/bool/int/column_bound_value/list_predicate
+  w47_rel_model = Class.new(ActiveRecord::Base) do
+    def self.table_name = "items"
+    def self.schema_column_types = { id: :integer, count: :integer, flag: :boolean, name: :string }
+    def self.schema_integer_query_limits = { id: 8, count: 4 }
+    def self.schema_coded_columns = [:meta].freeze
+    def self.schema_enum_columns = [:status].freeze
+    def self.schema_uuid_columns = [].freeze
+  end
+  rel47 = ActiveRecord::Relation.allocate
+  rel47.instance_variable_set(:@model, w47_rel_model)
+  assert_eq(true, rel47.coded_column?("meta"), "W47 coded_column? hit")
+  assert_eq(false, rel47.coded_column?("name"), "W47 coded_column? miss")
+  assert_eq(true, rel47.enum_column?("status"), "W47 enum_column? hit")
+  assert_eq(true, rel47.boolean_column?("flag"), "W47 boolean_column? hit")
+  assert_eq(true, rel47.integer_column?("id"), "W47 integer_column? hit")
+  assert_eq(nil, rel47.instance_variable_get(:@__fallback_coded), "W47 coded_column? bypassed Ruby")
+  assert_eq(1, rel47.column_bound_value("count", true), "W47 column_bound_value bool->int")
+  assert_eq("hello", rel47.column_bound_value("name", "hello"), "W47 column_bound_value String non-bool")
+  assert_eq('"items"."id" IN (1, 2, 3)', rel47.list_predicate("id", '"items"."id"', [1, 2, 3]), "W47 list_predicate int fastpath")
+  assert_eq('"items"."name" IN (\'a\', \'b\'\'c\')', rel47.list_predicate("name", '"items"."name"', ["a", "b'c"]), "W47 list_predicate string fastpath")
+  assert_eq("1=0", rel47.list_predicate("id", '"items"."id"', []), "W47 list_predicate empty fastpath")
+  assert_eq(nil, rel47.instance_variable_get(:@__fallback_list_pred), "W47 list_predicate bypassed Ruby")
+
+  # W47-5: ViewHelpers.tag_attr & nested_tag_attr zero-alloc view buffer streaming
+  assert_eq('<div class="a &amp; b" data-id="99" data-ok="true">ok</div>', W35Fixture.w47_stream_attrs(+"", "a & b", 99, true), "W47 view stream tag_attr + nested_tag_attr")
+  assert_eq('<div>ok</div>', W35Fixture.w47_stream_attrs(+"", nil, nil, nil), "W47 view stream nil tag_attr skipped")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
