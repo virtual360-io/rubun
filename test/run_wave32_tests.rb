@@ -1362,6 +1362,43 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   gm_miss = W35Fixture::GuardedModel.new(55, unloaded: [:other], loaded: false, cache: nil)
   assert_eq([55, :loaded_from_db], W35Fixture.read_guarded(gm_miss), "W42 guarded ivar readers fallback when guard fails")
   assert_eq(2, gm_miss.fallback_hits, "W42 guarded ivar readers invoked fallback on both misses")
+
+  # Wave 43-1: ScalarDirtyPlan on models WITHOUT _rh_hydrate_specs (e.g. models with JSON columns)
+  w43_json_model = Class.new(ActiveRecord::Base) do
+    def self.schema_columns = [:id, :ref_id, :active_flag, :score, :meta_json].freeze
+    def self.schema_column_types
+      { id: :integer, ref_id: :integer, active_flag: :boolean, score: :float, meta_json: :json }.freeze
+    end
+    def self._columns_sql = '"items"."id" AS id, "items"."ref_id" AS ref_id, "items"."active_flag" AS active_flag, "items"."score" AS score, "items"."meta_json" AS meta_json'
+    attr_accessor :id, :ref_id, :active_flag, :score, :meta_json
+  end
+  jm = w43_json_model.allocate
+  jm.instance_variable_set(:@persisted, true)
+  jm.instance_variable_set(:@id, 7)
+  jm.instance_variable_set(:@ref_id, 42)
+  jm.instance_variable_set(:@active_flag, true)
+  jm.instance_variable_set(:@score, 1.5)
+  jm.instance_variable_set(:@meta_json, '{"k":1}')
+  jm.instance_variable_set(:@__rh_raw_row, [7, 42, 1, 1.5, '{"k":1}'])
+  assert_eq(false, jm.attribute_changed?("ref_id"), "W43 JSON-model scalar int unchanged bypasses snapshot")
+  assert_eq(false, jm.will_save_change_to_attribute?(:active_flag), "W43 JSON-model scalar bool unchanged bypasses snapshot")
+  assert_eq(false, jm.attribute_changed?("score"), "W43 JSON-model scalar float unchanged bypasses snapshot")
+  assert_eq(nil, jm.instance_variable_get(:@__fallback_changes_calls), "W43 JSON-model zero snapshot calls on unchanged scalars")
+  jm.ref_id = 99
+  jm.active_flag = false
+  assert_eq(true, jm.attribute_changed?("ref_id"), "W43 JSON-model detects int mutation without snapshot")
+  assert_eq(true, jm.will_save_change_to_attribute?(:active_flag), "W43 JSON-model detects bool mutation without snapshot")
+  assert_eq(nil, jm.instance_variable_get(:@__fallback_changes_calls), "W43 JSON-model still bypassed snapshot after mutation")
+  # Non-scalar JSON column still delegates cleanly to fallback
+  jm.attribute_changed?("meta_json")
+  assert_eq(1, jm.instance_variable_get(:@__fallback_changes_calls), "W43 JSON-model delegates JSON column to Ruby fallback")
+
+  # Wave 43-3: Reusable scratch buffer in ViewHelpers.render_attrs across repeated calls
+  20.times do |i|
+    r = ActionView::ViewHelpers.render_attrs(id: "row-#{i}", class: ["a", { "b" => i.even? }], data: { idx: i })
+    exp = i.even? ? %( id="row-#{i}" class="a b" data-idx="#{i}") : %( id="row-#{i}" class="a" data-idx="#{i}")
+    assert_eq(exp, r, "W43 render_attrs reusable scratch iter #{i}") if i < 3 || i == 19
+  end
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

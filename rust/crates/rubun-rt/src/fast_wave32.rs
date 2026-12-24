@@ -2103,12 +2103,62 @@ unsafe extern "C" fn render_attrs_cb42(k: VALUE, v: VALUE, arg: VALUE) -> c_int 
     ST_CONTINUE
 }
 
+struct RenderAttrsScratch43 {
+    out: Vec<u8>,
+    kbuf: Vec<u8>,
+    tbuf: Vec<u8>,
+    in_use: bool,
+}
+
+static mut RENDER_ATTRS_SCRATCH43: Option<RenderAttrsScratch43> = None;
+
 unsafe extern "C" fn rubun_vh_render_attrs42(self_val: VALUE, attrs: VALUE) -> VALUE {
     if !exact_hash_p(attrs) {
         return call_orig_um1(UM_ORIG_VH_RENDER_ATTRS42, self_val, attrs);
     }
     if rb_hash_size_num(attrs) == 0 {
         return rb_utf8_str_new(c"".as_ptr(), 0);
+    }
+    let scratch = RENDER_ATTRS_SCRATCH43.get_or_insert_with(|| RenderAttrsScratch43 {
+        out: Vec::with_capacity(256),
+        kbuf: Vec::with_capacity(64),
+        tbuf: Vec::with_capacity(128),
+        in_use: false,
+    });
+    if !scratch.in_use {
+        scratch.in_use = true;
+        let mut st = RenderAttrsState42 {
+            out: std::mem::take(&mut scratch.out),
+            kbuf: std::mem::take(&mut scratch.kbuf),
+            tbuf: std::mem::take(&mut scratch.tbuf),
+            abort: false,
+        };
+        st.out.clear();
+        st.kbuf.clear();
+        st.tbuf.clear();
+        rb_hash_foreach(attrs, render_attrs_cb42, &mut st as *mut RenderAttrsState42 as VALUE);
+        let res = if st.abort {
+            QUNDEF
+        } else {
+            rb_utf8_str_new(st.out.as_ptr() as *const c_char, st.out.len() as c_long)
+        };
+        if st.out.capacity() > 8192 {
+            st.out = Vec::with_capacity(256);
+        }
+        if st.kbuf.capacity() > 1024 {
+            st.kbuf = Vec::with_capacity(64);
+        }
+        if st.tbuf.capacity() > 4096 {
+            st.tbuf = Vec::with_capacity(128);
+        }
+        scratch.out = st.out;
+        scratch.kbuf = st.kbuf;
+        scratch.tbuf = st.tbuf;
+        scratch.in_use = false;
+        if res != QUNDEF {
+            return res;
+        }
+        return call_orig_um1(UM_ORIG_VH_RENDER_ATTRS42, self_val, attrs);
     }
     let mut st = RenderAttrsState42 {
         out: Vec::with_capacity(128),
@@ -4393,6 +4443,31 @@ unsafe fn normalize_notification_sql_fast(
     owned
 }
 
+const LSP_NORM_CACHE_SIZE43: usize = 256;
+
+struct LspNormSlot43 {
+    raw: Vec<u8>,
+    wc_cols: Vec<u8>,
+    wc_tbl: Vec<u8>,
+    has_wc: bool,
+    unchanged: bool,
+    valid: bool,
+}
+
+static mut LSP_NORM_CACHE43: Option<Vec<LspNormSlot43>> = None;
+static mut LSP_NORM_PIN_ARY43: VALUE = QNIL;
+static mut LSP_NORM_CACHE_EPOCH43: u64 = 0;
+
+#[inline]
+fn fnv1a_bytes43(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &c in b {
+        h ^= c as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 #[inline]
 unsafe fn lsp_compute_normalized_sql(self_val: VALUE) -> VALUE {
     let raw = rb_ivar_get(self_val, IV_LSP_RAW_SQL39);
@@ -4412,6 +4487,98 @@ unsafe fn lsp_compute_normalized_sql(self_val: VALUE) -> VALUE {
     } else {
         None
     };
+
+    // Wave 43-4: 256-slot GC-safe direct-mapped normalized SQL cache (0 allocs on hit!)
+    if sql_b.len() <= 4096 {
+        let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+        let cache = LSP_NORM_CACHE43.get_or_insert_with(|| {
+            let mut v = Vec::with_capacity(LSP_NORM_CACHE_SIZE43);
+            for _ in 0..LSP_NORM_CACHE_SIZE43 {
+                v.push(LspNormSlot43 {
+                    raw: Vec::new(),
+                    wc_cols: Vec::new(),
+                    wc_tbl: Vec::new(),
+                    has_wc: false,
+                    unchanged: false,
+                    valid: false,
+                });
+            }
+            v
+        });
+        if nil_p(LSP_NORM_PIN_ARY43) {
+            let ary = rb_ary_new_capa(LSP_NORM_CACHE_SIZE43 as c_long);
+            for _ in 0..LSP_NORM_CACHE_SIZE43 {
+                rb_ary_push(ary, QNIL);
+            }
+            LSP_NORM_PIN_ARY43 = ary;
+            rubun_gc_pin(LSP_NORM_PIN_ARY43);
+        }
+        if LSP_NORM_CACHE_EPOCH43 != ep {
+            LSP_NORM_CACHE_EPOCH43 = ep;
+            for i in 0..LSP_NORM_CACHE_SIZE43 {
+                cache[i].valid = false;
+                rarray_aset(LSP_NORM_PIN_ARY43, i as isize, QNIL);
+            }
+        }
+        let has_wc = wc_opt.is_some() && wt_opt.is_some();
+        let mut h = fnv1a_bytes43(sql_b);
+        if let (Some(c), Some(t)) = (wc_opt, wt_opt) {
+            h ^= fnv1a_bytes43(t).rotate_left(17) ^ (c.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        }
+        let idx = (h as usize) & (LSP_NORM_CACHE_SIZE43 - 1);
+        let slot = &mut cache[idx];
+        if slot.valid
+            && slot.has_wc == has_wc
+            && slot.raw.as_slice() == sql_b
+            && (!has_wc
+                || (slot.wc_cols.as_slice() == wc_opt.unwrap()
+                    && slot.wc_tbl.as_slice() == wt_opt.unwrap()))
+        {
+            if slot.unchanged {
+                return raw;
+            }
+            let cached = rarray_aref(LSP_NORM_PIN_ARY43, idx as isize);
+            if exact_str_p(cached) {
+                return cached;
+            }
+        }
+        let res = match normalize_notification_sql_fast(sql_b, wc_opt, wt_opt) {
+            None => {
+                slot.raw.clear();
+                slot.raw.extend_from_slice(sql_b);
+                slot.wc_cols.clear();
+                slot.wc_tbl.clear();
+                if let (Some(c), Some(t)) = (wc_opt, wt_opt) {
+                    slot.wc_cols.extend_from_slice(c);
+                    slot.wc_tbl.extend_from_slice(t);
+                }
+                slot.has_wc = has_wc;
+                slot.unchanged = true;
+                slot.valid = true;
+                rarray_aset(LSP_NORM_PIN_ARY43, idx as isize, QNIL);
+                raw
+            }
+            Some(v) => {
+                let s = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
+                let f = rb_str_new_frozen(s);
+                slot.raw.clear();
+                slot.raw.extend_from_slice(sql_b);
+                slot.wc_cols.clear();
+                slot.wc_tbl.clear();
+                if let (Some(c), Some(t)) = (wc_opt, wt_opt) {
+                    slot.wc_cols.extend_from_slice(c);
+                    slot.wc_tbl.extend_from_slice(t);
+                }
+                slot.has_wc = has_wc;
+                slot.unchanged = false;
+                slot.valid = true;
+                rarray_aset(LSP_NORM_PIN_ARY43, idx as isize, f);
+                f
+            }
+        };
+        return res;
+    }
+
     match normalize_notification_sql_fast(sql_b, wc_opt, wt_opt) {
         None => raw,
         Some(v) => rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long),
@@ -6355,8 +6522,8 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
                 rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
             };
             init_proto(p, &ops);
-            // Try up to 2 VWA size-pool promotions so models starting at 40B/80B reach their embedded pool.
-            for _ in 0..2 {
+            // Try up to 4 VWA size-pool promotions so models starting at 40B reach their embedded pool (up to 640B).
+            for _ in 0..4 {
                 if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || ops.len() + 3 > 76 {
                     break;
                 }
@@ -6551,11 +6718,31 @@ unsafe fn read_direct_hydrate_col(ds: DirectStmt, idx: c_int, kind: HydrateKind)
     (raw_v, val)
 }
 
+/// Wave 43-2: Rebuild a stale FullModelPlan in-place mid-query when a class promotes VWA size pool,
+/// avoiding rb_obj_clone -> rb_shape_rebuild for the current object and all remaining rows.
+unsafe fn try_rearm_full_ctx43(ctx: &mut HydrateAllEnsureCtx) -> bool {
+    if let Some(ref mut m) = FULL_MODEL_PLANS {
+        m.remove(&ctx.model_cls);
+    }
+    if let Some(plan) = get_full_model_plan(ctx.model_cls) {
+        if plan.ops.len() == ctx.nops {
+            ctx.ops = plan.ops.as_ptr();
+            ctx.proto = plan.proto;
+            ctx.proto_sid = plan.proto_sid;
+            ctx.slot_raw_row = plan.slot_raw_row;
+            ctx.stamp_enabled = plan.stamp_enabled;
+            ctx.stamp_root_sid = plan.stamp_root_sid;
+            ctx.stamp_template = plan.stamp_template.as_ptr();
+            ctx.stamp_len = plan.stamp_template.len();
+            return plan.stamp_enabled;
+        }
+    }
+    false
+}
+
 unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
     let ctx = &mut *(arg as *mut HydrateAllEnsureCtx);
-    let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
 
-    let mut rearm_plan = false;
     // Fast path 1: Query-cache replay (direct Array iteration, 0 Hash lookups/row)
     if exact_hash_p(ctx.stmt) {
         let hit = rb_hash_lookup2(ctx.stmt, SYM_DB_REPLAY, QNIL);
@@ -6565,6 +6752,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
             if exact_ary_p(rows_v) && fixnum_p(pos_v) && fix2long(pos_v) == 0 && rtest(rb_hash_lookup2(hit, SYM_DB_EOF, QNIL)) {
                 let n = rarray_len(rows_v);
                 let mut try_stamp = ctx.stamp_enabled;
+                let mut rearmed_once = false;
                 for ri in 0..n {
                     let raw = rarray_aref(rows_v, ri);
                     if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.nops {
@@ -6583,20 +6771,40 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                                 ctx.stamp_template,
                             ) != 0 {
                                 obj
-                            } else {
-                                if !special_const_p(obj)
-                                    && rb_type_p(obj, RUBY_T_OBJECT)
-                                    && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
-                                    && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                            } else if !rearmed_once
+                                && !special_const_p(obj)
+                                && rb_type_p(obj, RUBY_T_OBJECT)
+                                && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                                && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                            {
+                                rearmed_once = true;
+                                if try_rearm_full_ctx43(ctx)
+                                    && rubun_shim_stamp_embedded_shape(
+                                        obj,
+                                        ctx.stamp_root_sid,
+                                        ctx.proto_sid,
+                                        ctx.stamp_len as c_long,
+                                        ctx.stamp_template,
+                                    ) != 0
                                 {
-                                    rearm_plan = true;
+                                    obj
+                                } else {
+                                    try_stamp = false;
+                                    rb_obj_clone(ctx.proto)
                                 }
+                            } else {
                                 try_stamp = false;
                                 rb_obj_clone(ctx.proto)
                             }
                         } else {
-                            rb_obj_clone(ctx.proto)
+                            let c = rb_obj_clone(ctx.proto);
+                            if !rearmed_once && rubun_obj_shape_id(c) != ctx.proto_sid {
+                                rearmed_once = true;
+                                try_stamp = try_rearm_full_ctx43(ctx);
+                            }
+                            c
                         };
+                        let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
                         if rubun_obj_shape_id(r) == ctx.proto_sid {
                             let fields = robject_fields(r);
                             for op in ops {
@@ -6620,6 +6828,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                             r2
                         }
                     } else {
+                        let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
                         let r2 = rb_obj_alloc(ctx.model_cls);
                         rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                         rb_ivar_set(r2, IV_DESTROYED, QFALSE);
@@ -6634,11 +6843,6 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 }
                 rb_hash_aset(ctx.stmt, SYM_DB_POS, long2fix(n as i64));
                 rb_hash_aset(ctx.stmt, SYM_DB_ROW, QNIL);
-                if rearm_plan {
-                    if let Some(ref mut m) = FULL_MODEL_PLANS {
-                        m.remove(&ctx.model_cls);
-                    }
-                }
                 return ctx.results;
             }
         }
@@ -6650,15 +6854,11 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
         let t0_f = if rtest(spent_v) && !fixnum_p(spent_v) { crate::fast_wave30::monotonic_secs() } else { 0.0 };
         let mut row_count: usize = 0;
         let mut try_stamp = ctx.stamp_enabled;
+        let mut rearmed_once = false;
         loop {
             let rc = ds.step();
             if rc == SQLITE_DONE {
                 finish_direct_handle_eof(ctx.stmt, ds, spent_v, t0_ns, t0_f, cap);
-                if rearm_plan {
-                    if let Some(ref mut m) = FULL_MODEL_PLANS {
-                        m.remove(&ctx.model_cls);
-                    }
-                }
                 return ctx.results;
             }
             if rc != SQLITE_ROW {
@@ -6684,20 +6884,40 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                         ctx.stamp_template,
                     ) != 0 {
                         obj
-                    } else {
-                        if !special_const_p(obj)
-                            && rb_type_p(obj, RUBY_T_OBJECT)
-                            && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
-                            && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                    } else if !rearmed_once
+                        && !special_const_p(obj)
+                        && rb_type_p(obj, RUBY_T_OBJECT)
+                        && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                        && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                    {
+                        rearmed_once = true;
+                        if try_rearm_full_ctx43(ctx)
+                            && rubun_shim_stamp_embedded_shape(
+                                obj,
+                                ctx.stamp_root_sid,
+                                ctx.proto_sid,
+                                ctx.stamp_len as c_long,
+                                ctx.stamp_template,
+                            ) != 0
                         {
-                            rearm_plan = true;
+                            obj
+                        } else {
+                            try_stamp = false;
+                            rb_obj_clone(ctx.proto)
                         }
+                    } else {
                         try_stamp = false;
                         rb_obj_clone(ctx.proto)
                     }
                 } else {
-                    rb_obj_clone(ctx.proto)
+                    let c = rb_obj_clone(ctx.proto);
+                    if !rearmed_once && rubun_obj_shape_id(c) != ctx.proto_sid {
+                        rearmed_once = true;
+                        try_stamp = try_rearm_full_ctx43(ctx);
+                    }
+                    c
                 };
+                let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
                 if rubun_obj_shape_id(r) == ctx.proto_sid {
                     let fields = robject_fields(r);
                     for op in ops {
@@ -6721,6 +6941,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     r2
                 }
             } else {
+                let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
                 let r2 = rb_obj_alloc(ctx.model_cls);
                 rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                 rb_ivar_set(r2, IV_DESTROYED, QFALSE);
@@ -6746,6 +6967,8 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
             }
         }
     }
+
+    let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
 
     while rubun_db_step_p(M_DB32, ctx.stmt) == QTRUE {
         let raw = rb_hash_lookup2(ctx.stmt, SYM_DB_ROW, QNIL);
@@ -7164,7 +7387,7 @@ unsafe fn build_selected_plan(
         if !special_const_p(p) && rb_type_p(p, RUBY_T_OBJECT) {
             init_sel(p, &ops, unl);
             let expected_n = ops.len() + 4 + if nil_p(unl) { 0 } else { 1 };
-            for _ in 0..2 {
+            for _ in 0..4 {
                 if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || expected_n > 76 {
                     break;
                 }
@@ -7303,10 +7526,11 @@ unsafe fn hydrate_selected_row_native(
     cols: VALUE,
     track_dirty: bool,
     try_stamp: &mut bool,
+    rearm_needed: &mut bool,
 ) -> VALUE {
     let rptr = rarray_const_ptr(raw);
     let rlen = rarray_len(raw);
-    // Wave 38: Zero-shape-walk embedded shape stamping (+ rb_obj_clone fallback) + direct slot writes!
+    // Wave 38+43: Zero-shape-walk embedded shape stamping (+ VWA pool promotion detection) + direct slot writes!
     if track_dirty && !nil_p(sp.proto) && sp.proto_unloaded == unloaded {
         let rec = if *try_stamp {
             let obj = rb_obj_alloc(model_cls);
@@ -7319,11 +7543,22 @@ unsafe fn hydrate_selected_row_native(
             ) != 0 {
                 obj
             } else {
+                if !special_const_p(obj)
+                    && rb_type_p(obj, RUBY_T_OBJECT)
+                    && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                    && rubun_obj_shape_id(obj) != sp.stamp_root_sid
+                {
+                    *rearm_needed = true;
+                }
                 *try_stamp = false;
                 rb_obj_clone(sp.proto)
             }
         } else {
-            rb_obj_clone(sp.proto)
+            let c = rb_obj_clone(sp.proto);
+            if rubun_obj_shape_id(c) != sp.proto_sid {
+                *rearm_needed = true;
+            }
+            c
         };
         if rubun_obj_shape_id(rec) == sp.proto_sid {
             let fields = robject_fields(rec);
@@ -7398,7 +7633,14 @@ unsafe extern "C" fn rubun_rh_hyd_sel_inst(
         if let Some(sp) = get_selected_plan(self_val, plan_v) {
             let unloaded = rarray_aref(plan_v, 2);
             let mut try_stamp = sp.stamp_enabled;
-            return hydrate_selected_row_native(self_val, sp, unloaded, raw_v, cols_v, rtest(track_dirty_v), &mut try_stamp);
+            let mut rearm_needed = false;
+            let res = hydrate_selected_row_native(self_val, sp, unloaded, raw_v, cols_v, rtest(track_dirty_v), &mut try_stamp, &mut rearm_needed);
+            if rearm_needed {
+                if let Some(ref mut m) = SEL_PLANS {
+                    m.remove(&(self_val, plan_v));
+                }
+            }
+            return res;
         }
     }
     call_orig_um4(UM_ORIG_RH_HYD_SEL_INST, self_val, plan_v, raw_v, cols_v, track_dirty_v)
@@ -7431,12 +7673,24 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                     };
                     let av = [cols, types];
                     let plan_v = rb_funcallv(ctx.model_cls, ID_RH_SELECTED_PLAN, 2, av.as_ptr());
-                    if let Some(sp) = get_selected_plan(ctx.model_cls, plan_v) {
+                    if let Some(mut sp) = get_selected_plan(ctx.model_cls, plan_v) {
                         let unloaded = rarray_aref(plan_v, 2);
                         let mut try_stamp = sp.stamp_enabled;
+                        let mut rearmed_once = false;
                         for ri in 0..n {
                             let raw = rarray_aref(rows_v, ri);
-                            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp));
+                            let mut rearm_needed = false;
+                            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                            if rearm_needed && !rearmed_once {
+                                rearmed_once = true;
+                                if let Some(ref mut m) = SEL_PLANS {
+                                    m.remove(&(ctx.model_cls, plan_v));
+                                }
+                                if let Some(sp2) = get_selected_plan(ctx.model_cls, plan_v) {
+                                    sp = sp2;
+                                    try_stamp = sp.stamp_enabled;
+                                }
+                            }
                         }
                         rb_hash_aset(ctx.stmt, SYM_DB_POS, long2fix(n as i64));
                         rb_hash_aset(ctx.stmt, SYM_DB_ROW, QNIL);
@@ -7509,11 +7763,21 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             }
             (cols, plan_v)
         };
-        let sp_opt = get_selected_plan(ctx.model_cls, plan_v);
+        let mut sp_opt = get_selected_plan(ctx.model_cls, plan_v);
         let unloaded = rarray_aref(plan_v, 2);
         let mut try_stamp = sp_opt.map(|s| s.stamp_enabled).unwrap_or(false);
+        let mut rearmed_once = false;
         if let Some(sp) = sp_opt {
-            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp));
+            let mut rearm_needed = false;
+            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
+            if rearm_needed && !rearmed_once {
+                rearmed_once = true;
+                if let Some(ref mut m) = SEL_PLANS {
+                    m.remove(&(ctx.model_cls, plan_v));
+                }
+                sp_opt = get_selected_plan(ctx.model_cls, plan_v);
+                try_stamp = sp_opt.map(|s| s.stamp_enabled).unwrap_or(false);
+            }
         } else {
             rb_ary_push(ctx.results, call_orig_um4(UM_ORIG_RH_HYD_SEL_INST, ctx.model_cls, plan_v, raw0, cols, QTRUE));
         }
@@ -7539,7 +7803,16 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 }
             }
             if let Some(sp) = sp_opt {
-                rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp));
+                let mut rearm_needed = false;
+                rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                if rearm_needed && !rearmed_once {
+                    rearmed_once = true;
+                    if let Some(ref mut m) = SEL_PLANS {
+                        m.remove(&(ctx.model_cls, plan_v));
+                    }
+                    sp_opt = get_selected_plan(ctx.model_cls, plan_v);
+                    try_stamp = sp_opt.map(|s| s.stamp_enabled).unwrap_or(false);
+                }
             } else {
                 rb_ary_push(ctx.results, call_orig_um4(UM_ORIG_RH_HYD_SEL_INST, ctx.model_cls, plan_v, raw, cols, QTRUE));
             }
@@ -7566,19 +7839,42 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
     };
     let av = [cols, types];
     let plan_v = rb_funcallv(ctx.model_cls, ID_RH_SELECTED_PLAN, 2, av.as_ptr());
-    if let Some(sp) = get_selected_plan(ctx.model_cls, plan_v) {
+    if let Some(mut sp) = get_selected_plan(ctx.model_cls, plan_v) {
         let unloaded = rarray_aref(plan_v, 2);
         let mut try_stamp = sp.stamp_enabled;
+        let mut rearmed_once = false;
+        let mut rearm_needed = false;
         rb_ary_push(
             ctx.results,
-            hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp),
+            hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed),
         );
+        if rearm_needed && !rearmed_once {
+            rearmed_once = true;
+            if let Some(ref mut m) = SEL_PLANS {
+                m.remove(&(ctx.model_cls, plan_v));
+            }
+            if let Some(sp2) = get_selected_plan(ctx.model_cls, plan_v) {
+                sp = sp2;
+                try_stamp = sp.stamp_enabled;
+            }
+        }
         while rubun_db_step_p(M_DB32, ctx.stmt) == QTRUE {
             let raw = rb_hash_lookup2(ctx.stmt, SYM_DB_ROW, QNIL);
+            let mut rearm_needed2 = false;
             rb_ary_push(
                 ctx.results,
-                hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp),
+                hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed2),
             );
+            if rearm_needed2 && !rearmed_once {
+                rearmed_once = true;
+                if let Some(ref mut m) = SEL_PLANS {
+                    m.remove(&(ctx.model_cls, plan_v));
+                }
+                if let Some(sp2) = get_selected_plan(ctx.model_cls, plan_v) {
+                    sp = sp2;
+                    try_stamp = sp.stamp_enabled;
+                }
+            }
         }
         return ctx.results;
     }
@@ -7645,7 +7941,11 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                                 rb_obj_clone(plan.proto)
                             }
                         } else {
-                            rb_obj_clone(plan.proto)
+                            let c = rb_obj_clone(plan.proto);
+                            if rubun_obj_shape_id(c) != plan.proto_sid {
+                                rearm_plan = true;
+                            }
+                            c
                         };
                         if rubun_obj_shape_id(r) == plan.proto_sid {
                             for op in &plan.ops {
@@ -9148,6 +9448,171 @@ unsafe extern "C" fn rubun_ar_hash42(self_val: VALUE) -> VALUE {
     call_orig_um0(UM_ORIG_AR_HASH42, self_val)
 }
 
+// Wave 43-1: Model-wide scalar dirty-check plan covering ALL ActiveRecord::Base subclasses
+// (including models with JSON columns that omit `_rh_hydrate_specs`).
+static mut ID_SCHEMA_COL_TYPES43: ID = 0;
+static mut SYM_T_INTEGER43: VALUE = QNIL;
+static mut SYM_T_FLOAT43: VALUE = QNIL;
+static mut SCALAR_DIRTY_EPOCH43: u64 = 0;
+static mut SCALAR_DIRTY_PLANS43: Option<HashMap<VALUE, Option<Vec<ScalarDirtyCol43>>>> = None;
+
+struct ScalarDirtyCol43 {
+    col_str: VALUE,
+    ivar: ID,
+    idx: isize,
+    kind: HydrateKind,
+}
+
+unsafe fn build_scalar_dirty_plan43(model_cls: VALUE) -> Option<Vec<ScalarDirtyCol43>> {
+    // Prefer FullModelPlan when available (covers models with _rh_hydrate_specs).
+    if let Some(plan) = get_full_model_plan(model_cls) {
+        let mut out = Vec::with_capacity(plan.ops.len());
+        for op in &plan.ops {
+            if matches!(op.kind, HydrateKind::Text | HydrateKind::TextOpt) {
+                continue;
+            }
+            let clen = rstring_len(op.col_str) as usize;
+            let cbytes = std::slice::from_raw_parts(rstring_ptr(op.col_str), clen);
+            let iv_sym = rb_sym2str(id2sym(op.ivar));
+            let iv_len = rstring_len(iv_sym) as usize;
+            if iv_len != clen + 1 {
+                continue;
+            }
+            let iv_bytes = std::slice::from_raw_parts(rstring_ptr(iv_sym), iv_len);
+            if iv_bytes[0] != b'@' || &iv_bytes[1..] != cbytes {
+                continue;
+            }
+            out.push(ScalarDirtyCol43 {
+                col_str: op.col_str,
+                ivar: op.ivar,
+                idx: op.idx,
+                kind: op.kind,
+            });
+        }
+        return Some(out);
+    }
+    // Fallback for models without `_rh_hydrate_specs` (e.g. models with JSON columns):
+    // build directly from `schema_columns` + `schema_column_types` + `_columns_sql`.
+    if rb_respond_to(model_cls, ID_SCHEMA_COLUMNS) == 0
+        || rb_respond_to(model_cls, ID_SCHEMA_COL_TYPES43) == 0
+        || rb_respond_to(model_cls, ID_COLUMNS_SQL32) == 0
+    {
+        return None;
+    }
+    let scols = rb_funcallv(model_cls, ID_SCHEMA_COLUMNS, 0, ptr::null());
+    let stypes = rb_funcallv(model_cls, ID_SCHEMA_COL_TYPES43, 0, ptr::null());
+    let cols_sql_v = rb_funcallv(model_cls, ID_COLUMNS_SQL32, 0, ptr::null());
+    if !exact_ary_p(scols) || !exact_hash_p(stypes) || !exact_str_p(cols_sql_v) {
+        return None;
+    }
+    let csql_b = std::slice::from_raw_parts(rstring_ptr(cols_sql_v), rstring_len(cols_sql_v) as usize);
+    if csql_b.is_empty() {
+        return None;
+    }
+    // Verify 1-to-1 positional match between _columns_sql and schema_columns
+    let mut csql_parts: Vec<&[u8]> = Vec::new();
+    for seg in csql_b.split(|&b| b == b',') {
+        let mut s = seg;
+        while !s.is_empty() && is_ascii_ws(s[0]) {
+            s = &s[1..];
+        }
+        while !s.is_empty() && is_ascii_ws(s[s.len() - 1]) {
+            s = &s[..s.len() - 1];
+        }
+        if s.len() > 4 {
+            for k in 0..(s.len() - 3) {
+                if is_ascii_ws(s[k])
+                    && (s[k + 1] | 0x20) == b'a'
+                    && (s[k + 2] | 0x20) == b's'
+                    && is_ascii_ws(s[k + 3])
+                {
+                    s = &s[..k];
+                    while !s.is_empty() && is_ascii_ws(s[s.len() - 1]) {
+                        s = &s[..s.len() - 1];
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(dot) = s.iter().rposition(|&b| b == b'.') {
+            s = &s[dot + 1..];
+        }
+        if s.len() >= 2 && ((s[0] == b'"' && s[s.len() - 1] == b'"') || (s[0] == b'`' && s[s.len() - 1] == b'`')) {
+            s = &s[1..s.len() - 1];
+        }
+        csql_parts.push(s);
+    }
+    let n = rarray_len(scols);
+    if csql_parts.len() != n as usize {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut ivbuf = Vec::with_capacity(64);
+    for i in 0..n {
+        let col = rarray_aref(scols, i);
+        let col_str = if symbol_p(col) {
+            rb_sym2str(col)
+        } else if exact_str_p(col) {
+            col
+        } else {
+            return None;
+        };
+        let col_b = std::slice::from_raw_parts(rstring_ptr(col_str), rstring_len(col_str) as usize);
+        if csql_parts[i as usize] != col_b {
+            return None;
+        }
+        // Only pure scalar DB types (:integer, :boolean, :float) — never JSON, text, string, time, date, decimal!
+        let mut tval = rb_hash_lookup2(stypes, col, QNIL);
+        if nil_p(tval) && symbol_p(col) {
+            tval = rb_hash_lookup2(stypes, col_str, QNIL);
+        } else if nil_p(tval) && exact_str_p(col) {
+            let sym = id2sym(rb_intern2(col_b.as_ptr() as *const c_char, col_b.len() as c_long));
+            tval = rb_hash_lookup2(stypes, sym, QNIL);
+        }
+        let kind = if tval == SYM_T_INTEGER43 {
+            HydrateKind::IntOpt
+        } else if tval == SYM_T_BOOLEAN {
+            HydrateKind::BoolOpt
+        } else if tval == SYM_T_FLOAT43 {
+            HydrateKind::FloatOpt
+        } else {
+            continue;
+        };
+        ivbuf.clear();
+        ivbuf.push(b'@');
+        ivbuf.extend_from_slice(col_b);
+        let ivar = rb_intern2(ivbuf.as_ptr() as *const c_char, ivbuf.len() as c_long);
+        let col_fstr = rb_str_new_frozen(col_str);
+        rubun_gc_pin(col_fstr);
+        out.push(ScalarDirtyCol43 {
+            col_str: col_fstr,
+            ivar,
+            idx: i,
+            kind,
+        });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+unsafe fn get_scalar_dirty_plan43(model_cls: VALUE) -> Option<&'static [ScalarDirtyCol43]> {
+    let ep = full_model_plan_epoch().wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COL_TYPES43));
+    if SCALAR_DIRTY_EPOCH43 != ep {
+        SCALAR_DIRTY_EPOCH43 = ep;
+        if let Some(ref mut m) = SCALAR_DIRTY_PLANS43 {
+            m.clear();
+        }
+    }
+    let map = SCALAR_DIRTY_PLANS43.get_or_insert_with(HashMap::new);
+    if !map.contains_key(&model_cls) {
+        let built = build_scalar_dirty_plan43(model_cls);
+        map.insert(model_cls, built);
+    }
+    map.get(&model_cls).and_then(|o| o.as_deref())
+}
+
 #[inline]
 unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VALUE> {
     if !exact_str_p(name_str) {
@@ -9171,52 +9636,32 @@ unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VAL
         return None;
     }
     let cls = rb_obj_class(self_val);
-    let plan = get_full_model_plan(cls)?;
-    // Find exact scalar (non-Text) column in FullModelPlan whose ivar is `@<col>` (excludes timestamps & JSON/coded columns!)
-    let mut found_idx: isize = -1;
-    let mut found_kind = HydrateKind::Int;
-    let mut found_ivar: ID = 0;
-    let mut found_col_str: VALUE = QNIL;
-    for op in &plan.ops {
-        if matches!(op.kind, HydrateKind::Text | HydrateKind::TextOpt) {
-            continue;
-        }
-        let clen = rstring_len(op.col_str) as usize;
+    let cols = get_scalar_dirty_plan43(cls)?;
+    let mut found: Option<&ScalarDirtyCol43> = None;
+    for c in cols {
+        let clen = rstring_len(c.col_str) as usize;
         if clen != nlen {
             continue;
         }
-        let cbytes = std::slice::from_raw_parts(rstring_ptr(op.col_str), clen);
-        if cbytes != nbytes {
-            continue;
+        let cbytes = std::slice::from_raw_parts(rstring_ptr(c.col_str), clen);
+        if cbytes == nbytes {
+            found = Some(c);
+            break;
         }
-        // Verify ivar name matches `@<col>` (excludes `@<col>_raw` timestamps or custom ivars)
-        let iv_sym = rb_sym2str(id2sym(op.ivar));
-        let iv_len = rstring_len(iv_sym) as usize;
-        if iv_len != clen + 1 {
-            return None;
-        }
-        let iv_bytes = std::slice::from_raw_parts(rstring_ptr(iv_sym), iv_len);
-        if iv_bytes[0] != b'@' || &iv_bytes[1..] != cbytes {
-            return None;
-        }
-        found_idx = op.idx;
-        found_kind = op.kind;
-        found_ivar = op.ivar;
-        found_col_str = op.col_str;
-        break;
     }
-    if found_idx < 0 {
+    let col = found?;
+    if !rtest(rb_ivar_defined(self_val, col.ivar)) {
         return None;
     }
-    let cur = rb_attr_get(self_val, found_ivar);
+    let cur = rb_attr_get(self_val, col.ivar);
     let prev = if !nil_p(last_saved) {
-        rb_hash_aref(last_saved, found_col_str)
+        rb_hash_aref(last_saved, col.col_str)
     } else {
         let rlen = rarray_len(raw_row);
-        if found_idx >= rlen {
+        if col.idx >= rlen {
             return None;
         }
-        coerce_hydrate_val(found_kind, rarray_aref(raw_row, found_idx))
+        coerce_hydrate_val(col.kind, rarray_aref(raw_row, col.idx))
     };
     if cur == prev {
         return Some(QFALSE);
@@ -9295,6 +9740,8 @@ pub unsafe fn install() {
         SYM_K_FLOAT_OPT = id2sym(rb_intern(c"float_opt".as_ptr()));
 
         SYM_T_BOOLEAN = id2sym(rb_intern(c"boolean".as_ptr()));
+        SYM_T_INTEGER43 = id2sym(rb_intern(c"integer".as_ptr()));
+        SYM_T_FLOAT43 = id2sym(rb_intern(c"float".as_ptr()));
         SYM_T_DATETIME = id2sym(rb_intern(c"datetime".as_ptr()));
         SYM_T_DATE = id2sym(rb_intern(c"date".as_ptr()));
         SYM_T_DECIMAL = id2sym(rb_intern(c"decimal".as_ptr()));
@@ -9415,6 +9862,7 @@ pub unsafe fn install() {
         ID_ADAPTER32 = rb_intern(c"adapter".as_ptr());
         ID_RH_HYDRATE_SPECS = rb_intern(c"_rh_hydrate_specs".as_ptr());
         ID_SCHEMA_COLUMNS = rb_intern(c"schema_columns".as_ptr());
+        ID_SCHEMA_COL_TYPES43 = rb_intern(c"schema_column_types".as_ptr());
         ID_RH_LAZY_DIRTY_P = rb_intern(c"_rh_lazy_dirty_eligible?".as_ptr());
         ID_RH_AFTER_INIT_P = rb_intern(c"_rh_hydrate_after_initialize?".as_ptr());
         ID_RH_SELECTED_PLAN = rb_intern(c"_rh_selected_plan".as_ptr());
