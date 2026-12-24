@@ -208,6 +208,24 @@ File.write(dummy_rb, <<~'RUBY')
       obj.tap { |x| x }
     end
 
+    def self.w48_kw_helper(base, step = 1, mult:, label: "v")
+      "#{label}=#{(base + step) * mult}"
+    end
+
+    def self.w48_with_wrapper(tag)
+      yield(tag)
+    end
+
+    def self.w48_plain_rails_kw_and_span(arr, tag)
+      out = []
+      w48_with_wrapper(tag) do |pfx|
+        arr.each do |n|
+          out << w48_kw_helper(n, mult: 2, label: pfx)
+        end
+      end
+      out
+    end
+
     def self.w23_in_tz_to_date(t, z)
       t.in_time_zone(z).to_date
     end
@@ -2063,6 +2081,10 @@ assert_eq({ a: 11, b: 21 }, w47_got[6], "W47 plain Rails transform_values")
 assert_eq("XY", w47_got[7], "W47 plain Rails tap + then")
 w47_tap_cls = Class.new { def tap; :custom_tap; end }
 assert_eq(:custom_tap, RubunW15Dummy.w47_custom_tap(w47_tap_cls.new), "W47 tap subclass override respected")
+
+# Wave 48 plain-Rails regression: _kwfast + outer-span nested inlined block + Rank 0 IDs without Roundhouse stubs
+assert_eq(["r=4", "r=6", "r=8"], RubunW15Dummy.w48_plain_rails_kw_and_span([1, 2, 3], "r"), "W48 plain Rails _kwfast + outer-span nested loop")
+assert_eq("v=15", RubunW15Dummy.w48_kw_helper(2, 3, mult: 3), "W48 plain Rails _kwfast direct call with optional pos")
 
 yjit_on = defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?
 puts "Wave 15 tests (yjit=#{yjit_on}): #{$passed} passed, #{$failed} failed"

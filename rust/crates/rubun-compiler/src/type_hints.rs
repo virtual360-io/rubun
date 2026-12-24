@@ -356,6 +356,26 @@ impl TypeHints {
         self.classes.is_empty() && self.erb_templates.is_empty()
     }
 
+    /// Wave 48-2: Parse a `sig/` directory of standard `.rbs` files into `TypeHints`.
+    /// All hints remain strictly optimistic and runtime-guarded (class/epoch check + fallback).
+    pub fn load_rbs_dir(sig_dir: &Path) -> Self {
+        let mut hints = TypeHints {
+            schema_version: 1,
+            generator: "rbs-dir".to_string(),
+            classes: HashMap::new(),
+            erb_templates: HashMap::new(),
+        };
+        let mut rbs_files: Vec<std::path::PathBuf> = Vec::new();
+        collect_rbs_files_rec(sig_dir, &mut rbs_files);
+        rbs_files.sort();
+        for path in rbs_files {
+            if let Ok(text) = fs::read_to_string(&path) {
+                parse_rbs_file_into(&text, &mut hints);
+            }
+        }
+        hints
+    }
+
     pub fn is_ar_model(&self, cls: &str) -> bool {
         let mut cur = Some(cls);
         let mut depth = 0;
@@ -730,9 +750,620 @@ pub fn parse_schema_columns_from_rails_app(app_dir: &Path) -> HashSet<String> {
     }
 }
 
+// ── Wave 48-2: Lightweight standard RBS (`sig/**/*.rbs`) ingestion ──────────
+
+fn collect_rbs_files_rec(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                if matches!(name, "test" | "spec" | "tests") {
+                    continue;
+                }
+                collect_rbs_files_rec(&p, out);
+            } else if name.ends_with(".rbs") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn split_rbs_top_level(s: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            c if c == delim && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn strip_outer_balanced_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if !s.starts_with('(') || !s.ends_with(')') {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut encloses_all = true;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < s.len() {
+                        encloses_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if encloses_all {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn is_valid_rbs_const_path(s: &str) -> bool {
+    let mut first = true;
+    for seg in s.split("::") {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut chars = seg.chars();
+        let Some(c0) = chars.next() else {
+            return false;
+        };
+        if !c0.is_ascii_uppercase() {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        first = false;
+    }
+    !first
+}
+
+fn is_valid_rbs_param_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(c0) = chars.next() else {
+        return false;
+    };
+    (c0.is_ascii_lowercase() || c0 == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl TypeRef {
+    pub fn from_rbs_str(raw: &str) -> Self {
+        let s = strip_outer_balanced_parens(raw).trim();
+        if s.is_empty() {
+            return TypeRef::Untyped;
+        }
+        // Top-level union `A | B | ...`
+        let union_parts = split_rbs_top_level(s, '|');
+        if union_parts.len() > 1 {
+            let mut members: Vec<TypeRef> = Vec::new();
+            for p in union_parts {
+                let t = TypeRef::from_rbs_str(p);
+                if t == TypeRef::Untyped {
+                    return TypeRef::Untyped;
+                }
+                match t {
+                    TypeRef::Union(sub) => {
+                        for m in sub {
+                            if !members.contains(&m) {
+                                members.push(m);
+                            }
+                        }
+                    }
+                    other => {
+                        if !members.contains(&other) {
+                            members.push(other);
+                        }
+                    }
+                }
+            }
+            if members.len() == 1 {
+                return members.pop().unwrap();
+            }
+            if members.is_empty() {
+                return TypeRef::Untyped;
+            }
+            return TypeRef::Union(members);
+        }
+        // Nullable suffix `T?`
+        if let Some(base) = s.strip_suffix('?') {
+            let inner = TypeRef::from_rbs_str(base);
+            return match inner {
+                TypeRef::Untyped => TypeRef::Untyped,
+                TypeRef::Nil => TypeRef::Nil,
+                TypeRef::Union(mut ms) => {
+                    if !ms.contains(&TypeRef::Nil) {
+                        ms.push(TypeRef::Nil);
+                    }
+                    TypeRef::Union(ms)
+                }
+                other => TypeRef::Union(vec![other, TypeRef::Nil]),
+            };
+        }
+        let s = s.strip_prefix("::").unwrap_or(s);
+        // Generic `Name[Args...]`
+        if let Some(lb) = s.find('[') {
+            if s.ends_with(']') {
+                let base = s[..lb].trim();
+                let inner = &s[lb + 1..s.len() - 1];
+                if base == "Array" {
+                    let elem = TypeRef::from_rbs_str(inner);
+                    return TypeRef::Array(Box::new(elem));
+                }
+                if base == "Hash" {
+                    let kv = split_rbs_top_level(inner, ',');
+                    if kv.len() == 2 {
+                        return TypeRef::Hash(
+                            Box::new(TypeRef::from_rbs_str(kv[0])),
+                            Box::new(TypeRef::from_rbs_str(kv[1])),
+                        );
+                    }
+                    return TypeRef::Hash(Box::new(TypeRef::Untyped), Box::new(TypeRef::Untyped));
+                }
+                if base == "ActiveRecord::Relation" || base.ends_with("::Relation") {
+                    let elem = TypeRef::from_rbs_str(inner);
+                    if let Some(cls) = elem.concrete_class() {
+                        return TypeRef::Relation(cls.to_string());
+                    }
+                    return TypeRef::Untyped;
+                }
+                return TypeRef::Untyped;
+            }
+        }
+        match s {
+            "nil" | "NilClass" | "void" | "bot" => TypeRef::Nil,
+            "bool" | "boolean" | "TrueClass" | "FalseClass" | "true" | "false" => TypeRef::Bool,
+            "Integer" | "integer" | "int" => TypeRef::Integer,
+            "Float" | "float" => TypeRef::Float,
+            "String" | "string" => TypeRef::String,
+            "ActiveSupport::SafeBuffer" => TypeRef::SafeBuffer,
+            "Symbol" | "symbol" => TypeRef::Symbol,
+            "Date" => TypeRef::Date,
+            "Time" | "DateTime" | "ActiveSupport::TimeWithZone" => TypeRef::Time,
+            "self" | "instance" => TypeRef::SelfInstance,
+            "untyped" | "top" | "Object" | "BasicObject" | "Numeric" | "Comparable"
+            | "Enumerable" | "Kernel" | "Class" | "Module" | "Array" | "Hash" => TypeRef::Untyped,
+            other => {
+                if is_valid_rbs_const_path(other) {
+                    TypeRef::Class(other.to_string())
+                } else {
+                    TypeRef::Untyped
+                }
+            }
+        }
+    }
+}
+
+fn strip_rbs_comment(line: &str) -> &str {
+    // Strip trailing `# ...` outside quotes/backticks.
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_dq && !in_bt => in_sq = !in_sq,
+            '"' if !in_sq && !in_bt => in_dq = !in_dq,
+            '`' if !in_sq && !in_dq => in_bt = !in_bt,
+            '#' if !in_sq && !in_dq && !in_bt => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_rbs_pos_param(raw: &str) -> Option<(TypeRef, String)> {
+    let s = raw.trim().trim_start_matches('?').trim_start_matches('*').trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut last_ws: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            c if c.is_whitespace() && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                last_ws = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let ws = last_ws?;
+    let ty_part = s[..ws].trim();
+    let nm_part = s[ws..].trim().trim_matches('`');
+    if !ty_part.is_empty() && is_valid_rbs_param_name(nm_part) {
+        Some((TypeRef::from_rbs_str(ty_part), nm_part.to_string()))
+    } else {
+        None
+    }
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s[open_idx..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_top_level_arrow(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = depth_paren.saturating_sub(1),
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = depth_bracket.saturating_sub(1),
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = depth_brace.saturating_sub(1),
+            b'-' if bytes[i + 1] == b'>'
+                && depth_paren == 0
+                && depth_bracket == 0
+                && depth_brace == 0 =>
+            {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_rbs_params(params_str: &str) -> Vec<ParamHint> {
+    let mut out = Vec::new();
+    let trimmed = params_str.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    for part in split_rbs_top_level(trimmed, ',') {
+        let p = part.trim();
+        if p.is_empty() || p.starts_with("**") || p.starts_with('&') {
+            continue;
+        }
+        // Keyword param: `name: Type` or `?name: Type`
+        let kw_cand = p.strip_prefix('?').unwrap_or(p);
+        if let Some(colon) = kw_cand.find(':') {
+            // Make sure it's not `::Foo` and the left side is a simple identifier
+            let left = kw_cand[..colon].trim().trim_matches('`');
+            let is_double_colon = kw_cand.as_bytes().get(colon + 1) == Some(&b':');
+            if !is_double_colon && is_valid_rbs_param_name(left) {
+                let ty = TypeRef::from_rbs_str(&kw_cand[colon + 1..]);
+                if ty != TypeRef::Untyped {
+                    out.push(ParamHint {
+                        name: left.to_string(),
+                        kind: "kw".to_string(),
+                        param_type: ty,
+                    });
+                }
+                continue;
+            }
+        }
+        if let Some((ty, nm)) = split_rbs_pos_param(p) {
+            if ty != TypeRef::Untyped {
+                out.push(ParamHint {
+                    name: nm,
+                    kind: "pos".to_string(),
+                    param_type: ty,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_rbs_file_into(src: &str, hints: &mut TypeHints) {
+    // Each stack entry is `Some(full_const_path)` for class/module or `None` for interface.
+    let mut scope_stack: Vec<Option<String>> = Vec::new();
+    for raw_line in src.lines() {
+        let line = strip_rbs_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "end" {
+            scope_stack.pop();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("interface ") {
+            if !rest.trim().ends_with(" end") {
+                scope_stack.push(None);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("class ").or_else(|| line.strip_prefix("module ")) {
+            let is_class = line.starts_with("class ");
+            let single_line_end = rest.trim_end().ends_with(" end");
+            let header = if single_line_end {
+                rest.trim_end().strip_suffix(" end").unwrap_or(rest).trim()
+            } else {
+                rest.trim()
+            };
+            let (name_part, super_part) = if is_class {
+                if let Some(lt) = header.find('<') {
+                    (header[..lt].trim(), Some(header[lt + 1..].trim()))
+                } else {
+                    (header, None)
+                }
+            } else {
+                (header, None)
+            };
+            let clean_name = name_part
+                .split('[')
+                .next()
+                .unwrap_or(name_part)
+                .trim();
+            let is_rooted = clean_name.starts_with("::");
+            let clean_name = clean_name.strip_prefix("::").unwrap_or(clean_name);
+            let full_name = if is_rooted || scope_stack.is_empty() {
+                clean_name.to_string()
+            } else {
+                let mut prefix = String::new();
+                for s in &scope_stack {
+                    if let Some(nm) = s {
+                        prefix = nm.clone();
+                    }
+                }
+                if prefix.is_empty() {
+                    clean_name.to_string()
+                } else {
+                    format!("{}::{}", prefix, clean_name)
+                }
+            };
+            let clean_super = super_part.map(|sp| {
+                sp.split('[')
+                    .next()
+                    .unwrap_or(sp)
+                    .trim()
+                    .strip_prefix("::")
+                    .unwrap_or(sp.trim())
+                    .to_string()
+            });
+            if is_valid_rbs_const_path(&full_name) {
+                let entry = hints.classes.entry(full_name.clone()).or_default();
+                if is_class {
+                    let is_ar = clean_super.as_deref().map_or(false, |s| {
+                        s == "ApplicationRecord"
+                            || s == "ActiveRecord::Base"
+                            || s.ends_with("::ApplicationRecord")
+                    });
+                    if is_ar {
+                        entry.kind = "ar_model".to_string();
+                    } else if entry.kind.is_empty() {
+                        entry.kind = "class".to_string();
+                    }
+                    if entry.superclass.is_none() {
+                        entry.superclass = clean_super;
+                    }
+                } else if entry.kind.is_empty() {
+                    entry.kind = "module".to_string();
+                }
+                if !single_line_end {
+                    scope_stack.push(Some(full_name));
+                }
+            } else if !single_line_end {
+                scope_stack.push(None);
+            }
+            continue;
+        }
+
+        let Some(Some(cur_cls)) = scope_stack.last().cloned() else {
+            continue;
+        };
+
+        // `@ivar: Type`
+        if line.starts_with('@') && !line.starts_with("@@") {
+            if let Some(colon) = line.find(':') {
+                let iv = line[..colon].trim();
+                let ty = TypeRef::from_rbs_str(&line[colon + 1..]);
+                if ty != TypeRef::Untyped {
+                    let entry = hints.classes.entry(cur_cls).or_default();
+                    entry.ivars.entry(iv.to_string()).or_insert(ty);
+                }
+            }
+            continue;
+        }
+
+        // `attr_reader name: Type` / `attr_accessor name: Type`
+        if let Some(rest) = line
+            .strip_prefix("attr_reader ")
+            .or_else(|| line.strip_prefix("attr_accessor "))
+        {
+            if let Some(colon) = rest.find(':') {
+                let mname = rest[..colon].trim().trim_matches('`');
+                let ty = TypeRef::from_rbs_str(&rest[colon + 1..]);
+                if !mname.is_empty() && ty != TypeRef::Untyped {
+                    let entry = hints.classes.entry(cur_cls).or_default();
+                    entry.ivars.entry(format!("@{}", mname)).or_insert_with(|| ty.clone());
+                    entry.methods.instance.entry(mname.to_string()).or_insert(MethodHint {
+                        params: Vec::new(),
+                        return_type: ty,
+                        effects: MethodEffects::default(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        // `def [self.]name: (params) -> ReturnType`
+        if let Some(rest) = line.strip_prefix("def ") {
+            // Find `:` separating method name from signature.
+            // Handle backticked names like `` `checked`: `` and regular names like `foo?:` / `[]=:`.
+            let rest = rest.trim_start();
+            let (raw_name, sig_part) = if let Some(after_bt) = rest.strip_prefix('`') {
+                let Some(end_bt) = after_bt.find('`') else {
+                    continue;
+                };
+                let nm = &after_bt[..end_bt];
+                let after = after_bt[end_bt + 1..].trim_start();
+                let Some(sig) = after.strip_prefix(':') else {
+                    continue;
+                };
+                (nm, sig.trim())
+            } else {
+                // Find first `:` followed by whitespace, `(`, `{`, or `-`.
+                let bytes = rest.as_bytes();
+                let mut colon_pos = None;
+                for i in 0..bytes.len() {
+                    if bytes[i] == b':' {
+                        let next = bytes.get(i + 1).copied();
+                        if matches!(next, None | Some(b' ' | b'\t' | b'(' | b'{' | b'-')) {
+                            colon_pos = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let Some(cp) = colon_pos else { continue };
+                (rest[..cp].trim(), rest[cp + 1..].trim())
+            };
+            let (is_singleton, mname) = if let Some(sn) = raw_name.strip_prefix("self.") {
+                (true, sn.trim().trim_matches('`'))
+            } else if let Some(sn) = raw_name.strip_prefix("self?.") {
+                (true, sn.trim().trim_matches('`'))
+            } else {
+                (false, raw_name.trim_matches('`'))
+            };
+            if mname.is_empty() {
+                continue;
+            }
+            let (params, after_params) = if sig_part.starts_with('(') {
+                if let Some(close) = find_matching_paren(sig_part, 0) {
+                    (parse_rbs_params(&sig_part[1..close]), &sig_part[close + 1..])
+                } else {
+                    (Vec::new(), sig_part)
+                }
+            } else {
+                (Vec::new(), sig_part)
+            };
+            let ret_type = if let Some(arrow) = find_top_level_arrow(after_params) {
+                let rt = TypeRef::from_rbs_str(&after_params[arrow + 2..]);
+                if rt == TypeRef::SelfInstance {
+                    TypeRef::Class(cur_cls.clone())
+                } else {
+                    rt
+                }
+            } else {
+                TypeRef::Untyped
+            };
+            if !params.is_empty() || ret_type != TypeRef::Untyped {
+                let entry = hints.classes.entry(cur_cls).or_default();
+                let table = if is_singleton {
+                    &mut entry.methods.singleton
+                } else {
+                    &mut entry.methods.instance
+                };
+                table.entry(mname.to_string()).or_insert(MethodHint {
+                    params,
+                    return_type: ret_type,
+                    effects: MethodEffects::default(),
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_rbs_signatures_and_lookup() {
+        let rbs = r#"
+class Item < ApplicationRecord
+  attr_reader id: Integer?
+  def title: () -> String
+  def assignee_email: () -> String?
+end
+
+class Snapshot
+  attr_reader item: Item
+  @items: Array[Item]
+  def self.build: (Item item, ?compact: bool) -> instance
+  def render_item: (Item item, format: String) -> Hash[Symbol, untyped]
+  def listed: () -> Array[Item]
+end
+"#;
+        let mut hints = TypeHints {
+            schema_version: 1,
+            generator: "rbs-test".to_string(),
+            classes: HashMap::new(),
+            erb_templates: HashMap::new(),
+        };
+        parse_rbs_file_into(rbs, &mut hints);
+        assert!(hints.is_ar_model("Item"));
+        assert_eq!(hints.resolve_call_return("Item", false, "title", 0), Some(TypeRef::String));
+        assert!(hints.resolve_call_return("Item", false, "assignee_email", 0).unwrap().is_str_or_nil());
+        assert_eq!(
+            hints.resolve_call_return("Snapshot", true, "build", 1).unwrap().concrete_class(),
+            Some("Snapshot")
+        );
+        let ri = hints.lookup_method("Snapshot", false, "render_item").unwrap();
+        assert_eq!(ri.params.len(), 2);
+        assert_eq!(ri.params[0].name, "item");
+        assert_eq!(ri.params[0].param_type, TypeRef::Class("Item".to_string()));
+        assert_eq!(ri.params[1].name, "format");
+        assert_eq!(ri.params[1].param_type, TypeRef::String);
+        assert_eq!(
+            hints.resolve_call_return("Snapshot", false, "listed", 0).unwrap().iter_element_type(),
+            Some(TypeRef::Class("Item".to_string()))
+        );
+        assert_eq!(
+            hints.lookup_ivar("Snapshot", "@item").unwrap().concrete_class(),
+            Some("Item")
+        );
+        assert_eq!(
+            hints.lookup_ivar("Snapshot", "@items").unwrap().iter_element_type(),
+            Some(TypeRef::Class("Item".to_string()))
+        );
+    }
 
     #[test]
     fn parse_schema_v1_and_lookup() {

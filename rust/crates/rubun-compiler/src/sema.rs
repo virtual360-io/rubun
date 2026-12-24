@@ -62,6 +62,8 @@ pub struct MethodInfo<'a> {
     pub forward_only_block_param: Option<String>,
     pub anon_forward_block: bool,
     pub has_non_inlined_block: bool,
+    pub has_inlined_loop: bool,
+    pub non_inlined_blocks_in_loop: usize,
     pub captured_locals: HashSet<String>,
     pub inlined_captured_locals: HashSet<String>,
     pub all_locals: Vec<String>,
@@ -74,6 +76,12 @@ pub struct MethodInfo<'a> {
     pub timestamp_ivar_reader: Option<(Option<String>, String, String)>,
     pub date_ivar_reader: Option<(Option<String>, String)>,
     pub has_nokw_fast_entry: bool,
+    pub has_kwfast_entry: bool,
+    pub kwfast_req_pos: usize,
+    pub kwfast_opt_pos: usize,
+    pub kwfast_kw_names: Vec<String>,
+    pub kwfast_req_kws: Vec<bool>,
+    pub kwfast_has_kwrest: bool,
     pub has_data_new_kw: bool,
     pub has_fused_to_h: bool,
     pub hoist_guard_count: usize,
@@ -220,15 +228,16 @@ fn is_builtin_fast_name(name: &str) -> bool {
     matches!(
         name,
         "!" | "nil?" | "zero?" | "empty?" | "blank?" | "present?" | "presence" | "class" | "name"
-            | "keys" | "values" | "length" | "size" | "bytesize" | "to_s" | "to_i" | "to_sym"
-            | "dup" | "freeze" | "frozen?" | "downcase" | "upcase" | "strip" | "b"
-            | "ascii_only?" | "getbyte" | "setbyte" | "casecmp" | "casecmp?"
-            | "first" | "last" | "pop"
-            | "shift" | "clear" | "-@" | "+@" | "current" | "+" | "-" | "*" | "/" | "%" | "<"
-            | "<=" | ">" | ">=" | "==" | "!=" | "===" | "<<" | ">>" | "&" | "|" | "^" | "[]"
-            | "[]=" | "push" | "concat" | "unshift" | "join" | "key?" | "has_key?" | "delete"
-            | "include?" | "start_with?" | "end_with?" | "fetch" | "is_a?" | "kind_of?" | "equal?"
-            | "respond_to?"
+            | "keys" | "values" | "length" | "size" | "bytesize" | "to_s" | "to_i" | "to_f"
+            | "to_a" | "to_h" | "to_set" | "to_sym" | "dup" | "freeze" | "frozen?" | "downcase"
+            | "upcase" | "strip" | "b" | "ascii_only?" | "getbyte" | "setbyte" | "casecmp"
+            | "casecmp?" | "first" | "last" | "pop" | "shift" | "clear" | "-@" | "+@" | "current"
+            | "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "<<"
+            | ">>" | "&" | "|" | "^" | "[]" | "[]=" | "push" | "concat" | "unshift" | "join"
+            | "key?" | "has_key?" | "delete" | "include?" | "start_with?" | "end_with?" | "fetch"
+            | "is_a?" | "kind_of?" | "equal?" | "respond_to?" | "merge" | "merge!" | "compact"
+            | "compact!" | "flatten" | "uniq" | "reverse" | "sort" | "slice" | "except"
+            | "values_at" | "dig" | "any?" | "positive?" | "negative?" | "abs"
     )
 }
 
@@ -358,16 +367,17 @@ impl<'a> Sema<'a> {
                 continue;
             }
             let (native_ops, ext_calls, has_loop) = self.score_aot_roi(&self.methods[idx]);
-            // Wave 17+46: Promote compact StripDowncase/StripUpcase methods, tight
-            // pure-Ruby byte/string loops, and high-ROI compute loops (native_ops >= 20,
-            // >= 4x external calls) into NativeKernelMethod so YJIT callers enter AOT
-            // directly without dragging thin Rails glue methods out of YJIT dual-mode.
-            if !self.methods[idx].has_non_inlined_block
+            // Wave 17+46+48: Promote tight pure-Ruby byte/string loops, compute loops,
+            // outer-span-wrapped loops, and high-ROI serializers/controllers (including keyword
+            // & vararg methods) into NativeKernelMethod so YJIT callers enter AOT at the boundary
+            // and remain in AOT via `rubun_mt` dual-dispatch without pulling thin glue out of YJIT.
+            if self.methods[idx].non_inlined_blocks_in_loop == 0
                 && !self.methods[idx].has_rescue
                 && !self.methods[idx].uses_super
                 && !self.methods[idx].uses_yield
+                && !self.methods[idx].has_block_param
             {
-                if ext_calls <= 2 {
+                if ext_calls <= 2 && !self.methods[idx].has_non_inlined_block {
                     if self.methods[idx].has_byte_loop_kernel && has_loop {
                         self.methods[idx].has_native_kernel = true;
                         continue;
@@ -377,23 +387,13 @@ impl<'a> Sema<'a> {
                         continue;
                     }
                 }
-                if self.methods[idx].arity_kind == ArityKind::Fixed
-                    && !self.methods[idx].uses_keywords
-                    && has_loop
-                    && native_ops >= 20
-                    && native_ops >= ext_calls * 4
-                {
+                if has_loop && native_ops >= 16 && native_ops >= ext_calls * 2 {
                     self.methods[idx].has_native_kernel = true;
                     continue;
                 }
-                // Wave 47-1c: Promote high-ROI loop-free payload/record builders (multi-key Hash
-                // / String / Data.new_kw builders) into NativeKernelMethod so YJIT callers enter AOT.
                 if !has_loop
                     && (self.methods[idx].has_data_new_kw
-                        || (self.methods[idx].arity_kind == ArityKind::Fixed
-                            && !self.methods[idx].uses_keywords
-                            && native_ops >= 26
-                            && native_ops >= ext_calls * 3))
+                        || (native_ops >= 18 && native_ops >= ext_calls * 2))
                 {
                     self.methods[idx].has_native_kernel = true;
                     continue;
@@ -561,6 +561,7 @@ impl<'a> Sema<'a> {
         };
         struct V<'s> {
             pure_aot: &'s HashSet<String>,
+            aot_names: &'s HashSet<String>,
             typed_aot: &'s HashSet<(String, bool, String)>,
             hints: Option<&'s TypeHints>,
             owner_path: &'s str,
@@ -630,8 +631,20 @@ impl<'a> Sema<'a> {
                 ruby_prism::visit_until_node(self, n);
             }
             fn visit_interpolated_string_node(&mut self, n: &ruby_prism::InterpolatedStringNode<'pr>) {
-                self.native_ops += 4;
+                self.native_ops += 2 + n.parts().len() * 2;
                 ruby_prism::visit_interpolated_string_node(self, n);
+            }
+            fn visit_hash_node(&mut self, n: &ruby_prism::HashNode<'pr>) {
+                self.native_ops += 3 + n.elements().len() * 2;
+                ruby_prism::visit_hash_node(self, n);
+            }
+            fn visit_keyword_hash_node(&mut self, n: &ruby_prism::KeywordHashNode<'pr>) {
+                self.native_ops += 2 + n.elements().len() * 2;
+                ruby_prism::visit_keyword_hash_node(self, n);
+            }
+            fn visit_array_node(&mut self, n: &ruby_prism::ArrayNode<'pr>) {
+                self.native_ops += 2 + n.elements().len();
+                ruby_prism::visit_array_node(self, n);
             }
             fn visit_if_node(&mut self, n: &ruby_prism::IfNode<'pr>) {
                 self.native_ops += 2;
@@ -698,40 +711,48 @@ impl<'a> Sema<'a> {
                     self.native_ops += 16;
                     self.has_loop = true;
                 } else {
-                    let mut has_splat_or_kw = false;
+                    let mut has_splat = false;
+                    let mut has_kw = false;
                     if let Some(args) = n.arguments() {
                         for a in args.arguments().iter() {
-                            if a.as_splat_node().is_some() || a.as_keyword_hash_node().is_some() {
-                                has_splat_or_kw = true;
-                                break;
+                            if a.as_splat_node().is_some() {
+                                has_splat = true;
+                            } else if a.as_keyword_hash_node().is_some() {
+                                has_kw = true;
                             }
                         }
                     }
                     let nm = cid_str(&n.name());
                     let argc = n.arguments().map(|a| a.arguments().len()).unwrap_or(0);
-                    let typed_native = if !has_splat_or_kw && n.block().is_none() {
-                        if let Some(hints) = self.hints {
-                            if let Some(rn) = n.receiver() {
-                                if let Some(cp) = crate::ast_util::resolve_const_path_str(&[], &rn) {
-                                    self.typed_aot.contains(&(cp.clone(), true, nm.to_string()))
-                                        || (argc == 1
-                                            && ((cp == "ERB::Escape" && nm == "html_escape")
-                                                || (cp == "CGI" && nm == "escapeHTML")))
-                                } else if let Some(rcls) = self.infer_recv_class(&rn) {
+                    let static_aot_target = if !has_splat && n.block().is_none() {
+                        if let Some(rn) = n.receiver() {
+                            if rn.as_self_node().is_some() && !self.owner_path.is_empty() {
+                                self.typed_aot
+                                    .contains(&(self.owner_path.to_string(), self.is_singleton, nm.to_string()))
+                                    || (!self.is_singleton
+                                        && argc == 0
+                                        && self.hints.is_some_and(|h| h.lookup_ar_column(self.owner_path, nm).is_some()))
+                            } else if let Some(cp) = crate::ast_util::resolve_const_path_str(&[], &rn) {
+                                self.typed_aot.contains(&(cp.clone(), true, nm.to_string()))
+                                    || (argc == 1
+                                        && ((cp == "ERB::Escape" && nm == "html_escape")
+                                            || (cp == "CGI" && nm == "escapeHTML")))
+                            } else if let Some(hints) = self.hints {
+                                if let Some(rcls) = self.infer_recv_class(&rn) {
                                     self.typed_aot.contains(&(rcls.clone(), false, nm.to_string()))
                                         || (argc == 0 && hints.lookup_ar_column(&rcls, nm).is_some())
                                 } else {
                                     false
                                 }
-                            } else if !self.owner_path.is_empty() {
-                                self.typed_aot
-                                    .contains(&(self.owner_path.to_string(), self.is_singleton, nm.to_string()))
-                                    || (!self.is_singleton
-                                        && argc == 0
-                                        && hints.lookup_ar_column(self.owner_path, nm).is_some())
                             } else {
                                 false
                             }
+                        } else if !self.owner_path.is_empty() {
+                            self.typed_aot
+                                .contains(&(self.owner_path.to_string(), self.is_singleton, nm.to_string()))
+                                || (!self.is_singleton
+                                    && argc == 0
+                                    && self.hints.is_some_and(|h| h.lookup_ar_column(self.owner_path, nm).is_some()))
                         } else {
                             false
                         }
@@ -742,12 +763,21 @@ impl<'a> Sema<'a> {
                         self.ext_calls += 2;
                     } else if matches!(nm, "send" | "public_send" | "__send__") {
                         self.ext_calls += 3;
-                    } else if has_splat_or_kw {
+                    } else if has_splat {
                         self.ext_calls += 3;
+                    } else if has_kw {
+                        if static_aot_target {
+                            self.native_ops += 2;
+                        } else {
+                            self.ext_calls += 2;
+                        }
                     } else if n.receiver().is_some() && is_builtin_fast_name(nm) {
                         self.native_ops += 3;
-                    } else if typed_native || self.pure_aot.contains(nm) {
+                    } else if static_aot_target || self.pure_aot.contains(nm) {
                         self.native_ops += 2;
+                    } else if n.receiver().is_some() && n.block().is_none() && argc <= 1 && self.aot_names.contains(nm) {
+                        // Known AOT method/getter resolved via rubun_mt IC in ~1.5ns (no CRuby frame)
+                        self.native_ops += 1;
                     } else {
                         self.ext_calls += 1;
                     }
@@ -767,6 +797,7 @@ impl<'a> Sema<'a> {
         }
         let mut v = V {
             pure_aot: &self.pure_aot_method_names,
+            aot_names: &self.aot_method_names,
             typed_aot: &self.typed_aot_methods,
             hints: self.type_hints,
             owner_path: &m.owner_path,
@@ -835,6 +866,57 @@ impl<'a> Sema<'a> {
                 if (matches!(m.arity_kind, ArityKind::Fixed | ArityKind::MemoIvarReader)
                     || m.has_nokw_fast_entry)
                     && m.fixed_arity != argc
+                {
+                    return None;
+                }
+                return Some(m);
+            }
+            cur = self.class_parents.get(c).map(|s| s.as_str());
+        }
+        None
+    }
+
+    pub fn resolve_static_singleton_kw(
+        &self,
+        owner_path: &str,
+        name: &str,
+    ) -> Option<&MethodInfo<'a>> {
+        let idx = *self.singleton_registry.get(owner_path)?.get(name)?;
+        let m = &self.methods[idx];
+        if m.ambiguous
+            || m.conditional
+            || m.needs_cfunc_frame
+            || m.arity_kind != ArityKind::CrubyFrame
+            || !m.has_kwfast_entry
+            || !(m.has_native_kernel || m.has_nokw_fast_entry || !self.abi_cost_model)
+        {
+            return None;
+        }
+        Some(m)
+    }
+
+    pub fn resolve_static_instance_kw(
+        &self,
+        owner_path: &str,
+        name: &str,
+    ) -> Option<&MethodInfo<'a>> {
+        if owner_path.is_empty() || self.subclass_overrides(owner_path, name) {
+            return None;
+        }
+        let mut cur: Option<&str> = Some(owner_path);
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(c) = cur {
+            if !visited.insert(c) {
+                break;
+            }
+            if let Some(&idx) = self.instance_registry.get(c).and_then(|m| m.get(name)) {
+                let m = &self.methods[idx];
+                if m.ambiguous
+                    || m.conditional
+                    || m.needs_cfunc_frame
+                    || m.arity_kind != ArityKind::CrubyFrame
+                    || !m.has_kwfast_entry
+                    || !(m.has_native_kernel || m.has_nokw_fast_entry || !self.abi_cost_model)
                 {
                     return None;
                 }
@@ -1215,6 +1297,8 @@ impl<'a> Sema<'a> {
             forward_only_block_param: None,
             anon_forward_block: false,
             has_non_inlined_block: false,
+            has_inlined_loop: false,
+            non_inlined_blocks_in_loop: 0,
             captured_locals: HashSet::new(),
             inlined_captured_locals: HashSet::new(),
             all_locals,
@@ -1227,6 +1311,12 @@ impl<'a> Sema<'a> {
             timestamp_ivar_reader: None,
             date_ivar_reader: None,
             has_nokw_fast_entry: false,
+            has_kwfast_entry: false,
+            kwfast_req_pos: 0,
+            kwfast_opt_pos: 0,
+            kwfast_kw_names: Vec::new(),
+            kwfast_req_kws: Vec::new(),
+            kwfast_has_kwrest: false,
             has_data_new_kw: false,
             has_fused_to_h: false,
             hoist_guard_count: 0,
@@ -1399,7 +1489,8 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     info.has_block_param = has_block_param;
 
     if let Some(body) = node.body() {
-        if let Some(fb) = scan_body(info, &body, 0, false, false, false, &HashSet::new()) {
+        let empty = HashSet::new();
+        if let Some(fb) = scan_body(info, &body, 0, 0, false, false, false, &empty, &empty) {
             if abi_cost_model {
                 if let Some(iv_name) = single_memo_ivar_name(&node) {
                     info.arity_kind = ArityKind::MemoIvarReader;
@@ -1423,9 +1514,10 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     }
 
     if let Some(ref p) = params {
+        let empty = HashSet::new();
         for opt in p.optionals().iter() {
             if let Some(op) = opt.as_optional_parameter_node() {
-                if let Some(fb) = scan_body(info, &op.value(), 0, false, false, false, &HashSet::new()) {
+                if let Some(fb) = scan_body(info, &op.value(), 0, 0, false, false, false, &empty, &empty) {
                     info.arity_kind = ArityKind::YarvFallback;
                     info.fallback_reason = Some(fb);
                     return;
@@ -1434,7 +1526,7 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
         }
         for kw in p.keywords().iter() {
             if let Some(ok) = kw.as_optional_keyword_parameter_node() {
-                if let Some(fb) = scan_body(info, &ok.value(), 0, false, false, false, &HashSet::new()) {
+                if let Some(fb) = scan_body(info, &ok.value(), 0, 0, false, false, false, &empty, &empty) {
                     info.arity_kind = ArityKind::YarvFallback;
                     info.fallback_reason = Some(fb);
                     return;
@@ -1471,7 +1563,9 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
         let keep_block_kernel = info.view_stream_count >= 3
             || info.has_to_enum_scan_kernel
             || info.has_data_new_kw
-            || info.has_fused_to_h;
+            || info.has_fused_to_h
+            || (info.non_inlined_blocks_in_loop == 0
+                && (info.has_inlined_loop || info.has_native_kernel));
         let abi_fb = if !info.captured_locals.is_empty() && !keep_block_kernel {
             Some("abi_cost:closure_env")
         } else if info.has_block_param
@@ -1536,6 +1630,47 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             info.has_nokw_fast_entry = true;
             info.fixed_arity = pos_count;
         }
+        // Wave 48-2: Static `_kwfast` companion for zero-Hash keyword devirtualization!
+        if info.uses_keywords
+            && !info.uses_super
+            && !info.uses_yield
+            && !info.has_block_param
+            && !info.needs_cfunc_frame
+            && !info.has_rescue
+            && !has_rest
+            && !has_posts
+            && pos_count <= 4
+        {
+            if let Some(ref p) = params {
+                let mut kw_names: Vec<String> = Vec::new();
+                let mut req_kws: Vec<bool> = Vec::new();
+                let mut kw_ok = true;
+                for kw in p.keywords().iter() {
+                    if let Some(rk) = kw.as_required_keyword_parameter_node() {
+                        kw_names.push(cid_string(rk.name()));
+                        req_kws.push(true);
+                    } else if let Some(ok) = kw.as_optional_keyword_parameter_node() {
+                        kw_names.push(cid_string(ok.name()));
+                        req_kws.push(false);
+                    } else {
+                        kw_ok = false;
+                        break;
+                    }
+                }
+                let has_kwr = p
+                    .keyword_rest()
+                    .and_then(|k| k.as_keyword_rest_parameter_node())
+                    .is_some();
+                if kw_ok && !kw_names.is_empty() && pos_count + kw_names.len() <= 10 {
+                    info.has_kwfast_entry = true;
+                    info.kwfast_req_pos = req_count;
+                    info.kwfast_opt_pos = opt_count;
+                    info.kwfast_kw_names = kw_names;
+                    info.kwfast_req_kws = req_kws;
+                    info.kwfast_has_kwrest = has_kwr;
+                }
+            }
+        }
     } else if !has_opt && !has_rest && req_count <= 6 {
         info.arity_kind = ArityKind::Fixed;
         info.fixed_arity = req_count;
@@ -1578,18 +1713,22 @@ fn scan_body<'a>(
     info: &mut MethodInfo<'a>,
     node: &Node<'a>,
     block_depth: usize,
+    loop_depth: usize,
     in_non_inlined_block: bool,
     in_lambda: bool,
     in_any_block: bool,
-    outer_block_locals: &HashSet<String>,
+    outer_c_block_locals: &HashSet<String>,
+    same_fn_block_locals: &HashSet<String>,
 ) -> Option<String> {
     struct BodyScanner<'m, 'a> {
         info: &'m mut MethodInfo<'a>,
         block_depth: usize,
+        loop_depth: usize,
         in_non_inlined_block: bool,
         in_lambda: bool,
         in_any_block: bool,
-        outer_block_locals: &'m HashSet<String>,
+        outer_c_block_locals: &'m HashSet<String>,
+        same_fn_block_locals: &'m HashSet<String>,
         fallback: Option<String>,
     }
 
@@ -1804,12 +1943,31 @@ fn scan_body<'a>(
                 self.info.reads_backref = true;
             }
         }
+        fn visit_while_node(&mut self, n: &ruby_prism::WhileNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            self.info.has_inlined_loop = true;
+            self.loop_depth += 1;
+            ruby_prism::visit_while_node(self, n);
+            self.loop_depth -= 1;
+        }
+        fn visit_until_node(&mut self, n: &ruby_prism::UntilNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            self.info.has_inlined_loop = true;
+            self.loop_depth += 1;
+            ruby_prism::visit_until_node(self, n);
+            self.loop_depth -= 1;
+        }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             if self.fallback.is_some() {
                 return;
             }
             if let Some((cl_call, blk)) = match_chunked_caller_locations_find(n) {
                 self.info.has_native_kernel = true;
+                self.info.has_inlined_loop = true;
                 self.info.needs_cfunc_frame = true;
                 if let Some(a) = cl_call.arguments() {
                     self.visit(&a.as_node());
@@ -1821,9 +1979,11 @@ fn scan_body<'a>(
                     self.info,
                     &blk,
                     self.block_depth + 1,
+                    self.loop_depth + 1,
                     self.in_non_inlined_block,
                     false,
-                    self.outer_block_locals,
+                    self.outer_c_block_locals,
+                    self.same_fn_block_locals,
                 );
                 return;
             }
@@ -1842,10 +2002,8 @@ fn scan_body<'a>(
                 self.info.has_native_kernel = true;
             }
             if is_wave44_to_enum_scan_chain(n).is_some() {
-                if !self.info.uses_keywords {
-                    self.info.has_native_kernel = true;
-                    self.info.has_to_enum_scan_kernel = true;
-                }
+                self.info.has_native_kernel = true;
+                self.info.has_to_enum_scan_kernel = true;
             }
             if is_wave35_fused_to_h(n) {
                 self.info.has_fused_to_h = true;
@@ -1858,9 +2016,7 @@ fn scan_body<'a>(
                 || is_wave36_data_new_kw(n)
                 || is_wave36_str_scan_call(n)
             {
-                if !self.info.uses_keywords {
-                    self.info.has_native_kernel = true;
-                }
+                self.info.has_native_kernel = true;
             }
             if is_wave35_view_stream_append(n) {
                 self.info.view_stream_count += 1;
@@ -1942,8 +2098,13 @@ fn scan_body<'a>(
             }
             if let Some(blk) = n.block().and_then(|b| b.as_block_node()) {
                 let inlined = can_inline_block_call(n);
-                if !inlined {
+                if inlined {
+                    self.info.has_inlined_loop = true;
+                } else {
                     self.info.has_non_inlined_block = true;
+                    if self.loop_depth > 0 {
+                        self.info.non_inlined_blocks_in_loop += 1;
+                    }
                 }
                 let is_lam_call = cid_str(&n.name()) == "lambda"
                     && n.arguments().is_none()
@@ -1965,13 +2126,22 @@ fn scan_body<'a>(
                         return;
                     }
                 }
+                let (next_c_outer, next_same_fn) = if inlined {
+                    (self.outer_c_block_locals.clone(), self.same_fn_block_locals.clone())
+                } else {
+                    let mut c_out = self.outer_c_block_locals.clone();
+                    c_out.extend(self.same_fn_block_locals.iter().cloned());
+                    (c_out, HashSet::new())
+                };
                 self.fallback = scan_block(
                     self.info,
                     &blk,
                     self.block_depth + 1,
+                    self.loop_depth + if inlined { 1 } else { 0 },
                     self.in_non_inlined_block || !inlined,
                     is_lam_call,
-                    self.outer_block_locals,
+                    &next_c_outer,
+                    &next_same_fn,
                 );
                 return;
             }
@@ -1982,11 +2152,17 @@ fn scan_body<'a>(
                 return;
             }
             self.info.has_non_inlined_block = true;
+            if self.loop_depth > 0 {
+                self.info.non_inlined_blocks_in_loop += 1;
+            }
+            let mut c_out = self.outer_c_block_locals.clone();
+            c_out.extend(self.same_fn_block_locals.iter().cloned());
             self.fallback = scan_lambda(
                 self.info,
                 n,
                 self.block_depth + 1,
-                self.outer_block_locals,
+                self.loop_depth,
+                &c_out,
             );
         }
         fn visit_multi_target_node(&mut self, n: &ruby_prism::MultiTargetNode<'pr>) {
@@ -2016,8 +2192,11 @@ fn scan_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            if self.in_any_block && self.outer_block_locals.contains(name) {
+            if self.in_any_block && self.outer_c_block_locals.contains(name) {
                 self.fallback = Some("nested_block_capture".to_string());
+                return;
+            }
+            if self.in_any_block && self.same_fn_block_locals.contains(name) {
                 return;
             }
             if self.in_any_block && self.info.all_locals.iter().any(|l| l == name) {
@@ -2033,10 +2212,12 @@ fn scan_body<'a>(
     let mut scanner = BodyScanner {
         info,
         block_depth,
+        loop_depth,
         in_non_inlined_block,
         in_lambda,
         in_any_block,
-        outer_block_locals,
+        outer_c_block_locals,
+        same_fn_block_locals,
         fallback: None,
     };
     scanner.visit(node);
@@ -2073,9 +2254,11 @@ fn scan_block<'a>(
     info: &mut MethodInfo<'a>,
     bnode: &BlockNode<'a>,
     block_depth: usize,
+    loop_depth: usize,
     non_inlined: bool,
     is_lambda: bool,
-    outer_block_locals: &HashSet<String>,
+    outer_c_block_locals: &HashSet<String>,
+    same_fn_block_locals: &HashSet<String>,
 ) -> Option<String> {
     if let Some(fb) = validate_block_params(bnode.parameters()) {
         return Some(fb);
@@ -2087,9 +2270,11 @@ fn scan_block<'a>(
             info,
             &body,
             block_depth,
+            loop_depth,
             non_inlined,
             is_lambda,
-            outer_block_locals,
+            outer_c_block_locals,
+            same_fn_block_locals,
             &own_locals,
         ),
         None => None,
@@ -2100,21 +2285,25 @@ fn scan_lambda<'a>(
     info: &mut MethodInfo<'a>,
     lnode: &LambdaNode<'a>,
     block_depth: usize,
-    outer_block_locals: &HashSet<String>,
+    loop_depth: usize,
+    outer_c_block_locals: &HashSet<String>,
 ) -> Option<String> {
     if let Some(fb) = validate_block_params(lnode.parameters()) {
         return Some(fb);
     }
     let all_set: HashSet<String> = info.all_locals.iter().cloned().collect();
     let own_locals = extract_lambda_own_locals(lnode, &all_set);
+    let empty = HashSet::new();
     match lnode.body() {
         Some(body) => scan_block_body(
             info,
             &body,
             block_depth,
+            loop_depth,
             true,
             true,
-            outer_block_locals,
+            outer_c_block_locals,
+            &empty,
             &own_locals,
         ),
         None => None,
@@ -2125,17 +2314,21 @@ fn scan_block_body<'a>(
     info: &mut MethodInfo<'a>,
     node: &Node<'a>,
     block_depth: usize,
+    loop_depth: usize,
     non_inlined: bool,
     is_lambda: bool,
-    outer_block_locals: &HashSet<String>,
+    outer_c_block_locals: &HashSet<String>,
+    same_fn_block_locals: &HashSet<String>,
     cur_block_locals: &HashSet<String>,
 ) -> Option<String> {
     struct BlockScanner<'m, 'a> {
         info: &'m mut MethodInfo<'a>,
         block_depth: usize,
+        loop_depth: usize,
         non_inlined: bool,
         is_lambda: bool,
-        outer_block_locals: &'m HashSet<String>,
+        outer_c_block_locals: &'m HashSet<String>,
+        same_fn_block_locals: &'m HashSet<String>,
         cur_block_locals: &'m HashSet<String>,
         fallback: Option<String>,
     }
@@ -2145,12 +2338,12 @@ fn scan_block_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            if self.outer_block_locals.contains(name) {
-                if self.non_inlined {
-                    self.fallback = Some("nested_block_capture".to_string());
-                    return;
-                }
-                // Both outer and current blocks are inlined in the same Rust frame;
+            if self.outer_c_block_locals.contains(name) {
+                self.fallback = Some("nested_block_capture".to_string());
+                return;
+            }
+            if self.same_fn_block_locals.contains(name) {
+                // Both outer and current blocks live in the same Rust fn frame;
                 // emit_inlined_fallback packs ctx.block_locals lazily if the cold else runs.
                 return;
             }
@@ -2320,12 +2513,31 @@ fn scan_block_body<'a>(
                 self.info.reads_backref = true;
             }
         }
+        fn visit_while_node(&mut self, n: &ruby_prism::WhileNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            self.info.has_inlined_loop = true;
+            self.loop_depth += 1;
+            ruby_prism::visit_while_node(self, n);
+            self.loop_depth -= 1;
+        }
+        fn visit_until_node(&mut self, n: &ruby_prism::UntilNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            self.info.has_inlined_loop = true;
+            self.loop_depth += 1;
+            ruby_prism::visit_until_node(self, n);
+            self.loop_depth -= 1;
+        }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             if self.fallback.is_some() {
                 return;
             }
             if let Some((cl_call, blk)) = match_chunked_caller_locations_find(n) {
                 self.info.has_native_kernel = true;
+                self.info.has_inlined_loop = true;
                 self.info.needs_cfunc_frame = true;
                 if let Some(a) = cl_call.arguments() {
                     self.visit(&a.as_node());
@@ -2333,15 +2545,17 @@ fn scan_block_body<'a>(
                         return;
                     }
                 }
-                let mut combined = self.outer_block_locals.clone();
-                combined.extend(self.cur_block_locals.iter().cloned());
+                let mut same_fn = self.same_fn_block_locals.clone();
+                same_fn.extend(self.cur_block_locals.iter().cloned());
                 self.fallback = scan_block(
                     self.info,
                     &blk,
                     self.block_depth + 1,
+                    self.loop_depth + 1,
                     self.non_inlined,
                     false,
-                    &combined,
+                    self.outer_c_block_locals,
+                    &same_fn,
                 );
                 return;
             }
@@ -2360,10 +2574,8 @@ fn scan_block_body<'a>(
                 self.info.has_native_kernel = true;
             }
             if is_wave44_to_enum_scan_chain(n).is_some() {
-                if !self.info.uses_keywords {
-                    self.info.has_native_kernel = true;
-                    self.info.has_to_enum_scan_kernel = true;
-                }
+                self.info.has_native_kernel = true;
+                self.info.has_to_enum_scan_kernel = true;
             }
             if is_wave35_fused_to_h(n) {
                 self.info.has_fused_to_h = true;
@@ -2376,9 +2588,7 @@ fn scan_block_body<'a>(
                 || is_wave36_data_new_kw(n)
                 || is_wave36_str_scan_call(n)
             {
-                if !self.info.uses_keywords {
-                    self.info.has_native_kernel = true;
-                }
+                self.info.has_native_kernel = true;
             }
             if is_wave35_view_stream_append(n) {
                 self.info.view_stream_count += 1;
@@ -2432,6 +2642,14 @@ fn scan_block_body<'a>(
             }
             if let Some(blk) = n.block().and_then(|b| b.as_block_node()) {
                 let inlined = can_inline_block_call(n);
+                if inlined {
+                    self.info.has_inlined_loop = true;
+                } else {
+                    self.info.has_non_inlined_block = true;
+                    if self.loop_depth > 0 {
+                        self.info.non_inlined_blocks_in_loop += 1;
+                    }
+                }
                 let is_lam_call = cid_str(&n.name()) == "lambda"
                     && n.arguments().is_none()
                     && match n.receiver() {
@@ -2452,15 +2670,25 @@ fn scan_block_body<'a>(
                         return;
                     }
                 }
-                let mut combined = self.outer_block_locals.clone();
-                combined.extend(self.cur_block_locals.iter().cloned());
+                let (next_c_outer, next_same_fn) = if inlined {
+                    let mut same = self.same_fn_block_locals.clone();
+                    same.extend(self.cur_block_locals.iter().cloned());
+                    (self.outer_c_block_locals.clone(), same)
+                } else {
+                    let mut c_out = self.outer_c_block_locals.clone();
+                    c_out.extend(self.same_fn_block_locals.iter().cloned());
+                    c_out.extend(self.cur_block_locals.iter().cloned());
+                    (c_out, HashSet::new())
+                };
                 self.fallback = scan_block(
                     self.info,
                     &blk,
                     self.block_depth + 1,
+                    self.loop_depth + if inlined { 1 } else { 0 },
                     self.non_inlined || !inlined,
                     is_lam_call,
-                    &combined,
+                    &next_c_outer,
+                    &next_same_fn,
                 );
                 return;
             }
@@ -2498,9 +2726,14 @@ fn scan_block_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            let mut combined = self.outer_block_locals.clone();
-            combined.extend(self.cur_block_locals.iter().cloned());
-            self.fallback = scan_lambda(self.info, n, self.block_depth + 1, &combined);
+            self.info.has_non_inlined_block = true;
+            if self.loop_depth > 0 {
+                self.info.non_inlined_blocks_in_loop += 1;
+            }
+            let mut c_out = self.outer_c_block_locals.clone();
+            c_out.extend(self.same_fn_block_locals.iter().cloned());
+            c_out.extend(self.cur_block_locals.iter().cloned());
+            self.fallback = scan_lambda(self.info, n, self.block_depth + 1, self.loop_depth, &c_out);
         }
         fn visit_multi_target_node(&mut self, n: &ruby_prism::MultiTargetNode<'pr>) {
             if self.fallback.is_some() {
@@ -2527,9 +2760,11 @@ fn scan_block_body<'a>(
     let mut scanner = BlockScanner {
         info,
         block_depth,
+        loop_depth,
         non_inlined,
         is_lambda,
-        outer_block_locals,
+        outer_c_block_locals,
+        same_fn_block_locals,
         cur_block_locals,
         fallback: None,
     };
