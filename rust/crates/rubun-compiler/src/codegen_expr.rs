@@ -4904,7 +4904,7 @@ impl<'a> Codegen<'a> {
         let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
         bl_sorted.sort();
         let mid = self.intern_id(m);
-        let _ = writeln!(ctx.out, "    if rb_method_basic_definition_p(rb_mKernel, {mid}) != 0 {{");
+        let _ = writeln!(ctx.out, "    if rb_method_basic_definition_p(rb_class_of({recv}), {mid}) != 0 {{");
         let _ = writeln!(ctx.out, "        {res} = {recv};");
         let _ = writeln!(ctx.out, "        {brk_lbl}: {{");
         for lv in &bl_sorted {
