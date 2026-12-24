@@ -1124,7 +1124,7 @@ unsafe fn ms_val_deeply_immutable(v: VALUE, depth: u8) -> bool {
         rb_hash_foreach(v, hash_imm32_cb, &mut acc as *mut HashImmAcc32 as VALUE);
         return acc.ok;
     }
-    if !nil_p(C_RUBY_DATA32) && rb_type_p(v, RUBY_T_STRUCT) && rtest(rb_obj_is_kind_of(v, C_RUBY_DATA32)) {
+    if rb_type_p(v, RUBY_T_STRUCT) && is_ruby_data_cls45(cls) {
         let sz_v = rb_struct_size(v);
         if !fixnum_p(sz_v) {
             return false;
@@ -1599,6 +1599,202 @@ unsafe extern "C" fn rubun_ms_read_multi(argc: c_int, argv: *const VALUE, self_v
         }
     }
     call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv)
+}
+
+static mut UM_ORIG_MS_FETCH46: VALUE = QNIL;
+static mut UM_ORIG_MS_FETCH_STR46: VALUE = QNIL;
+static mut UM_ORIG_MS_INCR_STR46: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_ms_fetch46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if (argc == 1 || argc == 2) && rb_block_given_p() != 0 {
+        let key_v = *argv;
+        if exact_str_p(key_v) {
+            let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
+            if exact_ary_p(shards) {
+                let scnt = rarray_len(shards) as usize;
+                if scnt > 0 {
+                    let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
+                    let s = ms_shard_index(kb, scnt);
+                    let shard = rarray_aref(shards, s as isize);
+                    if exact_hash_p(shard) {
+                        let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                        if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                            let exp = rarray_aref(entry, 1);
+                            let expired_opt = if nil_p(exp) {
+                                Some(false)
+                            } else if rb_float_type_p(exp) {
+                                Some(ms_now_secs() >= rfloat_value(exp))
+                            } else if fixnum_p(exp) {
+                                Some(ms_now_secs() >= (fix2long(exp) as f64))
+                            } else {
+                                None
+                            };
+                            if let Some(expired) = expired_opt {
+                                if !expired {
+                                    let encoded = rarray_aref(entry, 0);
+                                    if !nil_p(encoded) {
+                                        return ms_decode_fast(self_val, encoded);
+                                    }
+                                }
+                            } else {
+                                return call_orig_um_kw(UM_ORIG_MS_FETCH46, self_val, argc, argv);
+                            }
+                        }
+                        let val = rb_yield_values2(0, ptr::null());
+                        if argc == 2 {
+                            let av = [key_v, val, *argv.add(1)];
+                            let _ = rubun_ms_write(3, av.as_ptr(), self_val);
+                        } else {
+                            let av = [key_v, val];
+                            let _ = rubun_ms_write(2, av.as_ptr(), self_val);
+                        }
+                        return val;
+                    }
+                }
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_MS_FETCH46, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_ms_fetch_str46(self_val: VALUE, key_v: VALUE, ttl_v: VALUE) -> VALUE {
+    if exact_str_p(key_v) && rb_block_given_p() != 0 {
+        let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
+        if exact_ary_p(shards) {
+            let scnt = rarray_len(shards) as usize;
+            if scnt > 0 {
+                let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
+                let s = ms_shard_index(kb, scnt);
+                let shard = rarray_aref(shards, s as isize);
+                if exact_hash_p(shard) {
+                    let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                    if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                        let exp = rarray_aref(entry, 1);
+                        let expired_opt = if nil_p(exp) {
+                            Some(false)
+                        } else if rb_float_type_p(exp) {
+                            Some(ms_now_secs() >= rfloat_value(exp))
+                        } else if fixnum_p(exp) {
+                            Some(ms_now_secs() >= (fix2long(exp) as f64))
+                        } else {
+                            None
+                        };
+                        if let Some(false) = expired_opt {
+                            let encoded = rarray_aref(entry, 0);
+                            if !nil_p(encoded) {
+                                return ms_decode_fast(self_val, encoded);
+                            }
+                        }
+                    }
+                    let val = rb_yield_values2(0, ptr::null());
+                    if fixnum_p(ttl_v) && fix2long(ttl_v) > 0 {
+                        let opts = rb_hash_new_capa(1);
+                        rb_hash_aset(opts, SYM_EXPIRES_IN, ttl_v);
+                        let av = [key_v, val, opts];
+                        let _ = rubun_ms_write(3, av.as_ptr(), self_val);
+                    } else if fixnum_p(ttl_v) {
+                        let av = [key_v, val];
+                        let _ = rubun_ms_write(2, av.as_ptr(), self_val);
+                    } else {
+                        let t_i = rb_funcallv(ttl_v, ID_TO_I41, 0, ptr::null());
+                        if fixnum_p(t_i) && fix2long(t_i) > 0 {
+                            let opts = rb_hash_new_capa(1);
+                            rb_hash_aset(opts, SYM_EXPIRES_IN, t_i);
+                            let av = [key_v, val, opts];
+                            let _ = rubun_ms_write(3, av.as_ptr(), self_val);
+                        } else {
+                            let av = [key_v, val];
+                            let _ = rubun_ms_write(2, av.as_ptr(), self_val);
+                        }
+                    }
+                    return val;
+                }
+            }
+        }
+    }
+    let av = [key_v, ttl_v];
+    call_orig_um_kw(UM_ORIG_MS_FETCH_STR46, self_val, 2, av.as_ptr())
+}
+
+unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amount_v: VALUE, ttl_v: VALUE) -> VALUE {
+    if exact_str_p(key_v) && fixnum_p(amount_v) && fixnum_p(ttl_v) {
+        let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
+        let mutexes = rb_ivar_get(self_val, IV_MS_MUTEXES32);
+        if exact_ary_p(shards) && exact_ary_p(mutexes) {
+            let scnt = rarray_len(shards) as usize;
+            if scnt > 0 && scnt == rarray_len(mutexes) as usize {
+                let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
+                let s = ms_shard_index(kb, scnt);
+                let shard = rarray_aref(shards, s as isize);
+                let mutex = rarray_aref(mutexes, s as isize);
+                if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
+                    let amt = fix2long(amount_v);
+                    let ttl = fix2long(ttl_v);
+                    let now = ms_now_secs();
+                    let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                    let mut live_n: Option<(i64, VALUE)> = None;
+                    if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                        let exp = rarray_aref(entry, 1);
+                        let expired = if nil_p(exp) {
+                            false
+                        } else if rb_float_type_p(exp) {
+                            now >= rfloat_value(exp)
+                        } else if fixnum_p(exp) {
+                            now >= (fix2long(exp) as f64)
+                        } else {
+                            true
+                        };
+                        if !expired {
+                            let enc = rarray_aref(entry, 0);
+                            if exact_str_p(enc) {
+                                let eb = std::slice::from_raw_parts(rstring_ptr(enc), rstring_len(enc) as usize);
+                                let mut cur: i64 = 0;
+                                let mut neg = false;
+                                let mut bi = 0usize;
+                                if bi < eb.len() && eb[bi] == b'-' { neg = true; bi += 1; }
+                                while bi < eb.len() && eb[bi].is_ascii_digit() {
+                                    cur = cur.wrapping_mul(10).wrapping_add((eb[bi] - b'0') as i64);
+                                    bi += 1;
+                                }
+                                if neg { cur = -cur; }
+                                live_n = Some((cur, exp));
+                            }
+                        }
+                    }
+                    let (new_n, new_exp) = match live_n {
+                        Some((cur, exp)) => (cur.wrapping_add(amt), exp),
+                        None => (amt, if ttl > 0 { rb_float_new(now + (ttl as f64)) } else { QNIL }),
+                    };
+                    let mut num_buf = [0u8; 24];
+                    let n_str_bytes = fmt_i64_stack(new_n, &mut num_buf);
+                    let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
+                    let pair = [fstr, new_exp];
+                    let new_entry = rb_ary_new_from_values(2, pair.as_ptr());
+                    if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
+                        rb_hash_aset(shard, key_v, new_entry);
+                        rb_mutex_unlock(mutex);
+                        return long2num(new_n);
+                    }
+                    let av = [shard, key_v, new_entry];
+                    let mut state: c_int = 0;
+                    struct IncStoreArgs { self_val: VALUE, av: [VALUE; 3] }
+                    unsafe extern "C" fn inc_store_cb(arg: VALUE) -> VALUE {
+                        let sa = &*(arg as *const IncStoreArgs);
+                        rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
+                    }
+                    let sa = IncStoreArgs { self_val, av };
+                    rb_protect(inc_store_cb, &sa as *const IncStoreArgs as VALUE, &mut state);
+                    rb_mutex_unlock(mutex);
+                    if state != 0 {
+                        rb_jump_tag(state);
+                    }
+                    return long2num(new_n);
+                }
+            }
+        }
+    }
+    let av = [key_v, amount_v, ttl_v];
+    call_orig_um_kw(UM_ORIG_MS_INCR_STR46, self_val, 3, av.as_ptr())
 }
 
 /* ============================================================================
@@ -6725,6 +6921,7 @@ struct HydrateOp {
 }
 
 struct FullModelPlan {
+    ncols: usize,
     ops: Vec<HydrateOp>,
     qname_str: VALUE,
     cols_sql_prefix: Vec<u8>,
@@ -6748,6 +6945,7 @@ struct SelectedPlanCacheEntry {
     proto_sid: u32,
     slot_raw_row: i32,
     slot_raw_cols: i32,
+    slot_selected_aliases: i32,
     stamp_enabled: bool,
     stamp_root_sid: u32,
     stamp_template: Vec<VALUE>,
@@ -6802,8 +7000,22 @@ static mut SEL_PLAN_EPOCH: u64 = 0;
 static mut SEL_PLANS: Option<HashMap<(VALUE, VALUE), Option<SelectedPlanCacheEntry>>> = None;
 
 static mut UM_ORIG_HYDRATE_ALL_INST: VALUE = QNIL;
+static mut UM_ORIG_FROM_STMT_INST46: VALUE = QNIL;
+static mut UM_ORIG_RH_SNAPSHOT_ROW46: VALUE = QNIL;
 static mut UM_ORIG_RH_HYD_SEL_INST: VALUE = QNIL;
 static mut UM_ORIG_RH_HYD_SEL_ALL: VALUE = QNIL;
+static mut ID_SCHEMA_COL_TYPES46: ID = 0;
+static mut ID_HYDRATE_FROM_ROW_COLS46: ID = 0;
+static mut ID_RH_DIRECT_BLOCKED46: ID = 0;
+static mut ID_INSTANCE_VARS46: ID = 0;
+static mut ID_ATTRS_SNAPSHOT46: ID = 0;
+static mut SYM_T_TIMESTAMP46: VALUE = QNIL;
+static mut SYM_T_JSON46: VALUE = QNIL;
+static mut SYM_T_JSONB46: VALUE = QNIL;
+static mut IV_LAST_SAVED_ATTRS46: ID = 0;
+static mut IV_TOUCHED_UPD_AT46: ID = 0;
+static mut IV_UNLOADED_WRITES46: ID = 0;
+static mut PROBING_FULL_PLAN46: bool = false;
 
 static mut M_ACTIVE_RECORD32: VALUE = QNIL;
 static mut M_SQLITE_ADAPTER32: VALUE = QNIL;
@@ -6992,25 +7204,27 @@ fn sql_matches_full_model_prefix(sql: &[u8], cols_sql: &[u8]) -> bool {
 }
 
 unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
-    if rb_respond_to(model_cls, ID_RH_HYDRATE_SPECS) == 0
-        || rb_respond_to(model_cls, ID_SCHEMA_COLUMNS) == 0
-        || rb_respond_to(model_cls, ID_RH_LAZY_DIRTY_P) == 0
-        || rb_respond_to(model_cls, ID_RH_AFTER_INIT_P) == 0
+    if rb_respond_to(model_cls, ID_SCHEMA_COLUMNS) == 0
         || rb_respond_to(model_cls, ID_COLUMNS_SQL32) == 0
     {
         return None;
     }
-    if !rtest(rb_funcallv(model_cls, ID_RH_LAZY_DIRTY_P, 0, ptr::null())) {
+    if rb_respond_to(model_cls, ID_RH_AFTER_INIT_P) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_AFTER_INIT_P, 0, ptr::null()))
+    {
         return None;
     }
-    if rtest(rb_funcallv(model_cls, ID_RH_AFTER_INIT_P, 0, ptr::null())) {
-        return None;
+    let has_specs_path = rb_respond_to(model_cls, ID_RH_HYDRATE_SPECS) != 0
+        && rb_respond_to(model_cls, ID_RH_LAZY_DIRTY_P) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_LAZY_DIRTY_P, 0, ptr::null()));
+    if !has_specs_path {
+        return build_probed_full_model_plan46(model_cls);
     }
     let cols_sql_v = rb_funcallv(model_cls, ID_COLUMNS_SQL32, 0, ptr::null());
     let scols = rb_funcallv(model_cls, ID_SCHEMA_COLUMNS, 0, ptr::null());
     let specs = rb_funcallv(model_cls, ID_RH_HYDRATE_SPECS, 0, ptr::null());
     if !exact_str_p(cols_sql_v) || !exact_ary_p(scols) || !exact_hash_p(specs) {
-        return None;
+        return build_probed_full_model_plan46(model_cls);
     }
     let csql_b = std::slice::from_raw_parts(rstring_ptr(cols_sql_v), rstring_len(cols_sql_v) as usize);
     if csql_b.is_empty() {
@@ -7215,6 +7429,7 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
         pin_fstr(b"SQL")
     };
     Some(FullModelPlan {
+        ncols: n as usize,
         ops,
         qname_str,
         cols_sql_prefix: csql_b.to_vec(),
@@ -7227,9 +7442,461 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
     })
 }
 
+/// Wave 46-1a: Generic, self-verifying probe-built FullModelPlan for models lacking `_rh_hydrate_specs`
+/// (e.g. models with replayed class-body macros or JSON/before_type_cast columns).
+/// Runs the model's own hydrator once on 2 synthetic rows (non-null sentinels + all-nil),
+/// maps every column ivar + exact `*_before_type_cast` mirror ivars, rejects any model with
+/// unexpected custom initialize state, and builds the exact same prototype/stamped-shape plan.
+unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPlan> {
+    if fast_skipped("w46_probe_hydrate") || PROBING_FULL_PLAN46 {
+        return None;
+    }
+    if rb_respond_to(model_cls, ID_SCHEMA_COLUMNS) == 0
+        || rb_respond_to(model_cls, ID_SCHEMA_COL_TYPES46) == 0
+        || rb_respond_to(model_cls, ID_COLUMNS_SQL32) == 0
+        || rb_respond_to(model_cls, ID_FROM_STMT38) == 0
+        || !stock_kernel_clone_copy(model_cls)
+    {
+        return None;
+    }
+    if rb_respond_to(model_cls, ID_RH_DIRECT_BLOCKED46) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_DIRECT_BLOCKED46, 0, ptr::null()))
+    {
+        return None;
+    }
+    if rb_respond_to(model_cls, ID_RH_AFTER_INIT_P) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_AFTER_INIT_P, 0, ptr::null()))
+    {
+        return None;
+    }
+    struct ProbeCall0 { cls: VALUE, mid: ID }
+    unsafe extern "C" fn probe_call0_cb(arg: VALUE) -> VALUE {
+        let a = &*(arg as *const ProbeCall0);
+        rb_funcallv(a.cls, a.mid, 0, ptr::null())
+    }
+    let mut st: c_int = 0;
+    let scols = rb_protect(probe_call0_cb, &ProbeCall0 { cls: model_cls, mid: ID_SCHEMA_COLUMNS } as *const ProbeCall0 as VALUE, &mut st);
+    if st != 0 || !exact_ary_p(scols) { return None; }
+    let ctypes = rb_protect(probe_call0_cb, &ProbeCall0 { cls: model_cls, mid: ID_SCHEMA_COL_TYPES46 } as *const ProbeCall0 as VALUE, &mut st);
+    if st != 0 || !exact_hash_p(ctypes) { return None; }
+    let cols_sql_v = rb_protect(probe_call0_cb, &ProbeCall0 { cls: model_cls, mid: ID_COLUMNS_SQL32 } as *const ProbeCall0 as VALUE, &mut st);
+    if st != 0 || !exact_str_p(cols_sql_v) { return None; }
+
+    let csql_b = std::slice::from_raw_parts(rstring_ptr(cols_sql_v), rstring_len(cols_sql_v) as usize);
+    if csql_b.is_empty() { return None; }
+    let mut csql_parts: Vec<&[u8]> = Vec::new();
+    for seg in csql_b.split(|&b| b == b',') {
+        let mut s = seg;
+        while !s.is_empty() && is_ascii_ws(s[0]) { s = &s[1..]; }
+        while !s.is_empty() && is_ascii_ws(s[s.len() - 1]) { s = &s[..s.len() - 1]; }
+        if s.len() > 4 {
+            for k in 0..(s.len() - 3) {
+                if is_ascii_ws(s[k]) && (s[k + 1] | 0x20) == b'a' && (s[k + 2] | 0x20) == b's' && is_ascii_ws(s[k + 3]) {
+                    s = &s[..k];
+                    while !s.is_empty() && is_ascii_ws(s[s.len() - 1]) { s = &s[..s.len() - 1]; }
+                    break;
+                }
+            }
+        }
+        if let Some(dot) = s.iter().rposition(|&b| b == b'.') { s = &s[dot + 1..]; }
+        if s.len() >= 2 && ((s[0] == b'"' && s[s.len() - 1] == b'"') || (s[0] == b'`' && s[s.len() - 1] == b'`')) {
+            s = &s[1..s.len() - 1];
+        }
+        csql_parts.push(s);
+    }
+    let n = rarray_len(scols) as usize;
+    if n == 0 || csql_parts.len() != n { return None; }
+
+    let row1 = rb_ary_new_capa(n as c_long);
+    let row0 = rb_ary_new_capa(n as c_long);
+    let mut col_names: Vec<Vec<u8>> = Vec::with_capacity(n);
+    let mut col_fstrs: Vec<VALUE> = Vec::with_capacity(n);
+    let mut col_types: Vec<VALUE> = Vec::with_capacity(n);
+    for i in 0..n {
+        let col = rarray_aref(scols, i as isize);
+        let col_str = if symbol_p(col) { rb_sym2str(col) } else if exact_str_p(col) { col } else { return None; };
+        let col_b = std::slice::from_raw_parts(rstring_ptr(col_str), rstring_len(col_str) as usize);
+        if csql_parts[i] != col_b { return None; }
+        let ty = rb_hash_lookup2(ctypes, col, QNIL);
+        let probe_v = if ty == SYM_T_INTEGER43 {
+            long2fix(100_000 + i as i64)
+        } else if ty == SYM_T_BOOLEAN {
+            long2fix(1)
+        } else if ty == SYM_T_FLOAT43 || ty == SYM_T_DECIMAL {
+            rb_float_new(1000.5 + i as f64)
+        } else if ty == SYM_T_DATETIME || ty == SYM_T_TIMESTAMP46 {
+            let ts = format!("2026-01-02 03:04:05.{:06}", i);
+            rb_utf8_str_new(ts.as_ptr() as *const c_char, ts.len() as c_long)
+        } else if ty == SYM_T_DATE {
+            let ds = format!("2026-01-{:02}", (i % 28) + 1);
+            rb_utf8_str_new(ds.as_ptr() as *const c_char, ds.len() as c_long)
+        } else if ty == SYM_T_JSON46 || ty == SYM_T_JSONB46 {
+            let js = format!("{{\"__p\":{}}}", i);
+            rb_utf8_str_new(js.as_ptr() as *const c_char, js.len() as c_long)
+        } else {
+            let ss = format!("__rubun_p_{}__", i);
+            rb_utf8_str_new(ss.as_ptr() as *const c_char, ss.len() as c_long)
+        };
+        rb_ary_push(row1, probe_v);
+        rb_ary_push(row0, QNIL);
+        col_names.push(col_b.to_vec());
+        let cf = rb_str_new_frozen(col_str);
+        rubun_gc_pin(cf);
+        col_fstrs.push(cf);
+        col_types.push(ty);
+    }
+
+    let has_rc = rb_method_boundp(model_cls, ID_HYDRATE_FROM_ROW_COLS46, 0) != 0;
+    struct ProbeHydArg { cls: VALUE, row: VALUE, has_rc: bool }
+    unsafe extern "C" fn probe_hyd_cb(arg: VALUE) -> VALUE {
+        let a = &*(arg as *const ProbeHydArg);
+        if a.has_rc {
+            let obj = rb_obj_alloc(a.cls);
+            rb_funcallv(obj, ID_HYDRATE_FROM_ROW_COLS46, 1, &a.row);
+            obj
+        } else {
+            let h = rb_hash_new_capa(1);
+            rb_hash_aset(h, SYM_DB_ROW, a.row);
+            rb_funcallv(a.cls, ID_FROM_STMT38, 1, &h)
+        }
+    }
+    PROBING_FULL_PLAN46 = true;
+    let rec1 = rb_protect(probe_hyd_cb, &ProbeHydArg { cls: model_cls, row: row1, has_rc } as *const ProbeHydArg as VALUE, &mut st);
+    let rec0 = if st == 0 {
+        rb_protect(probe_hyd_cb, &ProbeHydArg { cls: model_cls, row: row0, has_rc } as *const ProbeHydArg as VALUE, &mut st)
+    } else {
+        QNIL
+    };
+    PROBING_FULL_PLAN46 = false;
+    if st != 0 || special_const_p(rec1) || special_const_p(rec0) || rbasic_class(rec1) != model_cls || rbasic_class(rec0) != model_cls {
+        return None;
+    }
+
+    let mut ops: Vec<HydrateOp> = Vec::with_capacity(n + 4);
+    let mut matched_ivs: Vec<ID> = Vec::with_capacity(n + 12);
+    let mut col_v1: Vec<VALUE> = Vec::with_capacity(n);
+    let mut col_v0: Vec<VALUE> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut nm_at = Vec::with_capacity(col_names[i].len() + 6);
+        nm_at.push(b'@');
+        nm_at.extend_from_slice(&col_names[i]);
+        let iv_direct = rb_intern2(nm_at.as_ptr() as *const c_char, nm_at.len() as c_long);
+        nm_at.extend_from_slice(b"_raw");
+        let iv_raw = rb_intern2(nm_at.as_ptr() as *const c_char, nm_at.len() as c_long);
+        let found_iv = if rtest(rb_ivar_defined(rec1, iv_direct)) {
+            iv_direct
+        } else if rtest(rb_ivar_defined(rec1, iv_raw)) {
+            iv_raw
+        } else {
+            return None;
+        };
+        let v1 = rb_ivar_get(rec1, found_iv);
+        let v0 = rb_ivar_get(rec0, found_iv);
+        let ty = col_types[i];
+        let rv1 = rarray_aref(row1, i as isize);
+        let kind = if ty == SYM_T_BOOLEAN {
+            if v1 != QTRUE { return None; }
+            if v0 == QFALSE { HydrateKind::Bool } else if nil_p(v0) { HydrateKind::BoolOpt } else { return None; }
+        } else if ty == SYM_T_INTEGER43 {
+            if v1 != rv1 { return None; }
+            if v0 == long2fix(0) { HydrateKind::Int } else if nil_p(v0) { HydrateKind::IntOpt } else { return None; }
+        } else if ty == SYM_T_FLOAT43 || ty == SYM_T_DECIMAL {
+            if rb_equal(v1, rv1) != QTRUE { return None; }
+            if nil_p(v0) {
+                HydrateKind::FloatOpt
+            } else if rb_float_type_p(v0) && rfloat_value(v0) == 0.0 {
+                HydrateKind::Float
+            } else {
+                return None;
+            }
+        } else {
+            if rb_equal(v1, rv1) != QTRUE { return None; }
+            if nil_p(v0) {
+                HydrateKind::TextOpt
+            } else if exact_str_p(v0) && rstring_len(v0) == 0 {
+                HydrateKind::Text
+            } else {
+                return None;
+            }
+        };
+        matched_ivs.push(found_iv);
+        col_v1.push(v1);
+        col_v0.push(v0);
+        ops.push(HydrateOp {
+            idx: i as isize,
+            kind,
+            ivar: found_iv,
+            slot: -1,
+            col_str: col_fstrs[i],
+        });
+    }
+
+    // Inspect all ivars on rec1 & rec0: accept bookkeeping ivars, falsy/nil uninitialized cache ivars,
+    // and exact `@<col>_before_type_cast` column mirrors; reject any unexpected custom state!
+    let ivs1 = rb_funcallv(rec1, ID_INSTANCE_VARS46, 0, ptr::null());
+    let ivs0 = rb_funcallv(rec0, ID_INSTANCE_VARS46, 0, ptr::null());
+    if !exact_ary_p(ivs1) || !exact_ary_p(ivs0) { return None; }
+    let mut seen_extra: Vec<ID> = Vec::new();
+    for arr in [ivs1, ivs0] {
+        let alen = rarray_len(arr);
+        for k in 0..alen {
+            let sym = rarray_aref(arr, k);
+            if !symbol_p(sym) { return None; }
+            let id = rb_sym2id(sym);
+            if id == IV_PERSISTED || id == IV_DESTROYED || id == IV_RH_RAW_ROW || id == IV_RH_RAW_COLS
+                || id == IV_UNLOADED_COLS || id == IV_LAST_SAVED_ATTRS46 || id == IV_TOUCHED_UPD_AT46
+                || id == IV_UNLOADED_WRITES46
+                || matched_ivs.contains(&id)
+                || seen_extra.contains(&id)
+            {
+                continue;
+            }
+            seen_extra.push(id);
+            let ev1 = rb_ivar_get(rec1, id);
+            let ev0 = rb_ivar_get(rec0, id);
+            if (nil_p(ev1) || ev1 == QFALSE) && (nil_p(ev0) || ev0 == QFALSE) {
+                continue;
+            }
+            // Check exact `@<col>_before_type_cast` mirror ivar
+            let s = rb_sym2str(sym);
+            let sb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+            let suffix = b"_before_type_cast";
+            let mut matched_mirror = false;
+            if sb.len() > suffix.len() + 1 && sb[0] == b'@' && sb.ends_with(suffix) {
+                let base = &sb[1..sb.len() - suffix.len()];
+                for j in 0..n {
+                    if col_names[j].as_slice() == base
+                        && rb_equal(ev1, col_v1[j]) == QTRUE
+                        && rb_equal(ev0, col_v0[j]) == QTRUE
+                    {
+                        ops.push(HydrateOp {
+                            idx: j as isize,
+                            kind: ops[j].kind,
+                            ivar: id,
+                            slot: -1,
+                            col_str: col_fstrs[j],
+                        });
+                        matched_mirror = true;
+                        break;
+                    }
+                }
+            }
+            if !matched_mirror {
+                return None;
+            }
+        }
+    }
+
+    // Build GC-pinned prototype + optional embedded shape stamping (works for both embedded <= 76 and heap > 76 models!)
+    let mut proto = QNIL;
+    let mut proto_sid: u32 = 0;
+    let mut slot_raw_row: i32 = -1;
+    let mut stamp_enabled = false;
+    let mut stamp_root_sid: u32 = 0;
+    let mut stamp_template: Vec<VALUE> = Vec::new();
+    let mut p = rb_obj_alloc(model_cls);
+    let mut root_sid = if !special_const_p(p) && rb_type_p(p, RUBY_T_OBJECT) { rubun_obj_shape_id(p) } else { 0 };
+    if !special_const_p(p) && rb_type_p(p, RUBY_T_OBJECT) {
+        let init_proto = |obj: VALUE, ops_ref: &[HydrateOp]| {
+            rb_ivar_set(obj, IV_PERSISTED, QTRUE);
+            rb_ivar_set(obj, IV_DESTROYED, QFALSE);
+            for op in ops_ref {
+                rb_ivar_set(obj, op.ivar, QNIL);
+            }
+            rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
+        };
+        init_proto(p, &ops);
+        for _ in 0..4 {
+            if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || ops.len() + 3 > 76 {
+                break;
+            }
+            let p2 = rb_obj_alloc(model_cls);
+            if !special_const_p(p2) && rb_type_p(p2, RUBY_T_OBJECT) {
+                let r2 = rubun_obj_shape_id(p2);
+                init_proto(p2, &ops);
+                if (rbasic_flags(p2) & ROBJECT_HEAP) == 0 {
+                    p = p2;
+                    root_sid = r2;
+                    break;
+                }
+            }
+        }
+        let sid = rubun_obj_shape_id(p);
+        let s_raw = rubun_ivar_probe_shape_idx(p, IV_RH_RAW_ROW);
+        if sid != 0 && s_raw >= 0 {
+            let mut all_ok = true;
+            for op in &mut ops {
+                let sl = rubun_ivar_probe_shape_idx(p, op.ivar);
+                if sl < 0 { all_ok = false; break; }
+                op.slot = sl;
+            }
+            if all_ok {
+                let probe_cln = rb_obj_clone(p);
+                if !special_const_p(probe_cln)
+                    && rubun_obj_shape_id(probe_cln) == sid
+                    && rb_ivar_get(probe_cln, IV_PERSISTED) == QTRUE
+                    && rb_ivar_get(probe_cln, IV_DESTROYED) == QFALSE
+                {
+                    rubun_gc_pin(p);
+                    proto = p;
+                    proto_sid = sid;
+                    slot_raw_row = s_raw;
+
+                    let expected_n = ops.len() + 3;
+                    if (rbasic_flags(p) & ROBJECT_HEAP) == 0
+                        && root_sid != sid
+                        && rb_ivar_count(p) == expected_n
+                    {
+                        let s_pers = rubun_ivar_probe_shape_idx(p, IV_PERSISTED);
+                        let s_dest = rubun_ivar_probe_shape_idx(p, IV_DESTROYED);
+                        if s_pers >= 0 && (s_pers as usize) < expected_n
+                            && s_dest >= 0 && (s_dest as usize) < expected_n
+                            && (s_raw as usize) < expected_n
+                            && ops.iter().all(|op| (op.slot as usize) < expected_n)
+                        {
+                            let mut seen = vec![false; expected_n];
+                            seen[s_pers as usize] = true;
+                            seen[s_dest as usize] = true;
+                            seen[s_raw as usize] = true;
+                            for op in &ops { seen[op.slot as usize] = true; }
+                            if seen.iter().all(|&b| b) {
+                                let mut tmpl = vec![QNIL; expected_n];
+                                tmpl[s_pers as usize] = QTRUE;
+                                tmpl[s_dest as usize] = QFALSE;
+                                let probe_st = rb_obj_alloc(model_cls);
+                                if rubun_shim_stamp_embedded_shape(probe_st, root_sid, sid, expected_n as c_long, tmpl.as_ptr()) != 0
+                                    && rubun_obj_shape_id(probe_st) == sid
+                                    && rb_ivar_count(probe_st) == expected_n
+                                    && rb_ivar_get(probe_st, IV_PERSISTED) == QTRUE
+                                    && rb_ivar_get(probe_st, IV_DESTROYED) == QFALSE
+                                    && ops.iter().all(|op| rtest(rb_ivar_defined(probe_st, op.ivar)))
+                                {
+                                    stamp_enabled = true;
+                                    stamp_root_sid = root_sid;
+                                    stamp_template = tmpl;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let nm = rb_funcallv(model_cls, ID_NAME32, 0, ptr::null());
+    let qname_str = if exact_str_p(nm) {
+        let nmb = std::slice::from_raw_parts(rstring_ptr(nm), rstring_len(nm) as usize);
+        let mut s = Vec::with_capacity(nmb.len() + 5);
+        s.extend_from_slice(nmb);
+        s.extend_from_slice(b" Load");
+        pin_fstr(&s)
+    } else {
+        pin_fstr(b"SQL")
+    };
+    Some(FullModelPlan {
+        ncols: n,
+        ops,
+        qname_str,
+        cols_sql_prefix: csql_b.to_vec(),
+        proto,
+        proto_sid,
+        slot_raw_row,
+        stamp_enabled,
+        stamp_root_sid,
+        stamp_template,
+    })
+}
+
+#[inline]
+unsafe fn hydrate_single_full_row46(model_cls: VALUE, plan: &FullModelPlan, raw: VALUE, set_raw_row: bool) -> VALUE {
+    let rptr = rarray_const_ptr(raw);
+    if !nil_p(plan.proto) {
+        let r = if plan.stamp_enabled {
+            let obj = rb_obj_alloc(model_cls);
+            if rubun_shim_stamp_embedded_shape(
+                obj,
+                plan.stamp_root_sid,
+                plan.proto_sid,
+                plan.stamp_template.len() as c_long,
+                plan.stamp_template.as_ptr(),
+            ) != 0 {
+                obj
+            } else {
+                rb_obj_clone(plan.proto)
+            }
+        } else {
+            rb_obj_clone(plan.proto)
+        };
+        if rubun_obj_shape_id(r) == plan.proto_sid {
+            let fields = robject_fields(r);
+            for op in &plan.ops {
+                let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
+                if !nil_p(val) {
+                    rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                }
+            }
+            if set_raw_row {
+                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+            }
+            return r;
+        }
+    }
+    let r2 = rb_obj_alloc(model_cls);
+    rb_ivar_set(r2, IV_PERSISTED, QTRUE);
+    rb_ivar_set(r2, IV_DESTROYED, QFALSE);
+    for op in &plan.ops {
+        let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
+        rb_ivar_set(r2, op.ivar, val);
+    }
+    if set_raw_row {
+        rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+    }
+    r2
+}
+
+unsafe extern "C" fn rubun_from_stmt_inst46(self_val: VALUE, stmt_v: VALUE) -> VALUE {
+    if !PROBING_FULL_PLAN46 && exact_hash_p(stmt_v) {
+        let raw = rb_hash_lookup2(stmt_v, SYM_DB_ROW, QNIL);
+        if exact_ary_p(raw) {
+            if let Some(plan) = get_full_model_plan(self_val) {
+                if rarray_len(raw) as usize == plan.ncols {
+                    let th = rb_thread_current();
+                    let listening = !rtest(rb_thread_local_aref(th, ID_TH_INST_BATCHED))
+                        && notif_has_subscriber(FSTR_INST_EVENT);
+                    let start = if listening { crate::fast_wave30::monotonic_secs() } else { 0.0 };
+                    let rec = hydrate_single_full_row46(self_val, plan, raw, true);
+                    if listening && !nil_p(M_AS_NOTIF32) {
+                        let finish = crate::fast_wave30::monotonic_secs();
+                        let payload = rb_hash_new_capa(2);
+                        rb_hash_aset(payload, SYM_RECORD_COUNT, long2fix(1));
+                        rb_hash_aset(payload, SYM_CLASS_NAME, rb_funcallv(self_val, ID_NAME32, 0, ptr::null()));
+                        let av = [FSTR_INST_EVENT, rb_float_new(start), rb_float_new(finish), payload];
+                        rb_funcallv(M_AS_NOTIF32, rb_intern(c"publish".as_ptr()), 4, av.as_ptr());
+                    }
+                    return rec;
+                }
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_FROM_STMT_INST46, self_val, stmt_v)
+}
+
+unsafe extern "C" fn rubun_rh_snapshot_from_row46(self_val: VALUE, raw_v: VALUE) -> VALUE {
+    if exact_ary_p(raw_v) {
+        if let Some(plan) = get_full_model_plan(self_val) {
+            if rarray_len(raw_v) as usize == plan.ncols {
+                let rec = hydrate_single_full_row46(self_val, plan, raw_v, false);
+                return rb_funcallv(rec, ID_ATTRS_SNAPSHOT46, 0, ptr::null());
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_RH_SNAPSHOT_ROW46, self_val, raw_v)
+}
+
 struct HydrateAllEnsureCtx {
     model_cls: VALUE,
     stmt: VALUE,
+    ncols: usize,
     ops: *const HydrateOp,
     nops: usize,
     proto: VALUE,
@@ -7350,7 +8017,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 let mut rearmed_once = false;
                 for ri in 0..n {
                     let raw = rarray_aref(rows_v, ri);
-                    if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.nops {
+                    if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.ncols {
                         ctx.bounced = true;
                         return QNIL;
                     }
@@ -7461,12 +8128,12 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 ctx.bounced = true;
                 return QNIL;
             }
-            if row_count == 0 && ds.column_count() as usize != ctx.nops {
+            if row_count == 0 && ds.column_count() as usize != ctx.ncols {
                 let _ = ds.reset_and_clear_done();
                 ctx.bounced = true;
                 return QNIL;
             }
-            let raw = ds.read_row_frozen_rb(ctx.nops);
+            let raw = ds.read_row_frozen_rb(ctx.ncols);
             let rptr = rarray_const_ptr(raw);
             let rec = if !nil_p(ctx.proto) {
                 let r = if try_stamp {
@@ -7567,7 +8234,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
 
     while rubun_db_step_p(M_DB32, ctx.stmt) == QTRUE {
         let raw = rb_hash_lookup2(ctx.stmt, SYM_DB_ROW, QNIL);
-        if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.nops {
+        if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.ncols {
             ctx.bounced = true;
             return QNIL;
         }
@@ -7630,6 +8297,7 @@ unsafe extern "C" fn rubun_hydrate_all_inst(self_val: VALUE, sql_v: VALUE) -> VA
                     let mut hctx = HydrateAllEnsureCtx {
                         model_cls: self_val,
                         stmt,
+                        ncols: plan.ncols,
                         ops: plan.ops.as_ptr(),
                         nops: plan.ops.len(),
                         proto: plan.proto,
@@ -7982,16 +8650,19 @@ unsafe fn build_selected_plan(
         && rtest(rb_funcallv(model_cls, ID_RH_LAZY_DIRTY_P, 0, ptr::null()));
     let after_init = rb_respond_to(model_cls, ID_RH_AFTER_INIT_P) != 0
         && rtest(rb_funcallv(model_cls, ID_RH_AFTER_INIT_P, 0, ptr::null()));
-    // Wave 37+38+40: Build GC-pinned prototype + self-verified zero-shape-walk embedded stamping!
+    // Wave 37+38+40+46: Build GC-pinned prototype at final shape + self-verified zero-shape-walk
+    // embedded stamping, INCLUDING when `!alias_ops.is_empty()` (e.g. partial SELECT with `AS alias`)!
     let mut proto = QNIL;
     let mut proto_unloaded = QNIL;
     let mut proto_sid: u32 = 0;
     let mut slot_raw_row: i32 = -1;
     let mut slot_raw_cols: i32 = -1;
+    let mut slot_selected_aliases: i32 = -1;
     let mut stamp_enabled = false;
     let mut stamp_root_sid: u32 = 0;
     let mut stamp_template: Vec<VALUE> = Vec::new();
-    if lazy_dirty && alias_ops.is_empty() && stock_kernel_clone_copy(model_cls) {
+    let has_aliases = !alias_ops.is_empty();
+    if lazy_dirty && stock_kernel_clone_copy(model_cls) {
         let unl = rarray_aref(plan_v, 2);
         let init_sel = |obj: VALUE, ops_ref: &[HydrateOp], unl_v: VALUE| {
             rb_ivar_set(obj, IV_PERSISTED, QTRUE);
@@ -8004,6 +8675,9 @@ unsafe fn build_selected_plan(
             }
             for op in ops_ref {
                 rb_ivar_set(obj, op.ivar, QNIL);
+            }
+            if has_aliases {
+                rb_ivar_set(obj, IV_SELECTED_ALIASES32, QNIL);
             }
             rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
             rb_ivar_set(obj, IV_RH_RAW_COLS, QNIL);
@@ -8019,7 +8693,8 @@ unsafe fn build_selected_plan(
             let expected_n = ops.len()
                 + 4
                 + if nil_p(unl) { 0 } else { 1 }
-                + if missing_pk_ivar.is_some() { 1 } else { 0 };
+                + if missing_pk_ivar.is_some() { 1 } else { 0 }
+                + if has_aliases { 1 } else { 0 };
             for _ in 0..4 {
                 if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || expected_n > 76 {
                     break;
@@ -8038,7 +8713,8 @@ unsafe fn build_selected_plan(
             let sid = rubun_obj_shape_id(p);
             let s_raw = rubun_ivar_probe_shape_idx(p, IV_RH_RAW_ROW);
             let s_cols = rubun_ivar_probe_shape_idx(p, IV_RH_RAW_COLS);
-            if sid != 0 && s_raw >= 0 && s_cols >= 0 {
+            let s_aliases = if has_aliases { rubun_ivar_probe_shape_idx(p, IV_SELECTED_ALIASES32) } else { -1 };
+            if sid != 0 && s_raw >= 0 && s_cols >= 0 && (!has_aliases || s_aliases >= 0) {
                 let mut all_ok = true;
                 for op in &mut ops {
                     let sl = rubun_ivar_probe_shape_idx(p, op.ivar);
@@ -8064,6 +8740,7 @@ unsafe fn build_selected_plan(
                         proto_sid = sid;
                         slot_raw_row = s_raw;
                         slot_raw_cols = s_cols;
+                        slot_selected_aliases = s_aliases;
 
                         if (rbasic_flags(p) & ROBJECT_HEAP) == 0
                             && root_sid != sid
@@ -8080,6 +8757,7 @@ unsafe fn build_selected_plan(
                                 && s_dest >= 0 && (s_dest as usize) < expected_n
                                 && (s_raw as usize) < expected_n
                                 && (s_cols as usize) < expected_n
+                                && (!has_aliases || (s_aliases as usize) < expected_n)
                                 && (nil_p(unl) || (s_unl >= 0 && (s_unl as usize) < expected_n))
                                 && (missing_pk_ivar.is_none() || (s_mpk >= 0 && (s_mpk as usize) < expected_n))
                                 && ops.iter().all(|op| (op.slot as usize) < expected_n)
@@ -8089,6 +8767,9 @@ unsafe fn build_selected_plan(
                                 seen[s_dest as usize] = true;
                                 seen[s_raw as usize] = true;
                                 seen[s_cols as usize] = true;
+                                if has_aliases {
+                                    seen[s_aliases as usize] = true;
+                                }
                                 if !nil_p(unl) {
                                     seen[s_unl as usize] = true;
                                 }
@@ -8118,6 +8799,7 @@ unsafe fn build_selected_plan(
                                         && rb_ivar_get(probe_st, IV_PERSISTED) == QTRUE
                                         && rb_ivar_get(probe_st, IV_DESTROYED) == QFALSE
                                         && (nil_p(unl) || rb_ivar_get(probe_st, IV_UNLOADED_COLS) == unl)
+                                        && (!has_aliases || rtest(rb_ivar_defined(probe_st, IV_SELECTED_ALIASES32)))
                                         && missing_pk_ivar.map_or(true, |pk_iv| rtest(rb_ivar_defined(probe_st, pk_iv)))
                                         && ops.iter().all(|op| rtest(rb_ivar_defined(probe_st, op.ivar)))
                                     {
@@ -8145,6 +8827,7 @@ unsafe fn build_selected_plan(
         proto_sid,
         slot_raw_row,
         slot_raw_cols,
+        slot_selected_aliases,
         stamp_enabled,
         stamp_root_sid,
         stamp_template,
@@ -8215,6 +8898,18 @@ unsafe fn hydrate_selected_row_native(
                 if !nil_p(val) {
                     rubun_shim_obj_write(rec, fields.offset(op.slot as isize), val);
                 }
+            }
+            if !sp.alias_ops.is_empty() && sp.slot_selected_aliases >= 0 {
+                let aliases = rb_hash_new_capa(sp.alias_ops.len() as c_long);
+                for &(aidx, aname, is_blob) in &sp.alias_ops {
+                    let v = if aidx >= 0 && aidx < rlen {
+                        *rptr.add(aidx as usize)
+                    } else {
+                        QNIL
+                    };
+                    rb_hash_aset(aliases, aname, coerce_alias_row_value(v, is_blob));
+                }
+                rubun_shim_obj_write(rec, fields.offset(sp.slot_selected_aliases as isize), aliases);
             }
             rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_row as isize), raw);
             rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_cols as isize), cols);
@@ -13048,6 +13743,541 @@ unsafe extern "C" fn rubun_router_scan45(
 }
 
 /* ============================================================================
+ * Wave 46-4 & 46-5:
+ *   - ActionView::ViewHelpers.{nested_tag_attr, safe_join, dom_id, class_names, token_list}
+ *   - ActionView::RecordIdentifier.dom_id
+ *   - JsonBuilder.escape_json_response (single-pass HTML + U+2028/U+2029 scan)
+ *   - ActionDispatch::CookieStore.{restore, payload} & CgiIo.parse_cookies
+ * ============================================================================ */
+
+static mut UM_ORIG_VH_NESTED_ATTR46: VALUE = QNIL;
+static mut UM_ORIG_VH_SAFE_JOIN46: VALUE = QNIL;
+static mut UM_ORIG_VH_DOM_ID46: VALUE = QNIL;
+static mut UM_ORIG_RI_DOM_ID46: VALUE = QNIL;
+static mut UM_ORIG_VH_CLASS_NAMES46: VALUE = QNIL;
+static mut UM_ORIG_VH_TOKEN_LIST46: VALUE = QNIL;
+static mut UM_ORIG_JB_ESCAPE_RESP46: VALUE = QNIL;
+static mut UM_ORIG_CS_RESTORE46: VALUE = QNIL;
+static mut UM_ORIG_CS_PAYLOAD46: VALUE = QNIL;
+static mut UM_ORIG_CGI_PARSE_COOKIES46: VALUE = QNIL;
+
+static mut C_AD_SESSION46: VALUE = QNIL;
+static mut IV_AD_SESSION_DATA46: ID = 0;
+static mut ID_RH_DOM_PREFIX46: ID = 0;
+static mut ID_DOM_PREFIX46: ID = 0;
+static mut ID_DOM_REC_KEY46: ID = 0;
+static mut ID_TO_KEY46: ID = 0;
+static mut ID_PERSISTED_P46: ID = 0;
+static mut ID_ID46: ID = 0;
+static mut IV_ID46: ID = 0;
+static mut ID_RAILS_APP46: ID = 0;
+static mut ID_AC_ESC_JSON_RESP46: ID = 0;
+static mut ID_AS_ESC_HTML_JSON46: ID = 0;
+static mut ID_AS_ESC_JS_JSON46: ID = 0;
+
+struct DomIdClsInfo46 {
+    prefix: Vec<u8>,
+    stock_ar: bool,
+}
+
+static mut DOM_ID_CACHE_EPOCH46: u64 = u64::MAX;
+static mut DOM_ID_CLS_CACHE46: Option<HashMap<VALUE, DomIdClsInfo46>> = None;
+
+unsafe extern "C" fn rubun_vh_nested_attr46(self_val: VALUE, key_v: VALUE, val_v: VALUE) -> VALUE {
+    if nil_p(val_v) {
+        return FSTR_EMPTY32;
+    }
+    let key_s = if exact_str_p(key_v) {
+        key_v
+    } else if symbol_p(key_v) {
+        rb_sym2str(key_v)
+    } else {
+        return call_orig_um2(UM_ORIG_VH_NESTED_ATTR46, self_val, key_v, val_v);
+    };
+    let kb = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+    let is_aria = kb.starts_with(b"aria-");
+    let mut num_buf = [0u8; 24];
+    let val_bytes_opt: Option<&[u8]> = if exact_str_p(val_v) {
+        let enc = string_encoding_index(val_v);
+        if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            Some(std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize))
+        } else {
+            None
+        }
+    } else if fixnum_p(val_v) {
+        Some(fmt_i64_stack(fix2long(val_v), &mut num_buf))
+    } else if symbol_p(val_v) {
+        let ss = rb_sym2str(val_v);
+        Some(std::slice::from_raw_parts(rstring_ptr(ss), rstring_len(ss) as usize))
+    } else if !is_aria && val_v == QTRUE {
+        Some(b"true")
+    } else if !is_aria && val_v == QFALSE {
+        Some(b"false")
+    } else {
+        None
+    };
+    if let Some(vb) = val_bytes_opt {
+        let mut out = Vec::with_capacity(kb.len() + vb.len() + 16);
+        out.push(b' ');
+        out.extend_from_slice(kb);
+        out.extend_from_slice(b"=\"");
+        for &b in vb {
+            match b {
+                b'&' => out.extend_from_slice(b"&amp;"),
+                b'<' => out.extend_from_slice(b"&lt;"),
+                b'>' => out.extend_from_slice(b"&gt;"),
+                b'"' => out.extend_from_slice(b"&quot;"),
+                b'\'' => out.extend_from_slice(b"&#39;"),
+                _ => out.push(b),
+            }
+        }
+        out.push(b'"');
+        return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+    }
+    call_orig_um2(UM_ORIG_VH_NESTED_ATTR46, self_val, key_v, val_v)
+}
+
+#[inline]
+unsafe fn safe_join_push_item46(out: VALUE, item: VALUE) -> bool {
+    if nil_p(item) {
+        return true;
+    }
+    if fixnum_p(item) {
+        let mut buf = [0u8; 24];
+        let b = fmt_i64_stack(fix2long(item), &mut buf);
+        rb_str_buf_cat(out, b.as_ptr() as *const c_char, b.len() as c_long);
+        return true;
+    }
+    if !special_const_p(item) {
+        let cls = rbasic_class(item);
+        if !nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING {
+            let enc = string_encoding_index(item);
+            if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+                rb_str_buf_cat(out, rstring_ptr(item) as *const c_char, rstring_len(item) as c_long);
+                return true;
+            }
+            return false;
+        }
+        if cls == rb_cString {
+            return rubun_erb_html_escape_into(out, item) != 0;
+        }
+    }
+    false
+}
+
+unsafe extern "C" fn rubun_vh_safe_join46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if (argc == 1 || argc == 2) && !nil_p(C_SAFE_STRING) && rb_keyword_given_p() == 0 {
+        let parts = *argv;
+        let sep = if argc == 2 { *argv.add(1) } else { FSTR_EMPTY32 };
+        if exact_ary_p(parts) {
+            let n = rarray_len(parts) as usize;
+            let sep_empty = nil_p(sep) || (exact_str_p(sep) && rstring_len(sep) == 0);
+            let sep_ok = sep_empty
+                || (!special_const_p(sep)
+                    && (rbasic_class(sep) == rb_cString || rbasic_class(sep) == C_SAFE_STRING));
+            if sep_ok {
+                let mut total_est: usize = 0;
+                let mut all_flat_ok = true;
+                for i in 0..n {
+                    let el = rarray_aref(parts, i as isize);
+                    if nil_p(el) {
+                        continue;
+                    } else if fixnum_p(el) {
+                        total_est += 12;
+                    } else if !special_const_p(el) {
+                        let c = rbasic_class(el);
+                        if c == rb_cString || c == C_SAFE_STRING {
+                            total_est += rstring_len(el) as usize;
+                        } else {
+                            all_flat_ok = false;
+                            break;
+                        }
+                    } else {
+                        all_flat_ok = false;
+                        break;
+                    }
+                }
+                if all_flat_ok {
+                    let sep_escaped = if sep_empty {
+                        QNIL
+                    } else {
+                        let sbuf = rb_utf8_str_new(c"".as_ptr(), 0);
+                        if !safe_join_push_item46(sbuf, sep) {
+                            return call_orig_um_kw(UM_ORIG_VH_SAFE_JOIN46, self_val, argc, argv);
+                        }
+                        sbuf
+                    };
+                    let sep_len = if nil_p(sep_escaped) { 0usize } else { rstring_len(sep_escaped) as usize };
+                    if n > 1 && sep_len > 0 {
+                        total_est = total_est.saturating_add(sep_len * (n - 1));
+                    }
+                    let buf = rb_str_buf_new(total_est as c_long);
+                    rb_enc_associate_index(buf, rb_utf8_encindex());
+                    let mut ok = true;
+                    for i in 0..n {
+                        if i > 0 && sep_len > 0 {
+                            rb_str_buf_cat(buf, rstring_ptr(sep_escaped) as *const c_char, sep_len as c_long);
+                        }
+                        let el = rarray_aref(parts, i as isize);
+                        if !safe_join_push_item46(buf, el) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        return rb_funcallv(C_SAFE_STRING, ID_NEW32, 1, &buf);
+                    }
+                }
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_VH_SAFE_JOIN46, self_val, argc, argv)
+}
+
+#[inline]
+unsafe fn dom_id_cls_lookup46(cls: VALUE) -> Option<&'static DomIdClsInfo46> {
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_DOM_PREFIX46))
+        .wrapping_add(rubun_epoch_for_id(ID_DOM_REC_KEY46))
+        .wrapping_add(rubun_epoch_for_id(ID_TO_KEY46))
+        .wrapping_add(rubun_epoch_for_id(ID_PERSISTED_P46))
+        .wrapping_add(rubun_epoch_for_id(ID_ID46));
+    let map = DOM_ID_CLS_CACHE46.get_or_insert_with(HashMap::new);
+    if DOM_ID_CACHE_EPOCH46 != ep {
+        map.clear();
+        DOM_ID_CACHE_EPOCH46 = ep;
+    }
+    if !map.contains_key(&cls) {
+        if map.len() >= 512 {
+            return None;
+        }
+        let pref_v = rb_funcallv(M_VIEW_HELPERS32, ID_RH_DOM_PREFIX46, 1, &cls);
+        if !exact_str_p(pref_v) {
+            return None;
+        }
+        let pb = std::slice::from_raw_parts(rstring_ptr(pref_v), rstring_len(pref_v) as usize).to_vec();
+        let stock_ar = !nil_p(C_AR_BASE44)
+            && rb_class_inherited_p(cls, C_AR_BASE44) == QTRUE
+            && rb_method_boundp(cls, ID_DOM_PREFIX46, 0) == 0
+            && rb_method_boundp(cls, ID_DOM_REC_KEY46, 0) == 0
+            && stock_method(cls, ID_PERSISTED_P46, b"active_record/base.rb")
+            && (stock_method(cls, ID_TO_KEY46, b"active_record/base.rb")
+                || stock_method(cls, ID_TO_KEY46, b"active_record_bang.rb"))
+            && rb_method_boundp(cls, ID_ID46, 0) != 0;
+        map.insert(cls, DomIdClsInfo46 { prefix: pb, stock_ar });
+    }
+    map.get(&cls)
+}
+
+#[inline]
+unsafe fn dom_id_fast46(record: VALUE, suffix: VALUE) -> Option<VALUE> {
+    if special_const_p(record) || rb_type_p(record, RUBY_T_CLASS) {
+        return None;
+    }
+    let cls = rbasic_class(record);
+    let info = dom_id_cls_lookup46(cls)?;
+    if !info.stock_ar {
+        return None;
+    }
+    let suf_bytes: Option<&[u8]> = if nil_p(suffix) {
+        None
+    } else if exact_str_p(suffix) {
+        Some(std::slice::from_raw_parts(rstring_ptr(suffix), rstring_len(suffix) as usize))
+    } else if symbol_p(suffix) {
+        let ss = rb_sym2str(suffix);
+        Some(std::slice::from_raw_parts(rstring_ptr(ss), rstring_len(ss) as usize))
+    } else {
+        return None;
+    };
+    let persisted = rb_ivar_get(record, IV_PERSISTED) == QTRUE;
+    if persisted && !rtest(rb_ivar_defined(record, IV_ID46)) {
+        return None;
+    }
+    let id_v = if persisted { rb_ivar_get(record, IV_ID46) } else { QNIL };
+    if persisted && !nil_p(id_v) && !fixnum_p(id_v) {
+        return None;
+    }
+    let mut out = [0u8; 160];
+    let mut pos = 0usize;
+    let mut num_buf = [0u8; 24];
+    if !persisted || nil_p(id_v) {
+        let head: &[u8] = suf_bytes.unwrap_or(b"new");
+        let need = head.len() + 1 + info.prefix.len();
+        if need > out.len() {
+            return None;
+        }
+        out[..head.len()].copy_from_slice(head);
+        pos += head.len();
+        out[pos] = b'_';
+        pos += 1;
+        out[pos..pos + info.prefix.len()].copy_from_slice(&info.prefix);
+        pos += info.prefix.len();
+    } else {
+        let id_b = fmt_i64_stack(fix2long(id_v), &mut num_buf);
+        let suf_len = suf_bytes.map_or(0, |b| b.len() + 1);
+        let need = suf_len + info.prefix.len() + 1 + id_b.len();
+        if need > out.len() {
+            return None;
+        }
+        if let Some(sb) = suf_bytes {
+            out[..sb.len()].copy_from_slice(sb);
+            pos += sb.len();
+            out[pos] = b'_';
+            pos += 1;
+        }
+        out[pos..pos + info.prefix.len()].copy_from_slice(&info.prefix);
+        pos += info.prefix.len();
+        out[pos] = b'_';
+        pos += 1;
+        out[pos..pos + id_b.len()].copy_from_slice(id_b);
+        pos += id_b.len();
+    }
+    Some(rb_utf8_str_new(out.as_ptr() as *const c_char, pos as c_long))
+}
+
+unsafe extern "C" fn rubun_vh_dom_id46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if (argc == 1 || argc == 2) && rb_keyword_given_p() == 0 {
+        let rec = *argv;
+        let suf = if argc == 2 { *argv.add(1) } else { QNIL };
+        if let Some(res) = dom_id_fast46(rec, suf) {
+            return res;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_VH_DOM_ID46, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_ri_dom_id46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if (argc == 1 || argc == 2) && rb_keyword_given_p() == 0 {
+        let rec = *argv;
+        let suf = if argc == 2 { *argv.add(1) } else { QNIL };
+        if let Some(res) = dom_id_fast46(rec, suf) {
+            return res;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_RI_DOM_ID46, self_val, argc, argv)
+}
+
+struct ClassNamesAcc46<'a> {
+    tokens: &'a mut Vec<Vec<u8>>,
+    ok: bool,
+}
+
+#[inline]
+fn push_ws_tokens46(tokens: &mut Vec<Vec<u8>>, bytes: &[u8]) {
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n {
+        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            i += 1;
+        }
+        if i > start {
+            let tok = &bytes[start..i];
+            if !tokens.iter().any(|t| t.as_slice() == tok) {
+                tokens.push(tok.to_vec());
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn cn_hash_cb46(key: VALUE, val: VALUE, arg: VALUE) -> c_int {
+    let acc = &mut *(arg as *mut ClassNamesAcc46<'_>);
+    if !rtest(val) {
+        return ST_CONTINUE;
+    }
+    if exact_str_p(key) {
+        let b = std::slice::from_raw_parts(rstring_ptr(key), rstring_len(key) as usize);
+        push_ws_tokens46(acc.tokens, b);
+        ST_CONTINUE
+    } else if symbol_p(key) {
+        let s = rb_sym2str(key);
+        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        push_ws_tokens46(acc.tokens, b);
+        ST_CONTINUE
+    } else {
+        acc.ok = false;
+        ST_STOP
+    }
+}
+
+unsafe fn collect_class_names_val46(v: VALUE, tokens: &mut Vec<Vec<u8>>, depth: u8) -> bool {
+    if depth > 8 || !rtest(v) {
+        return depth <= 8;
+    }
+    if exact_str_p(v) {
+        let b = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
+        push_ws_tokens46(tokens, b);
+        return true;
+    }
+    if symbol_p(v) {
+        let s = rb_sym2str(v);
+        let b = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+        push_ws_tokens46(tokens, b);
+        return true;
+    }
+    if exact_hash_p(v) {
+        let mut acc = ClassNamesAcc46 { tokens, ok: true };
+        rb_hash_foreach(v, cn_hash_cb46, &mut acc as *mut ClassNamesAcc46<'_> as VALUE);
+        return acc.ok;
+    }
+    if exact_ary_p(v) {
+        let n = rarray_len(v);
+        for i in 0..n {
+            if !collect_class_names_val46(rarray_aref(v, i), tokens, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[inline]
+unsafe fn class_names_fast46(argc: c_int, argv: *const VALUE) -> Option<VALUE> {
+    if argc <= 0 {
+        return Some(rb_utf8_str_new(c"".as_ptr(), 0));
+    }
+    let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(8);
+    for i in 0..(argc as usize) {
+        if !collect_class_names_val46(*argv.add(i), &mut tokens, 0) {
+            return None;
+        }
+    }
+    if tokens.is_empty() {
+        return Some(rb_utf8_str_new(c"".as_ptr(), 0));
+    }
+    let total: usize = tokens.iter().map(|t| t.len()).sum::<usize>() + tokens.len() - 1;
+    let mut out = Vec::with_capacity(total);
+    for (idx, t) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(t);
+    }
+    Some(rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long))
+}
+
+unsafe extern "C" fn rubun_vh_class_names46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if let Some(res) = class_names_fast46(argc, argv) {
+        return res;
+    }
+    call_orig_um_kw(UM_ORIG_VH_CLASS_NAMES46, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_vh_token_list46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if let Some(res) = class_names_fast46(argc, argv) {
+        return res;
+    }
+    call_orig_um_kw(UM_ORIG_VH_TOKEN_LIST46, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_jb_escape_resp46(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if (argc == 1 || argc == 2) && rb_keyword_given_p() == 0 {
+        let json_v = *argv;
+        if exact_str_p(json_v) {
+            let app = if !nil_p(M_RAILS45) {
+                rb_funcallv(M_RAILS45, ID_RAILS_APP46, 0, ptr::null())
+            } else {
+                QNIL
+            };
+            if !nil_p(app) {
+                let do_esc = if argc == 2 {
+                    rtest(*argv.add(1))
+                } else {
+                    rtest(rb_funcallv(app, ID_AC_ESC_JSON_RESP46, 0, ptr::null()))
+                };
+                if !do_esc {
+                    return json_v;
+                }
+                let esc_html = rtest(rb_funcallv(app, ID_AS_ESC_HTML_JSON46, 0, ptr::null()));
+                let esc_js = rtest(rb_funcallv(app, ID_AS_ESC_JS_JSON46, 0, ptr::null()));
+                if !esc_html && !esc_js {
+                    return json_v;
+                }
+                let bytes = std::slice::from_raw_parts(rstring_ptr(json_v), rstring_len(json_v) as usize);
+                let mut first_hit: Option<usize> = None;
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if esc_html && matches!(b, b'<' | b'>' | b'&') {
+                        first_hit = Some(i);
+                        break;
+                    }
+                    if esc_js && b == 0xe2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) {
+                        first_hit = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                let Some(pos) = first_hit else {
+                    return json_v;
+                };
+                let mut out = Vec::with_capacity(bytes.len() + 64);
+                out.extend_from_slice(&bytes[..pos]);
+                let mut j = pos;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if esc_html {
+                        match b {
+                            b'<' => { out.extend_from_slice(b"\\u003c"); j += 1; continue; }
+                            b'>' => { out.extend_from_slice(b"\\u003e"); j += 1; continue; }
+                            b'&' => { out.extend_from_slice(b"\\u0026"); j += 1; continue; }
+                            _ => {}
+                        }
+                    }
+                    if esc_js && b == 0xe2 && j + 2 < bytes.len() && bytes[j + 1] == 0x80 {
+                        if bytes[j + 2] == 0xa8 {
+                            out.extend_from_slice(b"\\u2028");
+                            j += 3;
+                            continue;
+                        }
+                        if bytes[j + 2] == 0xa9 {
+                            out.extend_from_slice(b"\\u2029");
+                            j += 3;
+                            continue;
+                        }
+                    }
+                    out.push(b);
+                    j += 1;
+                }
+                return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_JB_ESCAPE_RESP46, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_cs_restore46(self_val: VALUE, raw_v: VALUE, name_v: VALUE) -> VALUE {
+    if exact_str_p(raw_v) && rstring_len(raw_v) == 0 && !nil_p(C_AD_SESSION46) {
+        let sess = rb_obj_alloc(C_AD_SESSION46);
+        rb_ivar_set(sess, IV_AD_SESSION_DATA46, rb_hash_new());
+        return sess;
+    }
+    call_orig_um2(UM_ORIG_CS_RESTORE46, self_val, raw_v, name_v)
+}
+
+unsafe extern "C" fn rubun_cs_payload46(self_val: VALUE, session_v: VALUE) -> VALUE {
+    if !special_const_p(session_v) && !nil_p(C_AD_SESSION46) && rbasic_class(session_v) == C_AD_SESSION46 {
+        let data = rb_ivar_get(session_v, IV_AD_SESSION_DATA46);
+        if exact_hash_p(data) && rhash_size(data) == 0 {
+            return rb_utf8_str_new(c"{}".as_ptr(), 2);
+        }
+    }
+    call_orig_um1(UM_ORIG_CS_PAYLOAD46, self_val, session_v)
+}
+
+unsafe extern "C" fn rubun_cgi_parse_cookies46(self_val: VALUE, header_v: VALUE) -> VALUE {
+    if nil_p(header_v) || (exact_str_p(header_v) && rstring_len(header_v) == 0) {
+        return rb_hash_new();
+    }
+    call_orig_um1(UM_ORIG_CGI_PARSE_COOKIES46, self_val, header_v)
+}
+
+/* ============================================================================
  * Public Installer
  * ============================================================================ */
 
@@ -13223,6 +14453,29 @@ pub unsafe fn install() {
         ID_RH_HYDRATE_SPECS = rb_intern(c"_rh_hydrate_specs".as_ptr());
         ID_SCHEMA_COLUMNS = rb_intern(c"schema_columns".as_ptr());
         ID_SCHEMA_COL_TYPES43 = rb_intern(c"schema_column_types".as_ptr());
+        ID_SCHEMA_COL_TYPES46 = ID_SCHEMA_COL_TYPES43;
+        ID_HYDRATE_FROM_ROW_COLS46 = rb_intern(c"_hydrate_from_row_cols".as_ptr());
+        ID_RH_DIRECT_BLOCKED46 = rb_intern(c"_rh_direct_hydration_blocked?".as_ptr());
+        ID_INSTANCE_VARS46 = rb_intern(c"instance_variables".as_ptr());
+        ID_ATTRS_SNAPSHOT46 = rb_intern(c"_attributes_snapshot".as_ptr());
+        SYM_T_TIMESTAMP46 = id2sym(rb_intern(c"timestamp".as_ptr()));
+        SYM_T_JSON46 = id2sym(rb_intern(c"json".as_ptr()));
+        SYM_T_JSONB46 = id2sym(rb_intern(c"jsonb".as_ptr()));
+        IV_LAST_SAVED_ATTRS46 = rb_intern(c"@__last_saved_attributes".as_ptr());
+        IV_TOUCHED_UPD_AT46 = rb_intern(c"@__touched_updated_at".as_ptr());
+        IV_UNLOADED_WRITES46 = rb_intern(c"@__unloaded_writes".as_ptr());
+        IV_AD_SESSION_DATA46 = rb_intern(c"@data".as_ptr());
+        ID_RH_DOM_PREFIX46 = rb_intern(c"rh_dom_prefix".as_ptr());
+        ID_DOM_PREFIX46 = rb_intern(c"dom_prefix".as_ptr());
+        ID_DOM_REC_KEY46 = rb_intern(c"dom_record_key".as_ptr());
+        ID_TO_KEY46 = rb_intern(c"to_key".as_ptr());
+        ID_PERSISTED_P46 = rb_intern(c"persisted?".as_ptr());
+        ID_ID46 = rb_intern(c"id".as_ptr());
+        IV_ID46 = rb_intern(c"@id".as_ptr());
+        ID_RAILS_APP46 = rb_intern(c"application".as_ptr());
+        ID_AC_ESC_JSON_RESP46 = rb_intern(c"action_controller_escape_json_responses".as_ptr());
+        ID_AS_ESC_HTML_JSON46 = rb_intern(c"active_support_escape_html_entities_in_json".as_ptr());
+        ID_AS_ESC_JS_JSON46 = rb_intern(c"active_support_escape_js_separators_in_json".as_ptr());
         ID_RH_LAZY_DIRTY_P = rb_intern(c"_rh_lazy_dirty_eligible?".as_ptr());
         ID_RH_AFTER_INIT_P = rb_intern(c"_rh_hydrate_after_initialize?".as_ptr());
         ID_RH_SELECTED_PLAN = rb_intern(c"_rh_selected_plan".as_ptr());
@@ -13646,6 +14899,17 @@ pub unsafe fn install() {
                 install_own_hook(c_ms, c_ms, false, false, b"read_multi\0", rubun_ms_read_multi as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_READ_MULTI));
                 install_own_hook(c_ms, c_ms, false, false, b"write\0", rubun_ms_write as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_WRITE));
                 install_own_hook(c_ms, c_ms, false, true, b"decode\0", rubun_ms_decode as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_MS_DECODE));
+                if !fast_skipped("w46_ms") {
+                    if stock_method(c_ms, rb_intern(c"fetch".as_ptr()), b"rails_cache.rb") {
+                        install_own_hook(c_ms, c_ms, false, false, b"fetch\0", rubun_ms_fetch46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_FETCH46));
+                    }
+                    if stock_method(c_ms, rb_intern(c"fetch_str".as_ptr()), b"rails_cache.rb") {
+                        install_own_hook(c_ms, c_ms, false, false, b"fetch_str\0", rubun_ms_fetch_str46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_MS_FETCH_STR46));
+                    }
+                    if stock_method(c_ms, rb_intern(c"increment_str".as_ptr()), b"rails_cache.rb") {
+                        install_own_hook(c_ms, c_ms, false, false, b"increment_str\0", rubun_ms_increment_str46 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_MS_INCR_STR46));
+                    }
+                }
             }
         }
     }
@@ -13833,10 +15097,24 @@ pub unsafe fn install() {
                 let m_hai = rb_const_get_at(m_ar, id_hai);
                 install_own_hook(m_hai, m_hai, false, false, b"_hydrate_all\0", rubun_hydrate_all_inst as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_HYDRATE_ALL_INST));
             }
+            if !fast_skipped("w46_from_stmt") {
+                let id_fsi = rb_intern(c"FromStmtInstrumentation".as_ptr());
+                if const_ready(m_ar, id_fsi) {
+                    let m_fsi = rb_const_get_at(m_ar, id_fsi);
+                    if stock_method(m_fsi, ID_FROM_STMT38, b"active_record_bang.rb") {
+                        install_own_hook(m_fsi, m_fsi, false, false, b"from_stmt\0", rubun_from_stmt_inst46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_FROM_STMT_INST46));
+                    }
+                }
+            }
             let id_base = rb_intern(c"Base".as_ptr());
             if const_ready(m_ar, id_base) {
                 let c_base = rb_const_get_at(m_ar, id_base);
                 let sc_base = rb_singleton_class(c_base);
+                if !fast_skipped("w46_probe_hydrate")
+                    && stock_method(sc_base, rb_intern(c"_rh_snapshot_from_row".as_ptr()), b"active_record_bang.rb")
+                {
+                    install_own_hook(sc_base, c_base, true, false, b"_rh_snapshot_from_row\0", rubun_rh_snapshot_from_row46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_SNAPSHOT_ROW46));
+                }
                 if rb_method_boundp(sc_base, rb_intern(c"_rh_hydrate_selected_instance".as_ptr()), 0) != 0 {
                     install_own_hook(sc_base, c_base, true, false, b"_rh_hydrate_selected_instance\0", rubun_rh_hyd_sel_inst as *const c_void, 4, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_INST));
                 }
@@ -14145,6 +15423,11 @@ pub unsafe fn install() {
             if stock_method(sc_jb, rb_intern(c"escape_html_entities".as_ptr()), b"action_controller_json_render_cruby.rb") {
                 install_own_hook(sc_jb, m_jb, true, false, b"escape_html_entities\0", rubun_jb_escape_html45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_JB_ESCAPE_HTML45));
             }
+            if !fast_skipped("w46_json_resp")
+                && stock_method(sc_jb, rb_intern(c"escape_json_response".as_ptr()), b"action_controller_json_render_cruby.rb")
+            {
+                install_own_hook(sc_jb, m_jb, true, false, b"escape_json_response\0", rubun_jb_escape_resp46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_JB_ESCAPE_RESP46));
+            }
         }
     }
 
@@ -14243,6 +15526,78 @@ pub unsafe fn install() {
                         install_own_hook(sc_rt, m_rt, true, false, b"scan_routes\0", rubun_router_scan45 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_ROUTER_SCAN45));
                     }
                 }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Wave 46-4 & 46-5 Hook Installations
+    // =========================================================================
+    if !fast_skipped("w46_vh") && !nil_p(M_VIEW_HELPERS32) {
+        let sc_vh = rb_singleton_class(M_VIEW_HELPERS32);
+        if stock_method(sc_vh, rb_intern(c"nested_tag_attr".as_ptr()), b"action_view/view_helpers.rb") {
+            install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"nested_tag_attr\0", rubun_vh_nested_attr46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_NESTED_ATTR46));
+        }
+        if !nil_p(C_SAFE_STRING)
+            && (stock_method(sc_vh, rb_intern(c"safe_join".as_ptr()), b"action_view_safe_buffer.rb")
+                || stock_method(sc_vh, rb_intern(c"safe_join".as_ptr()), b"safe_string_spinel.rb"))
+        {
+            install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"safe_join\0", rubun_vh_safe_join46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_SAFE_JOIN46));
+        }
+        if stock_method(sc_vh, rb_intern(c"dom_id".as_ptr()), b"action_view_record_identifier.rb") {
+            install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"dom_id\0", rubun_vh_dom_id46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_DOM_ID46));
+            if const_ready(rb_cObject, rb_intern(c"ActionView".as_ptr())) {
+                let m_av = rb_const_get_at(rb_cObject, rb_intern(c"ActionView".as_ptr()));
+                let id_ri = rb_intern(c"RecordIdentifier".as_ptr());
+                if const_ready(m_av, id_ri) {
+                    let m_ri = rb_const_get_at(m_av, id_ri);
+                    let sc_ri = rb_singleton_class(m_ri);
+                    if stock_method(sc_ri, rb_intern(c"dom_id".as_ptr()), b"action_view_record_identifier.rb") {
+                        install_own_hook(sc_ri, m_ri, true, false, b"dom_id\0", rubun_ri_dom_id46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_RI_DOM_ID46));
+                    }
+                }
+            }
+        }
+        if stock_method(sc_vh, rb_intern(c"class_names".as_ptr()), b"action_view/view_helpers_ext.rb") {
+            install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"class_names\0", rubun_vh_class_names46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_CLASS_NAMES46));
+        }
+        if stock_method(sc_vh, rb_intern(c"token_list".as_ptr()), b"action_view/view_helpers_ext.rb") {
+            install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"token_list\0", rubun_vh_token_list46 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_TOKEN_LIST46));
+        }
+    }
+
+    if !fast_skipped("w46_cookie") {
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            let id_sess = rb_intern(c"Session".as_ptr());
+            let id_cs = rb_intern(c"CookieStore".as_ptr());
+            if const_ready(m_ad, id_sess) && const_ready(m_ad, id_cs) {
+                let c_sess = rb_const_get_at(m_ad, id_sess);
+                let m_cs = rb_const_get_at(m_ad, id_cs);
+                let sc_cs = rb_singleton_class(m_cs);
+                if rb_type_p(c_sess, RUBY_T_CLASS)
+                    && stock_method(c_sess, rb_intern(c"initialize".as_ptr()), b"action_dispatch/session.rb")
+                {
+                    if nil_p(C_AD_SESSION46) {
+                        C_AD_SESSION46 = c_sess;
+                        rubun_gc_pin(C_AD_SESSION46);
+                    }
+                    if stock_method(sc_cs, rb_intern(c"restore".as_ptr()), b"cookie_store.rb") {
+                        install_own_hook(sc_cs, m_cs, true, false, b"restore\0", rubun_cs_restore46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_RESTORE46));
+                    }
+                    if stock_method(sc_cs, rb_intern(c"payload".as_ptr()), b"cookie_store.rb") {
+                        install_own_hook(sc_cs, m_cs, true, false, b"payload\0", rubun_cs_payload46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CS_PAYLOAD46));
+                    }
+                }
+            }
+        }
+        let id_cgi = rb_intern(c"CgiIo".as_ptr());
+        if const_ready(rb_cObject, id_cgi) {
+            let m_cgi = rb_const_get_at(rb_cObject, id_cgi);
+            let sc_cgi = rb_singleton_class(m_cgi);
+            if stock_method(sc_cgi, rb_intern(c"parse_cookies".as_ptr()), b"cgi_io.rb") {
+                install_own_hook(sc_cgi, m_cgi, true, false, b"parse_cookies\0", rubun_cgi_parse_cookies46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CGI_PARSE_COOKIES46));
             }
         }
     }

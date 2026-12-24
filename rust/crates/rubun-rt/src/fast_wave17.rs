@@ -917,6 +917,7 @@ static mut ID_ORIG_AS_JSON_ENCODE: ID = 0;
 static mut ID_ORIG_AS_JSON_ENCODE_NOESC: ID = 0;
 static mut ID_ORIG_AC_JR_ENCODE: ID = 0;
 static mut ID_ORIG_AC_JR_ENCODE_ESC: ID = 0;
+static mut ID_ORIG_AC_JR_ENCODE_RAW: ID = 0;
 static mut ID_ORIG_AC_JR_EMIT: ID = 0;
 static mut SYM_ESCAPE_OPT: VALUE = QNIL;
 static mut M_RAILS_JR: VALUE = QNIL;
@@ -1063,6 +1064,16 @@ unsafe extern "C" fn rubun_ac_jr_encode_esc(self_val: VALUE, val: VALUE) -> VALU
         return r;
     }
     rb_funcallv(self_val, ID_ORIG_AC_JR_ENCODE_ESC, 1, &val)
+}
+
+unsafe extern "C" fn rubun_ac_jr_encode_raw(self_val: VALUE, val: VALUE) -> VALUE {
+    let r = crate::fast_rails::rubun_simd_json_encode_generic(
+        val, false, false, 3, false, true, true,
+    );
+    if r != QUNDEF {
+        return r;
+    }
+    rb_funcallv(self_val, ID_ORIG_AC_JR_ENCODE_RAW, 1, &val)
 }
 
 unsafe extern "C" fn rubun_ac_jr_emit(self_val: VALUE, val: VALUE) -> VALUE {
@@ -3189,9 +3200,11 @@ pub unsafe fn install() {
             let sc_jr = rb_singleton_class(m_jr);
             let id_enc = rb_intern(c"encode".as_ptr());
             let id_enc_e = rb_intern(c"encode_escaped".as_ptr());
+            let id_enc_r = rb_intern(c"encode_raw_json".as_ptr());
             let id_emit = rb_intern(c"emit_json".as_ptr());
             ID_ORIG_AC_JR_ENCODE = rb_intern(c"_rubun_orig_jr_enc".as_ptr());
             ID_ORIG_AC_JR_ENCODE_ESC = rb_intern(c"_rubun_orig_jr_ence".as_ptr());
+            ID_ORIG_AC_JR_ENCODE_RAW = rb_intern(c"_rubun_orig_jr_encr".as_ptr());
             ID_ORIG_AC_JR_EMIT = rb_intern(c"_rubun_orig_jr_emit".as_ptr());
             if rb_method_boundp(sc_jr, id_enc, 0) != 0 && rb_method_boundp(sc_jr, ID_ORIG_AC_JR_ENCODE, 0) == 0 {
                 rubun_alias_once(sc_jr, ID_ORIG_AC_JR_ENCODE, id_enc);
@@ -3202,6 +3215,11 @@ pub unsafe fn install() {
                 rubun_alias_once(sc_jr, ID_ORIG_AC_JR_ENCODE_ESC, id_enc_e);
                 rb_define_singleton_method(m_jr, c"encode_escaped".as_ptr(), rubun_ac_jr_encode_esc as *const c_void, 1);
                 rubun_rt_protect_method(sc_jr, id_enc_e);
+            }
+            if rb_method_boundp(sc_jr, id_enc_r, 0) != 0 && rb_method_boundp(sc_jr, ID_ORIG_AC_JR_ENCODE_RAW, 0) == 0 {
+                rubun_alias_once(sc_jr, ID_ORIG_AC_JR_ENCODE_RAW, id_enc_r);
+                rb_define_singleton_method(m_jr, c"encode_raw_json".as_ptr(), rubun_ac_jr_encode_raw as *const c_void, 1);
+                rubun_rt_protect_method(sc_jr, id_enc_r);
             }
             if rb_method_boundp(sc_jr, id_emit, 0) != 0 && rb_method_boundp(sc_jr, ID_ORIG_AC_JR_EMIT, 0) == 0 {
                 rubun_alias_once(sc_jr, ID_ORIG_AC_JR_EMIT, id_emit);
