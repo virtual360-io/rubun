@@ -611,10 +611,18 @@ const void *rubun_shim_typeddata_type(VALUE obj) {
     return (const void *)RTYPEDDATA_TYPE(obj);
 }
 
+static inline void *rubun_typeddata_ptr(VALUE obj) {
+#ifdef TYPED_DATA_EMBEDDED
+    return RTYPEDDATA_GET_DATA(obj);
+#else
+    return RTYPEDDATA_DATA(obj);
+#endif
+}
+
 void *rubun_shim_typeddata_data(VALUE obj) {
     if (RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != T_DATA) return NULL;
     if (!RTYPEDDATA_P(obj)) return NULL;
-    return RTYPEDDATA_DATA(obj);
+    return rubun_typeddata_ptr(obj);
 }
 
 int rubun_shim_has_default_internal_enc(void) {
@@ -655,9 +663,140 @@ int rubun_shim_time_utc_p(VALUE t) {
     return RTEST(rb_funcallv(t, id_utc_p, 0, NULL)) ? 1 : 0;
 }
 
+/* Wave 40: Self-verifying zero-dispatch Time#utc? probe on RTYPEDDATA_DATA(t).
+ * Probes 7 freshly created Time objects once at runtime to discover the unique
+ * 1-bit TZMODE_UTC flag inside CRuby's time_object (bounded strictly by dsize()).
+ * If the probe does not find a single unambiguous verified bit, falls back to
+ * rubun_shim_time_utc_p(). */
+static int rubun_time_utc_probed = 0;
+static int rubun_time_utc_ok = 0;
+static const rb_data_type_t *rubun_time_dtype = NULL;
+static size_t rubun_time_utc_off = 0;
+static uint8_t rubun_time_utc_mask = 0;
+
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 #endif
+
+typedef size_t (*rubun_slot_size_fn)(VALUE);
+static rubun_slot_size_fn rubun_resolved_slot_size_fn = NULL;
+static int rubun_slot_size_probed = 0;
+
+static void rubun_ensure_slot_size_fn(void) {
+    if (!rubun_slot_size_probed) {
+        rubun_slot_size_probed = 1;
+#if defined(__APPLE__) || defined(__linux__)
+        rubun_resolved_slot_size_fn = (rubun_slot_size_fn)dlsym(RTLD_DEFAULT, "rb_gc_obj_slot_size");
+#endif
+    }
+}
+
+static void rubun_probe_time_utc_layout(void) {
+    rubun_time_utc_probed = 1;
+    rubun_time_utc_ok = 0;
+    rubun_ensure_slot_size_fn();
+    ID id_utc_p = rb_intern("utc?");
+    ID id_year = rb_intern("year");
+    VALUE t_utc1 = rubun_shim_time_utc_new(1781524800, 0);
+    VALUE t_utc2 = rubun_shim_time_utc_new(0, 0);
+    VALUE t_utc3 = rubun_shim_time_utc_new(1781524800, 0);
+    (void)rb_funcallv(t_utc3, id_year, 0, NULL);
+    VALUE t_fix0 = rubun_shim_time_offset_new(1781524800, 0, 0);
+    VALUE t_fix0_tm = rubun_shim_time_offset_new(1781524800, 0, 0);
+    (void)rb_funcallv(t_fix0_tm, id_year, 0, NULL);
+    VALUE t_fixm = rubun_shim_time_offset_new(1781524800, 0, -10800);
+    VALUE t_loc = rb_time_new(1781524800, 0);
+
+    if (!RTEST(rb_funcallv(t_utc1, id_utc_p, 0, NULL)) ||
+        !RTEST(rb_funcallv(t_utc2, id_utc_p, 0, NULL)) ||
+        !RTEST(rb_funcallv(t_utc3, id_utc_p, 0, NULL)) ||
+        RTEST(rb_funcallv(t_fix0, id_utc_p, 0, NULL)) ||
+        RTEST(rb_funcallv(t_fix0_tm, id_utc_p, 0, NULL)) ||
+        RTEST(rb_funcallv(t_fixm, id_utc_p, 0, NULL)) ||
+        RTEST(rb_funcallv(t_loc, id_utc_p, 0, NULL))) {
+        return;
+    }
+    if (!RTYPEDDATA_P(t_utc1) || !RTYPEDDATA_P(t_utc2) || !RTYPEDDATA_P(t_utc3) ||
+        !RTYPEDDATA_P(t_fix0) || !RTYPEDDATA_P(t_fix0_tm) || !RTYPEDDATA_P(t_fixm) ||
+        !RTYPEDDATA_P(t_loc)) {
+        return;
+    }
+    const rb_data_type_t *dt = RTYPEDDATA_TYPE(t_utc1);
+    if (!dt) return;
+    if (RTYPEDDATA_TYPE(t_utc2) != dt || RTYPEDDATA_TYPE(t_utc3) != dt ||
+        RTYPEDDATA_TYPE(t_fix0) != dt || RTYPEDDATA_TYPE(t_fix0_tm) != dt ||
+        RTYPEDDATA_TYPE(t_fixm) != dt || RTYPEDDATA_TYPE(t_loc) != dt) {
+        return;
+    }
+    const uint8_t *d_u1 = (const uint8_t *)rubun_typeddata_ptr(t_utc1);
+    const uint8_t *d_u2 = (const uint8_t *)rubun_typeddata_ptr(t_utc2);
+    const uint8_t *d_u3 = (const uint8_t *)rubun_typeddata_ptr(t_utc3);
+    const uint8_t *d_f0 = (const uint8_t *)rubun_typeddata_ptr(t_fix0);
+    const uint8_t *d_ft = (const uint8_t *)rubun_typeddata_ptr(t_fix0_tm);
+    const uint8_t *d_fm = (const uint8_t *)rubun_typeddata_ptr(t_fixm);
+    const uint8_t *d_lc = (const uint8_t *)rubun_typeddata_ptr(t_loc);
+    if (!d_u1 || !d_u2 || !d_u3 || !d_f0 || !d_ft || !d_fm || !d_lc) return;
+
+    size_t sz = 0;
+    if (rubun_resolved_slot_size_fn) {
+        size_t ssz1 = rubun_resolved_slot_size_fn(t_utc1);
+        size_t ssz2 = rubun_resolved_slot_size_fn(t_fix0);
+        uintptr_t p1 = (uintptr_t)d_u1, o1 = (uintptr_t)t_utc1;
+        uintptr_t p2 = (uintptr_t)d_f0, o2 = (uintptr_t)t_fix0;
+        if (p1 > o1 && p1 < o1 + ssz1 && p2 > o2 && p2 < o2 + ssz2) {
+            size_t rem1 = ssz1 - (size_t)(p1 - o1);
+            size_t rem2 = ssz2 - (size_t)(p2 - o2);
+            sz = rem1 < rem2 ? rem1 : rem2;
+        }
+    }
+    if (sz == 0 && dt->function.dsize) {
+        sz = dt->function.dsize(d_u1);
+        size_t sz2 = dt->function.dsize(d_f0);
+        if (sz2 < sz) sz = sz2;
+    }
+    /* Cap scan strictly to time_object body (first 64 bytes, always <= sz). */
+    size_t scan_len = sz < 64 ? sz : 64;
+    if (scan_len < 16) return;
+
+    int found = 0;
+    size_t best_off = 0;
+    uint8_t best_mask = 0;
+    for (size_t off = 0; off < scan_len; off++) {
+        uint8_t all_u = d_u1[off] & d_u2[off] & d_u3[off];
+        uint8_t any_n = d_f0[off] | d_ft[off] | d_fm[off] | d_lc[off];
+        uint8_t diff = all_u & (uint8_t)(~any_n);
+        if (diff != 0) {
+            for (int bit = 0; bit < 8; bit++) {
+                uint8_t m = (uint8_t)(1u << bit);
+                if (diff & m) {
+                    found++;
+                    best_off = off;
+                    best_mask = m;
+                }
+            }
+        }
+    }
+    if (found == 1) {
+        rubun_time_dtype = dt;
+        rubun_time_utc_off = best_off;
+        rubun_time_utc_mask = best_mask;
+        rubun_time_utc_ok = 1;
+    }
+}
+
+int rubun_shim_time_utc_p_fast(VALUE t) {
+    if (RB_SPECIAL_CONST_P(t) || RBASIC_CLASS(t) != rb_cTime) return 0;
+    if (!rubun_time_utc_probed) {
+        rubun_probe_time_utc_layout();
+    }
+    if (rubun_time_utc_ok && RTYPEDDATA_P(t) && RTYPEDDATA_TYPE(t) == rubun_time_dtype) {
+        const uint8_t *d = (const uint8_t *)rubun_typeddata_ptr(t);
+        if (d) {
+            return (d[rubun_time_utc_off] & rubun_time_utc_mask) ? 1 : 0;
+        }
+    }
+    return rubun_shim_time_utc_p(t);
+}
 
 /* Wave 38: Zero-shape-walk embedded RObject stamping for AR hydration.
  * Stamps a freshly rb_obj_alloc()'d embedded T_OBJECT from expected_root_sid directly
@@ -667,10 +806,6 @@ int rubun_shim_time_utc_p(VALUE t) {
  * Dynamically resolves rb_gc_obj_slot_size() once via dlsym() to verify exact
  * embedded slot capacity before writing — zero private headers, 100% memory-safe!
  * Returns 1 on success, 0 on any mismatch or unsupported Ruby (caller falls back). */
-typedef size_t (*rubun_slot_size_fn)(VALUE);
-static rubun_slot_size_fn rubun_resolved_slot_size_fn = NULL;
-static int rubun_slot_size_probed = 0;
-
 int rubun_shim_stamp_embedded_shape(
     VALUE obj,
     uint32_t expected_root_sid,
@@ -678,12 +813,7 @@ int rubun_shim_stamp_embedded_shape(
     long num_fields,
     const VALUE *template_vals
 ) {
-    if (!rubun_slot_size_probed) {
-        rubun_slot_size_probed = 1;
-#if defined(__APPLE__) || defined(__linux__)
-        rubun_resolved_slot_size_fn = (rubun_slot_size_fn)dlsym(RTLD_DEFAULT, "rb_gc_obj_slot_size");
-#endif
-    }
+    rubun_ensure_slot_size_fn();
     if (!rubun_resolved_slot_size_fn) return 0;
     if (RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != RUBY_T_OBJECT) return 0;
     if (RB_FL_TEST_RAW(obj, ROBJECT_HEAP)) return 0;

@@ -2582,15 +2582,28 @@ pub(crate) unsafe extern "C" fn rubun_as_parse_db_time(self_val: VALUE, str_v: V
 }
 
 static mut ID_UTC_P38: ID = 0;
+static mut TIME_UTC_EPOCH40: u64 = u64::MAX;
+static mut TIME_UTC_OK40: bool = false;
 static mut IC_TIME_UTC_P38: crate::core_rt::RubunIC = crate::core_rt::RubunIC::new();
 
 #[inline(always)]
 pub(crate) unsafe fn fast_time_utc_p(t: VALUE) -> bool {
-    if rb_time_utc_offset(t) != long2fix(0) {
-        return false;
-    }
     if ID_UTC_P38 == 0 {
         ID_UTC_P38 = rb_intern(c"utc?".as_ptr());
+    }
+    let ep = rubun_epoch_for_id(ID_UTC_P38);
+    if TIME_UTC_EPOCH40 != ep {
+        let sym = id2sym(ID_UTC_P38);
+        let um = rb_funcallv(rb_cTime, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+        TIME_UTC_OK40 = rb_funcallv(um, rb_intern(c"owner".as_ptr()), 0, ptr::null()) == rb_cTime
+            && nil_p(rb_funcallv(um, rb_intern(c"source_location".as_ptr()), 0, ptr::null()));
+        TIME_UTC_EPOCH40 = ep;
+    }
+    if TIME_UTC_OK40 {
+        return rubun_shim_time_utc_p_fast(t) != 0;
+    }
+    if rb_time_utc_offset(t) != long2fix(0) {
+        return false;
     }
     rtest(crate::core_rt::rubun_ic_call0(
         ptr::addr_of_mut!(IC_TIME_UTC_P38),
