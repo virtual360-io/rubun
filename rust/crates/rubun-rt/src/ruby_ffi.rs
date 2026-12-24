@@ -68,6 +68,7 @@ extern "C" {
     pub fn rubun_shim_time_cmp(a: VALUE, b: VALUE) -> c_int;
     pub fn rubun_shim_data_new(cls: VALUE, n: c_long, vals: *const VALUE) -> VALUE;
     pub fn rubun_shim_time_utc_p(t: VALUE) -> c_int;
+    pub fn rubun_shim_time_utc_p_fast(t: VALUE) -> c_int;
     pub fn rubun_shim_stamp_embedded_shape(
         obj: VALUE,
         expected_root_sid: u32,

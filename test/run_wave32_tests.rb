@@ -218,6 +218,16 @@ module ::ActiveSupport
         @pattern = pattern; @listener = listener; @monotonic = monotonic
       end
       def matches?(name) = @pattern === name
+      def notify(name, start, finish, wall, payload)
+        if @monotonic
+          @listener.call(name, start, finish, nil, payload)
+        elsif @listener.arity == 1
+          @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start))
+        else
+          @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
+        end
+        nil
+      end
     end
 
     class Event
@@ -272,8 +282,39 @@ module ::ActiveSupport
     end
 
     def self.listening?(name) = SUBSCRIBERS.any? { |s| s.matches?(name) }
-    def self.publish(name, started, finished, payload) = nil
+    def self.publish(name, started, finished, payload)
+      wall = Time.now.to_f - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      SUBSCRIBERS.dup.each { |s| s.notify(name, started, finished, wall, payload) if s.matches?(name) }
+      nil
+    end
     def self.sql(statement, spent = 0.0) = nil
+  end
+
+  module IsolatedExecutionState
+    def self.[](key)
+      bucket_for(key)[key.to_s]
+    end
+    def self.[]=(key, value)
+      bucket_for(key)[key.to_s] = value
+    end
+    def self.bucket_for(key)
+      bucket(key.is_a?(Symbol) ? "sym" : "str")
+    end
+    def self.bucket(kind)
+      buckets = state
+      found = buckets[kind]
+      return found unless found.nil?
+      fresh = {}
+      buckets[kind] = fresh
+      fresh
+    end
+    def self.state
+      current = Thread.current[:active_support_isolated_execution_state]
+      return current unless current.nil?
+      fresh = {}
+      Thread.current[:active_support_isolated_execution_state] = fresh
+      fresh
+    end
   end
 end
 
@@ -847,6 +888,81 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     assert_eq(200, pts.size, "W38 Data.new survives GC.compact")
     assert_eq(W35Fixture::Point.new(199, 200, "p199"), pts.last, "W38 Data.new fields intact after GC.compact")
   end
+
+  # Wave 40-1: Snapshot-cached ActiveSupport::Notifications (Regexp subscriber + publish + dynamic subscribe/unsubscribe)
+  re_hits = []
+  inst_hits = []
+  re_sub = ActiveSupport::Notifications::Subscriber.new(/\Arender_(?:template|layout)\.action_view\z/, ->(ev) { re_hits << ev.name }, false)
+  ActiveSupport::Notifications::SUBSCRIBERS << re_sub
+  begin
+    assert_eq(true, ActiveSupport::Notifications.listening?("render_template.action_view"), "W40 Regexp subscriber matches render_template")
+    assert_eq(false, ActiveSupport::Notifications.listening?("instantiation.active_record"), "W40 Regexp subscriber does not match instantiation")
+    assert_eq(false, ActiveSupport::Notifications.listening?("instantiation.active_record"), "W40 cached negative lookup")
+    ActiveSupport::Notifications.publish("render_template.action_view", 0.0, 0.01, { template: "ok" })
+    ActiveSupport::Notifications.publish("instantiation.active_record", 0.0, 0.01, { record_count: 5 })
+    assert_eq(["render_template.action_view"], re_hits, "W40 publish delivered to Regexp subscriber only")
+    inst_sub = ActiveSupport::Notifications::Subscriber.new("instantiation.active_record", ->(ev) { inst_hits << ev.payload[:record_count] }, false)
+    ActiveSupport::Notifications::SUBSCRIBERS << inst_sub
+    assert_eq(true, ActiveSupport::Notifications.listening?("instantiation.active_record"), "W40 snapshot invalidates on dynamic subscribe")
+    ActiveSupport::Notifications.publish("instantiation.active_record", 0.0, 0.01, { record_count: 42 })
+    assert_eq([42], inst_hits, "W40 publish delivers after dynamic subscribe")
+    ActiveSupport::Notifications::SUBSCRIBERS.delete(inst_sub)
+    assert_eq(false, ActiveSupport::Notifications.listening?("instantiation.active_record"), "W40 snapshot invalidates on dynamic unsubscribe")
+  ensure
+    ActiveSupport::Notifications::SUBSCRIBERS.delete(re_sub)
+  end
+
+  # Wave 40-4: Zero-dispatch Time#utc? fast probe via MemoryStore & present_in_zone
+  t_u = Time.utc(2026, 6, 15, 12, 0, 0)
+  t_z0 = Time.new(2026, 6, 15, 12, 0, 0, "+00:00")
+  t_m3 = Time.new(2026, 6, 15, 12, 0, 0, "-03:00")
+  t_loc = Time.at(1781524800)
+  ms40 = Rails::MemoryStore.new
+  ms40.write("w40_times", [t_u, t_z0, t_m3, t_loc])
+  rt_u, rt_z0, rt_m3, rt_loc = ms40.read("w40_times")
+  assert_eq(true, rt_u.utc?, "W40 MemoryStore preserves Time.utc?")
+  assert_eq(false, rt_z0.utc?, "W40 MemoryStore preserves +00:00 non-UTC")
+  assert_eq(0, rt_z0.utc_offset, "W40 MemoryStore preserves +00:00 offset")
+  assert_eq(false, rt_m3.utc?, "W40 MemoryStore preserves -03:00 non-UTC")
+  assert_eq(-10800, rt_m3.utc_offset, "W40 MemoryStore preserves -03:00 offset")
+  assert_eq(t_loc.utc?, rt_loc.utc?, "W40 MemoryStore preserves localtime utc?")
+
+  # Wave 40-5: memchr rare-byte scan + non-ASCII ſ/K edge case
+  re_url = /https:\/\/example\.com\/(?<org>[\w.-]+)\/(?<id>\d+)(?!\d)/i.freeze
+  assert_eq([], ("sem links aqui — café " * 50).scan(re_url), "W40 memchr fast negative scan on non-ASCII")
+  assert_eq([["acme", "42"], ["foo-bar", "99"]], "Veja HTTPS://Example.COM/acme/42 e https://example.com/foo-bar/99!".scan(re_url), "W40 memchr CI linear scan")
+  assert_eq([["acme", "7"]], "http\u017f://example.com/acme/7".scan(re_url), "W40 U+017F case-fold falls back soundly to Onigmo")
+
+  # Wave 40-6: Fast Array#uniq (empty, 1, small scalar, Fixnum > 8, encodings, block, subclass)
+  assert_eq([], [].uniq, "W40 Array#uniq empty")
+  assert_eq([99], [99].uniq, "W40 Array#uniq len 1")
+  assert_eq(["alpha", "beta"], ["alpha", "beta"].uniq, "W40 Array#uniq len 2 distinct strings")
+  assert_eq(["alpha"], ["alpha", "alpha"].uniq, "W40 Array#uniq len 2 dup strings")
+  assert_eq(["a", "b", "c"], ["a", "b", "a", "c", "b"].uniq, "W40 Array#uniq len 5 strings")
+  assert_eq([:x, nil, false, true, 1], [:x, nil, false, nil, true, 1, :x, false].uniq, "W40 Array#uniq mixed scalars len 8")
+  big_ids = Array.new(500) { |i| (i * 17) % 31 }
+  expected_ids = []
+  big_ids.each { |x| expected_ids << x unless expected_ids.include?(x) }
+  assert_eq(expected_ids, big_ids.uniq, "W40 Array#uniq pure Fixnum > 8")
+  assert_eq(["a"], ["a".b, "a"].uniq, "W40 Array#uniq cross-encoding ASCII strings")
+  assert_eq([1, 2], [1, 2, 3, 4].uniq { |x| x % 2 }, "W40 Array#uniq with block")
+  sub_ary = Class.new(Array).new([1, 2, 1])
+  assert_eq([1, 2], sub_ary.uniq, "W40 Array#uniq subclass")
+
+  # Wave 40b: IsolatedExecutionState sym/str bucket separation + per-class Time#<=> epoch stability
+  ActiveSupport::IsolatedExecutionState[:w40_k] = :sym_val
+  ActiveSupport::IsolatedExecutionState["w40_k"] = "str_val"
+  assert_eq(:sym_val, ActiveSupport::IsolatedExecutionState[:w40_k], "W40b IES symbol key")
+  assert_eq("str_val", ActiveSupport::IsolatedExecutionState["w40_k"], "W40b IES string key isolated from symbol")
+  ActiveSupport::IsolatedExecutionState[:w40_k] = nil
+  assert_eq(nil, ActiveSupport::IsolatedExecutionState[:w40_k], "W40b IES clear symbol key")
+  assert_eq("str_val", ActiveSupport::IsolatedExecutionState["w40_k"], "W40b IES string key untouched")
+  # Defining <=> on an unrelated class must not break Time tuple sort_by
+  Class.new { def <=>(o) = 0 }
+  ts_a = Time.utc(2026, 1, 2, 0, 0, 0)
+  ts_b = Time.utc(2026, 1, 1, 0, 0, 0)
+  sorted_pairs = [[ts_a, 1], [ts_b, 2], [ts_b, 1]].sort_by { |x| x }
+  assert_eq([[ts_b, 1], [ts_b, 2], [ts_a, 1]], sorted_pairs, "W40b Time tuple sort_by after unrelated <=>")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

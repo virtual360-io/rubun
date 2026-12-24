@@ -70,7 +70,9 @@ pub(crate) struct Sqlite3ApiRoutines {
     pub column_bytes: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,  // 20
     _pad2: [*const c_void; 1],                                                    // 21
     pub column_count: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,         // 22
-    _pad3: [*const c_void; 4],                                                    // 23..26
+    _pad3a: [*const c_void; 2],                                                   // 23..24
+    pub column_decltype: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char>, // 25
+    _pad3b: [*const c_void; 1],                                                   // 26
     pub column_double: Option<unsafe extern "C" fn(*mut c_void, c_int) -> f64>,   // 27
     _pad4: [*const c_void; 1],                                                    // 28
     pub column_int64: Option<unsafe extern "C" fn(*mut c_void, c_int) -> i64>,    // 29
@@ -220,6 +222,46 @@ impl DirectStmt {
         }
         rb_obj_freeze(ary);
         ary
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn column_decltypes_rb(&self) -> VALUE {
+        let ncols = self.column_count();
+        let Some(dt_fn) = self.api.column_decltype else {
+            return QNIL;
+        };
+        let ary = rb_ary_new_capa(ncols as libc::c_long);
+        for i in 0..ncols {
+            let p = dt_fn(self.st, i);
+            if p.is_null() {
+                rb_ary_push(ary, QNIL);
+            } else {
+                let len = libc::strlen(p);
+                let s = rb_utf8_str_new(p, len as libc::c_long);
+                rb_obj_freeze(s);
+                rb_ary_push(ary, s);
+            }
+        }
+        rb_obj_freeze(ary);
+        ary
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn read_row_frozen_rb(&self, ncols: usize) -> VALUE {
+        if ncols <= 64 {
+            let mut buf = [QNIL; 64];
+            for i in 0..ncols {
+                buf[i] = self.column_value_rb(i as c_int);
+            }
+            let ary = rb_ary_new_from_values(ncols as libc::c_long, buf.as_ptr());
+            rb_obj_freeze(ary);
+            ary
+        } else {
+            let ary = rb_ary_new_capa(ncols as libc::c_long);
+            for i in 0..ncols {
+                rb_ary_push(ary, self.column_value_rb(i as c_int));
+            }
+            rb_obj_freeze(ary);
+            ary
+        }
     }
     #[inline(always)]
     pub(crate) unsafe fn column_value_rb(&self, col: c_int) -> VALUE {
@@ -387,6 +429,12 @@ unsafe extern "C" fn rubun_sq3_probe_direct(_self: VALUE, stmt_rb: VALUE) -> VAL
     let cname0 = (api.column_name.unwrap_unchecked())(st, 0);
     if cname0.is_null() || libc::strcmp(cname0, c"a".as_ptr()) != 0 {
         return QFALSE;
+    }
+    if let Some(dt_fn) = api.column_decltype {
+        // Expression `SELECT 42 AS a` has NULL declared column type; sanity-check slot 25
+        if !dt_fn(st, 0).is_null() {
+            return QFALSE;
+        }
     }
 
     // Dynamically discover done_p offset (expected: 2 * sizeof(void*) = 16 on 64-bit)
