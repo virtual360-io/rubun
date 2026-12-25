@@ -797,6 +797,222 @@ unsafe extern "C" fn rubun_tz_local39(
     call_orig_um_kw(UM_ORIG_TZ_LOCAL39, self_val, argc, argv)
 }
 
+/* ── Wave 60: ActiveSupport::TimeZone#parse & Time.iso8601/xmlschema ASCII fastpaths ── */
+
+static mut UM_ORIG_TZ_PARSE60: VALUE = QNIL;
+static mut UM_ORIG_TIME_ISO8601_60: VALUE = QNIL;
+static mut UM_ORIG_TIME_XMLSCHEMA60: VALUE = QNIL;
+
+#[inline]
+fn parse_digits_u32_60(b: &[u8]) -> Option<u32> {
+    let mut v: u32 = 0;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u32;
+    }
+    Some(v)
+}
+
+/// Parses canonical ASCII ISO-8601 / DB timestamps:
+/// - `YYYY-MM-DD` (when `!require_t_and_tz`)
+/// - `YYYY-MM-DD[T|t| ]HH:MM:SS[(.|,)1..9digits][Z|z|±HH:MM|±HHMM]`
+/// Returns `(year, mon, day, hour, min, sec, nsec, Option<offset_sec>)`.
+/// When `require_t_and_tz` is true (strict `Time.iso8601`), requires `'T'`/`'t'`
+/// separator and explicit `Z`/`z` or `±HH:MM` timezone suffix.
+fn parse_iso_ascii_60(
+    b: &[u8],
+    require_t_and_tz: bool,
+) -> Option<(i64, i64, i64, i64, i64, i64, i64, Option<i32>)> {
+    let n = b.len();
+    if n < 10 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y = parse_digits_u32_60(&b[0..4])? as i64;
+    let mo = parse_digits_u32_60(&b[5..7])? as i64;
+    let d = parse_digits_u32_60(&b[8..10])? as i64;
+    if mo < 1 || mo > 12 || d < 1 || (d as u32) > days_in_month_greg(y, mo as u32) {
+        return None;
+    }
+    if n == 10 {
+        if require_t_and_tz {
+            return None;
+        }
+        return Some((y, mo, d, 0, 0, 0, 0, None));
+    }
+    if n < 19 {
+        return None;
+    }
+    let sep = b[10];
+    if require_t_and_tz {
+        if sep != b'T' && sep != b't' {
+            return None;
+        }
+    } else if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let h = parse_digits_u32_60(&b[11..13])? as i64;
+    let mi = parse_digits_u32_60(&b[14..16])? as i64;
+    let s = parse_digits_u32_60(&b[17..19])? as i64;
+    if h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let mut i = 19usize;
+    let mut nsec: i64 = 0;
+    if i < n && (b[i] == b'.' || b[i] == b',') {
+        i += 1;
+        let fstart = i;
+        while i < n && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let flen = i - fstart;
+        if flen == 0 || flen > 9 {
+            return None;
+        }
+        let mut mul: i64 = 100_000_000;
+        for &c in &b[fstart..i] {
+            nsec += ((c - b'0') as i64) * mul;
+            mul /= 10;
+        }
+    }
+    let tz_off: Option<i32> = if i == n {
+        if require_t_and_tz {
+            return None;
+        }
+        None
+    } else {
+        let rest = &b[i..];
+        if rest.len() == 1 && (rest[0] == b'Z' || rest[0] == b'z') {
+            Some(0)
+        } else if (rest[0] == b'+' || rest[0] == b'-')
+            && ((rest.len() == 6 && rest[3] == b':') || (!require_t_and_tz && rest.len() == 5))
+        {
+            let sign: i32 = if rest[0] == b'+' { 1 } else { -1 };
+            let oh = parse_digits_u32_60(&rest[1..3])? as i32;
+            let om = if rest.len() == 6 {
+                parse_digits_u32_60(&rest[4..6])? as i32
+            } else {
+                parse_digits_u32_60(&rest[3..5])? as i32
+            };
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            Some(sign * (oh * 3600 + om * 60))
+        } else {
+            return None;
+        }
+    };
+    Some((y, mo, d, h, mi, s, nsec, tz_off))
+}
+
+unsafe extern "C" fn rubun_tz_parse60(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if argc == 1 || argc == 2 {
+        let str_v = *argv;
+        if exact_str_p(str_v) {
+            let data = rb_ivar_get(self_val, IV_TZ_DATA39);
+            if !special_const_p(data) && rbasic_class(data) == C_AS_TZDATA {
+                let len = rstring_len(str_v) as usize;
+                if len >= 10 && len <= 40 {
+                    let sb = std::slice::from_raw_parts(rstring_ptr(str_v), len);
+                    let mut start = 0usize;
+                    let mut end = len;
+                    while start < end && sb[start].is_ascii_whitespace() {
+                        start += 1;
+                    }
+                    while end > start && sb[end - 1].is_ascii_whitespace() {
+                        end -= 1;
+                    }
+                    if let Some((y, mo, d, h, mi, s, nsec, tz_off)) =
+                        parse_iso_ascii_60(&sb[start..end], false)
+                    {
+                        if let Some(off_sec) = tz_off {
+                            let epoch = days_from_civil(y, mo as u32, d as u32) * 86_400
+                                + h * 3600
+                                + mi * 60
+                                + s
+                                - (off_sec as i64);
+                            if let Some((pres_off, name_v)) = resolve_tzdata_offset(data, epoch) {
+                                let ts = libc::timespec {
+                                    tv_sec: epoch as libc::time_t,
+                                    tv_nsec: nsec as libc::c_long,
+                                };
+                                let res = rb_time_timespec_new(&ts, pres_off);
+                                rh_tag_time_zone(res, data, name_v);
+                                return res;
+                            }
+                        } else if let Some(res) =
+                            resolve_zone_local_fast(data, y, mo, d, h, mi, s, nsec)
+                        {
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_TZ_PARSE60, self_val, argc, argv)
+}
+
+#[inline]
+unsafe fn time_iso8601_fast60(str_v: VALUE) -> Option<VALUE> {
+    if !exact_str_p(str_v) {
+        return None;
+    }
+    let len = rstring_len(str_v) as usize;
+    if len < 20 || len > 40 {
+        return None;
+    }
+    let sb = std::slice::from_raw_parts(rstring_ptr(str_v), len);
+    let mut start = 0usize;
+    let mut end = len;
+    while start < end && sb[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && sb[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let slice = &sb[start..end];
+    let (y, mo, d, h, mi, s, nsec, tz_off_opt) = parse_iso_ascii_60(slice, true)?;
+    let off_sec = tz_off_opt?;
+    let epoch =
+        days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + s - (off_sec as i64);
+    let last = *slice.last().unwrap();
+    if off_sec == 0 && (last == b'Z' || last == b'z' || slice.ends_with(b"-00:00")) {
+        Some(rubun_shim_time_utc_new(epoch, nsec))
+    } else {
+        Some(rubun_shim_time_offset_new(epoch, nsec, off_sec as c_int))
+    }
+}
+
+unsafe extern "C" fn rubun_time_iso8601_60(self_val: VALUE, str_v: VALUE) -> VALUE {
+    if self_val == rb_cTime {
+        if let Some(res) = time_iso8601_fast60(str_v) {
+            return res;
+        }
+    }
+    call_orig_um1(UM_ORIG_TIME_ISO8601_60, self_val, str_v)
+}
+
+unsafe extern "C" fn rubun_time_xmlschema60(self_val: VALUE, str_v: VALUE) -> VALUE {
+    if self_val == rb_cTime {
+        if let Some(res) = time_iso8601_fast60(str_v) {
+            return res;
+        }
+    }
+    call_orig_um1(UM_ORIG_TIME_XMLSCHEMA60, self_val, str_v)
+}
+
 /* ============================================================================
  * 2. Rails.root / Rails.public_path & Rails::AppPath#{to_s, join}
  * ============================================================================ */
@@ -3894,6 +4110,371 @@ pub unsafe extern "C" fn rubun_vh_tag_attr_lshift58(
     rubun_vh_tag_attr_cold58(io, vh_mod, key_v, val, is_nested, is_lshift)
 }
 
+/* ── Wave 60: Zero-Alloc M6-Safe View Streaming Predicates (for all *_into templates) ── */
+
+#[inline]
+unsafe fn vh_io_enc_compatible60(io: VALUE, is_ascii_content: bool) -> bool {
+    if is_ascii_content {
+        return true;
+    }
+    ensure_enc_indices57();
+    let io_enc = string_encoding_index(io);
+    if io_enc == UTF8_ENC_IDX57 {
+        return true;
+    }
+    (io_enc == ASCII8BIT_ENC_IDX57 || io_enc == USASCII_ENC_IDX57)
+        && (rstring_len(io) == 0 || rb_enc_str_coderange(io) as usize == RUBY_ENC_CODERANGE_7BIT)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_vh_escape_no_ruby60(
+    io: VALUE,
+    vh_mod: VALUE,
+    val: VALUE,
+) -> c_int {
+    if vh_mod != M_VIEW_HELPERS32
+        || nil_p(M_VIEW_HELPERS32)
+        || nil_p(SC_VIEW_HELPERS57)
+        || nil_p(UM_ORIG_VH_HTML_ESCAPE)
+        || !c_hook_still_active40(
+            SC_VIEW_HELPERS57,
+            ID_VH_HTML_ESCAPE32,
+            ptr::addr_of_mut!(VH_HE_HOOK_EPOCH),
+            ptr::addr_of_mut!(VH_HE_HOOK_OK49),
+        )
+    {
+        return 0;
+    }
+    if nil_p(val) || fixnum_p(val) || val == QTRUE || val == QFALSE {
+        return 1;
+    }
+    ensure_enc_indices57();
+    let sv = if symbol_p(val) {
+        rb_sym2str(val)
+    } else if !special_const_p(val) {
+        let cls = rbasic_class(val);
+        if cls == rb_cString || (!nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING) {
+            val
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    };
+    let enc = string_encoding_index(sv);
+    if enc != UTF8_ENC_IDX57 && enc != USASCII_ENC_IDX57 {
+        return 0;
+    }
+    let cr = rb_enc_str_coderange(sv) as usize;
+    if cr == RUBY_ENC_CODERANGE_BROKEN {
+        return 0;
+    }
+    if vh_io_enc_compatible60(io, cr == RUBY_ENC_CODERANGE_7BIT) {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+unsafe fn vh_attr_bytes_no_ruby60(
+    io: VALUE,
+    kb: &[u8],
+    val_v: VALUE,
+    is_nested: c_int,
+) -> c_int {
+    if nil_p(val_v) {
+        return 1;
+    }
+    if is_nested == 0 && kb.is_empty() {
+        return 1;
+    }
+    if !xml_name_safe42(kb) {
+        return 0;
+    }
+    if is_nested == 0 && is_boolean_attr42(kb) {
+        if val_v == QFALSE || !exact_hash_p(val_v) {
+            return if vh_io_enc_compatible60(io, kb.is_ascii()) { 1 } else { 0 };
+        }
+        return 0;
+    }
+    if fixnum_p(val_v) || val_v == QTRUE || val_v == QFALSE {
+        return if vh_io_enc_compatible60(io, kb.is_ascii()) { 1 } else { 0 };
+    }
+    ensure_enc_indices57();
+    let sv = if exact_str_p(val_v) {
+        val_v
+    } else if !nil_p(C_SAFE_STRING) && !special_const_p(val_v) && rbasic_class(val_v) == C_SAFE_STRING {
+        val_v
+    } else if symbol_p(val_v) {
+        rb_sym2str(val_v)
+    } else {
+        return 0;
+    };
+    let enc = string_encoding_index(sv);
+    if enc != UTF8_ENC_IDX57 && enc != USASCII_ENC_IDX57 {
+        return 0;
+    }
+    let cr = rb_enc_str_coderange(sv) as usize;
+    if cr == RUBY_ENC_CODERANGE_BROKEN {
+        return 0;
+    }
+    if vh_io_enc_compatible60(io, kb.is_ascii() && cr == RUBY_ENC_CODERANGE_7BIT) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_vh_tag_attr_lit_no_ruby60(
+    io: VALUE,
+    vh_mod: VALUE,
+    key_ptr: *const u8,
+    key_len: usize,
+    val_v: VALUE,
+    is_nested: c_int,
+) -> c_int {
+    if vh_mod != M_VIEW_HELPERS32 || nil_p(M_VIEW_HELPERS32) || nil_p(SC_VIEW_HELPERS57) {
+        return 0;
+    }
+    if is_nested != 0 {
+        if nil_p(UM_ORIG_VH_NESTED_ATTR46)
+            || !c_hook_still_active40(
+                SC_VIEW_HELPERS57,
+                ID_VH_NESTED_ATTR47,
+                ptr::addr_of_mut!(VH_NESTED_ATTR_HOOK_EPOCH47),
+                ptr::addr_of_mut!(VH_NESTED_ATTR_HOOK_OK49),
+            )
+        {
+            return 0;
+        }
+    } else if nil_p(UM_ORIG_VH_TAG_ATTR)
+        || !c_hook_still_active40(
+            SC_VIEW_HELPERS57,
+            ID_VH_TAG_ATTR47,
+            ptr::addr_of_mut!(VH_TAG_ATTR_HOOK_EPOCH47),
+            ptr::addr_of_mut!(VH_TAG_ATTR_HOOK_OK49),
+        )
+    {
+        return 0;
+    }
+    let kb = std::slice::from_raw_parts(key_ptr, key_len);
+    vh_attr_bytes_no_ruby60(io, kb, val_v, is_nested)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_vh_tag_attr_no_ruby60(
+    io: VALUE,
+    vh_mod: VALUE,
+    key_v: VALUE,
+    val_v: VALUE,
+    is_nested: c_int,
+) -> c_int {
+    if vh_mod != M_VIEW_HELPERS32 || nil_p(M_VIEW_HELPERS32) || nil_p(SC_VIEW_HELPERS57) {
+        return 0;
+    }
+    if is_nested != 0 {
+        if nil_p(UM_ORIG_VH_NESTED_ATTR46)
+            || !c_hook_still_active40(
+                SC_VIEW_HELPERS57,
+                ID_VH_NESTED_ATTR47,
+                ptr::addr_of_mut!(VH_NESTED_ATTR_HOOK_EPOCH47),
+                ptr::addr_of_mut!(VH_NESTED_ATTR_HOOK_OK49),
+            )
+        {
+            return 0;
+        }
+    } else if nil_p(UM_ORIG_VH_TAG_ATTR)
+        || !c_hook_still_active40(
+            SC_VIEW_HELPERS57,
+            ID_VH_TAG_ATTR47,
+            ptr::addr_of_mut!(VH_TAG_ATTR_HOOK_EPOCH47),
+            ptr::addr_of_mut!(VH_TAG_ATTR_HOOK_OK49),
+        )
+    {
+        return 0;
+    }
+    if nil_p(val_v) {
+        return 1;
+    }
+    let key_s = if exact_str_p(key_v) {
+        key_v
+    } else if symbol_p(key_v) {
+        let ss = rb_sym2str(key_v);
+        let sb = std::slice::from_raw_parts(rstring_ptr(ss), rstring_len(ss) as usize);
+        if sb.contains(&b'_') {
+            return 0;
+        }
+        ss
+    } else {
+        return 0;
+    };
+    let kb = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+    vh_attr_bytes_no_ruby60(io, kb, val_v, is_nested)
+}
+
+/* ── Wave 60: Fast `x.round(1).to_s.delete_suffix(".0")` & Enumerator chain stock guard ── */
+
+static mut ID_ROUND60: ID = 0;
+static mut ID_DELETE_SUFFIX60: ID = 0;
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_round1_trim_dot0_60(val: VALUE) -> VALUE {
+    if ID_ROUND60 == 0 {
+        ID_ROUND60 = rb_intern(c"round".as_ptr());
+        ID_DELETE_SUFFIX60 = rb_intern(c"delete_suffix".as_ptr());
+    }
+    if fixnum_p(val)
+        && rb_method_basic_definition_p(rb_cInteger, ID_ROUND60) != 0
+        && rb_method_basic_definition_p(rb_cInteger, rubun_id_to_s) != 0
+        && rb_method_basic_definition_p(rb_cString, ID_DELETE_SUFFIX60) != 0
+    {
+        let mut nbuf = [0u8; 24];
+        let nb = fmt_i64_stack(fix2long(val), &mut nbuf);
+        return rb_utf8_str_new(nb.as_ptr() as *const c_char, nb.len() as c_long);
+    }
+    if rb_float_type_p(val)
+        && rb_method_basic_definition_p(rb_cFloat, ID_ROUND60) != 0
+        && rb_method_basic_definition_p(rb_cFloat, rubun_id_to_s) != 0
+        && rb_method_basic_definition_p(rb_cString, ID_DELETE_SUFFIX60) != 0
+    {
+        let x = rfloat_value(val);
+        if x.is_finite() && x.abs() < 1e14 {
+            let x10 = x * 10.0;
+            let frac = x10.fract().abs();
+            // Avoid exact half-tie ambiguity between binary float and Ruby decimal rounding.
+            if (frac - 0.5).abs() > 1e-6 {
+                let t = x10.round() as i64;
+                if t == 0 {
+                    return if x.is_sign_negative() {
+                        rb_utf8_str_new(c"-0".as_ptr(), 2)
+                    } else {
+                        rb_utf8_str_new(c"0".as_ptr(), 1)
+                    };
+                }
+                let neg = t < 0;
+                let ab = if neg { (-t) as u64 } else { t as u64 };
+                let q = ab / 10;
+                let r = (ab % 10) as u8;
+                let mut buf = [0u8; 32];
+                let mut pos = buf.len();
+                if r != 0 {
+                    pos -= 1;
+                    buf[pos] = b'0' + r;
+                    pos -= 1;
+                    buf[pos] = b'.';
+                }
+                let mut qq = q;
+                if qq == 0 {
+                    pos -= 1;
+                    buf[pos] = b'0';
+                } else {
+                    while qq > 0 {
+                        pos -= 1;
+                        buf[pos] = b'0' + (qq % 10) as u8;
+                        qq /= 10;
+                    }
+                }
+                if neg {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                return rb_utf8_str_new(
+                    buf.as_ptr().add(pos) as *const c_char,
+                    (buf.len() - pos) as c_long,
+                );
+            }
+        }
+    }
+    let one = long2fix(1);
+    let r = rb_funcallv(val, ID_ROUND60, 1, &one);
+    let s = rb_funcallv(r, rubun_id_to_s, 0, ptr::null());
+    let suf = rb_utf8_str_new(c".0".as_ptr(), 2);
+    rb_funcallv(s, ID_DELETE_SUFFIX60, 1, &suf)
+}
+
+#[derive(Clone, Copy)]
+struct EnumChainCache60 {
+    ary_mid: ID,
+    enum_mid: ID,
+    epoch: u64,
+    ok: bool,
+}
+
+static mut ENUM_CHAIN_CACHE60: [EnumChainCache60; 16] = [EnumChainCache60 {
+    ary_mid: 0,
+    enum_mid: 0,
+    epoch: 0,
+    ok: false,
+}; 16];
+
+/// Epoch-cached guard confirming `Array#<ary_mid>` (from `Array` or `Enumerable`)
+/// and, when `enum_mid != 0`, `Enumerator#<enum_mid>` (from `Enumerator` or `Enumerable`)
+/// are stock CRuby C methods.
+#[no_mangle]
+pub unsafe extern "C" fn rubun_enum_chain_stock_ok60(ary_mid: ID, enum_mid: ID) -> c_int {
+    ensure_scan_prefilter_ids44();
+    if nil_p(M_ENUMERABLE44) {
+        return 0;
+    }
+    let ep = rubun_epoch_for_id(ary_mid)
+        .wrapping_add(if enum_mid != 0 { rubun_epoch_for_id(enum_mid) } else { 0 })
+        .wrapping_add(rubun_mixin_epoch);
+    let slot = (((ary_mid as u64).wrapping_mul(0x9e37_79b9) ^ (enum_mid as u64)) as usize) & 15;
+    let c = &mut ENUM_CHAIN_CACHE60[slot];
+    if c.ary_mid == ary_mid && c.enum_mid == enum_mid && c.epoch == ep {
+        return if c.ok { 1 } else { 0 };
+    }
+    let ok_ary = stock_c_method44(rb_cArray, ary_mid, rb_cArray, M_ENUMERABLE44);
+    let ok_enum = if enum_mid == 0 {
+        true
+    } else {
+        stock_c_method44(rb_cEnumerator, enum_mid, rb_cEnumerator, M_ENUMERABLE44)
+    };
+    rubun_aot_id_add(ary_mid);
+    if enum_mid != 0 {
+        rubun_aot_id_add(enum_mid);
+    }
+    let ep_after = rubun_epoch_for_id(ary_mid)
+        .wrapping_add(if enum_mid != 0 { rubun_epoch_for_id(enum_mid) } else { 0 })
+        .wrapping_add(rubun_mixin_epoch);
+    let ok = ok_ary && ok_enum;
+    c.ary_mid = ary_mid;
+    c.enum_mid = enum_mid;
+    c.epoch = ep_after;
+    c.ok = ok;
+    if ok { 1 } else { 0 }
+}
+
+/// Wave 60: Sound ASCII literal-anchor miss prefilter for AOT `CONST_RE.match?(str)`
+/// (zero YJIT BOP impact; skips Onigmo completely on guaranteed misses).
+#[no_mangle]
+pub unsafe extern "C" fn rubun_reg_match_p_60(recv: VALUE, arg: VALUE) -> VALUE {
+    if !special_const_p(recv)
+        && rb_type_p(recv, RUBY_T_REGEXP)
+        && obj_frozen(recv)
+        && exact_str_p(arg)
+        && rb_method_basic_definition_p(rb_cRegexp, rubun_id_match_p) != 0
+        && valid_utf8_or_ascii_str44(arg)
+    {
+        if let Some(entry) = get_scan_cache_entry(recv) {
+            if let Some(ref anc) = entry.anchor {
+                let hay = std::slice::from_raw_parts(rstring_ptr(arg), rstring_len(arg) as usize);
+                let hit = if anc.ignore_case {
+                    bytes_contains_ci(hay, &anc.bytes_lower)
+                } else {
+                    bytes_contains_exact(hay, &anc.bytes_exact)
+                };
+                if !hit {
+                    return QFALSE;
+                }
+            }
+        }
+    }
+    rb_funcallv(recv, rubun_id_match_p, 1, &arg)
+}
+
 /// Fast ASCII-compatible byte equality against a static UTF-8/ASCII literal slice.
 #[inline]
 pub unsafe extern "C" fn rubun_str_eq_bytes(v: VALUE, ptr: *const u8, len: usize) -> c_int {
@@ -5266,6 +5847,191 @@ unsafe fn time_cmp_fast_ok() -> bool {
             ))
 }
 
+#[inline]
+unsafe fn sort_by_fast_core60(orig: VALUE, keys: VALUE) -> Option<VALUE> {
+    if ID_CMP36 == 0 {
+        ID_CMP36 = rb_intern(c"<=>".as_ptr());
+    }
+    let n = rarray_len(keys) as usize;
+    if n <= 1 {
+        let out = rb_ary_new_capa(n as c_long);
+        if n == 1 {
+            rb_ary_push(out, rarray_aref(orig, 0));
+        }
+        return Some(out);
+    }
+    let k0 = rarray_aref(keys, 0);
+    if let Some(sk) = classify_scalar_key(k0) {
+        let basic_ok = match sk {
+            FastKeyKind::Fixnum => rb_method_basic_definition_p(rb_cInteger, ID_CMP36) != 0,
+            FastKeyKind::Float => rb_method_basic_definition_p(rb_cFloat, ID_CMP36) != 0,
+            FastKeyKind::Str => rb_method_basic_definition_p(rb_cString, ID_CMP36) != 0,
+            FastKeyKind::Sym => rb_method_basic_definition_p(rb_cSymbol, ID_CMP36) != 0,
+            FastKeyKind::Time => time_cmp_fast_ok(),
+        };
+        if basic_ok {
+            let kptr = rarray_const_ptr(keys);
+            let mut all_same = true;
+            for i in 1..n {
+                if classify_scalar_key(*kptr.add(i)) != Some(sk) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if all_same {
+                let out = if n <= 64 {
+                    let mut sbuf = [0usize; 64];
+                    for i in 0..n {
+                        sbuf[i] = i;
+                    }
+                    let sl = &mut sbuf[..n];
+                    sl.sort_by(|&a, &b| cmp_scalar_same(sk, *kptr.add(a), *kptr.add(b)));
+                    sort_by_build_out(orig, sl)
+                } else {
+                    let mut idxs: Vec<usize> = (0..n).collect();
+                    idxs.sort_by(|&a, &b| cmp_scalar_same(sk, *kptr.add(a), *kptr.add(b)));
+                    sort_by_build_out(orig, &idxs)
+                };
+                core::hint::black_box((orig, keys));
+                return Some(out);
+            }
+        }
+    } else if exact_ary_p(k0)
+        && rb_method_basic_definition_p(rb_cArray, ID_CMP36) != 0
+        && rb_method_basic_definition_p(rb_cInteger, ID_CMP36) != 0
+        && rb_method_basic_definition_p(rb_cFloat, ID_CMP36) != 0
+        && rb_method_basic_definition_p(rb_cString, ID_CMP36) != 0
+        && rb_method_basic_definition_p(rb_cSymbol, ID_CMP36) != 0
+        && time_cmp_fast_ok()
+    {
+        let tlen = rarray_len(k0) as usize;
+        if tlen >= 1 && tlen <= 8 {
+            #[derive(Clone, Copy)]
+            enum TupleSlot38 {
+                Scalar(FastKeyKind),
+                SubAry([FastKeyKind; 6], u8),
+            }
+            let mut slots = [TupleSlot38::Scalar(FastKeyKind::Fixnum); 8];
+            let mut schema_ok = true;
+            for c in 0..tlen {
+                let elem = rarray_aref(k0, c as isize);
+                if let Some(sk) = classify_scalar_key(elem) {
+                    slots[c] = TupleSlot38::Scalar(sk);
+                } else if exact_ary_p(elem) {
+                    let slen = rarray_len(elem) as usize;
+                    if slen >= 1 && slen <= 6 {
+                        let mut sub = [FastKeyKind::Fixnum; 6];
+                        for s in 0..slen {
+                            match classify_scalar_key(rarray_aref(elem, s as isize)) {
+                                Some(sk) => sub[s] = sk,
+                                None => {
+                                    schema_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !schema_ok {
+                            break;
+                        }
+                        slots[c] = TupleSlot38::SubAry(sub, slen as u8);
+                    } else {
+                        schema_ok = false;
+                        break;
+                    }
+                } else {
+                    schema_ok = false;
+                    break;
+                }
+            }
+            if schema_ok {
+                let kptr = rarray_const_ptr(keys);
+                for i in 1..n {
+                    let ki = *kptr.add(i);
+                    if !exact_ary_p(ki) || rarray_len(ki) as usize != tlen {
+                        schema_ok = false;
+                        break;
+                    }
+                    let eptr = rarray_const_ptr(ki);
+                    for c in 0..tlen {
+                        let elem = *eptr.add(c);
+                        match slots[c] {
+                            TupleSlot38::Scalar(sk) => {
+                                if classify_scalar_key(elem) != Some(sk) {
+                                    schema_ok = false;
+                                    break;
+                                }
+                            }
+                            TupleSlot38::SubAry(sub, slen) => {
+                                let slen = slen as usize;
+                                if !exact_ary_p(elem) || rarray_len(elem) as usize != slen {
+                                    schema_ok = false;
+                                    break;
+                                }
+                                let sptr = rarray_const_ptr(elem);
+                                for s in 0..slen {
+                                    if classify_scalar_key(*sptr.add(s)) != Some(sub[s]) {
+                                        schema_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !schema_ok {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !schema_ok {
+                        break;
+                    }
+                }
+                if schema_ok {
+                    let cmp_tup = |&a: &usize, &b: &usize| -> std::cmp::Ordering {
+                        let pa = rarray_const_ptr(*kptr.add(a));
+                        let pb = rarray_const_ptr(*kptr.add(b));
+                        for c in 0..tlen {
+                            let ord = match slots[c] {
+                                TupleSlot38::Scalar(sk) => cmp_scalar_same(sk, *pa.add(c), *pb.add(c)),
+                                TupleSlot38::SubAry(sub, slen) => {
+                                    let sa = rarray_const_ptr(*pa.add(c));
+                                    let sb = rarray_const_ptr(*pb.add(c));
+                                    let mut o = std::cmp::Ordering::Equal;
+                                    for s in 0..(slen as usize) {
+                                        o = cmp_scalar_same(sub[s], *sa.add(s), *sb.add(s));
+                                        if o != std::cmp::Ordering::Equal {
+                                            break;
+                                        }
+                                    }
+                                    o
+                                }
+                            };
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    };
+                    let out = if n <= 64 {
+                        let mut sbuf = [0usize; 64];
+                        for i in 0..n {
+                            sbuf[i] = i;
+                        }
+                        let sl = &mut sbuf[..n];
+                        sl.sort_by(cmp_tup);
+                        sort_by_build_out(orig, sl)
+                    } else {
+                        let mut idxs: Vec<usize> = (0..n).collect();
+                        idxs.sort_by(cmp_tup);
+                        sort_by_build_out(orig, &idxs)
+                    };
+                    core::hint::black_box((orig, keys));
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
+
 unsafe extern "C" fn rubun_ary_sort_by(self_val: VALUE) -> VALUE {
     if rb_block_given_p() == 0 {
         return call_orig_um0(UM_ORIG_ARY_SORT_BY, self_val);
@@ -5337,163 +6103,8 @@ unsafe extern "C" fn rubun_ary_sort_by(self_val: VALUE) -> VALUE {
     }
 
     // O(N) check for homogeneous pure fast-comparable keys (zero Ruby calls / zero longjmp during sort!)
-    let k0 = rarray_aref(keys, 0);
-    if let Some(sk) = classify_scalar_key(k0) {
-        let basic_ok = match sk {
-            FastKeyKind::Fixnum => rb_method_basic_definition_p(rb_cInteger, ID_CMP36) != 0,
-            FastKeyKind::Float => rb_method_basic_definition_p(rb_cFloat, ID_CMP36) != 0,
-            FastKeyKind::Str => rb_method_basic_definition_p(rb_cString, ID_CMP36) != 0,
-            FastKeyKind::Sym => rb_method_basic_definition_p(rb_cSymbol, ID_CMP36) != 0,
-            FastKeyKind::Time => time_cmp_fast_ok(),
-        };
-        if basic_ok {
-            let kptr = rarray_const_ptr(keys);
-            let mut all_same = true;
-            for i in 1..n {
-                if classify_scalar_key(*kptr.add(i)) != Some(sk) {
-                    all_same = false;
-                    break;
-                }
-            }
-            if all_same {
-                let out = if n <= 64 {
-                    let mut sbuf = [0usize; 64];
-                    for i in 0..n { sbuf[i] = i; }
-                    let sl = &mut sbuf[..n];
-                    sl.sort_by(|&a, &b| cmp_scalar_same(sk, *kptr.add(a), *kptr.add(b)));
-                    sort_by_build_out(orig, sl)
-                } else {
-                    let mut idxs: Vec<usize> = (0..n).collect();
-                    idxs.sort_by(|&a, &b| cmp_scalar_same(sk, *kptr.add(a), *kptr.add(b)));
-                    sort_by_build_out(orig, &idxs)
-                };
-                core::hint::black_box((orig, keys));
-                return out;
-            }
-        }
-    } else if exact_ary_p(k0)
-        && rb_method_basic_definition_p(rb_cArray, ID_CMP36) != 0
-        && rb_method_basic_definition_p(rb_cInteger, ID_CMP36) != 0
-        && rb_method_basic_definition_p(rb_cFloat, ID_CMP36) != 0
-        && rb_method_basic_definition_p(rb_cString, ID_CMP36) != 0
-        && rb_method_basic_definition_p(rb_cSymbol, ID_CMP36) != 0
-        && time_cmp_fast_ok()
-    {
-        let tlen = rarray_len(k0) as usize;
-        if tlen >= 1 && tlen <= 8 {
-            #[derive(Clone, Copy)]
-            enum TupleSlot38 {
-                Scalar(FastKeyKind),
-                SubAry([FastKeyKind; 6], u8),
-            }
-            let mut slots = [TupleSlot38::Scalar(FastKeyKind::Fixnum); 8];
-            let mut schema_ok = true;
-            for c in 0..tlen {
-                let elem = rarray_aref(k0, c as isize);
-                if let Some(sk) = classify_scalar_key(elem) {
-                    slots[c] = TupleSlot38::Scalar(sk);
-                } else if exact_ary_p(elem) {
-                    let slen = rarray_len(elem) as usize;
-                    if slen >= 1 && slen <= 6 {
-                        let mut sub = [FastKeyKind::Fixnum; 6];
-                        for s in 0..slen {
-                            match classify_scalar_key(rarray_aref(elem, s as isize)) {
-                                Some(sk) => sub[s] = sk,
-                                None => { schema_ok = false; break; }
-                            }
-                        }
-                        if !schema_ok { break; }
-                        slots[c] = TupleSlot38::SubAry(sub, slen as u8);
-                    } else {
-                        schema_ok = false;
-                        break;
-                    }
-                } else {
-                    schema_ok = false;
-                    break;
-                }
-            }
-            if schema_ok {
-                let kptr = rarray_const_ptr(keys);
-                for i in 1..n {
-                    let ki = *kptr.add(i);
-                    if !exact_ary_p(ki) || rarray_len(ki) as usize != tlen {
-                        schema_ok = false;
-                        break;
-                    }
-                    let eptr = rarray_const_ptr(ki);
-                    for c in 0..tlen {
-                        let elem = *eptr.add(c);
-                        match slots[c] {
-                            TupleSlot38::Scalar(sk) => {
-                                if classify_scalar_key(elem) != Some(sk) {
-                                    schema_ok = false;
-                                    break;
-                                }
-                            }
-                            TupleSlot38::SubAry(sub, slen) => {
-                                let slen = slen as usize;
-                                if !exact_ary_p(elem) || rarray_len(elem) as usize != slen {
-                                    schema_ok = false;
-                                    break;
-                                }
-                                let sptr = rarray_const_ptr(elem);
-                                for s in 0..slen {
-                                    if classify_scalar_key(*sptr.add(s)) != Some(sub[s]) {
-                                        schema_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !schema_ok { break; }
-                            }
-                        }
-                    }
-                    if !schema_ok {
-                        break;
-                    }
-                }
-                if schema_ok {
-                    let cmp_tup = |&a: &usize, &b: &usize| -> std::cmp::Ordering {
-                        let pa = rarray_const_ptr(*kptr.add(a));
-                        let pb = rarray_const_ptr(*kptr.add(b));
-                        for c in 0..tlen {
-                            let ord = match slots[c] {
-                                TupleSlot38::Scalar(sk) => cmp_scalar_same(sk, *pa.add(c), *pb.add(c)),
-                                TupleSlot38::SubAry(sub, slen) => {
-                                    let sa = rarray_const_ptr(*pa.add(c));
-                                    let sb = rarray_const_ptr(*pb.add(c));
-                                    let mut o = std::cmp::Ordering::Equal;
-                                    for s in 0..(slen as usize) {
-                                        o = cmp_scalar_same(sub[s], *sa.add(s), *sb.add(s));
-                                        if o != std::cmp::Ordering::Equal {
-                                            break;
-                                        }
-                                    }
-                                    o
-                                }
-                            };
-                            if ord != std::cmp::Ordering::Equal {
-                                return ord;
-                            }
-                        }
-                        std::cmp::Ordering::Equal
-                    };
-                    let out = if n <= 64 {
-                        let mut sbuf = [0usize; 64];
-                        for i in 0..n { sbuf[i] = i; }
-                        let sl = &mut sbuf[..n];
-                        sl.sort_by(cmp_tup);
-                        sort_by_build_out(orig, sl)
-                    } else {
-                        let mut idxs: Vec<usize> = (0..n).collect();
-                        idxs.sort_by(cmp_tup);
-                        sort_by_build_out(orig, &idxs)
-                    };
-                    core::hint::black_box((orig, keys));
-                    return out;
-                }
-            }
-        }
+    if let Some(out) = sort_by_fast_core60(orig, keys) {
+        return out;
     }
 
     // Exact Ruby fallback WITHOUT double-yielding: sort `[key, index]` pairs via Ruby Array#sort!
@@ -10674,13 +11285,37 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     c
                 };
                 let plan = &ctx.plan;
+                let mut coerced = false;
                 let rec = if rubun_obj_shape_id(r) == plan.proto_sid {
                     let fields = robject_fields(r);
                     for op in &plan.ops {
                         let rv = ds.column_value_rb(op.idx as c_int);
+                        if !coerced {
+                            match op.kind {
+                                HydrateKind::Text => {
+                                    if !exact_str_p(rv) || string_encoding_index(rv) == BIN_ENC_IDX32 {
+                                        coerced = true;
+                                    }
+                                }
+                                HydrateKind::TextOpt => {
+                                    if !nil_p(rv) && (!exact_str_p(rv) || string_encoding_index(rv) == BIN_ENC_IDX32) {
+                                        coerced = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         let val = coerce_hydrate_val(op.kind, rv);
                         if !nil_p(val) {
                             rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                        }
+                    }
+                    if coerced {
+                        let raw = ds.read_row_frozen_rb(plan.ncols);
+                        if plan.slot_raw_row >= 0 {
+                            rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                        } else {
+                            rb_ivar_set(r, IV_RH_RAW_ROW, raw);
                         }
                     }
                     std::hint::black_box(r);
@@ -10691,10 +11326,25 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     rb_ivar_set(r2, IV_DESTROYED, QFALSE);
                     for op in &plan.ops {
                         let rv = ds.column_value_rb(op.idx as c_int);
+                        if !coerced {
+                            match op.kind {
+                                HydrateKind::Text => {
+                                    if !exact_str_p(rv) || string_encoding_index(rv) == BIN_ENC_IDX32 {
+                                        coerced = true;
+                                    }
+                                }
+                                HydrateKind::TextOpt => {
+                                    if !nil_p(rv) && (!exact_str_p(rv) || string_encoding_index(rv) == BIN_ENC_IDX32) {
+                                        coerced = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         let val = coerce_hydrate_val(op.kind, rv);
                         rb_ivar_set(r2, op.ivar, val);
                     }
-                    rb_ivar_set(r2, IV_RH_RAW_ROW, QTRUE);
+                    rb_ivar_set(r2, IV_RH_RAW_ROW, if coerced { ds.read_row_frozen_rb(plan.ncols) } else { QTRUE });
                     r2
                 };
                 rb_ary_push(ctx.results, rec);
@@ -17160,18 +17810,12 @@ unsafe extern "C" fn rubun_rel_resolve_bt45(self_val: VALUE, cond_v: VALUE) -> V
 }
 
 #[inline]
-unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases: bool) -> Option<bool> {
-    let rcls = rbasic_class(self_val);
-    let mset = match get_model_col_set45(rcls) {
-        Some(m) => m,
-        None => {
-            let cls = rb_obj_class(self_val);
-            if cls == rcls {
-                return None;
-            }
-            get_model_col_set45(cls)?
-        }
-    };
+unsafe fn eval_has_attribute_with_mset45(
+    self_val: VALUE,
+    mset: &ModelColSet45,
+    name_v: VALUE,
+    check_aliases: bool,
+) -> Option<bool> {
     // Roundhouse connection.rb checks `schema_attribute_api_names.include?(name)` and `schema_columns.include?(name)`.
     // Both schema arrays hold Symbols in Roundhouse; strings won't match `include?` on Symbol arrays unless converted!
     // Match exact Roundhouse behavior: Symbol matches schema_columns/api_names; String only matches selected_aliases!
@@ -17206,7 +17850,6 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
         return Some(false);
     }
     if exact_str_p(name_v) {
-        // String key is never in Symbol `schema_columns` / `schema_attribute_api_names`, so only check selected_aliases
         if check_aliases {
             let sel = rubun_ivar_get_shape_fast(self_val, IV_SELECTED_ALIASES32);
             if nil_p(sel) {
@@ -17220,6 +17863,38 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
         return Some(false);
     }
     None
+}
+
+#[inline]
+unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases: bool) -> Option<bool> {
+    let rcls = rbasic_class(self_val);
+    // Wave 60: Zero-Arc::clone borrowed hit path (pure C reads only; zero Ruby calls).
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COLUMNS));
+    if MODEL_COLS_EPOCH45 == ep {
+        if let Some((last_cls, ref last_arc)) = MODEL_COLS_LAST53 {
+            if last_cls == rcls {
+                return eval_has_attribute_with_mset45(self_val, last_arc, name_v, check_aliases);
+            }
+        }
+        if let Some(map) = MODEL_COLS_CACHE45.as_ref() {
+            if let Some(existing) = map.get(&rcls) {
+                return eval_has_attribute_with_mset45(self_val, existing, name_v, check_aliases);
+            }
+        }
+    }
+    let mset = match get_model_col_set45(rcls) {
+        Some(m) => m,
+        None => {
+            let cls = rb_obj_class(self_val);
+            if cls == rcls {
+                return None;
+            }
+            get_model_col_set45(cls)?
+        }
+    };
+    eval_has_attribute_with_mset45(self_val, &mset, name_v, check_aliases)
 }
 
 static mut UM_ORIG_DSA_RTM49: VALUE = QNIL;
@@ -19537,6 +20212,9 @@ pub unsafe fn install() {
         FSTR_CONTENT_TYPE48 = pin_fstr(b"CONTENT_TYPE");
     }
 
+    // Wave 60: Generic stdlib Time.iso8601 / Time.xmlschema fastpath (active on BOTH Rails and standalone!)
+    install_wave60_time_iso8601();
+
     let id_rails_gate = rb_intern(c"Rails".as_ptr());
     let is_standalone = const_ready(rb_cObject, id_rails_gate)
         && const_ready(rb_const_get_at(rb_cObject, id_rails_gate), rb_intern(c"AppPath".as_ptr()));
@@ -19641,6 +20319,11 @@ pub unsafe fn install() {
                         let c_tz = rb_const_get_at(m_as, id_tz);
                         if rb_type_p(c_tz, RUBY_T_CLASS) {
                             install_own_hook(c_tz, c_tz, false, false, b"local\0", rubun_tz_local39 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_TZ_LOCAL39));
+                            if !fast_skipped("w60_tz_parse")
+                                && stock_method(c_tz, rb_intern(c"parse".as_ptr()), b"active_support_time_parsing.rb")
+                            {
+                                install_own_hook(c_tz, c_tz, false, false, b"parse\0", rubun_tz_parse60 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_TZ_PARSE60));
+                            }
                             if !fast_skipped("w42_tz_lookup") {
                                 let sc_tz = rb_singleton_class(c_tz);
                                 if rb_method_boundp(sc_tz, rb_intern(c"lookup".as_ptr()), 0) != 0 {
@@ -20879,6 +21562,7 @@ pub unsafe fn install() {
     // =========================================================================
     install_wave47_fastpaths();
     install_wave48_fastpaths();
+    install_wave60_fastpaths();
 
     rubun_installing = prev;
 }
@@ -21031,6 +21715,7 @@ pub unsafe extern "C" fn rubun_is_stock_index_by47() -> c_int {
                 let fb = std::slice::from_raw_parts(rstring_ptr(fp), rstring_len(fp) as usize);
                 if fb.ends_with(b"active_support/core_ext/enumerable.rb")
                     || fb.ends_with(b"active_support_core_ext.rb")
+                    || fb.ends_with(b"active_support_core_ext_cruby.rb")
                     || fb.ends_with(b"active_support/enumerable.rb")
                 {
                     ok = true;
@@ -21049,41 +21734,13 @@ pub unsafe extern "C" fn rubun_sort_by_finish47(elems: VALUE, keys: VALUE) -> VA
     if ID_CMP36 == 0 {
         ID_CMP36 = rb_intern(c"<=>".as_ptr());
     }
-    let n = rarray_len(keys) as usize;
-    if n <= 1 {
-        let out = rb_ary_new_capa(n as c_long);
-        if n == 1 {
-            rb_ary_push(out, rarray_aref(elems, 0));
-        }
+    // Wave 60: Fast homogeneous scalar (Int/Float/Str/Sym/Time) AND 1..8-tuple / nested-tuple sort (zero rb_protect!)
+    if let Some(out) = sort_by_fast_core60(elems, keys) {
         return out;
     }
-    let kptr = rarray_const_ptr(keys);
-    let mut all_fix = true;
-    let mut all_str = true;
-    for i in 0..n {
-        let k = *kptr.add(i);
-        if !fixnum_p(k) {
-            all_fix = false;
-        }
-        if !exact_str_p(k) {
-            all_str = false;
-        }
-        if !all_fix && !all_str {
-            break;
-        }
-    }
+    let n = rarray_len(keys) as usize;
     let mut idxs: Vec<usize> = (0..n).collect();
-    if all_fix && rb_method_basic_definition_p(rb_cInteger, ID_CMP36) != 0 {
-        idxs.sort_by_key(|&i| fix2long(*kptr.add(i)));
-    } else if all_str && rb_method_basic_definition_p(rb_cString, ID_CMP36) != 0 {
-        idxs.sort_by(|&a, &b| {
-            let ka = *kptr.add(a);
-            let kb = *kptr.add(b);
-            let ba = std::slice::from_raw_parts(rstring_ptr(ka), rstring_len(ka) as usize);
-            let bb = std::slice::from_raw_parts(rstring_ptr(kb), rstring_len(kb) as usize);
-            ba.cmp(bb)
-        });
-    } else {
+    {
         // Generic Ruby `<=>` comparator with rb_protect so exceptions never unwind across Rust sort_by!
         struct CmpArg47 {
             a: VALUE,
@@ -21579,6 +22236,48 @@ unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALU
 
 unsafe extern "C" fn rubun_ar_model_aref47(self_val: VALUE, name_v: VALUE) -> VALUE {
     let cls = rb_obj_class(self_val);
+    // Wave 60: Zero-Arc::clone borrowed fast path for hydrated-shape direct scalar reads
+    // and @__selected_aliases misses (zero Ruby calls while borrowing `AREF_LAST47`).
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_AREF47))
+        .wrapping_add(rubun_epoch_for_id(ID_MISSING_ATTR44));
+    if AREF_PLAN_EPOCH47 == ep {
+        if let Some((last_cls, Some(ref plan))) = AREF_LAST47 {
+            if last_cls == cls {
+                let id: ID = if symbol_p(name_v) {
+                    rb_sym2id(name_v)
+                } else if exact_str_p(name_v) {
+                    let mut s = name_v;
+                    rb_check_id(&mut s)
+                } else {
+                    0
+                };
+                if id != 0 {
+                    if let Some(col) = plan.lookup_col(id) {
+                        if plan.proto_sid != 0 && col.slot >= 0 && rubun_obj_shape_id(self_val) == plan.proto_sid {
+                            let val = *robject_fields(self_val).offset(col.slot as isize);
+                            match col.kind {
+                                ArefKind47::DirectIntOrNil if fixnum_p(val) || nil_p(val) => return val,
+                                ArefKind47::DirectStrOrNil if exact_str_p(val) || nil_p(val) => return val,
+                                ArefKind47::DirectBoolOrNil if val == QTRUE || val == QFALSE || nil_p(val) => return val,
+                                _ => {}
+                            }
+                        }
+                    } else if plan.use_aliases_on_miss && (symbol_p(name_v) || exact_str_p(name_v)) {
+                        let aliases = rubun_ivar_get_shape_fast(self_val, IV_SELECTED_ALIASES32);
+                        if nil_p(aliases) {
+                            return QNIL;
+                        }
+                        if exact_hash_p(aliases) {
+                            let ks = if symbol_p(name_v) { rb_sym2str(name_v) } else { name_v };
+                            return rb_hash_lookup2(aliases, ks, QNIL);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(plan) = get_aref_plan47(cls) {
         return aref_eval_with_plan47(self_val, &plan, name_v, true);
     }
@@ -22093,6 +22792,10 @@ unsafe extern "C" fn rubun_rel_assoc_proxy47(
             rb_ivar_set(rows, IV_REL_ASSOC_FK51, fk_col);
             rb_ivar_set(rows, IV_REL_ASSOC_TYPE_COL51, type_col);
             rb_ivar_set(rows, IV_REL_ASSOC_TYPE_VAL51, type_val);
+            if IV_REL_LIST_SEEDS60 != 0 && IV_REL_SCOPE_ATTRS50 != 0 {
+                let sa = rubun_ivar_get_shape_fast(rows, IV_REL_SCOPE_ATTRS50);
+                rb_ivar_set(rows, IV_REL_LIST_SEEDS60, sa);
+            }
             if REL_HAS_ASSOC_ROOT_CACHE51 {
                 rb_ivar_set(rows, IV_REL_ASSOC_ROOT44, QTRUE);
             }
@@ -23115,15 +23818,15 @@ unsafe fn sanitize_sql_named_impl48(sql: VALUE, values: VALUE, raise_missing: bo
                 }
                 let klen = j - start;
                 let kptr = sb.as_ptr().add(start) as *const c_char;
-                let kstr = rb_utf8_str_new(kptr, klen as c_long);
-                let mut tmp_k = kstr;
-                let existing_id = rb_check_id(&mut tmp_k);
-                let mut bound = if existing_id != 0 {
-                    rb_hash_lookup2(values, id2sym(existing_id), QUNDEF)
+                // Wave 60: Zero-alloc symbol probe first (avoids heap String on every Symbol-keyed named bind!).
+                let existing_sym = rb_check_symbol_cstr(kptr, klen as c_long, rb_utf8_encoding());
+                let mut bound = if !nil_p(existing_sym) {
+                    rb_hash_lookup2(values, existing_sym, QUNDEF)
                 } else {
                     QUNDEF
                 };
                 if bound == QUNDEF {
+                    let kstr = rb_utf8_str_new(kptr, klen as c_long);
                     bound = rb_hash_lookup2(values, kstr, QUNDEF);
                 }
                 if bound == QUNDEF {
@@ -23804,6 +24507,7 @@ static mut IV_REL_ASSOC_NAME51: ID = 0;
 static mut IV_REL_ASSOC_FK51: ID = 0;
 static mut IV_REL_ASSOC_TYPE_COL51: ID = 0;
 static mut IV_REL_ASSOC_TYPE_VAL51: ID = 0;
+static mut IV_REL_LIST_SEEDS60: ID = 0;
 
 unsafe fn push_sql_bound_scalar51(v: VALUE, out: &mut Vec<u8>) -> bool {
     if nil_p(v) {
@@ -24361,13 +25065,19 @@ unsafe fn install_wave48_fastpaths() {
     // W48-3: ActiveRecord::Base SQL bind sanitizers + Relation#substitute_named_binds
     if !fast_skipped("w48_sanitize_sql") && !nil_p(C_AR_BASE44) {
         let sc_base = rb_singleton_class(C_AR_BASE44);
-        if stock_method(sc_base, rb_intern(c"_sanitize_sql_named".as_ptr()), b"active_record_bang.rb") {
+        if stock_method(sc_base, rb_intern(c"_sanitize_sql_named".as_ptr()), b"active_record_bang.rb")
+            || stock_method(sc_base, rb_intern(c"_sanitize_sql_named".as_ptr()), b"active_record/connection.rb")
+        {
             install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"_sanitize_sql_named\0", rubun_ar_sanitize_sql_named48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_NAMED48));
         }
-        if stock_method(sc_base, rb_intern(c"sanitize_sql".as_ptr()), b"active_record_bang.rb") {
+        if stock_method(sc_base, rb_intern(c"sanitize_sql".as_ptr()), b"active_record_bang.rb")
+            || stock_method(sc_base, rb_intern(c"sanitize_sql".as_ptr()), b"active_record/connection.rb")
+        {
             install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"sanitize_sql\0", rubun_ar_sanitize_sql48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL48));
         }
-        if stock_method(sc_base, rb_intern(c"sanitize_sql_array".as_ptr()), b"active_record_bang.rb") {
+        if stock_method(sc_base, rb_intern(c"sanitize_sql_array".as_ptr()), b"active_record_bang.rb")
+            || stock_method(sc_base, rb_intern(c"sanitize_sql_array".as_ptr()), b"active_record/connection.rb")
+        {
             install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"sanitize_sql_array\0", rubun_ar_sanitize_sql_ary48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL_ARY48));
         }
     }
@@ -24414,6 +25124,7 @@ unsafe fn install_wave48_fastpaths() {
                     IV_REL_ASSOC_FK51 = rb_intern(c"@__assoc_fk".as_ptr());
                     IV_REL_ASSOC_TYPE_COL51 = rb_intern(c"@__assoc_type_col".as_ptr());
                     IV_REL_ASSOC_TYPE_VAL51 = rb_intern(c"@__assoc_type_val".as_ptr());
+                    IV_REL_LIST_SEEDS60 = rb_intern(c"@list_seeds".as_ptr());
                     let id_attach = rb_intern(c"_attach_association_owner".as_ptr());
                     let id_rarc51 = rb_intern(c"RelationAssociationRootCaching".as_ptr());
                     if const_ready(M_ACTIVE_RECORD32, id_rarc51) {
@@ -24516,4 +25227,153 @@ unsafe extern "C" fn rubun_vh_capture48(argc: c_int, argv: *const VALUE, self_va
         return rb_funcallv(val, rubun_id_to_s, 0, ptr::null());
     }
     rb_utf8_str_new(ptr::null(), 0)
+}
+
+/* ============================================================================
+ * Wave 60:
+ *   - Time.iso8601 & Time.xmlschema RFC 3339 ASCII parser (zero regex)
+ *   - ActiveRecord::Base#==, #eql?, #hash persisted/simple-id fastpaths
+ * ============================================================================ */
+
+static mut UM_ORIG_AR_EQ60: VALUE = QNIL;
+static mut UM_ORIG_AR_EQL60: VALUE = QNIL;
+static mut UM_ORIG_AR_HASH60: VALUE = QNIL;
+
+#[inline]
+unsafe fn ar_eq_fast60(self_val: VALUE, other: VALUE, orig_um: VALUE) -> VALUE {
+    if self_val == other {
+        return QTRUE;
+    }
+    let cls = rb_obj_class(self_val);
+    if special_const_p(other) || rb_obj_class(other) != cls {
+        return QFALSE;
+    }
+    if is_simple_id_model42(cls) {
+        let id1 = rubun_ivar_get_shape_fast(self_val, IV_ID42);
+        let id2 = rubun_ivar_get_shape_fast(other, IV_ID42);
+        if fixnum_p(id1) && fixnum_p(id2) {
+            let eq1 = id1 != long2fix(0)
+                || rubun_ivar_get_shape_fast(self_val, IV_PERSISTED) == QTRUE
+                || rubun_ivar_get_shape_fast(self_val, IV_DESTROYED) == QTRUE;
+            if !eq1 {
+                return QFALSE;
+            }
+            let eq2 = id2 != long2fix(0)
+                || rubun_ivar_get_shape_fast(other, IV_PERSISTED) == QTRUE
+                || rubun_ivar_get_shape_fast(other, IV_DESTROYED) == QTRUE;
+            if !eq2 {
+                return QFALSE;
+            }
+            return if id1 == id2 { QTRUE } else { QFALSE };
+        }
+    }
+    call_orig_um1(orig_um, self_val, other)
+}
+
+unsafe extern "C" fn rubun_ar_eq60(self_val: VALUE, other: VALUE) -> VALUE {
+    ar_eq_fast60(self_val, other, UM_ORIG_AR_EQ60)
+}
+
+unsafe extern "C" fn rubun_ar_eql60(self_val: VALUE, other: VALUE) -> VALUE {
+    ar_eq_fast60(self_val, other, UM_ORIG_AR_EQL60)
+}
+
+unsafe extern "C" fn rubun_ar_hash60(self_val: VALUE) -> VALUE {
+    let cls = rb_obj_class(self_val);
+    if is_simple_id_model42(cls) {
+        let id1 = rubun_ivar_get_shape_fast(self_val, IV_ID42);
+        if fixnum_p(id1)
+            && (id1 != long2fix(0)
+                || rubun_ivar_get_shape_fast(self_val, IV_PERSISTED) == QTRUE
+                || rubun_ivar_get_shape_fast(self_val, IV_DESTROYED) == QTRUE)
+        {
+            // Deterministic 61-bit signed Fixnum mix of (cls, id) — zero Array allocation!
+            let h = ((cls as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((id1 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+            let h = h ^ (h >> 30);
+            let h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            let h = (h ^ (h >> 31)) & 0x3fff_ffff_ffff_ffff;
+            return long2fix(h as i64);
+        }
+    }
+    call_orig_um0(UM_ORIG_AR_HASH60, self_val)
+}
+
+unsafe fn install_wave60_time_iso8601() {
+    // W60-1: Time.iso8601 & Time.xmlschema (stock stdlib time.rb)
+    if !fast_skipped("w60_time_iso8601") && nil_p(UM_ORIG_TIME_ISO8601_60) {
+        let sc_time = rb_singleton_class(rb_cTime);
+        let id_iso = rb_intern(c"iso8601".as_ptr());
+        let id_xml = rb_intern(c"xmlschema".as_ptr());
+        if stock_method(sc_time, id_iso, b"/time.rb") {
+            install_own_hook_fast(
+                sc_time,
+                rb_cTime,
+                true,
+                false,
+                b"iso8601\0",
+                rubun_time_iso8601_60 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_TIME_ISO8601_60),
+            );
+        }
+        if stock_method(sc_time, id_xml, b"/time.rb") {
+            install_own_hook_fast(
+                sc_time,
+                rb_cTime,
+                true,
+                false,
+                b"xmlschema\0",
+                rubun_time_xmlschema60 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_TIME_XMLSCHEMA60),
+            );
+        }
+    }
+}
+
+unsafe fn install_wave60_fastpaths() {
+    install_wave60_time_iso8601();
+
+    // W60-2: ActiveRecord::Base#==, #eql?, #hash persisted/simple-id fastpaths
+    if !fast_skipped("w60_ar_eq_hash") && !nil_p(C_AR_BASE44) {
+        let id_eq = rb_intern(c"==".as_ptr());
+        let id_eql = rb_intern(c"eql?".as_ptr());
+        let id_hash = rb_intern(c"hash".as_ptr());
+        if stock_method(C_AR_BASE44, id_eq, b"active_record_bang.rb")
+            && stock_method(C_AR_BASE44, id_eql, b"active_record_bang.rb")
+            && stock_method(C_AR_BASE44, id_hash, b"active_record_bang.rb")
+        {
+            install_own_hook_fast(
+                C_AR_BASE44,
+                C_AR_BASE44,
+                false,
+                false,
+                b"==\0",
+                rubun_ar_eq60 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_AR_EQ60),
+            );
+            install_own_hook_fast(
+                C_AR_BASE44,
+                C_AR_BASE44,
+                false,
+                false,
+                b"eql?\0",
+                rubun_ar_eql60 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_AR_EQL60),
+            );
+            install_own_hook_fast(
+                C_AR_BASE44,
+                C_AR_BASE44,
+                false,
+                false,
+                b"hash\0",
+                rubun_ar_hash60 as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_AR_HASH60),
+            );
+        }
+    }
 }

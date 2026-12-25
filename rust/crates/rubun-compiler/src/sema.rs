@@ -147,6 +147,8 @@ pub fn is_inline_block_method(name: &str) -> bool {
         "each"
             | "each_with_index"
             | "each_with_object"
+            | "each_cons"
+            | "combination"
             | "map"
             | "collect"
             | "filter_map"
@@ -5099,13 +5101,25 @@ pub fn can_inline_block_call(call_node: &CallNode<'_>) -> bool {
             | "transform_values"
     ) {
         1
-    } else if matches!(name, "each_with_index" | "each_with_object" | "reduce" | "inject") {
+    } else if matches!(name, "each_with_index" | "each_with_object" | "reduce" | "inject" | "each_cons" | "combination") {
         2
     } else {
-        6
+        12
     };
     let argc = call_node.arguments().map_or(0, |a| a.arguments().len());
-    if matches!(name, "upto" | "downto" | "each_with_object" | "reduce" | "inject") {
+    if matches!(name, "each_cons" | "combination") {
+        if argc != 1 {
+            return false;
+        }
+        let a0 = call_node.arguments().unwrap().arguments().first().unwrap();
+        let is_lit_2 = a0
+            .as_integer_node()
+            .and_then(|n| crate::ast_util::integer_to_i64(&n.value()))
+            == Some(2);
+        if !is_lit_2 {
+            return false;
+        }
+    } else if matches!(name, "upto" | "downto" | "each_with_object" | "reduce" | "inject") {
         if argc != 1 || call_node.arguments().unwrap().arguments().iter().any(|arg| {
             arg.as_splat_node().is_some() || arg.as_keyword_hash_node().is_some()
         }) {

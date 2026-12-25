@@ -5202,6 +5202,211 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   RUBY
   assert_eq(0, $?.exitstatus, "W58 runtime subprocess exited 0 (#{w58_rt_sub})")
   assert_true(w58_rt_sub.strip.start_with?("OK:"), "W58 runtime checks passed (got: #{w58_rt_sub.strip})")
+
+  # ── Wave 60: ParamBuilder, Time.iso8601, TimeZone#parse, Base#==/#hash, sanitize_sql_array(connection.rb),
+  #    M6-safe zero-alloc Form W35-C on *_into(io), 8-param filter_map, combination(2).count, each_cons(2),
+  #    each_with_index.sum, round(1).to_s.delete_suffix(".0"), and tuple sort_by ──
+  w60_src = File.join(tmp, "w60_fixture.rb")
+  w60_bundle = File.join(tmp, "w60_fixture.#{RbConfig::CONFIG['DLEXT']}")
+  File.write(w60_src, <<~'RUBY')
+    # frozen_string_literal: true
+    module W60Aot
+      ATTACHMENT_RE = /<action-text-attachment\b/i
+
+      def self.render_into(io, title, id)
+        io << "<section>"
+        io << "<div#{ActionView::ViewHelpers.tag_attr("data-id", id)}>#{ActionView::ViewHelpers.html_escape(title.to_s)}</div>"
+        io << "</section>"
+        io
+      end
+
+      def self.has_attachment?(html)
+        ATTACHMENT_RE.match?(html)
+      end
+
+      def self.filter8(rows)
+        rows.filter_map { |a, _b, _c, _d, _e, _f, g, h| a + g if h > 0 }
+      end
+
+      def self.comb2_count(arr)
+        arr.combination(2).count { |a, b| a + b > 5 }
+      end
+
+      def self.comb2_break(arr)
+        arr.combination(2).count do |a, b|
+          break 777 if a == 2 && b == 3
+          a < b
+        end
+      end
+
+      def self.cons2_ops(arr)
+        sum = 0
+        arr.each_cons(2) { |a, b| sum += a * b }
+        sel = arr.each_cons(2).select { |a, b| b - a == 1 }
+        has_big = arr.each_cons(2).any? { |a, b| a + b > 10 }
+        [sum, sel, has_big]
+      end
+
+      def self.ewi_sum(arr)
+        arr.each_with_index.sum { |v, i| v * (i + 1) }
+      end
+
+      def self.fmt_points(pts)
+        pts.map { |it| it.round(1).to_s.delete_suffix(".0".freeze) }.join(",")
+      end
+
+      def self.sort_tuples(arr)
+        arr.sort_by { |x| [x[0], x[1]] }
+      end
+    end
+  RUBY
+  w60_build_out = `#{COMPILER} compile --patch-bundle -j 2 --split-parts 1 -o #{w60_bundle} #{w60_src} 2>&1`
+  assert_eq(0, $?.exitstatus, "W60 patch-bundle compiled cleanly: #{w60_build_out}")
+
+  w60_sub = IO.popen({ "W60_SRC" => w60_src, "W60_BUNDLE" => w60_bundle }, [RbConfig.ruby, "-rtime", "-e", <<~'RUBY'], err: [:child, :out], &:read)
+    module Rails
+      class AppPath; end
+    end
+    eval(<<~'SRC', TOPLEVEL_BINDING, "param_builder.rb", 1)
+      module ParamBuilder
+        def self.decode(s) = "__ruby_decode_#{s}"
+        def self.from_query_string(s)
+          return { "a" => { "b" => "1" } } if s == "a[b]=1"
+          { "__ruby__" => s }
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "cgi_io.rb", 1)
+      module CgiIo
+        def self.parse_cookies(h) = {}
+        def self.parse_form_into(s, h) = nil
+        def self.parse_request(env, stdin)
+          { method: "RUBY", path: "/", params: {}, body_params: {}, cookies: {}, accept: "", bad_request: false, raw_body: "" }
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "action_view/view_helpers_ext.rb", 1)
+      class SafeString < String; end
+      module ActionView
+        module ViewHelpers
+          def self.html_escape(s) = s.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;").gsub('"', "&quot;")
+          def self.tag_attr(k, v) = v.nil? ? "" : " #{k}=\"#{html_escape(v)}\""
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
+      module ActiveRecord
+        def self.adapter = SqliteAdapter
+        class Base
+          attr_reader :id
+          def initialize(id: nil, persisted: false, destroyed: false)
+            @id = id; @persisted = persisted; @destroyed = destroyed
+          end
+          def persisted? = @persisted == true
+          def destroyed? = @destroyed == true
+          def _equality_key? = persisted? || destroyed? || !(id.nil? || id == 0 || id == "")
+          def ==(other)
+            super || (other.instance_of?(self.class) && _equality_key? && other._equality_key? && other.id == id)
+          end
+          alias eql? ==
+          def hash = _equality_key? ? [self.class, id].hash : super
+          def self.escape_sql_bind(v) = v.is_a?(Integer) ? v.to_s : "'#{v}'"
+        end
+      end
+      module SqliteAdapter; end
+      class W60Item < ActiveRecord::Base; end
+      class W60Other < ActiveRecord::Base; end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/connection.rb", 1)
+      module ActiveRecord
+        class Base
+          def self.sanitize_sql_array(stmt) = "__ruby_ssa__"
+        end
+      end
+    SRC
+
+    require ENV["W60_SRC"]
+    require ENV["W60_BUNDLE"]
+    Rubun.activate_aot!
+
+    checks = []
+    # W60-1: ParamBuilder + CgiIo v61 parity
+    checks << [:w60_pb_hooked, ParamBuilder.method(:from_query_string).source_location.nil? && ParamBuilder.method(:decode).source_location.nil?]
+    checks << [:w60_pb_decode_ok, ParamBuilder.decode("hello+caf%C3%A9") == "hello café" && ParamBuilder.decode("bad%2").nil?]
+    checks << [:w60_pb_flat_bare_nil, ParamBuilder.from_query_string("flag&a=1+2& b=%C3%A9&=skip&a=3") == { "flag" => nil, "a" => "3", "b" => "é" }]
+    checks << [:w60_pb_bad_hex_nil, ParamBuilder.from_query_string("a=%ZZ").nil?]
+    checks << [:w60_pb_bad_utf8_nil, ParamBuilder.from_query_string("a=%FF").nil?]
+    checks << [:w60_pb_nested_fallback, ParamBuilder.from_query_string("a[b]=1") == { "a" => { "b" => "1" } }]
+    req_bare = CgiIo.parse_request({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/x", "QUERY_STRING" => "bare&k=v+1" }, nil)
+    checks << [:w60_cgi_bare_nil, req_bare[:bad_request] == false && req_bare[:params] == { "bare" => nil, "k" => "v 1" }]
+    req_bad = CgiIo.parse_request({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/x", "QUERY_STRING" => "k=%ZZ" }, nil)
+    checks << [:w60_cgi_bad_req, req_bad[:bad_request] == true && req_bad[:params] == {}]
+
+    # W60-2: Time.iso8601 / xmlschema
+    checks << [:w60_time_iso_hooked, Time.method(:iso8601).source_location.nil? && Time.method(:xmlschema).source_location.nil?]
+    tz = Time.iso8601("2026-12-25T10:20:30.123456Z")
+    tp0 = Time.iso8601("2026-12-25T10:20:30+00:00")
+    tm0 = Time.iso8601("2026-12-25T10:20:30-00:00")
+    tm3 = Time.iso8601("2026-12-25T10:20:30-03:00")
+    checks << [:w60_time_iso_z, tz.utc? && tz.tv_sec == 1798194030 && tz.tv_nsec == 123456000]
+    checks << [:w60_time_iso_p0_m0, !tp0.utc? && tp0.utc_offset == 0 && tm0.utc? && tm0.utc_offset == 0]
+    checks << [:w60_time_iso_m3, !tm3.utc? && tm3.utc_offset == -10800 && tm3.tv_sec == 1798204830]
+    iso_bad = begin; Time.iso8601("not-a-date"); false; rescue ArgumentError; true; end
+    checks << [:w60_time_iso_invalid_raises, iso_bad]
+    checks << [:w60_time_iso_feb30_rollover, Time.iso8601("2026-02-30T10:20:30Z") == Time.utc(2026, 3, 2, 10, 20, 30)]
+
+    # W60-3: ActiveRecord::Base#==/#eql?/#hash + sanitize_sql_array(connection.rb)
+    checks << [:w60_ar_eq_hooked, ActiveRecord::Base.instance_method(:==).source_location.nil? && ActiveRecord::Base.instance_method(:hash).source_location.nil?]
+    checks << [:w60_ssa_conn_hooked, ActiveRecord::Base.method(:sanitize_sql_array).source_location.nil?]
+    checks << [:w60_ssa_named_ok, ActiveRecord::Base.sanitize_sql_array(["SELECT * FROM t WHERE a = :a AND b = :b", { a: 7, b: "ok" }]) == "SELECT * FROM t WHERE a = 7 AND b = 'ok'"]
+    i1 = W60Item.new(id: 42, persisted: true)
+    i2 = W60Item.new(id: 42, persisted: false)
+    i3 = W60Item.new(id: 99, persisted: true)
+    o1 = W60Other.new(id: 42, persisted: true)
+    z1 = W60Item.new(id: 0, persisted: false)
+    z2 = W60Item.new(id: 0, persisted: false)
+    checks << [:w60_ar_eq_basic, i1 == i2 && i1.eql?(i2) && i1.hash == i2.hash && i1 != i3 && i1 != o1 && z1 != z2 && z1 == z1]
+    checks << [:w60_ar_hash_uniq, [i1, i2, i3].uniq.map(&:id) == [42, 99]]
+
+    # W60-4: Compiler optimizations (zero-alloc Form W35-C on external *_into, 8-param filter_map, comb2, cons2, ewi.sum, round1, tuple sort_by, Regexp#match?)
+    checks << [:w60_render_into_aot, RubyVM::InstructionSequence.of(W60Aot.method(:render_into)).nil?]
+    ext = String.new(capacity: 16_384)
+    plain = "plain".freeze
+    W60Aot.render_into(ext, "<b>hi</b>", 7)
+    checks << [:w60_into_w35c_val, ext == '<section><div data-id="7">&lt;b&gt;hi&lt;/b&gt;</div></section>']
+    ext.clear
+    GC.disable
+    a0 = GC.stat(:total_allocated_objects)
+    100.times { W60Aot.render_into(ext, plain, 99) }
+    a1 = GC.stat(:total_allocated_objects)
+    GC.enable
+    # Without Wave 60 zero-alloc M6-safe Form W35-C predicates this allocates >= 100 temp Strings;
+    # with them 100 iterations allocate 0 Objects per call (<= 5 total including GC.stat overhead)!
+    checks << [:w60_into_w35c_zero_alloc, (a1 - a0) <= 5 && ext.start_with?('<section><div data-id="99">plain</div></section>')]
+    checks << [:w60_reg_match_p, W60Aot.has_attachment?("<p>plain text</p>") == false && W60Aot.has_attachment?("<p><ACTION-TEXT-ATTACHMENT sgid='1'></p>") == true]
+    checks << [:w60_filter8_aot, RubyVM::InstructionSequence.of(W60Aot.method(:filter8)).nil?]
+    checks << [:w60_filter8_val, W60Aot.filter8([[1,0,0,0,0,0,10,1], [2,0,0,0,0,0,20,0], [3,0,0,0,0,0,30,5]]) == [11, 33]]
+    arr50 = (1..50).to_a
+    W60Aot.comb2_count(arr50) # warmup
+    GC.disable
+    c0 = GC.stat(:total_allocated_objects)
+    c_res = W60Aot.comb2_count(arr50)
+    c1 = GC.stat(:total_allocated_objects)
+    GC.enable
+    # Without fused combination(2).count this allocates >= 1,226 objects (Enumerator + 1,225 pair Arrays);
+    # with fused combination(2).count it allocates <= 2 objects total!
+    checks << [:w60_comb2_zero_alloc, (c1 - c0) <= 2 && c_res == arr50.combination(2).count { |a, b| a + b > 5 }]
+    checks << [:w60_comb2_break, W60Aot.comb2_break([1, 2, 3, 4]) == 777]
+    checks << [:w60_cons2_ops, W60Aot.cons2_ops([1, 2, 4, 5, 8]) == [1*2 + 2*4 + 4*5 + 5*8, [[1, 2], [4, 5]], true]]
+    checks << [:w60_ewi_sum, W60Aot.ewi_sum([10, 20, 30]) == 10*1 + 20*2 + 30*3]
+    checks << [:w60_round1_fmt, W60Aot.fmt_points([-0.04, 0.0, 1.0, 1.05, 1.26, -1.26, 3]) == "-0,0,1,1.1,1.3,-1.3,3"]
+    checks << [:w60_sort_tuples, W60Aot.sort_tuples([[2, "b"], [1, "z"], [2, "a"], [1, "a"]]) == [[1, "a"], [1, "z"], [2, "a"], [2, "b"]]]
+
+    failed = checks.reject { |_, ok| ok }
+    puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+  RUBY
+  assert_eq(0, $?.exitstatus, "W60 subprocess exited 0 (#{w60_sub})")
+  assert_true(w60_sub.strip.start_with?("OK:"), "W60 checks passed (got: #{w60_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
