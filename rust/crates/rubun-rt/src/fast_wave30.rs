@@ -1731,9 +1731,17 @@ pub(crate) unsafe fn try_parse_cookies_fast(header: VALUE) -> Option<VALUE> {
             continue;
         }
         let val = ascii_trim(&p[eq + 1..]);
-        // Dynamic GC-collectible symbol via rb_str_intern (prevents unauthenticated immortal-symbol OOM DoS).
-        let nstr = rb_utf8_str_new(name.as_ptr() as *const c_char, name.len() as c_long);
-        let sym = rb_str_intern(nstr);
+        // Probe existing symbol first (zero alloc for known cookies!); only allocate
+        // a String + GC-collectible dynamic symbol via rb_str_intern on unknown names.
+        let mut sym = rb_check_symbol_cstr(
+            name.as_ptr() as *const c_char,
+            name.len() as c_long,
+            rb_utf8_encoding(),
+        );
+        if nil_p(sym) {
+            let nstr = rb_utf8_str_new(name.as_ptr() as *const c_char, name.len() as c_long);
+            sym = rb_str_intern(nstr);
+        }
         let vstr = rb_utf8_str_new(val.as_ptr() as *const c_char, val.len() as c_long);
         rb_hash_aset(out, sym, vstr);
     }
@@ -1802,6 +1810,165 @@ unsafe extern "C" fn rubun_cgi_parse_form_into(
     call_orig_um2(UM_ORIG_CGI_PARSE_FORM_INTO, self_val, input, into)
 }
 
+/* ── Wave 60: Native Rust ParamBuilder.from_query_string & ParamBuilder.decode ── */
+static mut HAS_PARAM_BUILDER60: bool = false;
+static mut UM_ORIG_PB_FROM_QS60: VALUE = QNIL;
+static mut UM_ORIG_PB_DECODE60: VALUE = QNIL;
+
+#[inline]
+fn pb_hex_nibble60(b: u8) -> i32 {
+    match b {
+        b'0'..=b'9' => (b - b'0') as i32,
+        b'a'..=b'f' => (b - b'a' + 10) as i32,
+        b'A'..=b'F' => (b - b'A' + 10) as i32,
+        _ => -1,
+    }
+}
+
+#[inline]
+fn pb_decode_bytes_into60(src: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    out.reserve(src.len());
+    let mut i = 0usize;
+    let n = src.len();
+    while i < n {
+        let b = src[i];
+        if b == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b == b'%' {
+            if i + 2 >= n {
+                return false;
+            }
+            let hi = pb_hex_nibble60(src[i + 1]);
+            let lo = pb_hex_nibble60(src[i + 2]);
+            if hi < 0 || lo < 0 {
+                return false;
+            }
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn rubun_pb_decode60(self_val: VALUE, s: VALUE) -> VALUE {
+    if exact_str_p(s) {
+        let len = rstring_len(s) as usize;
+        if len == 0 {
+            return rb_utf8_str_new(ptr::null(), 0);
+        }
+        let sb = std::slice::from_raw_parts(rstring_ptr(s), len);
+        if !sb.contains(&b'%') && !sb.contains(&b'+') {
+            return rb_utf8_str_new(sb.as_ptr() as *const c_char, len as c_long);
+        }
+        let mut out = Vec::with_capacity(len);
+        if !pb_decode_bytes_into60(sb, &mut out) {
+            return QNIL;
+        }
+        std::hint::black_box(s);
+        return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+    }
+    call_orig_um1(UM_ORIG_PB_DECODE60, self_val, s)
+}
+
+/// Oracle-exact flat query-string parser matching `ParamBuilder.from_query_string`:
+/// - `Some(QNIL)` -> malformed `%XX` or invalid UTF-8 (HTTP 400, no Ruby fallback needed).
+/// - `Some(Hash)` -> valid flat key->String|nil params Hash (zero symbol interning).
+/// - `None`       -> contains bracket nesting (`k[...]` with `[` at index >= 1) or non-String;
+///                   caller delegates to Ruby `ParamBuilder.from_query_string`.
+unsafe fn try_pb_from_query_string_fast60(input: VALUE) -> Option<VALUE> {
+    if !exact_str_p(input) {
+        return None;
+    }
+    let ilen = rstring_len(input) as usize;
+    if ilen == 0 {
+        return Some(rb_hash_new());
+    }
+    let ib = std::slice::from_raw_parts(rstring_ptr(input), ilen);
+    // Copy raw bytes BEFORE any Ruby allocation (GC.compact safety).
+    let mut stack_buf = [0u8; 2048];
+    let heap_buf: Vec<u8>;
+    let ibytes: &[u8] = if ilen <= stack_buf.len() {
+        stack_buf[..ilen].copy_from_slice(ib);
+        &stack_buf[..ilen]
+    } else {
+        heap_buf = ib.to_vec();
+        heap_buf.as_slice()
+    };
+
+    // Single-pass parse & validate into Rust Vecs so a nested `[` bails with ZERO Ruby allocs.
+    let mut pairs: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut kbuf: Vec<u8> = Vec::new();
+    let mut vbuf: Vec<u8> = Vec::new();
+    for (idx, mut part) in ibytes.split(|&b| b == b'&').enumerate() {
+        if idx > 0 {
+            let mut j = 0usize;
+            while j < part.len() && part[j] == b' ' {
+                j += 1;
+            }
+            part = &part[j..];
+        }
+        if part.is_empty() {
+            continue;
+        }
+        let eq_pos = part.iter().position(|&b| b == b'=');
+        let raw_k = match eq_pos {
+            Some(eq) => &part[..eq],
+            None => part,
+        };
+        if !pb_decode_bytes_into60(raw_k, &mut kbuf) {
+            return Some(QNIL);
+        }
+        let val_opt = if let Some(eq) = eq_pos {
+            if !pb_decode_bytes_into60(&part[eq + 1..], &mut vbuf) {
+                return Some(QNIL);
+            }
+            Some(vbuf.clone())
+        } else {
+            None
+        };
+        // Nested bracket key (`k[...]` with `[` at byte offset >= 1) -> delegate to Ruby ParamBuilder.
+        if kbuf.len() > 1 && kbuf[1..].contains(&b'[') {
+            return None;
+        }
+        if kbuf.is_empty() {
+            // ParamBuilder.store returns nil (no-op) for empty key after %XX validation.
+            continue;
+        }
+        if std::str::from_utf8(&kbuf).is_err() {
+            return Some(QNIL);
+        }
+        if let Some(ref vb) = val_opt {
+            if std::str::from_utf8(vb).is_err() {
+                return Some(QNIL);
+            }
+        }
+        pairs.push((kbuf.clone(), val_opt));
+    }
+    let out = rb_hash_new_capa(pairs.len() as c_long);
+    for (kb, vo) in &pairs {
+        let kstr = rb_utf8_str_new(kb.as_ptr() as *const c_char, kb.len() as c_long);
+        let vval = match vo {
+            Some(vb) => rb_utf8_str_new(vb.as_ptr() as *const c_char, vb.len() as c_long),
+            None => QNIL,
+        };
+        rb_hash_aset(out, kstr, vval);
+    }
+    std::hint::black_box(input);
+    Some(out)
+}
+
+unsafe extern "C" fn rubun_pb_from_query_string60(self_val: VALUE, s: VALUE) -> VALUE {
+    if let Some(res) = try_pb_from_query_string_fast60(s) {
+        return res;
+    }
+    call_orig_um1(UM_ORIG_PB_FROM_QS60, self_val, s)
+}
+
 unsafe extern "C" fn rubun_cgi_parse_request(
     self_val: VALUE,
     env: VALUE,
@@ -1836,8 +2003,18 @@ unsafe extern "C" fn rubun_cgi_parse_request(
                 && exact_str_p(qs_v)
                 && (nil_p(acc_raw) || exact_str_p(acc_raw))
             {
-                let params = rb_hash_new();
-                let qs_ok = rstring_len(qs_v) == 0 || try_parse_form_into_fast(qs_v, params);
+                let (qs_ok, params, bad_req) = if rstring_len(qs_v) == 0 {
+                    (true, rb_hash_new(), QFALSE)
+                } else if HAS_PARAM_BUILDER60 {
+                    match try_pb_from_query_string_fast60(qs_v) {
+                        Some(res) if nil_p(res) => (true, rb_hash_new(), QTRUE),
+                        Some(res) => (true, res, QFALSE),
+                        None => (false, QNIL, QFALSE),
+                    }
+                } else {
+                    let p = rb_hash_new();
+                    (try_parse_form_into_fast(qs_v, p), p, QFALSE)
+                };
                 if qs_ok {
                     if let Some(cookies) = try_parse_cookies_fast(ck_raw) {
                         let accept = if exact_str_p(acc_raw) { acc_raw } else { FSTR_EMPTY };
@@ -1848,7 +2025,7 @@ unsafe extern "C" fn rubun_cgi_parse_request(
                         rb_hash_aset(out, SYM_BODY_PARAMS, rb_hash_new());
                         rb_hash_aset(out, SYM_COOKIES, cookies);
                         rb_hash_aset(out, SYM_ACCEPT, accept);
-                        rb_hash_aset(out, SYM_BAD_REQUEST, QFALSE);
+                        rb_hash_aset(out, SYM_BAD_REQUEST, bad_req);
                         rb_hash_aset(out, SYM_RAW_BODY, FSTR_EMPTY);
                         return out;
                     }
@@ -3905,6 +4082,44 @@ pub unsafe fn install() {
                     3,
                     ptr::addr_of_mut!(UM_ORIG_MS_INCREMENT_STR),
                 );
+            }
+        }
+    }
+
+    // 8a. Wave 60: ParamBuilder.from_query_string & ParamBuilder.decode fastpaths
+    if !fast_skipped("w60_param_builder") {
+        let id_pb = rb_intern(c"ParamBuilder".as_ptr());
+        if const_ready(rb_cObject, id_pb) {
+            let m_pb = rb_const_get_at(rb_cObject, id_pb);
+            if rb_type_p(m_pb, RUBY_T_MODULE) {
+                let sc_pb = rb_singleton_class(m_pb);
+                let id_fqs = rb_intern(c"from_query_string".as_ptr());
+                let id_dec = rb_intern(c"decode".as_ptr());
+                if crate::stock_method(sc_pb, id_fqs, b"param_builder.rb") {
+                    HAS_PARAM_BUILDER60 = true;
+                    install_own_hook(
+                        sc_pb,
+                        m_pb,
+                        true,
+                        false,
+                        b"from_query_string\0",
+                        rubun_pb_from_query_string60 as *const c_void,
+                        1,
+                        ptr::addr_of_mut!(UM_ORIG_PB_FROM_QS60),
+                    );
+                }
+                if crate::stock_method(sc_pb, id_dec, b"param_builder.rb") {
+                    install_own_hook(
+                        sc_pb,
+                        m_pb,
+                        true,
+                        false,
+                        b"decode\0",
+                        rubun_pb_decode60 as *const c_void,
+                        1,
+                        ptr::addr_of_mut!(UM_ORIG_PB_DECODE60),
+                    );
+                }
             }
         }
     }

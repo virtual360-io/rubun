@@ -2808,6 +2808,9 @@ impl<'a> Codegen<'a> {
             return self.emit_chunked_caller_locations_find(ctx, node, &cl_call, &bnode);
         }
         if node.block().is_none() && !node.is_safe_navigation() {
+            if let Some(res) = self.try_emit_wave60_round1_trim_dot0(ctx, node) {
+                return res;
+            }
             if let Some(res) = self.try_emit_wave48_assoc_loaded(ctx, node) {
                 return res;
             }
@@ -3473,6 +3476,8 @@ impl<'a> Codegen<'a> {
                             }
                         }
                     }
+                    let a0 = self.emit_expr(ctx, a0_node);
+                    return Some(self.bind_tmp(ctx, &format!("rubun_reg_match_p_60({}, {})", recv, a0)));
                 }
                 if let Some(fn_nm) = builtin_1arg_fn(name) {
                     let a0 = self.emit_expr(ctx, a0_node);
@@ -4251,16 +4256,43 @@ impl<'a> Codegen<'a> {
                                 | StreamPart::VhTagAttrLit { .. }
                         )
                     });
-                    // Wave 58-4b + 58-4e: Single-body `_dst` view streaming with compact one-call helpers!
-                    // For external/non-owned buffers containing helper calls that might raise or freeze
-                    // mid-stream, build into a fresh String first so `recv` stays untouched on exception (M6).
+                    // Wave 58-4b + 58-4e + Wave 60: Single-body `_dst` view streaming with compact helpers!
+                    // For external/non-owned buffers (including all `*_into(io, ...)` templates) containing
+                    // helper calls, stream directly into `recv` whenever every helper part is guaranteed
+                    // pure-C / zero-Ruby / non-raising (`*_no_ruby60`), falling back to a temp String only
+                    // when a mock/non-primitive could raise or freeze mid-stream (M6-safe + zero-alloc!).
                     if recv_is_owned_view_buf || !has_vh_parts {
                         let _ = writeln!(
                             ctx.out,
                             "    let _sf_{t}: bool = rubun_str_lshift_fast_p58({recv}) != 0;"
                         );
                     } else {
-                        let _ = writeln!(ctx.out, "    let _sf_{t}: bool = false;");
+                        let mut sf_cond = format!("rubun_str_lshift_fast_p58({recv}) != 0");
+                        for sp in &evaled {
+                            match sp {
+                                StreamPart::VhEscape { vh_rv, inner_v, .. } => {
+                                    sf_cond.push_str(&format!(
+                                        " && rubun_vh_escape_no_ruby60({recv}, {vh_rv}, {inner_v}) != 0"
+                                    ));
+                                }
+                                StreamPart::VhTagAttrLit { vh_rv, key_bytes, val_v, is_nested } => {
+                                    let nf = if *is_nested { 1 } else { 0 };
+                                    let kl = Self::rs_bytes(key_bytes);
+                                    sf_cond.push_str(&format!(
+                                        " && rubun_vh_tag_attr_lit_no_ruby60({recv}, {vh_rv}, {kl}.as_ptr(), {}, {val_v}, {nf}) != 0",
+                                        key_bytes.len()
+                                    ));
+                                }
+                                StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested } => {
+                                    let nf = if *is_nested { 1 } else { 0 };
+                                    sf_cond.push_str(&format!(
+                                        " && rubun_vh_tag_attr_no_ruby60({recv}, {vh_rv}, {key_v}, {val_v}, {nf}) != 0"
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = writeln!(ctx.out, "    let _sf_{t}: bool = {sf_cond};");
                     }
                     let _ = writeln!(
                         ctx.out,
@@ -4538,6 +4570,50 @@ impl<'a> Codegen<'a> {
                 t, guard, target_cname, vals.len(), av, recv, recv, mid, vals.len(), av
             );
         }
+        Some(t)
+    }
+
+    /// Wave 60: Zero-alloc `<expr>.round(1).to_s.delete_suffix(".0")` peephole.
+    fn try_emit_wave60_round1_trim_dot0(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
+        if cid_str(&node.name()) != "delete_suffix" {
+            return None;
+        }
+        let dargs = node.arguments()?;
+        if dargs.arguments().len() != 1 {
+            return None;
+        }
+        let suf_node = dargs.arguments().first()?;
+        let (suf_sn, _) = crate::sema::unwrap_str_lit(&suf_node)?;
+        if suf_sn.unescaped() != b".0" {
+            return None;
+        }
+        let tos_call = node.receiver()?.as_call_node()?;
+        if cid_str(&tos_call.name()) != "to_s"
+            || tos_call.arguments().is_some()
+            || tos_call.block().is_some()
+            || tos_call.is_safe_navigation()
+        {
+            return None;
+        }
+        let rnd_call = tos_call.receiver()?.as_call_node()?;
+        if cid_str(&rnd_call.name()) != "round"
+            || rnd_call.block().is_some()
+            || rnd_call.is_safe_navigation()
+        {
+            return None;
+        }
+        let rargs = rnd_call.arguments()?;
+        if rargs.arguments().len() != 1 {
+            return None;
+        }
+        let r0 = rargs.arguments().first()?.as_integer_node()?;
+        if integer_to_i64(&r0.value()) != Some(1) {
+            return None;
+        }
+        let val_node = rnd_call.receiver()?;
+        let v = self.emit_expr(ctx, &val_node);
+        let t = self.next_tmp();
+        let _ = writeln!(ctx.out, "    let {t}: VALUE = rubun_round1_trim_dot0_60({v});");
         Some(t)
     }
 
@@ -5812,11 +5888,104 @@ impl<'a> Codegen<'a> {
         };
         let fused_compact = fused_compact_inner.is_some();
 
+        // Wave 60: Detect fused Enumerator chains:
+        //   - `<inner>.combination(2).{count,each,any?,all?,none?} { |a, b| ... }`
+        //   - `<inner>.each_cons(2).{each,any?,all?,none?,count,select,filter,reject,map,collect,filter_map} { |a, b| ... }`
+        //   - `<inner>.each_with_index.{sum,map,collect,filter_map,count,any?,all?,none?,each} { |el, idx| ... }`
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FusedChain60 {
+            None,
+            Compact,
+            Comb2,
+            Cons2,
+            Ewi,
+        }
+        let mut fused_chain = if fused_compact {
+            FusedChain60::Compact
+        } else {
+            FusedChain60::None
+        };
+        let mut fused_inner: Option<Node<'a>> = fused_compact_inner;
+        if fused_chain == FusedChain60::None && !node.is_safe_navigation() && req_names.len() <= 2 {
+            if let Some(rc) = node.receiver().and_then(|r| r.as_call_node()) {
+                if rc.block().is_none() && !rc.is_safe_navigation() {
+                    let rname = cid_str(&rc.name());
+                    if rname == "combination"
+                        && matches!(m.as_str(), "count" | "each" | "any?" | "all?" | "none?")
+                    {
+                        let is_arg2 = rc.arguments().is_some_and(|a| {
+                            a.arguments().len() == 1
+                                && a.arguments()
+                                    .first()
+                                    .and_then(|n| n.as_integer_node())
+                                    .and_then(|i| integer_to_i64(&i.value()))
+                                    == Some(2)
+                        });
+                        if is_arg2 {
+                            if let Some(inner) = rc.receiver() {
+                                fused_chain = FusedChain60::Comb2;
+                                fused_inner = Some(inner);
+                            }
+                        }
+                    } else if rname == "each_cons"
+                        && matches!(
+                            m.as_str(),
+                            "each"
+                                | "any?"
+                                | "all?"
+                                | "none?"
+                                | "count"
+                                | "select"
+                                | "filter"
+                                | "reject"
+                                | "map"
+                                | "collect"
+                                | "filter_map"
+                        )
+                    {
+                        let is_arg2 = rc.arguments().is_some_and(|a| {
+                            a.arguments().len() == 1
+                                && a.arguments()
+                                    .first()
+                                    .and_then(|n| n.as_integer_node())
+                                    .and_then(|i| integer_to_i64(&i.value()))
+                                    == Some(2)
+                        });
+                        if is_arg2 {
+                            if let Some(inner) = rc.receiver() {
+                                fused_chain = FusedChain60::Cons2;
+                                fused_inner = Some(inner);
+                            }
+                        }
+                    } else if rname == "each_with_index"
+                        && rc.arguments().is_none()
+                        && matches!(
+                            m.as_str(),
+                            "sum"
+                                | "map"
+                                | "collect"
+                                | "filter_map"
+                                | "count"
+                                | "any?"
+                                | "all?"
+                                | "none?"
+                                | "each"
+                        )
+                    {
+                        if let Some(inner) = rc.receiver() {
+                            fused_chain = FusedChain60::Ewi;
+                            fused_inner = Some(inner);
+                        }
+                    }
+                }
+            }
+        }
+
         // Always snapshot recv (and upto/downto limit) into fresh immutable temps so
         // block parameters/locals with the same name (e.g. `hash.reject { |hash| ... }`)
         // or reassignments inside the block (`arr.each { |x| arr = nil }`) never shadow
         // or clobber the iterated receiver inside the loop body.
-        let recv_raw = if let Some(ref inner) = fused_compact_inner {
+        let recv_raw = if let Some(ref inner) = fused_inner {
             self.emit_expr(ctx, inner)
         } else {
             self.emit_expr(ctx, &node.receiver().unwrap())
@@ -5828,7 +5997,7 @@ impl<'a> Codegen<'a> {
         if node.is_safe_navigation() {
             let _ = writeln!(ctx.out, "    if !nil_p({}) {{", recv);
         }
-        let arg0 = if matches!(m.as_str(), "upto" | "downto" | "each_with_object" | "reduce" | "inject")
+        let arg0 = if matches!(m.as_str(), "upto" | "downto" | "each_with_object" | "reduce" | "inject" | "combination" | "each_cons")
             || (m == "sum" && node.arguments().is_some())
         {
             let a0_raw = self.emit_expr(ctx, &node.arguments().unwrap().arguments().first().unwrap());
@@ -5840,6 +6009,35 @@ impl<'a> Codegen<'a> {
         };
 
         let p0_name = req_names.first().map(|s| s.as_str());
+        if fused_chain == FusedChain60::Comb2 || m == "combination" {
+            self.emit_inlined_pair_iter60(
+                ctx,
+                node,
+                &bnode,
+                &recv,
+                true,
+                if m == "combination" { "each" } else { &m },
+                m == "combination",
+                arg0.as_deref(),
+                &req_names,
+                &b_locals,
+                &res,
+            );
+        } else if fused_chain == FusedChain60::Cons2 || m == "each_cons" {
+            self.emit_inlined_pair_iter60(
+                ctx,
+                node,
+                &bnode,
+                &recv,
+                false,
+                if m == "each_cons" { "each" } else { &m },
+                m == "each_cons",
+                arg0.as_deref(),
+                &req_names,
+                &b_locals,
+                &res,
+            );
+        } else {
         match m.as_str() {
             "times" => self.emit_inlined_times(ctx, node, &bnode, &recv, p0_name, &b_locals, &res),
             "upto" | "downto" => self.emit_inlined_upto(
@@ -5869,8 +6067,10 @@ impl<'a> Codegen<'a> {
                 &req_names,
                 &b_locals,
                 &res,
-                fused_compact,
+                fused_chain == FusedChain60::Compact,
+                fused_chain == FusedChain60::Ewi,
             ),
+        }
         }
         if node.is_safe_navigation() {
             ctx.out.push_str("    }\n");
@@ -6506,6 +6706,142 @@ impl<'a> Codegen<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_inlined_pair_iter60(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+        bnode: &BlockNode<'a>,
+        recv: &str,
+        is_comb2: bool,
+        outer_m: &str,
+        is_direct: bool,
+        direct_arg0: Option<&str>,
+        req_names: &[String],
+        b_locals: &HashSet<String>,
+        res: &str,
+    ) {
+        let brk_lbl = self.next_label("ibrk");
+        let nxt_lbl = self.next_label("inxt");
+        let er = self.next_tmp();
+        let mut bl_sorted: Vec<&String> = b_locals.iter().collect();
+        bl_sorted.sort();
+        let ary_mid = self.intern_id(if is_comb2 { "combination" } else { "each_cons" });
+        let enum_mid_expr = if is_direct {
+            "0".to_string()
+        } else {
+            self.intern_id(outer_m)
+        };
+        let _ = writeln!(
+            ctx.out,
+            "    if exact_ary_p({recv}) && rubun_enum_chain_stock_ok60({ary_mid}, {enum_mid_expr}) != 0 {{"
+        );
+        let mut has_cnt = false;
+        match outer_m {
+            "map" | "collect" | "filter_map" | "select" | "filter" | "reject" => {
+                let _ = writeln!(ctx.out, "        {res} = rb_ary_new();");
+            }
+            "any?" => {
+                let _ = writeln!(ctx.out, "        {res} = QFALSE;");
+            }
+            "all?" | "none?" => {
+                let _ = writeln!(ctx.out, "        {res} = QTRUE;");
+            }
+            "count" => {
+                has_cnt = true;
+                ctx.out.push_str("        let mut _cnt: i64 = 0;\n");
+            }
+            _ => {
+                // `combination(2)` & `combination(2).each` return receiver; `each_cons(2)` returns nil.
+                let _ = writeln!(ctx.out, "        {res} = {};", if is_comb2 { recv } else { "QNIL" });
+            }
+        }
+        ctx.out.push_str("        let mut _i: isize = 0;\n");
+        let _ = writeln!(ctx.out, "        {}: {{", brk_lbl);
+        if is_comb2 {
+            let _ = writeln!(ctx.out, "        while _i < rarray_len({recv}) {{");
+            ctx.out.push_str("            let mut _j: isize = _i + 1;\n");
+            let _ = writeln!(ctx.out, "            while _j < rarray_len({recv}) {{");
+        } else {
+            let _ = writeln!(ctx.out, "        while _i + 1 < rarray_len({recv}) {{");
+        }
+        for lv in &bl_sorted {
+            let _ = writeln!(ctx.out, "            let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+        }
+        let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
+        let _ = writeln!(ctx.out, "            let _a: VALUE = rarray_aref({recv}, _i);");
+        if is_comb2 {
+            let _ = writeln!(ctx.out, "            let _b: VALUE = rarray_aref({recv}, _j);");
+        } else {
+            let _ = writeln!(ctx.out, "            let _b: VALUE = rarray_aref({recv}, _i + 1);");
+        }
+        if req_names.len() >= 2 {
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, &req_names[0], "_a"));
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, &req_names[1], "_b"));
+        } else if let Some(p0) = req_names.first() {
+            ctx.out.push_str("            let _pair_vals: [VALUE; 2] = [_a, _b];\n");
+            ctx.out.push_str("            let _pair_ary: VALUE = rb_ary_new_from_values(2, _pair_vals.as_ptr());\n");
+            let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_pair_ary"));
+        }
+        let _ = writeln!(ctx.out, "            let mut {er}: VALUE = QNIL;");
+        self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+        Self::pop_inlined_iter_env(ctx, saved_ienv);
+        match outer_m {
+            "map" | "collect" => {
+                let _ = writeln!(ctx.out, "            rb_ary_push({res}, {er});");
+            }
+            "filter_map" => {
+                let _ = writeln!(ctx.out, "            if rtest({er}) {{ rb_ary_push({res}, {er}); }}");
+            }
+            "select" | "filter" => {
+                let _ = writeln!(
+                    ctx.out,
+                    "            if rtest({er}) {{ let _pv: [VALUE; 2] = [_a, _b]; rb_ary_push({res}, rb_ary_new_from_values(2, _pv.as_ptr())); }}"
+                );
+            }
+            "reject" => {
+                let _ = writeln!(
+                    ctx.out,
+                    "            if !rtest({er}) {{ let _pv: [VALUE; 2] = [_a, _b]; rb_ary_push({res}, rb_ary_new_from_values(2, _pv.as_ptr())); }}"
+                );
+            }
+            "any?" => {
+                let _ = writeln!(ctx.out, "            if rtest({er}) {{ {res} = QTRUE; break {brk_lbl}; }}");
+            }
+            "all?" => {
+                let _ = writeln!(ctx.out, "            if !rtest({er}) {{ {res} = QFALSE; break {brk_lbl}; }}");
+            }
+            "none?" => {
+                let _ = writeln!(ctx.out, "            if rtest({er}) {{ {res} = QFALSE; break {brk_lbl}; }}");
+            }
+            "count" => {
+                let _ = writeln!(ctx.out, "            if rtest({er}) {{ _cnt += 1; }}");
+            }
+            _ => {
+                let _ = writeln!(ctx.out, "            let _ = {er};");
+            }
+        }
+        if is_comb2 {
+            ctx.out.push_str("            _j += 1;\n            }\n");
+        }
+        ctx.out.push_str("            _i += 1;\n        }\n");
+        if has_cnt {
+            let _ = writeln!(ctx.out, "        {res} = long2num(_cnt);");
+        }
+        ctx.out.push_str("        }\n    } else {\n");
+        let fb = if is_direct {
+            self.emit_inlined_fallback(ctx, node, recv, direct_arg0)
+        } else {
+            let ctmp = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "        let _arg2_{ctmp}: VALUE = long2fix(2_i64);\n        let {ctmp}: VALUE = rb_funcallv({recv}, {ary_mid}, 1, &_arg2_{ctmp});"
+            );
+            self.emit_inlined_fallback(ctx, node, &ctmp, None)
+        };
+        let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_inlined_array_iter(
         &mut self,
         ctx: &mut Ctx,
@@ -6518,6 +6854,7 @@ impl<'a> Codegen<'a> {
         b_locals: &HashSet<String>,
         res: &str,
         fused_compact: bool,
+        fused_ewi: bool,
     ) {
         let brk_lbl = self.next_label("ibrk");
         let nxt_lbl = self.next_label("inxt");
@@ -6531,7 +6868,14 @@ impl<'a> Codegen<'a> {
         } else {
             None
         };
-        if let Some(ref cid) = compact_id {
+        let ewi_id = if fused_ewi {
+            Some(self.intern_id("each_with_index"))
+        } else {
+            None
+        };
+        if let Some(ref eid) = ewi_id {
+            let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rubun_enum_chain_stock_ok60({eid}, {mid}) != 0 {{");
+        } else if let Some(ref cid) = compact_id {
             if m == "index_by" {
                 let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {cid}) != 0 && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
             } else {
@@ -6631,6 +6975,15 @@ impl<'a> Codegen<'a> {
             }
             if let Some(p1) = req_names.get(1) {
                 let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p1, "_el"));
+            }
+        } else if fused_ewi {
+            if req_names.len() >= 2 {
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, &req_names[0], "_el"));
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, &req_names[1], "long2fix(_i as i64)"));
+            } else if let Some(p0) = req_names.first() {
+                ctx.out.push_str("            let _ewi_vals: [VALUE; 2] = [_el, long2fix(_i as i64)];\n");
+                ctx.out.push_str("            let _ewi_ary: VALUE = rb_ary_new_from_values(2, _ewi_vals.as_ptr());\n");
+                let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, "_ewi_ary"));
             }
         } else if m == "each_with_index" || m == "each_with_object" {
             if let Some(p0) = req_names.first() {
@@ -6857,7 +7210,11 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(ctx.out, "        {res} = rubun_sort_by_finish47({recv}, {sk});");
         }
         ctx.out.push_str("        }\n    } else {\n");
-        let fb = if let Some(ref cid) = compact_id {
+        let fb = if let Some(ref eid) = ewi_id {
+            let ctmp = self.next_tmp();
+            let _ = writeln!(ctx.out, "        let {ctmp}: VALUE = rb_funcallv({recv}, {eid}, 0, core::ptr::null());");
+            self.emit_inlined_fallback(ctx, node, &ctmp, memo)
+        } else if let Some(ref cid) = compact_id {
             let ctmp = self.next_tmp();
             let _ = writeln!(ctx.out, "        let {ctmp}: VALUE = rb_funcallv({recv}, {cid}, 0, core::ptr::null());");
             self.emit_inlined_fallback(ctx, node, &ctmp, memo)
