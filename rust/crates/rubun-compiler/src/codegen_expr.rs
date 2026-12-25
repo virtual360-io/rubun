@@ -2854,6 +2854,9 @@ impl<'a> Codegen<'a> {
             if let Some(res) = self.try_emit_wave37_as_blank_call(ctx, node) {
                 return res;
             }
+            if let Some(res) = self.try_emit_wave62_dyn_re_recv_match_p(ctx, node) {
+                return res;
+            }
         }
         if self.sealed_builtins {
             if let Some(fk) = match_fused_string_kernel(node) {
@@ -3447,7 +3450,33 @@ impl<'a> Codegen<'a> {
                         _ => {}
                     }
                 }
+                if let Some(kind) = match name {
+                    "[]" => Some(0u8),
+                    "key?" => Some(1u8),
+                    "has_key?" => Some(2u8),
+                    "include?" => Some(3u8),
+                    "member?" => Some(4u8),
+                    _ => None,
+                } {
+                    if let Some(an) = a0_node.as_array_node() {
+                        let elems: Vec<Node<'a>> = an.elements().iter().collect();
+                        if elems.len() == 2
+                            && elems[0].as_splat_node().is_none()
+                            && elems[1].as_splat_node().is_none()
+                        {
+                            let av = self.emit_expr(ctx, &elems[0]);
+                            let bv = self.emit_expr(ctx, &elems[1]);
+                            return Some(self.bind_tmp(
+                                ctx,
+                                &format!("rubun_pair_read_lookup62({recv}, {av}, {bv}, {kind})"),
+                            ));
+                        }
+                    }
+                }
                 if name == "match?" {
+                    if let Some(res) = self.try_emit_wave62_dyn_re_arg_match_p(ctx, recv, a0_node) {
+                        return Some(res);
+                    }
                     if let Some(re) = a0_node.as_regular_expression_node() {
                         if !re.is_extended() {
                             let pat = re.unescaped();
@@ -3495,12 +3524,32 @@ impl<'a> Codegen<'a> {
                                         *b = b.to_ascii_lowercase();
                                     }
                                 }
-                                let has_ks = ci && lit_bytes.iter().any(|&b| b == b'k' || b == b's');
+                                let has_fold = ci && {
+                                    let n = lit_bytes.len();
+                                    let mut hf = false;
+                                    for j in 0..n {
+                                        let b = lit_bytes[j];
+                                        if b == b'k' || b == b's' {
+                                            hf = true;
+                                            break;
+                                        }
+                                        if j + 1 < n {
+                                            let b2 = lit_bytes[j + 1];
+                                            if (b == b'f' && (b2 == b'f' || b2 == b'i' || b2 == b'l'))
+                                                || (b == b's' && b2 == b't')
+                                            {
+                                                hf = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    hf
+                                };
                                 let re_v = self.emit_expr(ctx, a0_node);
                                 let expr = format!(
                                     "rubun_str_match_p_lit::<{}, {}>({}, {}.as_ptr(), {}, {})",
                                     ci,
-                                    has_ks,
+                                    has_fold,
                                     recv,
                                     Self::rs_bytes(&lit_bytes),
                                     lit_bytes.len(),
@@ -4194,6 +4243,90 @@ impl<'a> Codegen<'a> {
             }
         }
         None
+    }
+
+    fn match_regexp_new_call<'b>(node: &'b Node<'a>) -> Option<(Node<'a>, bool, Node<'a>, Option<Node<'a>>)> {
+        let cn = node.as_call_node()?;
+        let cname = cid_str(&cn.name());
+        if (cname != "new" && cname != "compile") || cn.block().is_some() || cn.is_safe_navigation() {
+            return None;
+        }
+        let rnode = cn.receiver()?;
+        let is_re = rnode
+            .as_constant_read_node()
+            .map_or(false, |cr| cid_str(&cr.name()) == "Regexp")
+            || rnode.as_constant_path_node().map_or(false, |cp| {
+                cp.parent().is_none() && cp.name().map_or(false, |n| cid_str(&n) == "Regexp")
+            });
+        if !is_re {
+            return None;
+        }
+        let mut it = cn.arguments()?.arguments().iter();
+        let a0 = it.next()?;
+        let a1 = it.next();
+        if it.next().is_some() {
+            return None;
+        }
+        if a0.as_splat_node().is_some() || a0.as_keyword_hash_node().is_some() {
+            return None;
+        }
+        if let Some(ref o) = a1 {
+            if o.as_splat_node().is_some() || o.as_keyword_hash_node().is_some() {
+                return None;
+            }
+        }
+        Some((rnode, cname == "compile", a0, a1))
+    }
+
+    fn try_emit_wave62_dyn_re_arg_match_p(
+        &mut self,
+        ctx: &mut Ctx,
+        str_recv: &str,
+        arg_node: &Node<'a>,
+    ) -> Option<String> {
+        let (re_cls_node, is_compile, src_node, opt_node) = Self::match_regexp_new_call(arg_node)?;
+        let re_cls_v = self.emit_expr(ctx, &re_cls_node);
+        let src_v = self.emit_expr(ctx, &src_node);
+        let opt_v = match opt_node {
+            Some(ref o) => self.emit_expr(ctx, o),
+            None => "QUNDEF".to_string(),
+        };
+        let flags: u8 = if is_compile { 2 } else { 0 };
+        Some(self.bind_tmp(
+            ctx,
+            &format!("rubun_str_match_p_dyn_re62({str_recv}, {re_cls_v}, {src_v}, {opt_v}, {flags})"),
+        ))
+    }
+
+    fn try_emit_wave62_dyn_re_recv_match_p(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+    ) -> Option<String> {
+        if cid_str(&node.name()) != "match?" {
+            return None;
+        }
+        let args: Vec<Node<'a>> = node.arguments()?.arguments().iter().collect();
+        if args.len() != 1
+            || args[0].as_splat_node().is_some()
+            || args[0].as_keyword_hash_node().is_some()
+        {
+            return None;
+        }
+        let recv_node = node.receiver()?;
+        let (re_cls_node, is_compile, src_node, opt_node) = Self::match_regexp_new_call(&recv_node)?;
+        let re_cls_v = self.emit_expr(ctx, &re_cls_node);
+        let src_v = self.emit_expr(ctx, &src_node);
+        let opt_v = match opt_node {
+            Some(ref o) => self.emit_expr(ctx, o),
+            None => "QUNDEF".to_string(),
+        };
+        let str_v = self.emit_expr(ctx, &args[0]);
+        let flags: u8 = 1 | if is_compile { 2 } else { 0 };
+        Some(self.bind_tmp(
+            ctx,
+            &format!("rubun_str_match_p_dyn_re62({str_v}, {re_cls_v}, {src_v}, {opt_v}, {flags})"),
+        ))
     }
 
     fn try_emit_wave37_as_blank_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {

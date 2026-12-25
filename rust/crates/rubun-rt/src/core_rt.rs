@@ -5450,9 +5450,58 @@ pub unsafe fn rubun_str_include_cstr<const FROZEN: bool>(recv: VALUE, lit: *cons
     rb_funcallv(recv, rubun_id_include_p, 1, &argument)
 }
 
+#[inline]
+fn pick_non_alpha_anchor_core(ndl: &[u8]) -> Option<(usize, u8)> {
+    for &pref in &[
+        b':', b'@', b'/', b'.', b'?', b'#', b'=', b'_', b'-',
+    ] {
+        if let Some(pos) = ndl.iter().position(|&b| b == pref) {
+            return Some((pos, pref));
+        }
+    }
+    for (i, &b) in ndl.iter().enumerate() {
+        if !b.is_ascii_alphabetic() {
+            return Some((i, b));
+        }
+    }
+    None
+}
+
+/// Returns true iff `hay` contains any UTF-8 byte sequence that case-folds to ASCII
+/// under Onigmo Unicode `/i` (`U+017F` ſ = C5 BF, `U+212A` K = E2 84 AA,
+/// `U+00DF` ß = C3 9F, `U+1E9E` ẞ = E1 BA 9E, `U+FB00..U+FB06` ligatures = EF AC 80..86).
+#[inline]
+pub(crate) fn hay_has_unicode_ascii_fold(hay: &[u8]) -> bool {
+    let n = hay.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = hay[i];
+        if b >= 0xC3 {
+            if b == 0xC5 && i + 1 < n && hay[i + 1] == 0xBF {
+                return true;
+            }
+            if b == 0xC3 && i + 1 < n && hay[i + 1] == 0x9F {
+                return true;
+            }
+            if b == 0xE2 && i + 2 < n && hay[i + 1] == 0x84 && hay[i + 2] == 0xAA {
+                return true;
+            }
+            if b == 0xE1 && i + 2 < n && hay[i + 1] == 0xBA && hay[i + 2] == 0x9E {
+                return true;
+            }
+            if b == 0xEF && i + 2 < n && hay[i + 1] == 0xAC && hay[i + 2] >= 0x80 && hay[i + 2] <= 0x86 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Zero-Onigmo literal-ASCII `String#match?(/lit/i)` / `String#match?(/lit/)` fastpath.
-/// When `CI && NEEDLE_HAS_KS`, non-7bit strings fall back to CRuby Onigmo so Unicode
-/// Kelvin-sign (U+212A) / long-s (U+017F) case-folding remains 100% exact.
+/// Wave 62: Uses hardware SIMD `memchr` on a guaranteed non-folding punctuation/digit anchor
+/// byte so UTF-8 multibyte strings (e.g. accented text) NEVER drop into Onigmo `mbc_case_fold`
+/// unless an actual Unicode-to-ASCII case-fold sequence (`ſ`, `K`, `ß`, `ẞ`, `ﬀ..ﬆ`) is present!
 #[inline(never)]
 pub unsafe fn rubun_str_match_p_lit<const CI: bool, const NEEDLE_HAS_KS: bool>(
     recv: VALUE,
@@ -5466,59 +5515,80 @@ pub unsafe fn rubun_str_match_p_lit<const CI: bool, const NEEDLE_HAS_KS: bool>(
             range = rb_enc_str_coderange(recv) as usize;
         }
         let enc_ok = range == RUBY_ENC_CODERANGE_7BIT
-            || (range == RUBY_ENC_CODERANGE_VALID
-                && is_ascii_compat_enc(recv)
-                && (!CI || !NEEDLE_HAS_KS));
+            || (range == RUBY_ENC_CODERANGE_VALID && is_ascii_compat_enc(recv));
         if enc_ok {
             if needle_len == 0 {
                 return QTRUE;
             }
             let hlen = rstring_len(recv) as usize;
-            if hlen < needle_len {
-                return QFALSE;
-            }
             let hay = std::slice::from_raw_parts(rstring_ptr(recv), hlen);
             let ndl = std::slice::from_raw_parts(needle, needle_len);
-            let last = hlen - needle_len;
             if !CI {
-                let b0 = ndl[0];
-                let mut pos = 0usize;
-                while pos <= last {
-                    let mp = libc::memchr(hay.as_ptr().add(pos) as *const c_void, b0 as c_int, last - pos + 1);
+                if hlen < needle_len {
+                    return QFALSE;
+                }
+                let (aoff, ab) = pick_non_alpha_anchor_core(ndl).unwrap_or((0, ndl[0]));
+                let end_anchor = hlen - (needle_len - 1 - aoff);
+                let mut cur = aoff;
+                while cur < end_anchor {
+                    let mp = libc::memchr(
+                        hay.as_ptr().add(cur) as *const c_void,
+                        ab as c_int,
+                        end_anchor - cur,
+                    );
                     if mp.is_null() {
                         return QFALSE;
                     }
-                    let idx = (mp as usize) - (hay.as_ptr() as usize);
+                    let pos = (mp as usize) - (hay.as_ptr() as usize);
+                    let idx = pos - aoff;
                     if &hay[idx..idx + needle_len] == ndl {
                         return QTRUE;
                     }
-                    pos = idx + 1;
+                    cur = pos + 1;
                 }
                 return QFALSE;
             } else {
-                let b0_lo = ndl[0];
-                let b0_hi = b0_lo.to_ascii_uppercase();
-                if b0_lo == b0_hi {
-                    let mut pos = 0usize;
-                    while pos <= last {
-                        let mp = libc::memchr(hay.as_ptr().add(pos) as *const c_void, b0_lo as c_int, last - pos + 1);
-                        if mp.is_null() {
-                            return QFALSE;
-                        }
-                        let idx = (mp as usize) - (hay.as_ptr() as usize);
-                        if hay[idx..idx + needle_len].eq_ignore_ascii_case(ndl) {
-                            return QTRUE;
-                        }
-                        pos = idx + 1;
+                // Fast punctuation/digit SIMD memchr anchor: non-alpha ASCII bytes NEVER
+                // participate in Unicode case-folding, so a miss is unconditionally QFALSE!
+                if let Some((aoff, ab)) = pick_non_alpha_anchor_core(ndl) {
+                    if libc::memchr(hay.as_ptr() as *const c_void, ab as c_int, hlen).is_null() {
+                        return QFALSE;
                     }
-                    return QFALSE;
-                } else {
+                    if hlen >= needle_len {
+                        let end_anchor = hlen - (needle_len - 1 - aoff);
+                        let mut cur = aoff;
+                        while cur < end_anchor {
+                            let mp = libc::memchr(
+                                hay.as_ptr().add(cur) as *const c_void,
+                                ab as c_int,
+                                end_anchor - cur,
+                            );
+                            if mp.is_null() {
+                                break;
+                            }
+                            let pos = (mp as usize) - (hay.as_ptr() as usize);
+                            let idx = pos - aoff;
+                            if hay[idx..idx + needle_len].eq_ignore_ascii_case(ndl) {
+                                return QTRUE;
+                            }
+                            cur = pos + 1;
+                        }
+                    }
+                } else if hlen >= needle_len {
+                    let last = hlen - needle_len;
+                    let b0_lo = ndl[0];
+                    let b0_hi = b0_lo.to_ascii_uppercase();
                     for idx in 0..=last {
                         let c = hay[idx];
                         if (c == b0_lo || c == b0_hi) && hay[idx..idx + needle_len].eq_ignore_ascii_case(ndl) {
                             return QTRUE;
                         }
                     }
+                }
+                if range == RUBY_ENC_CODERANGE_7BIT
+                    || !NEEDLE_HAS_KS
+                    || !hay_has_unicode_ascii_fold(hay)
+                {
                     return QFALSE;
                 }
             }

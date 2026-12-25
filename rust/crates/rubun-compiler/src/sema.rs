@@ -788,6 +788,28 @@ impl<'a> Sema<'a> {
                 self.stats.aot_memo_ivar += 1;
                 continue;
             }
+            // Wave 62: Under `--yjit`, keep small pure fixed-arity non-frame `thin_glue`
+            // methods as `DualEntry::Method` instead of YARV fallback: YJIT callers keep
+            // executing the untouched YARV ISEQ at full speed, while AOT callers stay in C
+            // via `rubun_mt` instead of dropping into `rb_funcallv` / `vm_call0_body`.
+            // Unreachable methods are still pruned cleanly by `mark_yjit_reachability`.
+            if !keyword_glue
+                && self.abi_cost_model
+                && self.methods[idx].arity_kind == ArityKind::Fixed
+                && self.methods[idx].fixed_arity <= 4
+                && !self.methods[idx].has_rescue
+                && !self.methods[idx].uses_super
+                && !self.methods[idx].uses_yield
+                && !self.methods[idx].has_block_param
+                && !self.methods[idx].uses_keywords
+                && !self.methods[idx].has_non_inlined_block
+                && !self.methods[idx].needs_cfunc_frame
+                && native_ops + ext_calls * 3 <= 24
+            {
+                self.methods[idx].dual_entry = DualEntry::Method;
+                self.stats.aot_dual_entry += 1;
+                continue;
+            }
             match self.methods[idx].arity_kind {
                 ArityKind::Fixed => self.stats.aot_fixed -= 1,
                 ArityKind::Vararg => self.stats.aot_vararg -= 1,

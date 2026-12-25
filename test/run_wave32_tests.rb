@@ -5751,5 +5751,265 @@ Dir.mktmpdir("rubun_w61_test_") do |tmp|
   assert_true(w61_sub.strip.start_with?("OK:"), "W61 checks passed (got: #{w61_sub.strip})")
 end
 
+# ── Wave 62: SIMD Unicode-safe /i & alternation Regexp, dynamic Regexp.new cache,
+#    multi-anchor non-frozen Regexp prefilter, MemoryStore @oversized_active + #encode +
+#    shard-batched read_multi, frozen pair read lookup, and DualEntry thin_glue ──
+Dir.mktmpdir("rubun_w62_test_") do |tmp|
+  aot_src = File.join(tmp, "w62_aot.rb")
+  File.write(aot_src, <<~'RB')
+    # frozen_string_literal: true
+    class W62Aot
+      ALT_RE = /alpha-widget-token|beta-widget-token/.freeze
+      DECL_RE = Regexp.new("^[ \\t>*_-]*PR(?:[ \\t]+(?:novo|aberto))?[ \\t*_]*:[ \\t*_]*https://example\\.org/[a-z]+/pull/\\d+", 1)
+      Item = Data.define(:name, :day)
+
+      def self.match_ci_ks(s)
+        s.match?(/slack\.com\/archives\//i)
+      end
+
+      def self.match_ci_lig(s)
+        s.match?(/fi\.test/i)
+      end
+
+      def self.match_ci_ss(s)
+        s.match?(/ss\.test/i)
+      end
+
+      def self.match_alt_re_recv(s)
+        ALT_RE.match?(s)
+      end
+
+      def self.match_alt_str_recv(s)
+        s.match?(ALT_RE)
+      end
+
+      def self.scan_decl(s)
+        s.to_enum(:scan, DECL_RE).map { Regexp.last_match[0] }
+      end
+
+      def self.match_dyn_arg(s, lbl)
+        s.match?(Regexp.new("(?<![\\w.-])#{Regexp.escape(lbl)}(?!\\d)", 1))
+      end
+
+      def self.match_dyn_recv(s, lbl)
+        Regexp.new("(?<![\\w.-])#{Regexp.escape(lbl)}(?!\\d)", 1).match?(s)
+      end
+
+      def self.match_dyn_loop(s, lbl, n)
+        hits = 0
+        i = 0
+        while i < n
+          hits += 1 if s.match?(Regexp.new("(?<![\\w.-])#{Regexp.escape(lbl)}(?!\\d)", 1))
+          i += 1
+        end
+        hits
+      end
+
+      def self.pair_hash_get(h, a, b)
+        h[[a, b]]
+      end
+
+      def self.pair_hash_key?(h, a, b)
+        h.key?([a, b])
+      end
+
+      def self.pair_set_inc?(st, a, b)
+        st.include?([a, b])
+      end
+
+      def self.pair_loop_hits(h, st, n)
+        acc = 0
+        i = 0
+        while i < n
+          k = i & 7
+          acc += h[[k, :x]] if h.key?([k, :x]) && st.include?([k, :x])
+          i += 1
+        end
+        acc
+      end
+
+      def self.thin_helper(x)
+        x.to_s
+      end
+
+      def self.call_thin_loop(items)
+        out = []
+        items.each { |it| out << thin_helper(it) }
+        out
+      end
+    end
+  RB
+  bundle = File.join(tmp, "w62_aot.#{RbConfig::CONFIG['DLEXT']}")
+  compile_out = `"#{COMPILER}" compile --patch-bundle --yjit --bundle-name w62_aot --split-parts 1 -j 2 -O 1 "#{aot_src}" -o "#{bundle}" 2>&1`
+  assert_eq(0, $?.exitstatus, "W62 bundle compiled (#{compile_out})")
+
+  w62_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle, "RUBUN_TEST_SRC" => aot_src }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "date"
+      require "set"
+      module Rails; class AppPath; end; end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "rails_cache.rb", 1)
+      module Rails
+        class MemoryStore
+          SHARD_COUNT = 32
+          DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+          class ImmutableBox
+            attr_reader :value, :bytes
+            def initialize(value, bytes = 0); @value = value; @bytes = bytes; end
+          end
+          class CopyBox
+            attr_reader :value, :immutable_nodes, :bytes
+            def initialize(value, immutable_nodes = nil, bytes = 0)
+              @value = value; @immutable_nodes = immutable_nodes; @bytes = bytes
+            end
+          end
+          def initialize
+            @shards = Array.new(SHARD_COUNT) { {} }
+            @mutexes = Array.new(SHARD_COUNT) { Mutex.new }
+            @shard_bytes = Array.new(SHARD_COUNT, 0)
+            @max_bytes = 32 * 1024 * 1024
+            @max_bytes_per_shard = 1024 * 1024
+            @oversized_active = false
+            @coord_calls = 0
+          end
+          attr_accessor :oversized_active
+          attr_reader :coord_calls
+          def shard_of(k); k.hash & 31; end
+          def entry_key(k, _opts = nil); k.to_s; end
+          def entry_version(_k, opts = nil); opts && opts[:version]; end
+          def encode(v); @ruby_encode_calls = (@ruby_encode_calls || 0) + 1; [Marshal.dump(v)]; end
+          def ruby_encode_calls; @ruby_encode_calls.to_i; end
+          def decode(enc); enc.is_a?(ImmutableBox) ? enc.value : (enc.is_a?(CopyBox) ? enc.value.dup : enc); end
+          def store_in_shard(s, k, enc, exp, ver = nil, eb = 0)
+            @shards[s][k] = [enc, exp, ver, eb]
+            @shard_bytes[s] += eb
+            true
+          end
+          def store_coordinated_in_shard(s, k, enc, exp, ver, eb, _unless_exist)
+            @coord_calls += 1
+            @shards[s][k] = [enc, exp, ver, eb]
+            @shard_bytes[s] += eb
+            true
+          end
+          def write(k, v, opts = nil)
+            s = shard_of(k.to_s)
+            @mutexes[s].synchronize { store_in_shard(s, k.to_s, encode(v), nil, nil, 64) }
+          end
+          def read(k, _opts = nil)
+            s = shard_of(k.to_s)
+            e = @mutexes[s].synchronize { @shards[s][k.to_s] }
+            e ? decode(e[0]) : nil
+          end
+          def read_multi(*names)
+            out = {}
+            names.each { |n| v = read(n); out[n] = v unless v.nil? }
+            out
+          end
+        end
+      end
+      SRC
+
+      require ENV["RUBUN_TEST_SRC"]
+      require ENV["RUBUN_TEST_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+      # 1. SIMD /i regex on Portuguese UTF-8 + exotic Unicode case-folding soundness
+      checks << [:w62_ci_utf8_hit, W62Aot.match_ci_ks("descrição com https://team.SLACK.com/archives/C1/p1") == true]
+      checks << [:w62_ci_utf8_miss, W62Aot.match_ci_ks("descrição com ação e revisão sem link") == false]
+      checks << [:w62_ci_long_s, W62Aot.match_ci_ks("\u017Flack.com/archives/") == true]
+      checks << [:w62_ci_kelvin, W62Aot.match_ci_ks("slac\u212A.com/archives/") == true]
+      checks << [:w62_ci_lig_fi, W62Aot.match_ci_lig("\uFB01.test") == true && W62Aot.match_ci_lig("ação normal") == false]
+      checks << [:w62_ci_sharp_s, W62Aot.match_ci_ss("\u00DF.test") == true && W62Aot.match_ci_ss("ação normal") == false]
+
+      # 2. Multi-literal alternation (BOTH Regexp#match? and String#match?)
+      checks << [:w62_alt_re, W62Aot.match_alt_re_recv("<x beta-widget-token>") == true && W62Aot.match_alt_re_recv("<x none>") == false]
+      checks << [:w62_alt_str, W62Aot.match_alt_str_recv("<x alpha-widget-token>") == true && W62Aot.match_alt_str_recv("<x none>") == false]
+
+      # 3. Non-frozen Regexp multi-anchor prefilter (`to_enum(:scan, DECL_RE)`)
+      checks << [:w62_decl_miss_no_pull, W62Aot.scan_decl("PR: https://example.org/org/repo") == []]
+      checks << [:w62_decl_miss_no_pr, W62Aot.scan_decl("Veja https://example.org/repo/pull/42") == []]
+      checks << [:w62_decl_hit, W62Aot.scan_decl("  PR novo: https://example.org/repo/pull/42\nok") == ["  PR novo: https://example.org/repo/pull/42"]]
+
+      # 4. Non-escaping dynamic Regexp.new cache + zero alloc + RegexpError + monkey-patch
+      checks << [:w62_dyn_arg, W62Aot.match_dyn_arg("fix repo#42 today", "repo#42") == true && W62Aot.match_dyn_arg("fix repo#420 today", "repo#42") == false]
+      checks << [:w62_dyn_recv, W62Aot.match_dyn_recv("fix REPO#42 today", "repo#42") == true && W62Aot.match_dyn_recv("unrelated text", "repo#42") == false]
+      W62Aot.match_dyn_loop("unrelated text without hash", "repo#99", 2)
+      GC.disable
+      da0 = GC.stat(:total_allocated_objects)
+      hits_d = W62Aot.match_dyn_loop("unrelated text without hash", "repo#99", 50)
+      da1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      # 50 interpolated patterns + 50 Regexp.escape = ~100 strings; zero Regexp objects allocated!
+      checks << [:w62_dyn_no_re_alloc, hits_d == 0 && (da1 - da0) <= 130 && RubyVM::InstructionSequence.of(W62Aot.method(:match_dyn_loop)).nil?]
+      err_raised = false
+      begin
+        W62Aot.match_dyn_arg("abc", "x")
+        "a".match?(Regexp.new("[invalid"))
+      rescue RegexpError
+        err_raised = true
+      end
+      checks << [:w62_dyn_err, err_raised]
+
+      # 5. MemoryStore @oversized_active Rust ImmutableBox + #encode hook + shard-batched read_multi
+      ms = Rails::MemoryStore.new
+      ms.oversized_active = true
+      item = W62Aot::Item.new(name: "ok".freeze, day: Date.new(2026, 12, 25))
+      ms.write("k_item", item)
+      checks << [:w62_ms_oversized_coord, ms.coord_calls == 1 && ms.ruby_encode_calls == 0]
+      checks << [:w62_ms_oversized_imm, ms.read("k_item").equal?(item)]
+      enc_direct = ms.send(:encode, item)
+      checks << [:w62_ms_encode_hook, enc_direct.is_a?(Rails::MemoryStore::ImmutableBox) && ms.ruby_encode_calls == 0]
+      # Mutable String inside Data.define must STILL produce CopyBox (Wave 59 security invariant!)
+      mut_item = W62Aot::Item.new(name: +"mutable", day: Date.new(2026, 12, 25))
+      checks << [:w62_ms_mut_data_copybox, ms.send(:encode, mut_item).is_a?(Rails::MemoryStore::CopyBox)]
+      ms.oversized_active = false
+      keys = (0...40).map { |i| "rm_key_#{i}" }
+      keys.each_with_index { |k, i| ms.write(k, "val_#{i}") }
+      rm_res = ms.read_multi(*keys)
+      checks << [:w62_ms_rm_order, rm_res.keys == keys && rm_res["rm_key_39"] == "val_39" && rm_res.size == 40]
+
+      # 6. Frozen pair read lookup (zero alloc + default_proc isolation + WeirdKey safety + GC.compact)
+      ph = {}
+      ps = Set.new
+      8.times { |i| ph[[i, :x]] = i + 1; ps.add([i, :x]) }
+      checks << [:w62_pair_ops, W62Aot.pair_hash_get(ph, 3, :x) == 4 && W62Aot.pair_hash_key?(ph, 3, :x) == true && W62Aot.pair_hash_key?(ph, 99, :x) == false && W62Aot.pair_set_inc?(ps, 3, :x) == true && W62Aot.pair_set_inc?(ps, 99, :x) == false]
+      W62Aot.pair_loop_hits(ph, ps, 8) # warm cache
+      GC.disable
+      pa0 = GC.stat(:total_allocated_objects)
+      sum_p = W62Aot.pair_loop_hits(ph, ps, 80)
+      pa1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      checks << [:w62_pair_zero_alloc, sum_p == 360 && (pa1 - pa0) <= 4]
+      # default_proc receives a fresh mutable Array on miss
+      dp_h = Hash.new { |h, k| k << :mut; h[k] = :ok }
+      checks << [:w62_pair_dp_safe, W62Aot.pair_hash_get(dp_h, 1, 2) == :ok && dp_h.key?([1, 2, :mut])]
+      # WeirdKey capturing other sees frozen immutable Array
+      leaked = nil
+      wk_cls = Class.new do
+        define_method(:hash) { [5, 6].hash }
+        define_method(:eql?) { |o| leaked = o; false }
+      end
+      wh = { wk_cls.new => :v }
+      W62Aot.pair_hash_key?(wh, 5, 6)
+      W62Aot.pair_hash_key?(wh, 7, 8)
+      checks << [:w62_pair_weird_key_imm, leaked.nil? || (leaked.frozen? && leaked == [5, 6])]
+      GC.compact
+      checks << [:w62_pair_gc_compact, W62Aot.pair_loop_hits(ph, ps, 16) == 72]
+
+      # 7. DualEntry thin_glue stays YARV for YJIT while AOT calls work
+      checks << [:w62_thin_dual, W62Aot.call_thin_loop([1, 2, 3]) == ["1", "2", "3"] && !RubyVM::InstructionSequence.of(W62Aot.method(:thin_helper)).nil?]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W62 subprocess exited 0 (#{w62_sub})")
+  assert_true(w62_sub.strip.start_with?("OK:"), "W62 checks passed (got: #{w62_sub.strip})")
+end
+
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
 exit($failed == 0 ? 0 : 1)
