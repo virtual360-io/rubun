@@ -587,6 +587,7 @@ extern "C" {
 
     /* Hashes */
     pub fn rb_hash(obj: VALUE) -> VALUE;
+    pub fn rb_str_hash(str: VALUE) -> usize;
     pub fn rb_hash_new() -> VALUE;
     pub fn rb_time_timespec_new(ts: *const libc::timespec, offset: c_int) -> VALUE;
     pub fn rb_hash_new_capa(capa: c_long) -> VALUE;

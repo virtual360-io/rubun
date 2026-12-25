@@ -47,7 +47,7 @@ use crate::fast_sqlite::{
 use crate::fast_wave30::{
     call_orig_um0, call_orig_um1, call_orig_um2, call_orig_um3, call_orig_um4, call_orig_um_kw, const_ready,
     days_from_civil, days_in_month_greg, db_handle_get49, db_handle_is_valid49, db_handle_set49,
-    db_qc_append_row49, fast_time_utc_p, install_own_hook, is_plain_select_sql,
+    db_qc_append_row49, fast_time_utc_p, install_own_hook, install_own_hook_fast, is_plain_select_sql,
     monotonic_nanos, parse_db_time_bytes_fast, pin_fstr, realtime_secs, resolve_tzdata_offset,
     resolve_tzdata_offset_sec, rh_tag_time_zone, rh_weakmap_get_zone, rubun_as_parse_db_time,
     rubun_as_present_in_zone, rubun_db_step_p, A_AS_DEFAULT_ZONE,
@@ -179,6 +179,12 @@ unsafe fn as_blank_fast(val: VALUE) -> Option<bool> {
         || rb_type_p(val, RUBY_T_FLOAT)
         || rb_type_p(val, RUBY_T_BIGNUM)
         || (!nil_p(C_DATE32) && cls == C_DATE32)
+    {
+        return Some(false);
+    }
+    if rb_type_p(val, RUBY_T_OBJECT)
+        && !nil_p(C_AR_BASE44)
+        && rb_obj_is_kind_of(val, C_AR_BASE44) == QTRUE
     {
         return Some(false);
     }
@@ -1053,6 +1059,15 @@ static mut C_MS_SAFESTR_BOX49: VALUE = QNIL;
 static mut IV_MS_BOX_VAL49: ID = 0;
 static mut MS_HAS_BYTE_CAP49: bool = false;
 static mut MS_STORE_ARITY53: c_int = 0;
+static mut MS_IMM_BOX_ARITY56: c_int = 1;
+static mut MS_COPY_BOX_ARITY56: c_int = 1;
+static mut MS_HAS_OVERSIZED56: bool = false;
+static mut MS_SHARD_MODE56: u8 = 0; // 0=Ruby fallback, 1=legacy tail-byte mix, 2=rb_str_hash & (scnt-1)
+static mut MS_SHARD_EPOCH56: u64 = u64::MAX;
+static mut MS_SHARD_SCNT56: usize = 0;
+static mut ID_SHARD_OF56: ID = 0;
+static mut ID_STORE_OVERSIZED56: ID = 0;
+static mut IV_MS_BOX_BYTES56: ID = 0;
 static mut IV_MS_MAX_BYTES53: ID = 0;
 static mut IV_MS_MAX_BYTES_SHARD53: ID = 0;
 static mut IV_MS_SHARD_BYTES53: ID = 0;
@@ -1498,15 +1513,112 @@ unsafe fn ms_dup_time_fast(v: VALUE) -> VALUE {
             }
         }
     }
-    rb_obj_dup(v)
+    let res = rb_obj_dup(v);
+    if !nil_p(M_AS_RH_TIME_ZONES) {
+        let wz = rh_weakmap_get_zone(v);
+        if !nil_p(wz) {
+            rh_tag_time_zone(res, wz, QNIL);
+        }
+    }
+    res
+}
+
+struct MsShardProbeArg56 {
+    obj: VALUE,
+    key: VALUE,
+}
+
+unsafe extern "C" fn ms_shard_probe_cb56(arg: VALUE) -> VALUE {
+    let a = &*(arg as *const MsShardProbeArg56);
+    rb_funcallv(a.obj, ID_SHARD_OF56, 1, &a.key)
+}
+
+unsafe fn ms_probe_shard_mode56(c_ms: VALUE, scnt: usize) -> u8 {
+    if scnt == 0 || ID_SHARD_OF56 == 0 || rb_method_boundp(c_ms, ID_SHARD_OF56, 0) == 0 {
+        return 0;
+    }
+    let probe = rb_obj_alloc(c_ms);
+    let samples: [&[u8]; 6] = [
+        b"",
+        b"a",
+        b"ab",
+        b"boards/123/",
+        b"prefix/shared/suffix/",
+        b"other!/shared/suffix/",
+    ];
+    let mut mode2_ok = scnt.is_power_of_two();
+    let mut mode1_ok = true;
+    for kb in samples {
+        let k = rb_utf8_str_new(kb.as_ptr() as *const c_char, kb.len() as c_long);
+        let arg = MsShardProbeArg56 { obj: probe, key: k };
+        let mut st: c_int = 0;
+        let sv = rb_protect(ms_shard_probe_cb56, &arg as *const MsShardProbeArg56 as VALUE, &mut st);
+        if st != 0 || !fixnum_p(sv) {
+            if st != 0 {
+                rb_set_errinfo(QNIL);
+            }
+            return 0;
+        }
+        let got = fix2long(sv);
+        if got < 0 || (got as usize) >= scnt {
+            return 0;
+        }
+        let got_u = got as usize;
+        if mode2_ok && (rb_str_hash(k) & (scnt - 1)) != got_u {
+            mode2_ok = false;
+        }
+        let legacy = if kb.is_empty() {
+            0
+        } else {
+            (((kb[kb.len() - 1] as usize) * 31) + (kb[kb.len() / 2] as usize)) % scnt
+        };
+        if mode1_ok && legacy != got_u {
+            mode1_ok = false;
+        }
+    }
+    if mode2_ok {
+        2
+    } else if mode1_ok {
+        1
+    } else {
+        0
+    }
 }
 
 #[inline]
-unsafe fn ms_shard_index(kb: &[u8], scnt: usize) -> usize {
-    if kb.is_empty() {
-        0
+unsafe fn ms_shard_index_for56(self_val: VALUE, key_v: VALUE, kb: &[u8], scnt: usize) -> Option<usize> {
+    let ep = rubun_const_epoch.wrapping_add(rubun_epoch_for_id(ID_SHARD_OF56));
+    let cls = rbasic_class(self_val);
+    let mode = if !nil_p(C_MEMORY_STORE48) && cls == C_MEMORY_STORE48 {
+        if MS_SHARD_EPOCH56 != ep || MS_SHARD_SCNT56 != scnt {
+            MS_SHARD_MODE56 = ms_probe_shard_mode56(C_MEMORY_STORE48, scnt);
+            MS_SHARD_SCNT56 = scnt;
+            MS_SHARD_EPOCH56 = ep;
+        }
+        MS_SHARD_MODE56
     } else {
-        (((kb[kb.len() - 1] as usize) * 31) + (kb[kb.len() / 2] as usize)) % scnt
+        0
+    };
+    match mode {
+        2 => Some(rb_str_hash(key_v) & (scnt - 1)),
+        1 => Some(if kb.is_empty() {
+            0
+        } else {
+            (((kb[kb.len() - 1] as usize) * 31) + (kb[kb.len() / 2] as usize)) % scnt
+        }),
+        _ => {
+            if ID_SHARD_OF56 == 0 {
+                return None;
+            }
+            let sv = rb_funcallv(self_val, ID_SHARD_OF56, 1, &key_v);
+            if fixnum_p(sv) {
+                let idx = fix2long(sv);
+                if idx >= 0 && (idx as usize) < scnt {
+                    return Some(idx as usize);
+                }
+            }
+            None
+        }
     }
 }
 
@@ -1568,34 +1680,35 @@ unsafe extern "C" fn rubun_ms_read(argc: c_int, argv: *const VALUE, self_val: VA
                 let scnt = rarray_len(shards) as usize;
                 if scnt > 0 {
                     let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
-                    let s = ms_shard_index(kb, scnt);
-                    let shard = rarray_aref(shards, s as isize);
-                    if exact_hash_p(shard) {
-                        let entry = rb_hash_lookup2(shard, key_v, QNIL);
-                        if nil_p(entry) {
-                            return QNIL;
-                        }
-                        if exact_ary_p(entry) && rarray_len(entry) >= 2 {
-                            let exp = rarray_aref(entry, 1);
-                            let expired = if nil_p(exp) {
-                                false
-                            } else if rb_float_type_p(exp) {
-                                ms_now_secs() >= rfloat_value(exp)
-                            } else if fixnum_p(exp) {
-                                ms_now_secs() >= (fix2long(exp) as f64)
-                            } else {
-                                return call_orig_um_kw(UM_ORIG_MS_READ, self_val, argc, argv);
-                            };
-                            let encoded = if expired {
-                                let av = [long2fix(s as i64), key_v];
-                                rb_funcallv(self_val, ID_LIVE_ENCODED32, 2, av.as_ptr())
-                            } else {
-                                rarray_aref(entry, 0)
-                            };
-                            if nil_p(encoded) {
+                    if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
+                        let shard = rarray_aref(shards, s as isize);
+                        if exact_hash_p(shard) {
+                            let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                            if nil_p(entry) {
                                 return QNIL;
                             }
-                            return ms_decode_fast(self_val, encoded);
+                            if exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                                let exp = rarray_aref(entry, 1);
+                                let expired = if nil_p(exp) {
+                                    false
+                                } else if rb_float_type_p(exp) {
+                                    ms_now_secs() >= rfloat_value(exp)
+                                } else if fixnum_p(exp) {
+                                    ms_now_secs() >= (fix2long(exp) as f64)
+                                } else {
+                                    return call_orig_um_kw(UM_ORIG_MS_READ, self_val, argc, argv);
+                                };
+                                let encoded = if expired {
+                                    let av = [long2fix(s as i64), key_v];
+                                    rb_funcallv(self_val, ID_LIVE_ENCODED32, 2, av.as_ptr())
+                                } else {
+                                    rarray_aref(entry, 0)
+                                };
+                                if nil_p(encoded) {
+                                    return QNIL;
+                                }
+                                return ms_decode_fast(self_val, encoded);
+                            }
                         }
                     }
                 }
@@ -1702,8 +1815,14 @@ unsafe fn ms_estimate_entry_bytes53(key_len: usize, encoded: VALUE) -> i64 {
         if (!nil_p(C_MS_IMM_BOX49) && cls == C_MS_IMM_BOX49)
             || (!nil_p(C_MS_COPY_BOX49) && cls == C_MS_COPY_BOX49)
         {
+            if IV_MS_BOX_BYTES56 != 0 {
+                let bv = rb_attr_get(encoded, IV_MS_BOX_BYTES56);
+                if fixnum_p(bv) {
+                    return base + fix2long(bv);
+                }
+            }
             let inner = rb_attr_get(encoded, IV_MS_BOX_VAL49);
-            let mut budget: i32 = 256;
+            let mut budget: i32 = if MS_HAS_OVERSIZED56 { 250_000 } else { 256 };
             return base + ms_estimate_graph_bytes53(inner, 0, &mut budget);
         }
     }
@@ -1773,7 +1892,14 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
             } else if ms_val_deeply_immutable(val_v, 0) {
                 if byte_cap {
                     if !nil_p(C_MS_IMM_BOX49) {
-                        Some(rb_funcallv(C_MS_IMM_BOX49, ID_NEW32, 1, &val_v))
+                        if MS_IMM_BOX_ARITY56 == -2 {
+                            let mut budget: i32 = 250_000;
+                            let gb = ms_estimate_graph_bytes53(val_v, 0, &mut budget);
+                            let av = [val_v, long2fix(gb)];
+                            Some(rb_funcallv(C_MS_IMM_BOX49, ID_NEW32, 2, av.as_ptr()))
+                        } else {
+                            Some(rb_funcallv(C_MS_IMM_BOX49, ID_NEW32, 1, &val_v))
+                        }
                     } else {
                         None
                     }
@@ -1784,7 +1910,14 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
             } else if let Some(snap) = ms_deep_clone::<true>(val_v, 0) {
                 if byte_cap {
                     if !nil_p(C_MS_COPY_BOX49) {
-                        Some(rb_funcallv(C_MS_COPY_BOX49, ID_NEW32, 1, &snap))
+                        if MS_COPY_BOX_ARITY56 == -2 {
+                            let mut budget: i32 = 250_000;
+                            let gb = ms_estimate_graph_bytes53(snap, 0, &mut budget);
+                            let av = [snap, QNIL, long2fix(gb)];
+                            Some(rb_funcallv(C_MS_COPY_BOX49, ID_NEW32, 3, av.as_ptr()))
+                        } else {
+                            Some(rb_funcallv(C_MS_COPY_BOX49, ID_NEW32, 1, &snap))
+                        }
                     } else {
                         None
                     }
@@ -1802,105 +1935,32 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
                     let scnt = rarray_len(shards) as usize;
                     if scnt > 0 && scnt == rarray_len(mutexes) as usize {
                         let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
-                        let s = ms_shard_index(kb, scnt);
-                        let shard = rarray_aref(shards, s as isize);
-                        let mutex = rarray_aref(mutexes, s as isize);
-                        if !byte_cap {
-                            if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
-                                let exp_v = match ttl_opt {
-                                    Some(t) => rb_float_new(ms_now_secs() + t),
-                                    None => QNIL,
-                                };
-                                let entry_pair = [encoded, exp_v];
-                                let entry = rb_ary_new_from_values(2, entry_pair.as_ptr());
-                                if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
-                                    rb_hash_aset(shard, key_v, entry);
-                                } else {
-                                    let av = [shard, key_v, entry];
-                                    let mut state: c_int = 0;
-                                    struct StoreArgs {
-                                        self_val: VALUE,
-                                        av: [VALUE; 3],
-                                    }
-                                    unsafe extern "C" fn store_cb(arg: VALUE) -> VALUE {
-                                        let sa = &*(arg as *const StoreArgs);
-                                        rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
-                                    }
-                                    let sa = StoreArgs { self_val, av };
-                                    rb_protect(store_cb, &sa as *const StoreArgs as VALUE, &mut state);
-                                    rb_mutex_unlock(mutex);
-                                    if state != 0 {
-                                        rb_jump_tag(state);
-                                    }
-                                    return val_v;
-                                }
-                                rb_mutex_unlock(mutex);
-                                return val_v;
-                            }
-                        } else {
-                            let shard_bytes = rb_attr_get(self_val, IV_MS_SHARD_BYTES53);
-                            let max_bytes_v = rb_attr_get(self_val, IV_MS_MAX_BYTES53);
-                            let max_shard_v = rb_attr_get(self_val, IV_MS_MAX_BYTES_SHARD53);
-                            if exact_ary_p(shard_bytes)
-                                && rarray_len(shard_bytes) as usize == scnt
-                                && fixnum_p(max_bytes_v)
-                                && fixnum_p(max_shard_v)
-                                && exact_hash_p(shard)
-                            {
-                                let max_bytes = fix2long(max_bytes_v);
-                                let max_shard = fix2long(max_shard_v);
-                                let entry_bytes = ms_estimate_entry_bytes53(kb.len(), encoded);
-                                if rb_mutex_trylock(mutex) == QTRUE {
+                        if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
+                            let shard = rarray_aref(shards, s as isize);
+                            let mutex = rarray_aref(mutexes, s as isize);
+                            if !byte_cap {
+                                if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                                     let exp_v = match ttl_opt {
                                         Some(t) => rb_float_new(ms_now_secs() + t),
                                         None => QNIL,
                                     };
-                                    let cur_sb_v = rarray_aref(shard_bytes, s as isize);
-                                    let old_entry = rb_hash_lookup2(shard, key_v, QUNDEF);
-                                    let old_exists = old_entry != QUNDEF;
-                                    let old_bytes = if old_exists
-                                        && exact_ary_p(old_entry)
-                                        && rarray_len(old_entry) >= 3
-                                        && fixnum_p(rarray_aref(old_entry, 2))
-                                    {
-                                        fix2long(rarray_aref(old_entry, 2))
-                                    } else {
-                                        0
-                                    };
-                                    let base_sb = if fixnum_p(cur_sb_v) {
-                                        (fix2long(cur_sb_v) - old_bytes).max(0)
-                                    } else {
-                                        -1
-                                    };
-                                    let sz = rhash_size(shard);
-                                    let remaining_entries = if old_exists { sz.saturating_sub(1) } else { sz };
-                                    if base_sb >= 0
-                                        && entry_bytes <= max_bytes
-                                        && remaining_entries < 1024
-                                        && (base_sb + entry_bytes <= max_shard || remaining_entries == 0)
-                                    {
-                                        if old_exists {
-                                            rb_hash_delete(shard, key_v);
-                                        }
-                                        let entry_vals = [encoded, exp_v, long2fix(entry_bytes)];
-                                        let entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                                    let entry_pair = [encoded, exp_v];
+                                    let entry = rb_ary_new_from_values(2, entry_pair.as_ptr());
+                                    if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
                                         rb_hash_aset(shard, key_v, entry);
-                                        rb_ary_store(shard_bytes, s as c_long, long2fix(base_sb + entry_bytes));
-                                        rb_mutex_unlock(mutex);
-                                        return val_v;
-                                    } else if MS_STORE_ARITY53 == 4 {
-                                        let av = [long2fix(s as i64), key_v, encoded, exp_v];
+                                    } else {
+                                        let av = [shard, key_v, entry];
                                         let mut state: c_int = 0;
-                                        struct StoreArgs4 {
+                                        struct StoreArgs {
                                             self_val: VALUE,
-                                            av: [VALUE; 4],
+                                            av: [VALUE; 3],
                                         }
-                                        unsafe extern "C" fn store_cb4(arg: VALUE) -> VALUE {
-                                            let sa = &*(arg as *const StoreArgs4);
-                                            rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 4, sa.av.as_ptr())
+                                        unsafe extern "C" fn store_cb(arg: VALUE) -> VALUE {
+                                            let sa = &*(arg as *const StoreArgs);
+                                            rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
                                         }
-                                        let sa = StoreArgs4 { self_val, av };
-                                        rb_protect(store_cb4, &sa as *const StoreArgs4 as VALUE, &mut state);
+                                        let sa = StoreArgs { self_val, av };
+                                        rb_protect(store_cb, &sa as *const StoreArgs as VALUE, &mut state);
                                         rb_mutex_unlock(mutex);
                                         if state != 0 {
                                             rb_jump_tag(state);
@@ -1908,6 +1968,119 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
                                         return val_v;
                                     }
                                     rb_mutex_unlock(mutex);
+                                    return val_v;
+                                }
+                            } else {
+                                let shard_bytes = rb_attr_get(self_val, IV_MS_SHARD_BYTES53);
+                                let max_bytes_v = rb_attr_get(self_val, IV_MS_MAX_BYTES53);
+                                let max_shard_v = rb_attr_get(self_val, IV_MS_MAX_BYTES_SHARD53);
+                                if exact_ary_p(shard_bytes)
+                                    && rarray_len(shard_bytes) as usize == scnt
+                                    && fixnum_p(max_bytes_v)
+                                    && fixnum_p(max_shard_v)
+                                    && exact_hash_p(shard)
+                                {
+                                    let max_bytes = fix2long(max_bytes_v);
+                                    let max_shard = fix2long(max_shard_v);
+                                    let entry_bytes = ms_estimate_entry_bytes53(kb.len(), encoded);
+                                    if entry_bytes > max_shard && MS_HAS_OVERSIZED56 {
+                                        let exp_v = match ttl_opt {
+                                            Some(t) => rb_float_new(ms_now_secs() + t),
+                                            None => QNIL,
+                                        };
+                                        let av = [
+                                            long2fix(s as i64),
+                                            key_v,
+                                            encoded,
+                                            exp_v,
+                                            long2fix(entry_bytes),
+                                            QFALSE,
+                                        ];
+                                        let _ = rb_funcallv(self_val, ID_STORE_OVERSIZED56, 6, av.as_ptr());
+                                        return val_v;
+                                    }
+                                    if rb_mutex_trylock(mutex) == QTRUE {
+                                        let exp_v = match ttl_opt {
+                                            Some(t) => rb_float_new(ms_now_secs() + t),
+                                            None => QNIL,
+                                        };
+                                        let cur_sb_v = rarray_aref(shard_bytes, s as isize);
+                                        let old_entry = rb_hash_lookup2(shard, key_v, QUNDEF);
+                                        let old_exists = old_entry != QUNDEF;
+                                        let old_bytes = if old_exists
+                                            && exact_ary_p(old_entry)
+                                            && rarray_len(old_entry) >= 3
+                                            && fixnum_p(rarray_aref(old_entry, 2))
+                                        {
+                                            fix2long(rarray_aref(old_entry, 2))
+                                        } else {
+                                            0
+                                        };
+                                        let base_sb = if fixnum_p(cur_sb_v) {
+                                            (fix2long(cur_sb_v) - old_bytes).max(0)
+                                        } else {
+                                            -1
+                                        };
+                                        let sz = rhash_size(shard);
+                                        let remaining_entries = if old_exists { sz.saturating_sub(1) } else { sz };
+                                        let fits_shard = if MS_HAS_OVERSIZED56 {
+                                            entry_bytes <= max_shard && base_sb + entry_bytes <= max_shard
+                                        } else {
+                                            base_sb + entry_bytes <= max_shard || remaining_entries == 0
+                                        };
+                                        if base_sb >= 0
+                                            && entry_bytes <= max_bytes
+                                            && remaining_entries < 1024
+                                            && fits_shard
+                                        {
+                                            if old_exists {
+                                                rb_hash_delete(shard, key_v);
+                                            }
+                                            let entry_vals = [encoded, exp_v, long2fix(entry_bytes)];
+                                            let entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                                            rb_hash_aset(shard, key_v, entry);
+                                            rb_ary_store(shard_bytes, s as c_long, long2fix(base_sb + entry_bytes));
+                                            rb_mutex_unlock(mutex);
+                                            return val_v;
+                                        } else if MS_STORE_ARITY53 == 4 {
+                                            let av = [long2fix(s as i64), key_v, encoded, exp_v];
+                                            let mut state: c_int = 0;
+                                            struct StoreArgs4 {
+                                                self_val: VALUE,
+                                                av: [VALUE; 4],
+                                            }
+                                            unsafe extern "C" fn store_cb4(arg: VALUE) -> VALUE {
+                                                let sa = &*(arg as *const StoreArgs4);
+                                                rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 4, sa.av.as_ptr())
+                                            }
+                                            let sa = StoreArgs4 { self_val, av };
+                                            rb_protect(store_cb4, &sa as *const StoreArgs4 as VALUE, &mut state);
+                                            rb_mutex_unlock(mutex);
+                                            if state != 0 {
+                                                rb_jump_tag(state);
+                                            }
+                                            return val_v;
+                                        } else if MS_STORE_ARITY53 == -5 && entry_bytes <= max_shard {
+                                            let av = [long2fix(s as i64), key_v, encoded, exp_v, long2fix(entry_bytes)];
+                                            let mut state: c_int = 0;
+                                            struct StoreArgs5 {
+                                                self_val: VALUE,
+                                                av: [VALUE; 5],
+                                            }
+                                            unsafe extern "C" fn store_cb5(arg: VALUE) -> VALUE {
+                                                let sa = &*(arg as *const StoreArgs5);
+                                                rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 5, sa.av.as_ptr())
+                                            }
+                                            let sa = StoreArgs5 { self_val, av };
+                                            rb_protect(store_cb5, &sa as *const StoreArgs5 as VALUE, &mut state);
+                                            rb_mutex_unlock(mutex);
+                                            if state != 0 {
+                                                rb_jump_tag(state);
+                                            }
+                                            return val_v;
+                                        }
+                                        rb_mutex_unlock(mutex);
+                                    }
                                 }
                             }
                         }
@@ -1942,7 +2115,9 @@ unsafe extern "C" fn rubun_ms_read_multi(argc: c_int, argv: *const VALUE, self_v
                     return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
                 }
                 let kb = std::slice::from_raw_parts(rstring_ptr(k), rstring_len(k) as usize);
-                let sidx = ms_shard_index(kb, scnt);
+                let Some(sidx) = ms_shard_index_for56(self_val, k, kb, scnt) else {
+                    return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
+                };
                 let shard = rarray_aref(shards, sidx as isize);
                 if !exact_hash_p(shard) {
                     return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
@@ -1985,41 +2160,42 @@ unsafe extern "C" fn rubun_ms_fetch46(argc: c_int, argv: *const VALUE, self_val:
                 let scnt = rarray_len(shards) as usize;
                 if scnt > 0 {
                     let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
-                    let s = ms_shard_index(kb, scnt);
-                    let shard = rarray_aref(shards, s as isize);
-                    if exact_hash_p(shard) {
-                        let entry = rb_hash_lookup2(shard, key_v, QNIL);
-                        if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
-                            let exp = rarray_aref(entry, 1);
-                            let expired_opt = if nil_p(exp) {
-                                Some(false)
-                            } else if rb_float_type_p(exp) {
-                                Some(ms_now_secs() >= rfloat_value(exp))
-                            } else if fixnum_p(exp) {
-                                Some(ms_now_secs() >= (fix2long(exp) as f64))
-                            } else {
-                                None
-                            };
-                            if let Some(expired) = expired_opt {
-                                if !expired {
-                                    let encoded = rarray_aref(entry, 0);
-                                    if !nil_p(encoded) {
-                                        return ms_decode_fast(self_val, encoded);
+                    if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
+                        let shard = rarray_aref(shards, s as isize);
+                        if exact_hash_p(shard) {
+                            let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                            if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                                let exp = rarray_aref(entry, 1);
+                                let expired_opt = if nil_p(exp) {
+                                    Some(false)
+                                } else if rb_float_type_p(exp) {
+                                    Some(ms_now_secs() >= rfloat_value(exp))
+                                } else if fixnum_p(exp) {
+                                    Some(ms_now_secs() >= (fix2long(exp) as f64))
+                                } else {
+                                    None
+                                };
+                                if let Some(expired) = expired_opt {
+                                    if !expired {
+                                        let encoded = rarray_aref(entry, 0);
+                                        if !nil_p(encoded) {
+                                            return ms_decode_fast(self_val, encoded);
+                                        }
                                     }
+                                } else {
+                                    return call_orig_um_kw(UM_ORIG_MS_FETCH46, self_val, argc, argv);
                                 }
-                            } else {
-                                return call_orig_um_kw(UM_ORIG_MS_FETCH46, self_val, argc, argv);
                             }
+                            let val = rb_yield_values2(0, ptr::null());
+                            if argc == 2 {
+                                let av = [key_v, val, *argv.add(1)];
+                                let _ = rubun_ms_write(3, av.as_ptr(), self_val);
+                            } else {
+                                let av = [key_v, val];
+                                let _ = rubun_ms_write(2, av.as_ptr(), self_val);
+                            }
+                            return val;
                         }
-                        let val = rb_yield_values2(0, ptr::null());
-                        if argc == 2 {
-                            let av = [key_v, val, *argv.add(1)];
-                            let _ = rubun_ms_write(3, av.as_ptr(), self_val);
-                        } else {
-                            let av = [key_v, val];
-                            let _ = rubun_ms_write(2, av.as_ptr(), self_val);
-                        }
-                        return val;
                     }
                 }
             }
@@ -2035,50 +2211,51 @@ unsafe extern "C" fn rubun_ms_fetch_str46(self_val: VALUE, key_v: VALUE, ttl_v: 
             let scnt = rarray_len(shards) as usize;
             if scnt > 0 {
                 let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
-                let s = ms_shard_index(kb, scnt);
-                let shard = rarray_aref(shards, s as isize);
-                if exact_hash_p(shard) {
-                    let entry = rb_hash_lookup2(shard, key_v, QNIL);
-                    if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
-                        let exp = rarray_aref(entry, 1);
-                        let expired_opt = if nil_p(exp) {
-                            Some(false)
-                        } else if rb_float_type_p(exp) {
-                            Some(ms_now_secs() >= rfloat_value(exp))
-                        } else if fixnum_p(exp) {
-                            Some(ms_now_secs() >= (fix2long(exp) as f64))
-                        } else {
-                            None
-                        };
-                        if let Some(false) = expired_opt {
-                            let encoded = rarray_aref(entry, 0);
-                            if !nil_p(encoded) {
-                                return ms_decode_fast(self_val, encoded);
+                if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
+                    let shard = rarray_aref(shards, s as isize);
+                    if exact_hash_p(shard) {
+                        let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                        if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                            let exp = rarray_aref(entry, 1);
+                            let expired_opt = if nil_p(exp) {
+                                Some(false)
+                            } else if rb_float_type_p(exp) {
+                                Some(ms_now_secs() >= rfloat_value(exp))
+                            } else if fixnum_p(exp) {
+                                Some(ms_now_secs() >= (fix2long(exp) as f64))
+                            } else {
+                                None
+                            };
+                            if let Some(false) = expired_opt {
+                                let encoded = rarray_aref(entry, 0);
+                                if !nil_p(encoded) {
+                                    return ms_decode_fast(self_val, encoded);
+                                }
                             }
                         }
-                    }
-                    let val = rb_yield_values2(0, ptr::null());
-                    if fixnum_p(ttl_v) && fix2long(ttl_v) > 0 {
-                        let opts = rb_hash_new_capa(1);
-                        rb_hash_aset(opts, SYM_EXPIRES_IN, ttl_v);
-                        let av = [key_v, val, opts];
-                        let _ = rubun_ms_write(3, av.as_ptr(), self_val);
-                    } else if fixnum_p(ttl_v) {
-                        let av = [key_v, val];
-                        let _ = rubun_ms_write(2, av.as_ptr(), self_val);
-                    } else {
-                        let t_i = rb_funcallv(ttl_v, ID_TO_I41, 0, ptr::null());
-                        if fixnum_p(t_i) && fix2long(t_i) > 0 {
+                        let val = rb_yield_values2(0, ptr::null());
+                        if fixnum_p(ttl_v) && fix2long(ttl_v) > 0 {
                             let opts = rb_hash_new_capa(1);
-                            rb_hash_aset(opts, SYM_EXPIRES_IN, t_i);
+                            rb_hash_aset(opts, SYM_EXPIRES_IN, ttl_v);
                             let av = [key_v, val, opts];
                             let _ = rubun_ms_write(3, av.as_ptr(), self_val);
-                        } else {
+                        } else if fixnum_p(ttl_v) {
                             let av = [key_v, val];
                             let _ = rubun_ms_write(2, av.as_ptr(), self_val);
+                        } else {
+                            let t_i = rb_funcallv(ttl_v, ID_TO_I41, 0, ptr::null());
+                            if fixnum_p(t_i) && fix2long(t_i) > 0 {
+                                let opts = rb_hash_new_capa(1);
+                                rb_hash_aset(opts, SYM_EXPIRES_IN, t_i);
+                                let av = [key_v, val, opts];
+                                let _ = rubun_ms_write(3, av.as_ptr(), self_val);
+                            } else {
+                                let av = [key_v, val];
+                                let _ = rubun_ms_write(2, av.as_ptr(), self_val);
+                            }
                         }
+                        return val;
                     }
-                    return val;
                 }
             }
         }
@@ -2095,39 +2272,122 @@ unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amo
             let scnt = rarray_len(shards) as usize;
             if scnt > 0 && scnt == rarray_len(mutexes) as usize {
                 let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
-                let s = ms_shard_index(kb, scnt);
-                let shard = rarray_aref(shards, s as isize);
-                let mutex = rarray_aref(mutexes, s as isize);
-                let byte_cap = MS_HAS_BYTE_CAP49;
-                if byte_cap {
-                    let shard_bytes = rb_attr_get(self_val, IV_MS_SHARD_BYTES53);
-                    let max_bytes_v = rb_attr_get(self_val, IV_MS_MAX_BYTES53);
-                    let max_shard_v = rb_attr_get(self_val, IV_MS_MAX_BYTES_SHARD53);
-                    if exact_ary_p(shard_bytes)
-                        && rarray_len(shard_bytes) as usize == scnt
-                        && fixnum_p(max_bytes_v)
-                        && fixnum_p(max_shard_v)
-                        && exact_hash_p(shard)
-                        && rb_mutex_trylock(mutex) == QTRUE
-                    {
-                        let max_bytes = fix2long(max_bytes_v);
-                        let max_shard = fix2long(max_shard_v);
+                if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
+                    let shard = rarray_aref(shards, s as isize);
+                    let mutex = rarray_aref(mutexes, s as isize);
+                    let byte_cap = MS_HAS_BYTE_CAP49;
+                    if byte_cap {
+                        let shard_bytes = rb_attr_get(self_val, IV_MS_SHARD_BYTES53);
+                        let max_bytes_v = rb_attr_get(self_val, IV_MS_MAX_BYTES53);
+                        let max_shard_v = rb_attr_get(self_val, IV_MS_MAX_BYTES_SHARD53);
+                        if exact_ary_p(shard_bytes)
+                            && rarray_len(shard_bytes) as usize == scnt
+                            && fixnum_p(max_bytes_v)
+                            && fixnum_p(max_shard_v)
+                            && exact_hash_p(shard)
+                            && rb_mutex_trylock(mutex) == QTRUE
+                        {
+                            let max_bytes = fix2long(max_bytes_v);
+                            let max_shard = fix2long(max_shard_v);
+                            let amt = fix2long(amount_v);
+                            let ttl = fix2long(ttl_v);
+                            let now = ms_now_secs();
+                            let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                            let old_exists = !nil_p(entry);
+                            let old_bytes = if old_exists
+                                && exact_ary_p(entry)
+                                && rarray_len(entry) >= 3
+                                && fixnum_p(rarray_aref(entry, 2))
+                            {
+                                fix2long(rarray_aref(entry, 2))
+                            } else {
+                                0
+                            };
+                            let mut live_n: Option<(i64, VALUE)> = None;
+                            if old_exists && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                                let exp = rarray_aref(entry, 1);
+                                let expired = if nil_p(exp) {
+                                    false
+                                } else if rb_float_type_p(exp) {
+                                    now >= rfloat_value(exp)
+                                } else if fixnum_p(exp) {
+                                    now >= (fix2long(exp) as f64)
+                                } else {
+                                    true
+                                };
+                                if !expired {
+                                    let enc = rarray_aref(entry, 0);
+                                    if exact_str_p(enc) {
+                                        let eb = std::slice::from_raw_parts(rstring_ptr(enc), rstring_len(enc) as usize);
+                                        let mut cur: i64 = 0;
+                                        let mut neg = false;
+                                        let mut bi = 0usize;
+                                        if bi < eb.len() && eb[bi] == b'-' { neg = true; bi += 1; }
+                                        while bi < eb.len() && eb[bi].is_ascii_digit() {
+                                            cur = cur.wrapping_mul(10).wrapping_add((eb[bi] - b'0') as i64);
+                                            bi += 1;
+                                        }
+                                        if neg { cur = -cur; }
+                                        live_n = Some((cur, exp));
+                                    }
+                                }
+                            }
+                            let (new_n, new_exp, is_live) = match live_n {
+                                Some((cur, exp)) => (cur.wrapping_add(amt), exp, true),
+                                None => (amt, if ttl > 0 { rb_float_new(now + (ttl as f64)) } else { QNIL }, false),
+                            };
+                            let mut num_buf = [0u8; 24];
+                            let n_str_bytes = fmt_i64_stack(new_n, &mut num_buf);
+                            let new_bytes: i64 = 64 + (kb.len() as i64) + 40 + (n_str_bytes.len() as i64);
+                            let cur_sb_v = rarray_aref(shard_bytes, s as isize);
+                            let base_sb = if fixnum_p(cur_sb_v) {
+                                (fix2long(cur_sb_v) - old_bytes).max(0)
+                            } else {
+                                -1
+                            };
+                            let sz = rhash_size(shard);
+                            let remaining = if old_exists { sz.saturating_sub(1) } else { sz };
+                            let live_fits = !MS_HAS_OVERSIZED56
+                                || (new_bytes <= max_shard && base_sb + new_bytes <= max_shard && remaining < 1024);
+                            let new_fits = if MS_HAS_OVERSIZED56 {
+                                new_bytes <= max_shard && base_sb + new_bytes <= max_shard
+                            } else {
+                                base_sb + new_bytes <= max_shard || remaining == 0
+                            };
+                            if is_live && base_sb >= 0 && live_fits {
+                                let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
+                                let entry_vals = [fstr, new_exp, long2fix(new_bytes)];
+                                let new_entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                                rb_hash_aset(shard, key_v, new_entry);
+                                rb_ary_store(shard_bytes, s as c_long, long2fix((base_sb + new_bytes).max(0)));
+                                rb_mutex_unlock(mutex);
+                                return long2num(new_n);
+                            } else if !is_live
+                                && base_sb >= 0
+                                && new_bytes <= max_bytes
+                                && remaining < 1024
+                                && new_fits
+                            {
+                                let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
+                                if old_exists {
+                                    rb_hash_delete(shard, key_v);
+                                }
+                                let entry_vals = [fstr, new_exp, long2fix(new_bytes)];
+                                let new_entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                                rb_hash_aset(shard, key_v, new_entry);
+                                rb_ary_store(shard_bytes, s as c_long, long2fix(base_sb + new_bytes));
+                                rb_mutex_unlock(mutex);
+                                return long2num(new_n);
+                            }
+                            rb_mutex_unlock(mutex);
+                        }
+                    } else if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                         let amt = fix2long(amount_v);
                         let ttl = fix2long(ttl_v);
                         let now = ms_now_secs();
                         let entry = rb_hash_lookup2(shard, key_v, QNIL);
-                        let old_exists = !nil_p(entry);
-                        let old_bytes = if old_exists
-                            && exact_ary_p(entry)
-                            && rarray_len(entry) >= 3
-                            && fixnum_p(rarray_aref(entry, 2))
-                        {
-                            fix2long(rarray_aref(entry, 2))
-                        } else {
-                            0
-                        };
                         let mut live_n: Option<(i64, VALUE)> = None;
-                        if old_exists && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                        if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
                             let exp = rarray_aref(entry, 1);
                             let expired = if nil_p(exp) {
                                 false
@@ -2155,110 +2415,35 @@ unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amo
                                 }
                             }
                         }
-                        let (new_n, new_exp, is_live) = match live_n {
-                            Some((cur, exp)) => (cur.wrapping_add(amt), exp, true),
-                            None => (amt, if ttl > 0 { rb_float_new(now + (ttl as f64)) } else { QNIL }, false),
+                        let (new_n, new_exp) = match live_n {
+                            Some((cur, exp)) => (cur.wrapping_add(amt), exp),
+                            None => (amt, if ttl > 0 { rb_float_new(now + (ttl as f64)) } else { QNIL }),
                         };
                         let mut num_buf = [0u8; 24];
                         let n_str_bytes = fmt_i64_stack(new_n, &mut num_buf);
-                        let new_bytes: i64 = 64 + (kb.len() as i64) + 40 + (n_str_bytes.len() as i64);
-                        let cur_sb_v = rarray_aref(shard_bytes, s as isize);
-                        let base_sb = if fixnum_p(cur_sb_v) {
-                            (fix2long(cur_sb_v) - old_bytes).max(0)
-                        } else {
-                            -1
-                        };
-                        let sz = rhash_size(shard);
-                        let remaining = if old_exists { sz.saturating_sub(1) } else { sz };
-                        if is_live && base_sb >= 0 {
-                            let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
-                            let entry_vals = [fstr, new_exp, long2fix(new_bytes)];
-                            let new_entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                        let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
+                        let pair = [fstr, new_exp];
+                        let new_entry = rb_ary_new_from_values(2, pair.as_ptr());
+                        if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
                             rb_hash_aset(shard, key_v, new_entry);
-                            rb_ary_store(shard_bytes, s as c_long, long2fix((base_sb + new_bytes).max(0)));
-                            rb_mutex_unlock(mutex);
-                            return long2num(new_n);
-                        } else if !is_live
-                            && base_sb >= 0
-                            && new_bytes <= max_bytes
-                            && remaining < 1024
-                            && (base_sb + new_bytes <= max_shard || remaining == 0)
-                        {
-                            let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
-                            if old_exists {
-                                rb_hash_delete(shard, key_v);
-                            }
-                            let entry_vals = [fstr, new_exp, long2fix(new_bytes)];
-                            let new_entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
-                            rb_hash_aset(shard, key_v, new_entry);
-                            rb_ary_store(shard_bytes, s as c_long, long2fix(base_sb + new_bytes));
                             rb_mutex_unlock(mutex);
                             return long2num(new_n);
                         }
-                        rb_mutex_unlock(mutex);
-                    }
-                } else if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
-                    let amt = fix2long(amount_v);
-                    let ttl = fix2long(ttl_v);
-                    let now = ms_now_secs();
-                    let entry = rb_hash_lookup2(shard, key_v, QNIL);
-                    let mut live_n: Option<(i64, VALUE)> = None;
-                    if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
-                        let exp = rarray_aref(entry, 1);
-                        let expired = if nil_p(exp) {
-                            false
-                        } else if rb_float_type_p(exp) {
-                            now >= rfloat_value(exp)
-                        } else if fixnum_p(exp) {
-                            now >= (fix2long(exp) as f64)
-                        } else {
-                            true
-                        };
-                        if !expired {
-                            let enc = rarray_aref(entry, 0);
-                            if exact_str_p(enc) {
-                                let eb = std::slice::from_raw_parts(rstring_ptr(enc), rstring_len(enc) as usize);
-                                let mut cur: i64 = 0;
-                                let mut neg = false;
-                                let mut bi = 0usize;
-                                if bi < eb.len() && eb[bi] == b'-' { neg = true; bi += 1; }
-                                while bi < eb.len() && eb[bi].is_ascii_digit() {
-                                    cur = cur.wrapping_mul(10).wrapping_add((eb[bi] - b'0') as i64);
-                                    bi += 1;
-                                }
-                                if neg { cur = -cur; }
-                                live_n = Some((cur, exp));
-                            }
+                        let av = [shard, key_v, new_entry];
+                        let mut state: c_int = 0;
+                        struct IncStoreArgs { self_val: VALUE, av: [VALUE; 3] }
+                        unsafe extern "C" fn inc_store_cb(arg: VALUE) -> VALUE {
+                            let sa = &*(arg as *const IncStoreArgs);
+                            rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
                         }
-                    }
-                    let (new_n, new_exp) = match live_n {
-                        Some((cur, exp)) => (cur.wrapping_add(amt), exp),
-                        None => (amt, if ttl > 0 { rb_float_new(now + (ttl as f64)) } else { QNIL }),
-                    };
-                    let mut num_buf = [0u8; 24];
-                    let n_str_bytes = fmt_i64_stack(new_n, &mut num_buf);
-                    let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
-                    let pair = [fstr, new_exp];
-                    let new_entry = rb_ary_new_from_values(2, pair.as_ptr());
-                    if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
-                        rb_hash_aset(shard, key_v, new_entry);
+                        let sa = IncStoreArgs { self_val, av };
+                        rb_protect(inc_store_cb, &sa as *const IncStoreArgs as VALUE, &mut state);
                         rb_mutex_unlock(mutex);
+                        if state != 0 {
+                            rb_jump_tag(state);
+                        }
                         return long2num(new_n);
                     }
-                    let av = [shard, key_v, new_entry];
-                    let mut state: c_int = 0;
-                    struct IncStoreArgs { self_val: VALUE, av: [VALUE; 3] }
-                    unsafe extern "C" fn inc_store_cb(arg: VALUE) -> VALUE {
-                        let sa = &*(arg as *const IncStoreArgs);
-                        rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
-                    }
-                    let sa = IncStoreArgs { self_val, av };
-                    rb_protect(inc_store_cb, &sa as *const IncStoreArgs as VALUE, &mut state);
-                    rb_mutex_unlock(mutex);
-                    if state != 0 {
-                        rb_jump_tag(state);
-                    }
-                    return long2num(new_n);
                 }
             }
         }
@@ -8244,6 +8429,8 @@ struct FullModelPlan {
     ops: Vec<HydrateOp>,
     qname_str: VALUE,
     cols_sql_prefix: Vec<u8>,
+    cow_dirty: bool,
+    has_dup_col_idx: bool,
     proto: VALUE,
     proto_sid: u32,
     slot_raw_row: i32,
@@ -8258,6 +8445,8 @@ struct SelectedPlanCacheEntry {
     missing_pk_ivar: Option<ID>,
     plans_hash: VALUE,
     lazy_dirty: bool,
+    cow_dirty: bool,
+    has_dup_col_idx: bool,
     after_init: bool,
     proto: VALUE,
     proto_unloaded: VALUE,
@@ -8342,6 +8531,7 @@ static mut ID_ADAPTER32: ID = 0;
 static mut ID_RH_HYDRATE_SPECS: ID = 0;
 static mut ID_SCHEMA_COLUMNS: ID = 0;
 static mut ID_RH_LAZY_DIRTY_P: ID = 0;
+static mut ID_RH_COW_LAZY_DIRTY_P56: ID = 0;
 static mut ID_RH_AFTER_INIT_P: ID = 0;
 static mut ID_RH_SELECTED_PLAN: ID = 0;
 static mut ID_DB_PREPARE: ID = 0;
@@ -8621,7 +8811,19 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
             col_str: col_fstr,
         });
     }
-    // Wave 37+38+40: Build GC-pinned prototype at final shape with pre-probed ROBJECT_FIELDS slot offsets,
+    let cow_dirty = ID_RH_COW_LAZY_DIRTY_P56 != 0
+        && rb_respond_to(model_cls, ID_RH_COW_LAZY_DIRTY_P56) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_COW_LAZY_DIRTY_P56, 0, ptr::null()));
+    let mut seen_col_idxs = HashSet::with_capacity(ops.len());
+    let mut has_dup_col_idx = false;
+    for op in &ops {
+        if !seen_col_idxs.insert(op.idx) {
+            has_dup_col_idx = true;
+            break;
+        }
+    }
+    let raw_row_init = if cow_dirty { QTRUE } else { QNIL };
+    // Wave 37+38+40+56: Build GC-pinned prototype at final shape with pre-probed ROBJECT_FIELDS slot offsets,
     // plus zero-shape-walk embedded RObject shape stamping (self-verified via CRuby C APIs!).
     let mut proto = QNIL;
     let mut proto_sid: u32 = 0;
@@ -8643,7 +8845,7 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
                 for op in ops_ref {
                     rb_ivar_set(obj, op.ivar, QNIL);
                 }
-                rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
+                rb_ivar_set(obj, IV_RH_RAW_ROW, raw_row_init);
             };
             init_proto(p, &ops);
             // Try up to 4 VWA size-pool promotions so models starting at 40B reach their embedded pool (up to 640B).
@@ -8711,6 +8913,7 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
                                     let mut tmpl = vec![QNIL; expected_n];
                                     tmpl[s_pers as usize] = QTRUE;
                                     tmpl[s_dest as usize] = QFALSE;
+                                    tmpl[s_raw as usize] = raw_row_init;
                                     let probe_st = rb_obj_alloc(model_cls);
                                     if rubun_shim_stamp_embedded_shape(
                                         probe_st,
@@ -8752,6 +8955,8 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
         ops,
         qname_str,
         cols_sql_prefix: csql_b.to_vec(),
+        cow_dirty,
+        has_dup_col_idx,
         proto,
         proto_sid,
         slot_raw_row,
@@ -9013,6 +9218,18 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
         }
     }
 
+    let cow_dirty = ID_RH_COW_LAZY_DIRTY_P56 != 0
+        && rb_respond_to(model_cls, ID_RH_COW_LAZY_DIRTY_P56) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_COW_LAZY_DIRTY_P56, 0, ptr::null()));
+    let mut seen_col_idxs = HashSet::with_capacity(ops.len());
+    let mut has_dup_col_idx = false;
+    for op in &ops {
+        if !seen_col_idxs.insert(op.idx) {
+            has_dup_col_idx = true;
+            break;
+        }
+    }
+    let raw_row_init = if cow_dirty { QTRUE } else { QNIL };
     // Build GC-pinned prototype + optional embedded shape stamping (works for both embedded <= 76 and heap > 76 models!)
     let mut proto = QNIL;
     let mut proto_sid: u32 = 0;
@@ -9029,7 +9246,7 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
             for op in ops_ref {
                 rb_ivar_set(obj, op.ivar, QNIL);
             }
-            rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
+            rb_ivar_set(obj, IV_RH_RAW_ROW, raw_row_init);
         };
         init_proto(p, &ops);
         for _ in 0..4 {
@@ -9089,6 +9306,7 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
                                 let mut tmpl = vec![QNIL; expected_n];
                                 tmpl[s_pers as usize] = QTRUE;
                                 tmpl[s_dest as usize] = QFALSE;
+                                tmpl[s_raw as usize] = raw_row_init;
                                 let probe_st = rb_obj_alloc(model_cls);
                                 if rubun_shim_stamp_embedded_shape(probe_st, root_sid, sid, expected_n as c_long, tmpl.as_ptr()) != 0
                                     && rubun_obj_shape_id(probe_st) == sid
@@ -9124,6 +9342,8 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
         ops,
         qname_str,
         cols_sql_prefix: csql_b.to_vec(),
+        cow_dirty,
+        has_dup_col_idx,
         proto,
         proto_sid,
         slot_raw_row,
@@ -9162,7 +9382,11 @@ unsafe fn hydrate_single_full_row46(model_cls: VALUE, plan: &FullModelPlan, raw:
                 }
             }
             if set_raw_row {
-                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                if !plan.cow_dirty {
+                    rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                }
+            } else if plan.cow_dirty {
+                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), QNIL);
             }
             return r;
         }
@@ -9175,7 +9399,7 @@ unsafe fn hydrate_single_full_row46(model_cls: VALUE, plan: &FullModelPlan, raw:
         rb_ivar_set(r2, op.ivar, val);
     }
     if set_raw_row {
-        rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+        rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
     }
     r2
 }
@@ -9225,6 +9449,8 @@ struct HydrateAllEnsureCtx {
     ncols: usize,
     ops: *const HydrateOp,
     nops: usize,
+    cow_dirty: bool,
+    has_dup_col_idx: bool,
     proto: VALUE,
     proto_sid: u32,
     slot_raw_row: i32,
@@ -9316,6 +9542,8 @@ unsafe fn try_rearm_full_ctx43(ctx: &mut HydrateAllEnsureCtx) -> bool {
     map.insert(ctx.model_cls, Some(new_plan));
     if let Some(Some(plan)) = map.get(&ctx.model_cls) {
         ctx.ops = plan.ops.as_ptr();
+        ctx.cow_dirty = plan.cow_dirty;
+        ctx.has_dup_col_idx = plan.has_dup_col_idx;
         ctx.proto = plan.proto;
         ctx.proto_sid = plan.proto_sid;
         ctx.slot_raw_row = plan.slot_raw_row;
@@ -9402,7 +9630,9 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                                     rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
                                 }
                             }
-                            rubun_shim_obj_write(r, fields.offset(ctx.slot_raw_row as isize), raw);
+                            if !ctx.cow_dirty {
+                                rubun_shim_obj_write(r, fields.offset(ctx.slot_raw_row as isize), raw);
+                            }
                             r
                         } else {
                             let r2 = rb_obj_alloc(ctx.model_cls);
@@ -9412,7 +9642,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                                 let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                                 rb_ivar_set(r2, op.ivar, val);
                             }
-                            rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+                            rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
                             r2
                         }
                     } else {
@@ -9424,7 +9654,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                             let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                             rb_ivar_set(r2, op.ivar, val);
                         }
-                        rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+                        rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
                         r2
                     };
                     rb_ary_push(ctx.results, rec);
@@ -9458,6 +9688,83 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 let _ = ds.reset_and_clear_done();
                 ctx.bounced = true;
                 return QNIL;
+            }
+            // Wave 56: Zero-raw-Array direct SQLite -> RObject slot hydration for CoW lazy-dirty models
+            // when query-cache capture is inactive and each column index appears once.
+            if ctx.cow_dirty && !ctx.has_dup_col_idx && nil_p(cap) && !nil_p(ctx.proto) {
+                let r = if try_stamp {
+                    let obj = rb_obj_alloc(ctx.model_cls);
+                    if rubun_shim_stamp_embedded_shape(
+                        obj,
+                        ctx.stamp_root_sid,
+                        ctx.proto_sid,
+                        ctx.stamp_len as c_long,
+                        ctx.stamp_template,
+                    ) != 0 {
+                        obj
+                    } else if !rearmed_once
+                        && !special_const_p(obj)
+                        && rb_type_p(obj, RUBY_T_OBJECT)
+                        && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                        && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                    {
+                        rearmed_once = true;
+                        if try_rearm_full_ctx43(ctx)
+                            && rubun_shim_stamp_embedded_shape(
+                                obj,
+                                ctx.stamp_root_sid,
+                                ctx.proto_sid,
+                                ctx.stamp_len as c_long,
+                                ctx.stamp_template,
+                            ) != 0
+                        {
+                            obj
+                        } else {
+                            try_stamp = false;
+                            rb_obj_clone(ctx.proto)
+                        }
+                    } else {
+                        try_stamp = false;
+                        rb_obj_clone(ctx.proto)
+                    }
+                } else {
+                    let c = rb_obj_clone(ctx.proto);
+                    if !rearmed_once && rubun_obj_shape_id(c) != ctx.proto_sid {
+                        rearmed_once = true;
+                        try_stamp = try_rearm_full_ctx43(ctx);
+                    }
+                    c
+                };
+                let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
+                let rec = if rubun_obj_shape_id(r) == ctx.proto_sid {
+                    let fields = robject_fields(r);
+                    for op in ops {
+                        let rv = ds.column_value_rb(op.idx as c_int);
+                        let val = coerce_hydrate_val(op.kind, rv);
+                        if !nil_p(val) {
+                            rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                        }
+                    }
+                    std::hint::black_box(r);
+                    r
+                } else {
+                    let r2 = rb_obj_alloc(ctx.model_cls);
+                    rb_ivar_set(r2, IV_PERSISTED, QTRUE);
+                    rb_ivar_set(r2, IV_DESTROYED, QFALSE);
+                    for op in ops {
+                        let rv = ds.column_value_rb(op.idx as c_int);
+                        let val = coerce_hydrate_val(op.kind, rv);
+                        rb_ivar_set(r2, op.ivar, val);
+                    }
+                    rb_ivar_set(r2, IV_RH_RAW_ROW, QTRUE);
+                    r2
+                };
+                rb_ary_push(ctx.results, rec);
+                row_count += 1;
+                if (row_count & 255) == 0 {
+                    rb_thread_check_ints();
+                }
+                continue;
             }
             let raw = ds.read_row_frozen_rb(ctx.ncols);
             let rptr = rarray_const_ptr(raw);
@@ -9515,7 +9822,9 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                             rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
                         }
                     }
-                    rubun_shim_obj_write(r, fields.offset(ctx.slot_raw_row as isize), raw);
+                    if !ctx.cow_dirty {
+                        rubun_shim_obj_write(r, fields.offset(ctx.slot_raw_row as isize), raw);
+                    }
                     r
                 } else {
                     let r2 = rb_obj_alloc(ctx.model_cls);
@@ -9525,7 +9834,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                         let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                         rb_ivar_set(r2, op.ivar, val);
                     }
-                    rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+                    rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
                     r2
                 }
             } else {
@@ -9537,7 +9846,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                     rb_ivar_set(r2, op.ivar, val);
                 }
-                rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+                rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
                 r2
             };
             rb_ary_push(ctx.results, rec);
@@ -9568,7 +9877,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
             let val = coerce_hydrate_val(op.kind, v);
             rb_ivar_set(rec, op.ivar, val);
         }
-        rb_ivar_set(rec, IV_RH_RAW_ROW, raw);
+        rb_ivar_set(rec, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
         rb_ary_push(ctx.results, rec);
     }
     ctx.results
@@ -9621,6 +9930,8 @@ unsafe extern "C" fn rubun_hydrate_all_inst(self_val: VALUE, sql_v: VALUE) -> VA
                         ncols: plan.ncols,
                         ops: plan.ops.as_ptr(),
                         nops: plan.ops.len(),
+                        cow_dirty: plan.cow_dirty,
+                        has_dup_col_idx: plan.has_dup_col_idx,
                         proto: plan.proto,
                         proto_sid: plan.proto_sid,
                         slot_raw_row: plan.slot_raw_row,
@@ -9964,10 +10275,29 @@ unsafe fn build_selected_plan(
     };
     let lazy_dirty = rb_respond_to(model_cls, ID_RH_LAZY_DIRTY_P) != 0
         && rtest(rb_funcallv(model_cls, ID_RH_LAZY_DIRTY_P, 0, ptr::null()));
+    let cow_dirty = ID_RH_COW_LAZY_DIRTY_P56 != 0
+        && rb_respond_to(model_cls, ID_RH_COW_LAZY_DIRTY_P56) != 0
+        && rtest(rb_funcallv(model_cls, ID_RH_COW_LAZY_DIRTY_P56, 0, ptr::null()));
+    let mut seen_sel_idxs = HashSet::with_capacity(ops.len() + alias_ops.len());
+    let mut has_dup_col_idx = false;
+    for op in &ops {
+        if !seen_sel_idxs.insert(op.idx) {
+            has_dup_col_idx = true;
+            break;
+        }
+    }
+    if !has_dup_col_idx {
+        for &(aidx, _, _) in &alias_ops {
+            if !seen_sel_idxs.insert(aidx) {
+                has_dup_col_idx = true;
+                break;
+            }
+        }
+    }
     let after_init = rb_respond_to(model_cls, ID_RH_AFTER_INIT_P) != 0
         && rtest(rb_funcallv(model_cls, ID_RH_AFTER_INIT_P, 0, ptr::null()));
-    // Wave 37+38+40+46: Build GC-pinned prototype at final shape + self-verified zero-shape-walk
-    // embedded stamping, INCLUDING when `!alias_ops.is_empty()` (e.g. partial SELECT with `AS alias`)!
+    // Wave 37+38+40+46+56: Build GC-pinned prototype at final shape + self-verified zero-shape-walk
+    // embedded stamping, INCLUDING when `!alias_ops.is_empty()` and for CoW lazy-dirty models!
     let mut proto = QNIL;
     let mut proto_unloaded = QNIL;
     let mut proto_sid: u32 = 0;
@@ -9978,7 +10308,7 @@ unsafe fn build_selected_plan(
     let mut stamp_root_sid: u32 = 0;
     let mut stamp_template: Vec<VALUE> = Vec::new();
     let has_aliases = !alias_ops.is_empty();
-    if lazy_dirty && stock_kernel_clone_copy(model_cls) {
+    if (cow_dirty || lazy_dirty) && stock_kernel_clone_copy(model_cls) {
         let unl = rarray_aref(plan_v, 2);
         let init_sel = |obj: VALUE, ops_ref: &[HydrateOp], unl_v: VALUE| {
             rb_ivar_set(obj, IV_PERSISTED, QTRUE);
@@ -9995,8 +10325,12 @@ unsafe fn build_selected_plan(
             if has_aliases {
                 rb_ivar_set(obj, IV_SELECTED_ALIASES32, QNIL);
             }
-            rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
-            rb_ivar_set(obj, IV_RH_RAW_COLS, QNIL);
+            if cow_dirty {
+                rb_ivar_set(obj, IV_RH_RAW_ROW, QTRUE);
+            } else {
+                rb_ivar_set(obj, IV_RH_RAW_ROW, QNIL);
+                rb_ivar_set(obj, IV_RH_RAW_COLS, QNIL);
+            }
         };
         let mut p = rb_obj_alloc(model_cls);
         let mut root_sid = if !special_const_p(p) && rb_type_p(p, RUBY_T_OBJECT) {
@@ -10007,7 +10341,7 @@ unsafe fn build_selected_plan(
         if !special_const_p(p) && rb_type_p(p, RUBY_T_OBJECT) {
             init_sel(p, &ops, unl);
             let expected_n = ops.len()
-                + 4
+                + if cow_dirty { 3 } else { 4 }
                 + if nil_p(unl) { 0 } else { 1 }
                 + if missing_pk_ivar.is_some() { 1 } else { 0 }
                 + if has_aliases { 1 } else { 0 };
@@ -10028,9 +10362,9 @@ unsafe fn build_selected_plan(
             }
             let sid = rubun_obj_shape_id(p);
             let s_raw = rubun_ivar_probe_shape_idx(p, IV_RH_RAW_ROW);
-            let s_cols = rubun_ivar_probe_shape_idx(p, IV_RH_RAW_COLS);
+            let s_cols = if cow_dirty { -1 } else { rubun_ivar_probe_shape_idx(p, IV_RH_RAW_COLS) };
             let s_aliases = if has_aliases { rubun_ivar_probe_shape_idx(p, IV_SELECTED_ALIASES32) } else { -1 };
-            if sid != 0 && s_raw >= 0 && s_cols >= 0 && (!has_aliases || s_aliases >= 0) {
+            if sid != 0 && s_raw >= 0 && (cow_dirty || s_cols >= 0) && (!has_aliases || s_aliases >= 0) {
                 let mut all_ok = true;
                 for op in &mut ops {
                     let sl = rubun_ivar_probe_shape_idx(p, op.ivar);
@@ -10072,7 +10406,7 @@ unsafe fn build_selected_plan(
                             if s_pers >= 0 && (s_pers as usize) < expected_n
                                 && s_dest >= 0 && (s_dest as usize) < expected_n
                                 && (s_raw as usize) < expected_n
-                                && (s_cols as usize) < expected_n
+                                && (cow_dirty || (s_cols as usize) < expected_n)
                                 && (!has_aliases || (s_aliases as usize) < expected_n)
                                 && (nil_p(unl) || (s_unl >= 0 && (s_unl as usize) < expected_n))
                                 && (missing_pk_ivar.is_none() || (s_mpk >= 0 && (s_mpk as usize) < expected_n))
@@ -10082,7 +10416,9 @@ unsafe fn build_selected_plan(
                                 seen[s_pers as usize] = true;
                                 seen[s_dest as usize] = true;
                                 seen[s_raw as usize] = true;
-                                seen[s_cols as usize] = true;
+                                if !cow_dirty {
+                                    seen[s_cols as usize] = true;
+                                }
                                 if has_aliases {
                                     seen[s_aliases as usize] = true;
                                 }
@@ -10099,6 +10435,9 @@ unsafe fn build_selected_plan(
                                     let mut tmpl = vec![QNIL; expected_n];
                                     tmpl[s_pers as usize] = QTRUE;
                                     tmpl[s_dest as usize] = QFALSE;
+                                    if cow_dirty {
+                                        tmpl[s_raw as usize] = QTRUE;
+                                    }
                                     if !nil_p(unl) {
                                         tmpl[s_unl as usize] = unl;
                                     }
@@ -10137,6 +10476,8 @@ unsafe fn build_selected_plan(
         missing_pk_ivar,
         plans_hash,
         lazy_dirty,
+        cow_dirty,
+        has_dup_col_idx,
         after_init,
         proto,
         proto_unloaded,
@@ -10227,8 +10568,10 @@ unsafe fn hydrate_selected_row_native(
                 }
                 rubun_shim_obj_write(rec, fields.offset(sp.slot_selected_aliases as isize), aliases);
             }
-            rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_row as isize), raw);
-            rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_cols as isize), cols);
+            if !sp.cow_dirty {
+                rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_row as isize), raw);
+                rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_cols as isize), cols);
+            }
             if sp.after_init {
                 rb_funcallv(rec, ID_AFTER_INITIALIZE, 0, ptr::null());
             }
@@ -10266,7 +10609,9 @@ unsafe fn hydrate_selected_row_native(
         rb_ivar_set(rec, IV_SELECTED_ALIASES32, aliases);
     }
     if track_dirty {
-        if sp.lazy_dirty {
+        if sp.cow_dirty {
+            rb_ivar_set(rec, IV_RH_RAW_ROW, QTRUE);
+        } else if sp.lazy_dirty {
             rb_ivar_set(rec, IV_RH_RAW_ROW, raw);
             rb_ivar_set(rec, IV_RH_RAW_COLS, cols);
         } else {
@@ -10277,6 +10622,113 @@ unsafe fn hydrate_selected_row_native(
         }
     }
     rec
+}
+
+/// Wave 56: Zero-raw-Array direct SQLite -> RObject slot hydration for selected CoW lazy-dirty rows.
+#[inline]
+unsafe fn hydrate_selected_direct_cow56(
+    model_cls: VALUE,
+    sp: &SelectedPlanCacheEntry,
+    unloaded: VALUE,
+    ds: DirectStmt,
+    ncols: usize,
+    try_stamp: &mut bool,
+    rearm_needed: &mut bool,
+) -> VALUE {
+    let rec = if *try_stamp {
+        let obj = rb_obj_alloc(model_cls);
+        if rubun_shim_stamp_embedded_shape(
+            obj,
+            sp.stamp_root_sid,
+            sp.proto_sid,
+            sp.stamp_template.len() as c_long,
+            sp.stamp_template.as_ptr(),
+        ) != 0 {
+            obj
+        } else {
+            if !special_const_p(obj)
+                && rb_type_p(obj, RUBY_T_OBJECT)
+                && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                && rubun_obj_shape_id(obj) != sp.stamp_root_sid
+            {
+                *rearm_needed = true;
+            }
+            *try_stamp = false;
+            rb_obj_clone(sp.proto)
+        }
+    } else {
+        let c = rb_obj_clone(sp.proto);
+        if rubun_obj_shape_id(c) != sp.proto_sid {
+            *rearm_needed = true;
+        }
+        c
+    };
+    if rubun_obj_shape_id(rec) == sp.proto_sid {
+        let fields = robject_fields(rec);
+        for op in &sp.ops {
+            let v = if op.idx >= 0 && (op.idx as usize) < ncols {
+                ds.column_value_rb(op.idx as c_int)
+            } else {
+                QNIL
+            };
+            let val = coerce_hydrate_val(op.kind, v);
+            if !nil_p(val) {
+                rubun_shim_obj_write(rec, fields.offset(op.slot as isize), val);
+            }
+        }
+        if !sp.alias_ops.is_empty() && sp.slot_selected_aliases >= 0 {
+            let aliases = rb_hash_new_capa(sp.alias_ops.len() as c_long);
+            for &(aidx, aname, is_blob) in &sp.alias_ops {
+                let v = if aidx >= 0 && (aidx as usize) < ncols {
+                    ds.column_value_rb(aidx as c_int)
+                } else {
+                    QNIL
+                };
+                rb_hash_aset(aliases, aname, coerce_alias_row_value(v, is_blob));
+            }
+            rubun_shim_obj_write(rec, fields.offset(sp.slot_selected_aliases as isize), aliases);
+        }
+        std::hint::black_box(rec);
+        if sp.after_init {
+            rb_funcallv(rec, ID_AFTER_INITIALIZE, 0, ptr::null());
+        }
+        return rec;
+    }
+    let rec2 = rb_obj_alloc(model_cls);
+    rb_ivar_set(rec2, IV_PERSISTED, QTRUE);
+    rb_ivar_set(rec2, IV_DESTROYED, QFALSE);
+    if !nil_p(unloaded) {
+        rb_ivar_set(rec2, IV_UNLOADED_COLS, unloaded);
+    }
+    if let Some(pk_iv) = sp.missing_pk_ivar {
+        rb_ivar_set(rec2, pk_iv, QNIL);
+    }
+    for op in &sp.ops {
+        let v = if op.idx >= 0 && (op.idx as usize) < ncols {
+            ds.column_value_rb(op.idx as c_int)
+        } else {
+            QNIL
+        };
+        let val = coerce_hydrate_val(op.kind, v);
+        rb_ivar_set(rec2, op.ivar, val);
+    }
+    if !sp.alias_ops.is_empty() {
+        let aliases = rb_hash_new_capa(sp.alias_ops.len() as c_long);
+        for &(aidx, aname, is_blob) in &sp.alias_ops {
+            let v = if aidx >= 0 && (aidx as usize) < ncols {
+                ds.column_value_rb(aidx as c_int)
+            } else {
+                QNIL
+            };
+            rb_hash_aset(aliases, aname, coerce_alias_row_value(v, is_blob));
+        }
+        rb_ivar_set(rec2, IV_SELECTED_ALIASES32, aliases);
+    }
+    rb_ivar_set(rec2, IV_RH_RAW_ROW, QTRUE);
+    if sp.after_init {
+        rb_funcallv(rec2, ID_AFTER_INITIALIZE, 0, ptr::null());
+    }
+    rec2
 }
 
 unsafe extern "C" fn rubun_rh_hyd_sel_inst(
@@ -10371,11 +10823,8 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             return QNIL;
         }
         let ncols = ds.column_count() as usize;
-        let raw0 = ds.read_row_frozen_rb(ncols);
-        if !nil_p(cap) {
-            db_qc_append_row49(ctx.stmt, &mut cap, cap_rows, raw0);
-        }
-        // Wave 41-2: Per-statement cached selected plan (zero cols/types alloc & zero _rh_selected_plan Ruby dispatch)
+        // Wave 41-2 + Wave 56: Resolve cached selected plan BEFORE reading row 0 so CoW lazy-dirty
+        // models without query-cache capture avoid allocating a `raw` Ruby Array even on row 0!
         let stmt_obj = db_handle_get49(ctx.stmt, SYM_H_STMT, IV_DB_STMT);
         let is_cached_stmt = db_handle_get49(ctx.stmt, SYM_H_CACHED, IV_DB_CACHED) == QTRUE;
         let model_gen = rb_ivar_get(ctx.model_cls, IV_RH_SELECTED_PLANS41);
@@ -10414,9 +10863,17 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
         let unloaded = rarray_aref(plan_v, 2);
         let mut try_stamp = sp_opt.map(|s| s.stamp_enabled).unwrap_or(false);
         let mut rearmed_once = false;
-        if let Some(sp) = sp_opt {
+        let use_direct_cow0 = nil_p(cap)
+            && sp_opt.map_or(false, |s| {
+                s.cow_dirty && !s.has_dup_col_idx && !nil_p(s.proto) && s.proto_unloaded == unloaded
+            });
+        if use_direct_cow0 {
+            let sp = sp_opt.unwrap();
             let mut rearm_needed = false;
-            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
+            rb_ary_push(
+                ctx.results,
+                hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
+            );
             if rearm_needed && !rearmed_once {
                 rearmed_once = true;
                 if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
@@ -10425,7 +10882,23 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 }
             }
         } else {
-            rb_ary_push(ctx.results, call_orig_um4(UM_ORIG_RH_HYD_SEL_INST, ctx.model_cls, plan_v, raw0, cols, QTRUE));
+            let raw0 = ds.read_row_frozen_rb(ncols);
+            if !nil_p(cap) {
+                db_qc_append_row49(ctx.stmt, &mut cap, cap_rows, raw0);
+            }
+            if let Some(sp) = sp_opt {
+                let mut rearm_needed = false;
+                rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
+                if rearm_needed && !rearmed_once {
+                    rearmed_once = true;
+                    if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
+                        sp_opt = Some(sp2);
+                        try_stamp = sp2.stamp_enabled;
+                    }
+                }
+            } else {
+                rb_ary_push(ctx.results, call_orig_um4(UM_ORIG_RH_HYD_SEL_INST, ctx.model_cls, plan_v, raw0, cols, QTRUE));
+            }
         }
         let mut row_count: usize = 1;
         loop {
@@ -10438,6 +10911,29 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 let _ = ds.reset_and_clear_done();
                 ctx.bounced = true;
                 return QNIL;
+            }
+            if nil_p(cap) {
+                if let Some(sp) = sp_opt {
+                    if sp.cow_dirty && !sp.has_dup_col_idx && !nil_p(sp.proto) && sp.proto_unloaded == unloaded {
+                        let mut rearm_needed = false;
+                        rb_ary_push(
+                            ctx.results,
+                            hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
+                        );
+                        if rearm_needed && !rearmed_once {
+                            rearmed_once = true;
+                            if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
+                                sp_opt = Some(sp2);
+                                try_stamp = sp2.stamp_enabled;
+                            }
+                        }
+                        row_count += 1;
+                        if (row_count & 255) == 0 {
+                            rb_thread_check_ints();
+                        }
+                        continue;
+                    }
+                }
             }
             let raw = ds.read_row_frozen_rb(ncols);
             if !nil_p(cap) {
@@ -10550,8 +11046,13 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                     raw_buf[i] = v;
                 }
                 if all_present {
-                    let raw = rb_ary_new_from_values(n as c_long, raw_buf.as_ptr());
-                    rb_obj_freeze(raw);
+                    let raw = if plan.cow_dirty {
+                        QNIL
+                    } else {
+                        let a = rb_ary_new_from_values(n as c_long, raw_buf.as_ptr());
+                        rb_obj_freeze(a);
+                        a
+                    };
                     let mut rearm_plan = false;
                     let rec = if !nil_p(plan.proto) {
                         let r = if plan.stamp_enabled {
@@ -10582,37 +11083,41 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                             c
                         };
                         if rubun_obj_shape_id(r) == plan.proto_sid {
-                            for op in &plan.ops {
-                                let rv = rarray_aref(raw, op.idx);
+                            for (i, op) in plan.ops.iter().enumerate() {
+                                let rv = if plan.cow_dirty { raw_buf[i] } else { rarray_aref(raw, op.idx) };
                                 let val = coerce_hydrate_val(op.kind, rv);
                                 if !nil_p(val) {
                                     let fields = robject_fields(r);
                                     rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
                                 }
                             }
-                            let fields = robject_fields(r);
-                            rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                            if !plan.cow_dirty {
+                                let fields = robject_fields(r);
+                                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                            }
                             r
                         } else {
                             let r2 = rb_obj_alloc(self_val);
                             rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                             rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                            for op in &plan.ops {
-                                let val = coerce_hydrate_val(op.kind, rarray_aref(raw, op.idx));
+                            for (i, op) in plan.ops.iter().enumerate() {
+                                let rv = if plan.cow_dirty { raw_buf[i] } else { rarray_aref(raw, op.idx) };
+                                let val = coerce_hydrate_val(op.kind, rv);
                                 rb_ivar_set(r2, op.ivar, val);
                             }
-                            rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+                            rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
                             r2
                         }
                     } else {
                         let r2 = rb_obj_alloc(self_val);
                         rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                         rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                        for op in &plan.ops {
-                            let val = coerce_hydrate_val(op.kind, rarray_aref(raw, op.idx));
+                        for (i, op) in plan.ops.iter().enumerate() {
+                            let rv = if plan.cow_dirty { raw_buf[i] } else { rarray_aref(raw, op.idx) };
+                            let val = coerce_hydrate_val(op.kind, rv);
                             rb_ivar_set(r2, op.ivar, val);
                         }
-                        rb_ivar_set(r2, IV_RH_RAW_ROW, raw);
+                        rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
                         r2
                     };
                     if hlen > n {
@@ -12376,18 +12881,23 @@ unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VAL
     if rtest(rb_attr_get(self_val, IV_FORCED_CHANGES42)) {
         return None;
     }
-    let last_saved = rb_attr_get(self_val, IV_LAST_SAVED_ATTRS42);
-    let raw_row = rb_attr_get(self_val, IV_RH_RAW_ROW);
-    let raw_cols = rb_attr_get(self_val, IV_RH_RAW_COLS);
+    let last_saved = rubun_ivar_get_shape_fast(self_val, IV_LAST_SAVED_ATTRS42);
+    let raw_row = rubun_ivar_get_shape_fast(self_val, IV_RH_RAW_ROW);
+    let raw_cols = rubun_ivar_get_shape_fast(self_val, IV_RH_RAW_COLS);
+    let nlen = rstring_len(name_str) as usize;
+    let nbytes = std::slice::from_raw_parts(rstring_ptr(name_str), nlen);
+    if nbytes == b"updated_at" && !nil_p(rubun_ivar_get_shape_fast(self_val, IV_TOUCHED_UPDATED_AT42)) {
+        return None;
+    }
+    // Wave 56: CoW lazy-dirty untouched record (`@__rh_raw_row == true`, `@__last_saved_attributes == nil`)
+    // has zero pending attribute changes.
+    if nil_p(last_saved) && raw_row == QTRUE && nil_p(raw_cols) {
+        return Some(QFALSE);
+    }
     if nil_p(last_saved) && (nil_p(raw_row) || !nil_p(raw_cols) || !exact_ary_p(raw_row)) {
         return None;
     }
     if !nil_p(last_saved) && !exact_hash_p(last_saved) {
-        return None;
-    }
-    let nlen = rstring_len(name_str) as usize;
-    let nbytes = std::slice::from_raw_parts(rstring_ptr(name_str), nlen);
-    if nbytes == b"updated_at" && !nil_p(rb_attr_get(self_val, IV_TOUCHED_UPDATED_AT42)) {
         return None;
     }
     let cls = rb_obj_class(self_val);
@@ -12632,7 +13142,7 @@ pub unsafe extern "C" fn rubun_unloaded_allows_col44(
     if special_const_p(self_val) {
         return 0;
     }
-    let cls = rubun_shim_class_of(self_val);
+    let cls = rbasic_class(self_val);
     if !cls_uses_ar_missing_attr44(cls) {
         return 0;
     }
@@ -14384,43 +14894,78 @@ pub(crate) unsafe fn standalone_time_zero_offset_is_z50(_t_v: VALUE) -> Option<b
     }
 }
 
+static mut JB_ESC_HTML_CHECKS_APP56: bool = false;
+
+#[inline]
+unsafe fn jb_escape_str_fast56(json_v: VALUE, esc_html: bool, esc_js: bool) -> VALUE {
+    if !esc_html && !esc_js {
+        return json_v;
+    }
+    let bytes = std::slice::from_raw_parts(rstring_ptr(json_v), rstring_len(json_v) as usize);
+    let mut first_hit: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc_html && matches!(b, b'<' | b'>' | b'&') {
+            first_hit = Some(i);
+            break;
+        }
+        if esc_js && b == 0xe2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) {
+            first_hit = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(pos) = first_hit else {
+        return json_v;
+    };
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    out.extend_from_slice(&bytes[..pos]);
+    let mut j = pos;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if esc_html {
+            match b {
+                b'<' => { out.extend_from_slice(b"\\u003c"); j += 1; continue; }
+                b'>' => { out.extend_from_slice(b"\\u003e"); j += 1; continue; }
+                b'&' => { out.extend_from_slice(b"\\u0026"); j += 1; continue; }
+                _ => {}
+            }
+        }
+        if esc_js && b == 0xe2 && j + 2 < bytes.len() && bytes[j + 1] == 0x80 {
+            if bytes[j + 2] == 0xa8 {
+                out.extend_from_slice(b"\\u2028");
+                j += 3;
+                continue;
+            }
+            if bytes[j + 2] == 0xa9 {
+                out.extend_from_slice(b"\\u2029");
+                j += 3;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+    rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long)
+}
+
 unsafe extern "C" fn rubun_jb_escape_html45(self_val: VALUE, json_v: VALUE) -> VALUE {
     if exact_str_p(json_v) {
-        let len = rstring_len(json_v) as usize;
-        let ptr = rstring_ptr(json_v);
-        let b = std::slice::from_raw_parts(ptr, len);
-        let mut first_hit: Option<usize> = None;
-        for (i, &c) in b.iter().enumerate() {
-            if c == b'<' || c == b'>' || c == b'&' {
-                first_hit = Some(i);
-                break;
-            }
-        }
-        let Some(pos) = first_hit else {
-            return json_v;
-        };
-        let mut out = Vec::with_capacity(len + 32);
-        out.extend_from_slice(&b[..pos]);
-        let mut start = pos;
-        for i in pos..len {
-            let rep: Option<&[u8]> = match b[i] {
-                b'<' => Some(b"\\u003c"),
-                b'>' => Some(b"\\u003e"),
-                b'&' => Some(b"\\u0026"),
-                _ => None,
+        if JB_ESC_HTML_CHECKS_APP56 {
+            let app = if !nil_p(M_RAILS45) {
+                rb_funcallv(M_RAILS45, ID_RAILS_APP46, 0, ptr::null())
+            } else {
+                QNIL
             };
-            if let Some(r) = rep {
-                if i > start {
-                    out.extend_from_slice(&b[start..i]);
-                }
-                out.extend_from_slice(r);
-                start = i + 1;
+            if !nil_p(app) {
+                let esc_html = rtest(rb_funcallv(app, ID_AS_ESC_HTML_JSON46, 0, ptr::null()));
+                let esc_js = rtest(rb_funcallv(app, ID_AS_ESC_JS_JSON46, 0, ptr::null()));
+                return jb_escape_str_fast56(json_v, esc_html, esc_js);
             }
+        } else {
+            return jb_escape_str_fast56(json_v, true, false);
         }
-        if start < len {
-            out.extend_from_slice(&b[start..]);
-        }
-        return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
     }
     call_orig_um1(UM_ORIG_JB_ESCAPE_HTML45, self_val, json_v)
 }
@@ -15206,8 +15751,17 @@ unsafe extern "C" fn rubun_rel_resolve_bt45(self_val: VALUE, cond_v: VALUE) -> V
 
 #[inline]
 unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases: bool) -> Option<bool> {
-    let cls = rb_obj_class(self_val);
-    let mset = get_model_col_set45(cls)?;
+    let rcls = rbasic_class(self_val);
+    let mset = match get_model_col_set45(rcls) {
+        Some(m) => m,
+        None => {
+            let cls = rb_obj_class(self_val);
+            if cls == rcls {
+                return None;
+            }
+            get_model_col_set45(cls)?
+        }
+    };
     // Roundhouse connection.rb checks `schema_attribute_api_names.include?(name)` and `schema_columns.include?(name)`.
     // Both schema arrays hold Symbols in Roundhouse; strings won't match `include?` on Symbol arrays unless converted!
     // Match exact Roundhouse behavior: Symbol matches schema_columns/api_names; String only matches selected_aliases!
@@ -16879,56 +17433,7 @@ unsafe extern "C" fn rubun_jb_escape_resp46(argc: c_int, argv: *const VALUE, sel
                 }
                 let esc_html = rtest(rb_funcallv(app, ID_AS_ESC_HTML_JSON46, 0, ptr::null()));
                 let esc_js = rtest(rb_funcallv(app, ID_AS_ESC_JS_JSON46, 0, ptr::null()));
-                if !esc_html && !esc_js {
-                    return json_v;
-                }
-                let bytes = std::slice::from_raw_parts(rstring_ptr(json_v), rstring_len(json_v) as usize);
-                let mut first_hit: Option<usize> = None;
-                let mut i = 0usize;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if esc_html && matches!(b, b'<' | b'>' | b'&') {
-                        first_hit = Some(i);
-                        break;
-                    }
-                    if esc_js && b == 0xe2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) {
-                        first_hit = Some(i);
-                        break;
-                    }
-                    i += 1;
-                }
-                let Some(pos) = first_hit else {
-                    return json_v;
-                };
-                let mut out = Vec::with_capacity(bytes.len() + 64);
-                out.extend_from_slice(&bytes[..pos]);
-                let mut j = pos;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if esc_html {
-                        match b {
-                            b'<' => { out.extend_from_slice(b"\\u003c"); j += 1; continue; }
-                            b'>' => { out.extend_from_slice(b"\\u003e"); j += 1; continue; }
-                            b'&' => { out.extend_from_slice(b"\\u0026"); j += 1; continue; }
-                            _ => {}
-                        }
-                    }
-                    if esc_js && b == 0xe2 && j + 2 < bytes.len() && bytes[j + 1] == 0x80 {
-                        if bytes[j + 2] == 0xa8 {
-                            out.extend_from_slice(b"\\u2028");
-                            j += 3;
-                            continue;
-                        }
-                        if bytes[j + 2] == 0xa9 {
-                            out.extend_from_slice(b"\\u2029");
-                            j += 3;
-                            continue;
-                        }
-                    }
-                    out.push(b);
-                    j += 1;
-                }
-                return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                return jb_escape_str_fast56(json_v, esc_html, esc_js);
             }
         }
     }
@@ -17041,6 +17546,9 @@ pub unsafe fn install() {
         ID_NOW32 = rb_intern(c"now".as_ptr());
         ID_TO_F32 = rb_intern(c"to_f".as_ptr());
         ID_STORE_IN_SHARD32 = rb_intern(c"store_in_shard".as_ptr());
+        ID_STORE_OVERSIZED56 = rb_intern(c"store_oversized_in_shard".as_ptr());
+        ID_SHARD_OF56 = rb_intern(c"shard_of".as_ptr());
+        IV_MS_BOX_BYTES56 = rb_intern(c"@bytes".as_ptr());
         ID_LIVE_ENCODED32 = rb_intern(c"live_encoded_after_expiry_recheck".as_ptr());
         IV_MS_SHARDS32 = rb_intern(c"@shards".as_ptr());
         IV_MS_MUTEXES32 = rb_intern(c"@mutexes".as_ptr());
@@ -17189,6 +17697,7 @@ pub unsafe fn install() {
         ID_AS_ESC_HTML_JSON46 = rb_intern(c"active_support_escape_html_entities_in_json".as_ptr());
         ID_AS_ESC_JS_JSON46 = rb_intern(c"active_support_escape_js_separators_in_json".as_ptr());
         ID_RH_LAZY_DIRTY_P = rb_intern(c"_rh_lazy_dirty_eligible?".as_ptr());
+        ID_RH_COW_LAZY_DIRTY_P56 = rb_intern(c"_rh_cow_lazy_dirty?".as_ptr());
         ID_RH_AFTER_INIT_P = rb_intern(c"_rh_hydrate_after_initialize?".as_ptr());
         ID_RH_SELECTED_PLAN = rb_intern(c"_rh_selected_plan".as_ptr());
         ID_DB_PREPARE = rb_intern(c"prepare".as_ptr());
@@ -17474,37 +17983,37 @@ pub unsafe fn install() {
         }
         if !fast_skipped("w32_as") {
             let sc = rb_singleton_class(m_as);
-            install_own_hook(sc, m_as, true, false, b"blank?\0", rubun_as_blank_p as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_BLANK_P));
+            install_own_hook_fast(sc, m_as, true, false, b"blank?\0", rubun_as_blank_p as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_BLANK_P));
             AS_BLANK_EPOCH37 = rubun_epoch_for_id(ID_AS_BLANK_P37);
             AS_BLANK_OK40 = true;
-            install_own_hook(sc, m_as, true, false, b"present?\0", rubun_as_present_p as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENT_P));
+            install_own_hook_fast(sc, m_as, true, false, b"present?\0", rubun_as_present_p as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENT_P));
             AS_PRESENT_EPOCH37 = rubun_epoch_for_id(ID_AS_PRESENT_P37);
             AS_PRESENT_OK40 = true;
-            install_own_hook(sc, m_as, true, false, b"presence\0", rubun_as_presence as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENCE));
+            install_own_hook_fast(sc, m_as, true, false, b"presence\0", rubun_as_presence as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENCE));
             AS_PRESENCE_EPOCH37 = rubun_epoch_for_id(ID_AS_PRESENCE37);
             AS_PRESENCE_OK40 = true;
-            install_own_hook(sc, m_as, true, false, b"presence_in\0", rubun_as_presence_in as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AS_PRESENCE_IN));
-            install_own_hook(sc, m_as, true, false, b"symbol_presence_in\0", rubun_as_sym_presence_in as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AS_SYM_PRESENCE_IN));
-            install_own_hook(sc, m_as, true, false, b"squish\0", rubun_as_squish as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_SQUISH));
-            install_own_hook(sc, m_as, true, false, b"squish!\0", rubun_as_squish_bang as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_SQUISH_BANG));
+            install_own_hook_fast(sc, m_as, true, false, b"presence_in\0", rubun_as_presence_in as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AS_PRESENCE_IN));
+            install_own_hook_fast(sc, m_as, true, false, b"symbol_presence_in\0", rubun_as_sym_presence_in as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AS_SYM_PRESENCE_IN));
+            install_own_hook_fast(sc, m_as, true, false, b"squish\0", rubun_as_squish as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_SQUISH));
+            install_own_hook_fast(sc, m_as, true, false, b"squish!\0", rubun_as_squish_bang as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_SQUISH_BANG));
             install_own_hook(sc, m_as, true, false, b"truncate\0", rubun_as_truncate as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_AS_TRUNCATE));
             if !fast_skipped("w44_db_date") {
                 let id_pdd = rb_intern(c"parse_db_date".as_ptr());
                 if stock_method(sc, id_pdd, b"active_support_date_parsing.rb") {
-                    install_own_hook(sc, m_as, true, false, b"parse_db_date\0", rubun_as_parse_db_date44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PARSE_DB_DATE44));
+                    install_own_hook_fast(sc, m_as, true, false, b"parse_db_date\0", rubun_as_parse_db_date44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PARSE_DB_DATE44));
                 }
                 let id_fdd = rb_intern(c"format_db_date".as_ptr());
                 if stock_method(sc, id_fdd, b"active_support_date_parsing.rb") {
-                    install_own_hook(sc, m_as, true, false, b"format_db_date\0", rubun_as_format_db_date44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_FORMAT_DB_DATE44));
+                    install_own_hook_fast(sc, m_as, true, false, b"format_db_date\0", rubun_as_format_db_date44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_FORMAT_DB_DATE44));
                 }
             }
             if !nil_p(C_AS_TZDATA) {
-                install_own_hook(sc, m_as, true, false, b"present\0", rubun_as_present as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENT));
-                install_own_hook(sc, m_as, true, false, b"present_db\0", rubun_as_present_db as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENT_DB));
-                install_own_hook(sc, m_as, true, false, b"in_time_zone\0", rubun_as_in_time_zone as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AS_IN_TIME_ZONE));
+                install_own_hook_fast(sc, m_as, true, false, b"present\0", rubun_as_present as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENT));
+                install_own_hook_fast(sc, m_as, true, false, b"present_db\0", rubun_as_present_db as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_PRESENT_DB));
+                install_own_hook_fast(sc, m_as, true, false, b"in_time_zone\0", rubun_as_in_time_zone as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AS_IN_TIME_ZONE));
                 // Wave 39-2: TimeZoneData#offset_at, ActiveSupport.resolve_zone_local, TimeZone#local
                 if !fast_skipped("w39_tz") {
-                    install_own_hook(C_AS_TZDATA, C_AS_TZDATA, false, false, b"offset_at\0", rubun_tzd_offset_at39 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZD_OFFSET_AT39));
+                    install_own_hook_fast(C_AS_TZDATA, C_AS_TZDATA, false, false, b"offset_at\0", rubun_tzd_offset_at39 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZD_OFFSET_AT39));
                     install_own_hook(sc, m_as, true, false, b"resolve_zone_local\0", rubun_as_resolve_zone_local39 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_AS_RESOLVE_LOCAL39));
                     let id_tz = rb_intern(c"TimeZone".as_ptr());
                     if const_ready(m_as, id_tz) {
@@ -17514,10 +18023,10 @@ pub unsafe fn install() {
                             if !fast_skipped("w42_tz_lookup") {
                                 let sc_tz = rb_singleton_class(c_tz);
                                 if rb_method_boundp(sc_tz, rb_intern(c"lookup".as_ptr()), 0) != 0 {
-                                    install_own_hook(sc_tz, c_tz, true, false, b"lookup\0", rubun_tz_lookup42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZ_LOOKUP42));
+                                    install_own_hook_fast(sc_tz, c_tz, true, false, b"lookup\0", rubun_tz_lookup42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZ_LOOKUP42));
                                 }
                                 if rb_method_boundp(sc_tz, rb_intern(c"[]".as_ptr()), 0) != 0 {
-                                    install_own_hook(sc_tz, c_tz, true, false, b"[]\0", rubun_tz_aref42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZ_AREF42));
+                                    install_own_hook_fast(sc_tz, c_tz, true, false, b"[]\0", rubun_tz_aref42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_TZ_AREF42));
                                 }
                             }
                         }
@@ -17681,10 +18190,26 @@ pub unsafe fn install() {
                     C_MS_IMM_BOX49 = rb_const_get_at(c_ms, id_ib);
                     rubun_gc_pin(C_MS_IMM_BOX49);
                 }
+                if !nil_p(C_MS_IMM_BOX49) && rb_method_boundp(C_MS_IMM_BOX49, ID_INITIALIZE36, 0) != 0 {
+                    let sym_ini = id2sym(ID_INITIALIZE36);
+                    let um_ini = rb_funcallv(C_MS_IMM_BOX49, ID_INST_METHOD32, 1, &sym_ini);
+                    let ar = rb_funcallv(um_ini, ID_ARITY53, 0, ptr::null());
+                    if fixnum_p(ar) {
+                        MS_IMM_BOX_ARITY56 = fix2long(ar) as c_int;
+                    }
+                }
                 let id_cb = rb_intern(c"CopyBox".as_ptr());
                 if nil_p(C_MS_COPY_BOX49) && const_ready(c_ms, id_cb) {
                     C_MS_COPY_BOX49 = rb_const_get_at(c_ms, id_cb);
                     rubun_gc_pin(C_MS_COPY_BOX49);
+                }
+                if !nil_p(C_MS_COPY_BOX49) && rb_method_boundp(C_MS_COPY_BOX49, ID_INITIALIZE36, 0) != 0 {
+                    let sym_ini = id2sym(ID_INITIALIZE36);
+                    let um_ini = rb_funcallv(C_MS_COPY_BOX49, ID_INST_METHOD32, 1, &sym_ini);
+                    let ar = rb_funcallv(um_ini, ID_ARITY53, 0, ptr::null());
+                    if fixnum_p(ar) {
+                        MS_COPY_BOX_ARITY56 = fix2long(ar) as c_int;
+                    }
                 }
                 let id_sb = rb_intern(c"SafeStringBox".as_ptr());
                 if nil_p(C_MS_SAFESTR_BOX49) && const_ready(c_ms, id_sb) {
@@ -17694,6 +18219,10 @@ pub unsafe fn install() {
                 MS_HAS_BYTE_CAP49 = const_ready(c_ms, rb_intern(c"MAX_BYTES".as_ptr()))
                     || const_ready(c_ms, rb_intern(c"MAX_BYTES_PER_SHARD".as_ptr()))
                     || const_ready(c_ms, rb_intern(c"DEFAULT_MAX_BYTES".as_ptr()));
+                MS_HAS_OVERSIZED56 = rb_method_boundp(c_ms, ID_STORE_OVERSIZED56, 0) != 0;
+                MS_SHARD_EPOCH56 = u64::MAX;
+                MS_SHARD_SCNT56 = 0;
+                MS_SHARD_MODE56 = 0;
                 if rb_method_boundp(c_ms, ID_STORE_IN_SHARD32, 0) != 0 {
                     let sym_st = id2sym(ID_STORE_IN_SHARD32);
                     let um_st = rb_funcallv(c_ms, ID_INST_METHOD32, 1, &sym_st);
@@ -17733,8 +18262,8 @@ pub unsafe fn install() {
         if !fast_skipped("w32_csrf") && const_ready(m_ac, id_at) {
             let m_at = rb_const_get_at(m_ac, id_at);
             let sc = rb_singleton_class(m_at);
-            install_own_hook(sc, m_at, true, false, b"action_path\0", rubun_at_action_path as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AT_ACTION_PATH));
-            install_own_hook(sc, m_at, true, false, b"xor\0", rubun_at_xor as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AT_XOR));
+            install_own_hook_fast(sc, m_at, true, false, b"action_path\0", rubun_at_action_path as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AT_ACTION_PATH));
+            install_own_hook_fast(sc, m_at, true, false, b"xor\0", rubun_at_xor as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AT_XOR));
         }
     }
     let id_av = rb_intern(c"ActionView".as_ptr());
@@ -17749,24 +18278,24 @@ pub unsafe fn install() {
             }
             let sc = rb_singleton_class(m_vh);
             if !nil_p(C_SAFE_STRING) {
-                install_own_hook(sc, m_vh, true, false, b"html_escape\0", rubun_vh_html_escape as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_HTML_ESCAPE));
+                install_own_hook_fast(sc, m_vh, true, false, b"html_escape\0", rubun_vh_html_escape as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_HTML_ESCAPE));
                 VH_HE_HOOK_EPOCH = rubun_epoch_for_id(ID_VH_HTML_ESCAPE32);
                 VH_HE_HOOK_OK49 = true;
                 if rb_method_boundp(sc, rb_intern(c"attr_escape".as_ptr()), 0) != 0 {
-                    install_own_hook(sc, m_vh, true, false, b"attr_escape\0", rubun_vh_attr_escape41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ATTR_ESCAPE41));
+                    install_own_hook_fast(sc, m_vh, true, false, b"attr_escape\0", rubun_vh_attr_escape41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ATTR_ESCAPE41));
                 }
                 if !fast_skipped("w42_render_attrs")
                     && rb_method_boundp(sc, rb_intern(c"render_attrs".as_ptr()), 0) != 0
                     && stock_method(sc, rb_intern(c"render_attrs".as_ptr()), b"action_view_helpers_cruby.rb")
                 {
-                    install_own_hook(sc, m_vh, true, false, b"render_attrs\0", rubun_vh_render_attrs42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_RENDER_ATTRS42));
+                    install_own_hook_fast(sc, m_vh, true, false, b"render_attrs\0", rubun_vh_render_attrs42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_RENDER_ATTRS42));
                 }
             }
-            install_own_hook(sc, m_vh, true, false, b"escape_segment\0", rubun_vh_escape_segment as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ESCAPE_SEG));
-            install_own_hook(sc, m_vh, true, false, b"tag_attr\0", rubun_vh_tag_attr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_TAG_ATTR));
+            install_own_hook_fast(sc, m_vh, true, false, b"escape_segment\0", rubun_vh_escape_segment as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ESCAPE_SEG));
+            install_own_hook_fast(sc, m_vh, true, false, b"tag_attr\0", rubun_vh_tag_attr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_TAG_ATTR));
             if !fast_skipped("w32_csrf") {
-                install_own_hook(sc, m_vh, true, false, b"csrf_token_hidden_input\0", rubun_vh_csrf_input as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT));
-                install_own_hook(sc, m_vh, true, false, b"csrf_token_hidden_input_for\0", rubun_vh_csrf_input_for as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT_FOR));
+                install_own_hook_fast(sc, m_vh, true, false, b"csrf_token_hidden_input\0", rubun_vh_csrf_input as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT));
+                install_own_hook_fast(sc, m_vh, true, false, b"csrf_token_hidden_input_for\0", rubun_vh_csrf_input_for as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT_FOR));
             }
         }
     }
@@ -17868,44 +18397,44 @@ pub unsafe fn install() {
         }
         // Wave 49-2b + Wave 50 (P3/P5): Both v58 Hash handles and v59 Db::StmtHandle objects are supported natively.
         if !fast_skipped("w32_db_prep") && rb_method_boundp(sc, ID_DB_OWN_QCACHE, 0) != 0 {
-            install_own_hook(sc, m_db, true, false, b"prepare_plain\0", rubun_db_prepare_plain as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_PLAIN));
+            install_own_hook_fast(sc, m_db, true, false, b"prepare_plain\0", rubun_db_prepare_plain as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_PLAIN));
             if !fast_skipped("w41_prep_marked") && rb_method_boundp(sc, rb_intern(c"prepare_marked".as_ptr()), 0) != 0 {
-                install_own_hook(sc, m_db, true, false, b"prepare_marked\0", rubun_db_prepare_marked41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_MARKED41));
+                install_own_hook_fast(sc, m_db, true, false, b"prepare_marked\0", rubun_db_prepare_marked41 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_MARKED41));
             }
             if rb_method_boundp(sc, ID_DB_FLUSH_TIMING, 0) != 0 {
-                install_own_hook(sc, m_db, true, false, b"flush_statement_timing\0", rubun_db_flush_statement_timing as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_FLUSH_TIMING));
+                install_own_hook_fast(sc, m_db, true, false, b"flush_statement_timing\0", rubun_db_flush_statement_timing as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_FLUSH_TIMING));
             }
             if !fast_skipped("w50_db_fin") && stock_method(sc, rb_intern(c"release_statement".as_ptr()), b"db.rb") {
                 install_own_hook(sc, m_db, true, false, b"release_statement\0", rubun_db_release_statement50 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_DB_RELEASE50));
             }
             if !fast_skipped("w50_db_fin") && stock_method(sc, rb_intern(c"finalize".as_ptr()), b"db.rb") {
-                install_own_hook(sc, m_db, true, false, b"finalize\0", rubun_db_finalize50 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_FINALIZE50));
+                install_own_hook_fast(sc, m_db, true, false, b"finalize\0", rubun_db_finalize50 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_FINALIZE50));
             }
             if !fast_skipped("w51_db_bind") && stock_method(sc, rb_intern(c"bind_value".as_ptr()), b"db.rb") {
-                install_own_hook(sc, m_db, true, false, b"bind_value\0", rubun_db_bind_value51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_VALUE51));
+                install_own_hook_fast(sc, m_db, true, false, b"bind_value\0", rubun_db_bind_value51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_VALUE51));
                 if stock_method(sc, rb_intern(c"bind_int".as_ptr()), b"db.rb") {
-                    install_own_hook(sc, m_db, true, false, b"bind_int\0", rubun_db_bind_int51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_INT51));
+                    install_own_hook_fast(sc, m_db, true, false, b"bind_int\0", rubun_db_bind_int51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_INT51));
                 }
                 if stock_method(sc, rb_intern(c"bind_int_opt".as_ptr()), b"db.rb") {
-                    install_own_hook(sc, m_db, true, false, b"bind_int_opt\0", rubun_db_bind_int_opt51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_INT_OPT51));
+                    install_own_hook_fast(sc, m_db, true, false, b"bind_int_opt\0", rubun_db_bind_int_opt51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_INT_OPT51));
                 }
                 if stock_method(sc, rb_intern(c"bind_text".as_ptr()), b"db.rb") {
-                    install_own_hook(sc, m_db, true, false, b"bind_text\0", rubun_db_bind_text51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_TEXT51));
+                    install_own_hook_fast(sc, m_db, true, false, b"bind_text\0", rubun_db_bind_text51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_TEXT51));
                 }
                 if stock_method(sc, rb_intern(c"bind_text_opt".as_ptr()), b"db.rb") {
-                    install_own_hook(sc, m_db, true, false, b"bind_text_opt\0", rubun_db_bind_text_opt51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_TEXT_OPT51));
+                    install_own_hook_fast(sc, m_db, true, false, b"bind_text_opt\0", rubun_db_bind_text_opt51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_TEXT_OPT51));
                 }
                 if stock_method(sc, rb_intern(c"bind_bool".as_ptr()), b"db.rb") {
-                    install_own_hook(sc, m_db, true, false, b"bind_bool\0", rubun_db_bind_bool51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_BOOL51));
+                    install_own_hook_fast(sc, m_db, true, false, b"bind_bool\0", rubun_db_bind_bool51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_BOOL51));
                 }
                 if stock_method(sc, rb_intern(c"bind_bool_opt".as_ptr()), b"db.rb") {
-                    install_own_hook(sc, m_db, true, false, b"bind_bool_opt\0", rubun_db_bind_bool_opt51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_BOOL_OPT51));
+                    install_own_hook_fast(sc, m_db, true, false, b"bind_bool_opt\0", rubun_db_bind_bool_opt51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_DB_BIND_BOOL_OPT51));
                 }
             }
         }
         if !fast_skipped("w32_db_esc") {
-            install_own_hook(sc, m_db, true, false, b"escape_int\0", rubun_db_escape_int as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_ESCAPE_INT));
-            install_own_hook(sc, m_db, true, false, b"escape_string\0", rubun_db_escape_str as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_ESCAPE_STR));
+            install_own_hook_fast(sc, m_db, true, false, b"escape_int\0", rubun_db_escape_int as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_ESCAPE_INT));
+            install_own_hook_fast(sc, m_db, true, false, b"escape_string\0", rubun_db_escape_str as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_ESCAPE_STR));
             if nil_p(FSTR_SQL_TRUE) && rb_respond_to(m_db, rb_intern(c"escape_bool_opt".as_ptr())) != 0 {
                 let id_ebo = rb_intern(c"escape_bool_opt".as_ptr());
                 let tv = rb_funcallv(m_db, id_ebo, 1, &QTRUE);
@@ -17928,10 +18457,10 @@ pub unsafe fn install() {
         }
         let sc = rb_singleton_class(m_sa);
         if !fast_skipped("w32_sa") {
-            install_own_hook(sc, m_sa, true, false, b"quote_column_name\0", rubun_sa_quote_col as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_QUOTE_COL));
-            install_own_hook(sc, m_sa, true, false, b"escape_value\0", rubun_sa_escape_val as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_ESCAPE_VAL));
+            install_own_hook_fast(sc, m_sa, true, false, b"quote_column_name\0", rubun_sa_quote_col as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_QUOTE_COL));
+            install_own_hook_fast(sc, m_sa, true, false, b"escape_value\0", rubun_sa_escape_val as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_ESCAPE_VAL));
             install_own_hook(sc, m_sa, true, false, b"each_row\0", rubun_sa_each_row as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_EACH_ROW));
-            install_own_hook(sc, m_sa, true, false, b"select_rows\0", rubun_sa_select_rows as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_SELECT_ROWS));
+            install_own_hook_fast(sc, m_sa, true, false, b"select_rows\0", rubun_sa_select_rows as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SA_SELECT_ROWS));
         }
     }
 
@@ -17966,14 +18495,14 @@ pub unsafe fn install() {
             let id_hai = rb_intern(c"HydrateAllInstrumentation".as_ptr());
             if const_ready(m_ar, id_hai) {
                 let m_hai = rb_const_get_at(m_ar, id_hai);
-                install_own_hook(m_hai, m_hai, false, false, b"_hydrate_all\0", rubun_hydrate_all_inst as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_HYDRATE_ALL_INST));
+                install_own_hook_fast(m_hai, m_hai, false, false, b"_hydrate_all\0", rubun_hydrate_all_inst as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_HYDRATE_ALL_INST));
             }
             if !fast_skipped("w46_from_stmt") {
                 let id_fsi = rb_intern(c"FromStmtInstrumentation".as_ptr());
                 if const_ready(m_ar, id_fsi) {
                     let m_fsi = rb_const_get_at(m_ar, id_fsi);
                     if stock_method(m_fsi, ID_FROM_STMT38, b"active_record_bang.rb") {
-                        install_own_hook(m_fsi, m_fsi, false, false, b"from_stmt\0", rubun_from_stmt_inst46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_FROM_STMT_INST46));
+                        install_own_hook_fast(m_fsi, m_fsi, false, false, b"from_stmt\0", rubun_from_stmt_inst46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_FROM_STMT_INST46));
                     }
                 }
             }
@@ -17984,23 +18513,23 @@ pub unsafe fn install() {
                 if !fast_skipped("w46_probe_hydrate")
                     && stock_method(sc_base, rb_intern(c"_rh_snapshot_from_row".as_ptr()), b"active_record_bang.rb")
                 {
-                    install_own_hook(sc_base, c_base, true, false, b"_rh_snapshot_from_row\0", rubun_rh_snapshot_from_row46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_SNAPSHOT_ROW46));
+                    install_own_hook_fast(sc_base, c_base, true, false, b"_rh_snapshot_from_row\0", rubun_rh_snapshot_from_row46 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_SNAPSHOT_ROW46));
                 }
                 if rb_method_boundp(sc_base, rb_intern(c"_rh_hydrate_selected_instance".as_ptr()), 0) != 0 {
-                    install_own_hook(sc_base, c_base, true, false, b"_rh_hydrate_selected_instance\0", rubun_rh_hyd_sel_inst as *const c_void, 4, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_INST));
+                    install_own_hook_fast(sc_base, c_base, true, false, b"_rh_hydrate_selected_instance\0", rubun_rh_hyd_sel_inst as *const c_void, 4, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_INST));
                 }
                 if rb_method_boundp(sc_base, rb_intern(c"_hydrate_selected_all".as_ptr()), 0) != 0 {
-                    install_own_hook(sc_base, c_base, true, false, b"_hydrate_selected_all\0", rubun_rh_hyd_sel_all as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_ALL));
+                    install_own_hook_fast(sc_base, c_base, true, false, b"_hydrate_selected_all\0", rubun_rh_hyd_sel_all as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_ALL));
                 }
                 if !fast_skipped("w42_ar_eq") {
                     if stock_method(c_base, rb_intern(c"persisted?".as_ptr()), b"active_record/base.rb") {
-                        install_own_hook(c_base, c_base, false, false, b"persisted?\0", rubun_ar_persisted42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_PERSISTED42));
+                        install_own_hook_fast(c_base, c_base, false, false, b"persisted?\0", rubun_ar_persisted42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_PERSISTED42));
                     }
                     if stock_method(c_base, rb_intern(c"_equality_key?".as_ptr()), b"active_record_bang.rb") {
-                        install_own_hook(c_base, c_base, false, false, b"_equality_key?\0", rubun_ar_eq_key42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_EQ_KEY42));
+                        install_own_hook_fast(c_base, c_base, false, false, b"_equality_key?\0", rubun_ar_eq_key42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_EQ_KEY42));
                         install_own_hook(c_base, c_base, false, false, b"==\0", rubun_ar_eq42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_EQ42));
-                        install_own_hook(c_base, c_base, false, false, b"eql?\0", rubun_ar_eql42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_EQL42));
-                        install_own_hook(c_base, c_base, false, false, b"hash\0", rubun_ar_hash42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_HASH42));
+                        install_own_hook_fast(c_base, c_base, false, false, b"eql?\0", rubun_ar_eql42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_EQL42));
+                        install_own_hook_fast(c_base, c_base, false, false, b"hash\0", rubun_ar_hash42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_HASH42));
                     }
                 }
                 if !fast_skipped("w44_missing_attr") {
@@ -18009,7 +18538,7 @@ pub unsafe fn install() {
                         rubun_gc_pin(C_AR_BASE44);
                     }
                     if stock_method(c_base, ID_MISSING_ATTR44, b"active_record/connection.rb") {
-                        install_own_hook(c_base, c_base, false, false, b"_missing_attribute\0", rubun_ar_missing_attr44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_MISSING_ATTR44));
+                        install_own_hook_fast(c_base, c_base, false, false, b"_missing_attribute\0", rubun_ar_missing_attr44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_MISSING_ATTR44));
                         AR_MISSING_ATTR_HOOK_ACTIVE44 = true;
                         AR_MISSING_ATTR_HOOK_EPOCH44 = rubun_epoch_for_id(ID_MISSING_ATTR44);
                     }
@@ -18017,15 +18546,15 @@ pub unsafe fn install() {
                     if stock_method(c_base, id_nl, b"active_record_bang.rb")
                         || stock_method(c_base, id_nl, b"active_record/connection.rb")
                     {
-                        install_own_hook(c_base, c_base, false, false, b"_note_loaded\0", rubun_ar_note_loaded44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_NOTE_LOADED44));
+                        install_own_hook_fast(c_base, c_base, false, false, b"_note_loaded\0", rubun_ar_note_loaded44 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_NOTE_LOADED44));
                     }
                 }
                 if !fast_skipped("w42_attr_changed")
                     && stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record/base.rb")
                 {
-                    install_own_hook(c_base, c_base, false, false, b"attribute_changed?\0", rubun_ar_attr_changed42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_ATTR_CHANGED42));
+                    install_own_hook_fast(c_base, c_base, false, false, b"attribute_changed?\0", rubun_ar_attr_changed42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_ATTR_CHANGED42));
                     if stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record/base.rb") {
-                        install_own_hook(c_base, c_base, false, false, b"will_save_change_to_attribute?\0", rubun_ar_will_save42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_WILL_SAVE42));
+                        install_own_hook_fast(c_base, c_base, false, false, b"will_save_change_to_attribute?\0", rubun_ar_will_save42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_WILL_SAVE42));
                     }
                 }
                 // Wave 40-3: Fast Model.instantiate(hash) on eligible ActiveRecord::Base descendants
@@ -18116,7 +18645,7 @@ pub unsafe fn install() {
                         let m_rarc = rb_const_get_at(m_ar, id_rarc);
                         if rb_type_p(m_rarc, RUBY_T_MODULE) {
                             if stock_method(m_rarc, id_ulr, b"active_record_relation_ext.rb") {
-                                install_own_hook(m_rarc, m_rarc, false, false, b"unload_records\0", rubun_rarc_unload_records54 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_RARC_UNLOAD54));
+                                install_own_hook_fast(m_rarc, m_rarc, false, false, b"unload_records\0", rubun_rarc_unload_records54 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_RARC_UNLOAD54));
                                 M_REL_UNLOAD_OWNER54 = m_rarc;
                                 rubun_gc_pin(M_REL_UNLOAD_OWNER54);
                                 REL_UNLOAD_EPOCH54 = u64::MAX;
@@ -18133,7 +18662,7 @@ pub unsafe fn install() {
                         && (stock_method(c_rel, id_ulr, b"active_record_relation_ext.rb")
                             || stock_method(c_rel, id_ulr, b"active_record/relation.rb"))
                     {
-                        install_own_hook(c_rel, c_rel, false, false, b"unload_records\0", rubun_rel_unload_records44 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOAD44));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"unload_records\0", rubun_rel_unload_records44 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOAD44));
                         M_REL_UNLOAD_OWNER54 = c_rel;
                         rubun_gc_pin(M_REL_UNLOAD_OWNER54);
                     }
@@ -18142,7 +18671,7 @@ pub unsafe fn install() {
                         && (!nil_p(UM_ORIG_REL_UNLOAD44) || !nil_p(UM_ORIG_RARC_UNLOAD54))
                         && stock_method(c_rel, rb_intern(c"unloaded_spawn".as_ptr()), b"active_record/relation.rb")
                     {
-                        install_own_hook(c_rel, c_rel, false, false, b"unloaded_spawn\0", rubun_rel_unloaded_spawn54 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOADED_SPAWN54));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"unloaded_spawn\0", rubun_rel_unloaded_spawn54 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOADED_SPAWN54));
                         REL_UNLOAD_EPOCH54 = u64::MAX;
                         REL_UNLOAD_OK54 = false;
                     }
@@ -18196,7 +18725,7 @@ pub unsafe fn install() {
             }
             let sc_rjc = rb_singleton_class(m_rjc);
             if stock_method(sc_rjc, rb_intern(c"hold".as_ptr()), b"json_column.rb") {
-                install_own_hook(sc_rjc, m_rjc, true, false, b"hold\0", rubun_rjc_hold42 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_HOLD42));
+                install_own_hook_fast(sc_rjc, m_rjc, true, false, b"hold\0", rubun_rjc_hold42 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_HOLD42));
             }
         }
         if !fast_skipped("w32_preload") {
@@ -18355,7 +18884,34 @@ pub unsafe fn install() {
             let m_jb = rb_const_get_at(rb_cObject, id_jb);
             let sc_jb = rb_singleton_class(m_jb);
             if stock_method(sc_jb, rb_intern(c"escape_html_entities".as_ptr()), b"action_controller_json_render_cruby.rb") {
-                install_own_hook(sc_jb, m_jb, true, false, b"escape_html_entities\0", rubun_jb_escape_html45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_JB_ESCAPE_HTML45));
+                let has_escape_angles = rb_respond_to(m_jb, rb_intern(c"escape_angles".as_ptr())) != 0;
+                JB_ESC_HTML_CHECKS_APP56 = has_escape_angles;
+                if !JB_ESC_HTML_CHECKS_APP56 && !nil_p(M_RAILS45) && rb_respond_to(M_RAILS45, ID_RAILS_APP46) != 0 {
+                    let app = rb_funcallv(M_RAILS45, ID_RAILS_APP46, 0, ptr::null());
+                    if !nil_p(app)
+                        && rb_respond_to(app, ID_AS_ESC_JS_JSON46) != 0
+                        && rtest(rb_funcallv(app, ID_AS_ESC_JS_JSON46, 0, ptr::null()))
+                    {
+                        struct JbProbe56 { m_jb: VALUE, id: ID, s: VALUE }
+                        unsafe extern "C" fn jb_probe_cb56(arg: VALUE) -> VALUE {
+                            let p = &*(arg as *const JbProbe56);
+                            rb_funcallv(p.m_jb, p.id, 1, &p.s)
+                        }
+                        let s = rb_utf8_str_new(b"\xe2\x80\xa8".as_ptr() as *const c_char, 3);
+                        let p = JbProbe56 { m_jb, id: rb_intern(c"escape_html_entities".as_ptr()), s };
+                        let mut st: c_int = 0;
+                        let out = rb_protect(jb_probe_cb56, &p as *const JbProbe56 as VALUE, &mut st);
+                        if st != 0 {
+                            rb_set_errinfo(QNIL);
+                        } else if exact_str_p(out) && rstring_len(out) == 6 {
+                            let ob = std::slice::from_raw_parts(rstring_ptr(out), 6);
+                            if ob == b"\\u2028" {
+                                JB_ESC_HTML_CHECKS_APP56 = true;
+                            }
+                        }
+                    }
+                }
+                install_own_hook_fast(sc_jb, m_jb, true, false, b"escape_html_entities\0", rubun_jb_escape_html45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_JB_ESCAPE_HTML45));
             }
             if !fast_skipped("w46_json_resp")
                 && stock_method(sc_jb, rb_intern(c"escape_json_response".as_ptr()), b"action_controller_json_render_cruby.rb")
@@ -18369,21 +18925,21 @@ pub unsafe fn install() {
     if !fast_skipped("w45_ar") && !nil_p(M_ACTIVE_RECORD32) {
         if !nil_p(C_AR_RELATION41) {
             if stock_method(C_AR_RELATION41, rb_intern(c"integer_list_predicate".as_ptr()), b"active_record_relation_ext.rb") {
-                install_own_hook(C_AR_RELATION41, C_AR_RELATION41, false, false, b"integer_list_predicate\0", rubun_rel_int_list_pred45 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_INT_LIST_PRED45));
+                install_own_hook_fast(C_AR_RELATION41, C_AR_RELATION41, false, false, b"integer_list_predicate\0", rubun_rel_int_list_pred45 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_INT_LIST_PRED45));
             }
             if stock_method(C_AR_RELATION41, ID_SQL_PROJ_WIDTH, b"active_record/relation.rb")
                 || stock_method(C_AR_RELATION41, ID_SQL_PROJ_WIDTH, b"active_record_relation_ext.rb")
             {
-                install_own_hook(C_AR_RELATION41, C_AR_RELATION41, false, false, b"sql_projection_width\0", rubun_rel_sql_proj_width45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_SQL_PROJ_WIDTH45));
+                install_own_hook_fast(C_AR_RELATION41, C_AR_RELATION41, false, false, b"sql_projection_width\0", rubun_rel_sql_proj_width45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_SQL_PROJ_WIDTH45));
             }
             if stock_method(C_AR_RELATION41, rb_intern(c"resolve_belongs_to_conditions".as_ptr()), b"active_record_relation_ext.rb") {
-                install_own_hook(C_AR_RELATION41, C_AR_RELATION41, false, false, b"resolve_belongs_to_conditions\0", rubun_rel_resolve_bt45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_RESOLVE_BT45));
+                install_own_hook_fast(C_AR_RELATION41, C_AR_RELATION41, false, false, b"resolve_belongs_to_conditions\0", rubun_rel_resolve_bt45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_RESOLVE_BT45));
             }
             if !fast_skipped("w52_split_joins")
                 && (stock_method(C_AR_RELATION41, rb_intern(c"split_join_clauses".as_ptr()), b"active_record_relation_ext.rb")
                     || stock_method(C_AR_RELATION41, rb_intern(c"split_join_clauses".as_ptr()), b"active_record/relation.rb"))
             {
-                install_own_hook(C_AR_RELATION41, C_AR_RELATION41, false, false, b"split_join_clauses\0", rubun_rel_split_joins52 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_SPLIT_JOINS52));
+                install_own_hook_fast(C_AR_RELATION41, C_AR_RELATION41, false, false, b"split_join_clauses\0", rubun_rel_split_joins52 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_SPLIT_JOINS52));
             }
         }
         let id_dsa = rb_intern(c"DynamicSelectedAliases".as_ptr());
@@ -18398,7 +18954,7 @@ pub unsafe fn install() {
                 }
                 ID_RH_SEL_ALIAS_READER51 = rb_intern(c"_rh_selected_alias_reader?".as_ptr());
                 ID_RESPOND_TO_MISSING51 = rb_intern(c"respond_to_missing?".as_ptr());
-                install_own_hook(m_dsa, m_dsa, false, false, b"has_attribute?\0", rubun_ar_has_attr_dsa45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_HAS_ATTR_DSA45));
+                install_own_hook_fast(m_dsa, m_dsa, false, false, b"has_attribute?\0", rubun_ar_has_attr_dsa45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_HAS_ATTR_DSA45));
                 if stock_method(m_dsa, rb_intern(c"respond_to_missing?".as_ptr()), b"active_record_bang.rb") {
                     install_own_hook(m_dsa, m_dsa, false, false, b"respond_to_missing?\0", rubun_ar_dsa_rtm49 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_DSA_RTM49));
                 }
@@ -18414,11 +18970,11 @@ pub unsafe fn install() {
             if stock_method(C_AR_BASE44, id_ha53, b"active_record/connection.rb")
                 || stock_method(C_AR_BASE44, id_ha53, b"active_record/base.rb")
             {
-                install_own_hook(C_AR_BASE44, C_AR_BASE44, false, false, b"has_attribute?\0", rubun_ar_has_attr_base45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_HAS_ATTR_BASE45));
+                install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"has_attribute?\0", rubun_ar_has_attr_base45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_HAS_ATTR_BASE45));
             }
             let sc_base = rb_singleton_class(C_AR_BASE44);
             if stock_method(sc_base, rb_intern(c"_rh_direct_hydration_blocked?".as_ptr()), b"active_record_bang.rb") {
-                install_own_hook(sc_base, C_AR_BASE44, true, false, b"_rh_direct_hydration_blocked?\0", rubun_ar_direct_blocked45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_DIRECT_BLOCKED45));
+                install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"_rh_direct_hydration_blocked?\0", rubun_ar_direct_blocked45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_DIRECT_BLOCKED45));
             }
         }
     }
@@ -18432,13 +18988,13 @@ pub unsafe fn install() {
                 install_own_hook(C_SAFE_STRING, C_SAFE_STRING, false, false, b"initialize\0", rubun_ss_init52 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_SS_INIT52));
             }
             if stock_method(C_SAFE_STRING, rb_intern(c"<<".as_ptr()), b"active_support_core_ext.rb") {
-                install_own_hook(C_SAFE_STRING, C_SAFE_STRING, false, false, b"<<\0", rubun_ss_lshift45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SS_LSHIFT45));
+                install_own_hook_fast(C_SAFE_STRING, C_SAFE_STRING, false, false, b"<<\0", rubun_ss_lshift45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SS_LSHIFT45));
             }
             if stock_method(C_SAFE_STRING, rb_intern(c"html_safe".as_ptr()), b"active_support_core_ext.rb") {
-                install_own_hook(C_SAFE_STRING, C_SAFE_STRING, false, false, b"html_safe\0", rubun_ss_html_safe45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_SS_HTML_SAFE45));
+                install_own_hook_fast(C_SAFE_STRING, C_SAFE_STRING, false, false, b"html_safe\0", rubun_ss_html_safe45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_SS_HTML_SAFE45));
             }
             if stock_method(rb_cString, rb_intern(c"html_safe".as_ptr()), b"active_support_core_ext.rb") {
-                install_own_hook(rb_cString, rb_cString, false, false, b"html_safe\0", rubun_str_html_safe45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_STR_HTML_SAFE45));
+                install_own_hook_fast(rb_cString, rb_cString, false, false, b"html_safe\0", rubun_str_html_safe45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_STR_HTML_SAFE45));
             }
         }
         // W52-4a: ActionController::Current thread-local accessors (`thread_state.rb`)
@@ -18473,7 +19029,7 @@ pub unsafe fn install() {
         if !nil_p(M_VIEW_HELPERS32) {
             let sc_vh = rb_singleton_class(M_VIEW_HELPERS32);
             if stock_method(sc_vh, rb_intern(c"content_tag_name".as_ptr()), b"action_view/view_helpers.rb") {
-                install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"content_tag_name\0", rubun_vh_tag_name45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_TAG_NAME45));
+                install_own_hook_fast(sc_vh, M_VIEW_HELPERS32, true, false, b"content_tag_name\0", rubun_vh_tag_name45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_TAG_NAME45));
             }
             if stock_method(sc_vh, rb_intern(c"content_tag".as_ptr()), b"action_view/view_helpers.rb") {
                 install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"content_tag\0", rubun_vh_content_tag45 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_CONTENT_TAG45));
@@ -18487,7 +19043,7 @@ pub unsafe fn install() {
             if stock_method(sc_vh, rb_intern(c"sanitize_to_id".as_ptr()), b"action_view/view_helpers_ext.rb")
                 || stock_method(sc_vh, rb_intern(c"sanitize_to_id".as_ptr()), b"action_view_sanitize_to_id_cruby.rb")
             {
-                install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"sanitize_to_id\0", rubun_vh_sanitize_id45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_SANITIZE_ID45));
+                install_own_hook_fast(sc_vh, M_VIEW_HELPERS32, true, false, b"sanitize_to_id\0", rubun_vh_sanitize_id45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_SANITIZE_ID45));
             }
         }
     }
@@ -18531,7 +19087,7 @@ pub unsafe fn install() {
     if !fast_skipped("w46_vh") && !nil_p(M_VIEW_HELPERS32) {
         let sc_vh = rb_singleton_class(M_VIEW_HELPERS32);
         if stock_method(sc_vh, rb_intern(c"nested_tag_attr".as_ptr()), b"action_view/view_helpers.rb") {
-            install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"nested_tag_attr\0", rubun_vh_nested_attr46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_NESTED_ATTR46));
+            install_own_hook_fast(sc_vh, M_VIEW_HELPERS32, true, false, b"nested_tag_attr\0", rubun_vh_nested_attr46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_NESTED_ATTR46));
         }
         if !nil_p(C_SAFE_STRING)
             && (stock_method(sc_vh, rb_intern(c"safe_join".as_ptr()), b"action_view_safe_buffer.rb")
@@ -20318,19 +20874,21 @@ unsafe fn install_wave47_fastpaths() {
             let c_rel = rb_const_get_at(M_ACTIVE_RECORD32, id_rel);
             if rb_type_p(c_rel, RUBY_T_CLASS) {
                 if stock_method(c_rel, rb_intern(c"coded_column?".as_ptr()), b"active_record/relation.rb") {
-                    install_own_hook(c_rel, c_rel, false, false, b"coded_column?\0", rubun_rel_coded_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_CODED47));
+                    install_own_hook_fast(c_rel, c_rel, false, false, b"coded_column?\0", rubun_rel_coded_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_CODED47));
                 }
                 if stock_method(c_rel, rb_intern(c"enum_column?".as_ptr()), b"active_record/relation.rb") {
-                    install_own_hook(c_rel, c_rel, false, false, b"enum_column?\0", rubun_rel_enum_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_ENUM47));
+                    install_own_hook_fast(c_rel, c_rel, false, false, b"enum_column?\0", rubun_rel_enum_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_ENUM47));
                 }
                 if stock_method(c_rel, rb_intern(c"boolean_column?".as_ptr()), b"active_record/relation.rb") {
-                    install_own_hook(c_rel, c_rel, false, false, b"boolean_column?\0", rubun_rel_bool_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_BOOL47));
+                    install_own_hook_fast(c_rel, c_rel, false, false, b"boolean_column?\0", rubun_rel_bool_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_BOOL47));
                 }
                 if stock_method(c_rel, rb_intern(c"integer_column?".as_ptr()), b"active_record/relation.rb") {
-                    install_own_hook(c_rel, c_rel, false, false, b"integer_column?\0", rubun_rel_int_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT47));
+                    install_own_hook_fast(c_rel, c_rel, false, false, b"integer_column?\0", rubun_rel_int_col47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT47));
                 }
-                if stock_method(c_rel, rb_intern(c"list_predicate".as_ptr()), b"active_record/relation.rb") {
-                    install_own_hook(c_rel, c_rel, false, false, b"list_predicate\0", rubun_rel_list_pred47 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_LIST_PRED47));
+                if stock_method(c_rel, rb_intern(c"list_predicate".as_ptr()), b"active_record/relation.rb")
+                    || stock_method(c_rel, rb_intern(c"list_predicate".as_ptr()), b"active_record_relation_ext.rb")
+                {
+                    install_own_hook_fast(c_rel, c_rel, false, false, b"list_predicate\0", rubun_rel_list_pred47 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_LIST_PRED47));
                 }
                 let sc_rel = rb_singleton_class(c_rel);
                 if !nil_p(C_AR_COLLECTION_PROXY47)
@@ -20347,7 +20905,7 @@ unsafe fn install_wave47_fastpaths() {
         if !fast_skipped("w47_model_aref")
             && stock_method(C_AR_BASE44, rb_intern(c"read_attribute".as_ptr()), b"active_record/connection.rb")
         {
-            install_own_hook(C_AR_BASE44, C_AR_BASE44, false, false, b"read_attribute\0", rubun_ar_read_attribute47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_READ_ATTR47));
+            install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"read_attribute\0", rubun_ar_read_attribute47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_READ_ATTR47));
         }
 
         let mut models: Vec<VALUE> = Vec::new();
@@ -20375,7 +20933,7 @@ unsafe fn install_wave47_fastpaths() {
                                 || fb.starts_with(b"app/models/")
                             {
                                 let mut slot: VALUE = QNIL;
-                                install_own_hook(cls, cls, false, false, b"[]\0", rubun_ar_model_aref47 as *const c_void, 1, &mut slot as *mut VALUE);
+                                install_own_hook_fast(cls, cls, false, false, b"[]\0", rubun_ar_model_aref47 as *const c_void, 1, &mut slot as *mut VALUE);
                                 if !nil_p(slot) {
                                     orig_aref_map.insert(cls, slot);
                                 }
@@ -20422,7 +20980,7 @@ unsafe fn install_wave47_fastpaths() {
                         C_AD_FLASH47 = c_fl;
                         rubun_gc_pin(C_AD_FLASH47);
                     }
-                    install_own_hook(c_fl, c_fl, false, false, b"[]\0", rubun_flash_aref47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_FLASH_AREF47));
+                    install_own_hook_fast(c_fl, c_fl, false, false, b"[]\0", rubun_flash_aref47 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_FLASH_AREF47));
                 }
             }
         }
@@ -21832,13 +22390,13 @@ unsafe fn install_wave48_fastpaths() {
     if !fast_skipped("w48_sanitize_sql") && !nil_p(C_AR_BASE44) {
         let sc_base = rb_singleton_class(C_AR_BASE44);
         if stock_method(sc_base, rb_intern(c"_sanitize_sql_named".as_ptr()), b"active_record_bang.rb") {
-            install_own_hook(sc_base, C_AR_BASE44, true, false, b"_sanitize_sql_named\0", rubun_ar_sanitize_sql_named48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_NAMED48));
+            install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"_sanitize_sql_named\0", rubun_ar_sanitize_sql_named48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_NAMED48));
         }
         if stock_method(sc_base, rb_intern(c"sanitize_sql".as_ptr()), b"active_record_bang.rb") {
-            install_own_hook(sc_base, C_AR_BASE44, true, false, b"sanitize_sql\0", rubun_ar_sanitize_sql48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL48));
+            install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"sanitize_sql\0", rubun_ar_sanitize_sql48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL48));
         }
         if stock_method(sc_base, rb_intern(c"sanitize_sql_array".as_ptr()), b"active_record_bang.rb") {
-            install_own_hook(sc_base, C_AR_BASE44, true, false, b"sanitize_sql_array\0", rubun_ar_sanitize_sql_ary48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL_ARY48));
+            install_own_hook_fast(sc_base, C_AR_BASE44, true, false, b"sanitize_sql_array\0", rubun_ar_sanitize_sql_ary48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_SANITIZE_SQL_ARY48));
         }
     }
 
@@ -21851,32 +22409,32 @@ unsafe fn install_wave48_fastpaths() {
                 if !fast_skipped("w48_sanitize_sql")
                     && stock_method(c_rel, rb_intern(c"substitute_named_binds".as_ptr()), b"active_record_relation_ext.rb")
                 {
-                    install_own_hook(c_rel, c_rel, false, false, b"substitute_named_binds\0", rubun_rel_subst_named_binds48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_SUBST_NAMED48));
+                    install_own_hook_fast(c_rel, c_rel, false, false, b"substitute_named_binds\0", rubun_rel_subst_named_binds48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_SUBST_NAMED48));
                 }
                 if !fast_skipped("w48_relation") {
                     if stock_method(c_rel, rb_intern(c"uuid_query_column?".as_ptr()), b"active_record/relation.rb") {
-                        install_own_hook(c_rel, c_rel, false, false, b"uuid_query_column?\0", rubun_rel_uuid_qcol48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_UUID_QCOL48));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"uuid_query_column?\0", rubun_rel_uuid_qcol48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_UUID_QCOL48));
                     }
                     if stock_method(c_rel, rb_intern(c"integer_query_limit".as_ptr()), b"active_record/relation.rb") {
-                        install_own_hook(c_rel, c_rel, false, false, b"integer_query_limit\0", rubun_rel_int_lim48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT_LIM48));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"integer_query_limit\0", rubun_rel_int_lim48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT_LIM48));
                     }
                     if stock_method(c_rel, rb_intern(c"cast_schema_value".as_ptr()), b"active_record/relation.rb") {
-                        install_own_hook(c_rel, c_rel, false, true, b"cast_schema_value\0", rubun_rel_cast_schema_val48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_CAST_SCHEMA48));
+                        install_own_hook_fast(c_rel, c_rel, false, true, b"cast_schema_value\0", rubun_rel_cast_schema_val48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_CAST_SCHEMA48));
                     }
                     if stock_method(c_rel, rb_intern(c"value_predicate".as_ptr()), b"active_record/relation.rb") {
-                        install_own_hook(c_rel, c_rel, false, false, b"value_predicate\0", rubun_rel_value_pred48 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_VALUE_PRED48));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"value_predicate\0", rubun_rel_value_pred48 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_VALUE_PRED48));
                     }
                     if !fast_skipped("w50_where_args")
                         && (stock_method(c_rel, rb_intern(c"where_args!".as_ptr()), b"active_record/relation.rb")
                             || stock_method(c_rel, rb_intern(c"where_args!".as_ptr()), b"active_record_relation_ext.rb"))
                     {
-                        install_own_hook(c_rel, c_rel, false, false, b"where_args!\0", rubun_rel_where_args50 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_WHERE_ARGS50));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"where_args!\0", rubun_rel_where_args50 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_WHERE_ARGS50));
                     }
                     if !fast_skipped("w51_add_cond")
                         && (stock_method(c_rel, rb_intern(c"add_condition".as_ptr()), b"active_record/relation.rb")
                             || stock_method(c_rel, rb_intern(c"add_condition".as_ptr()), b"active_record_relation_ext.rb"))
                     {
-                        install_own_hook(c_rel, c_rel, false, false, b"add_condition\0", rubun_rel_add_condition51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_ADD_COND51));
+                        install_own_hook_fast(c_rel, c_rel, false, false, b"add_condition\0", rubun_rel_add_condition51 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_REL_ADD_COND51));
                     }
                     // Wave 51: Enable Relation fastpath in `_association_proxy` when `_attach_association_owner` is stock
                     IV_REL_ASSOC_OWNER51 = rb_intern(c"@__assoc_owner".as_ptr());
@@ -21914,10 +22472,10 @@ unsafe fn install_wave48_fastpaths() {
                         && stock_method(c_ap, rb_intern(c"loaded?".as_ptr()), b"active_record_bang.rb")
                     {
                         install_own_hook(c_ap, c_ap, false, true, b"initialize\0", rubun_ap_init48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_AP_INIT48));
-                        install_own_hook(c_ap, c_ap, false, false, b"loaded?\0", rubun_ap_loaded48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_LOADED48));
-                        install_own_hook(c_ap, c_ap, false, false, b"target\0", rubun_ap_target48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_TARGET48));
-                        install_own_hook(c_ap, c_ap, false, false, b"target=\0", rubun_ap_set_target48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AP_SET_TARGET48));
-                        install_own_hook(c_ap, c_ap, false, false, b"reset\0", rubun_ap_reset48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_RESET48));
+                        install_own_hook_fast(c_ap, c_ap, false, false, b"loaded?\0", rubun_ap_loaded48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_LOADED48));
+                        install_own_hook_fast(c_ap, c_ap, false, false, b"target\0", rubun_ap_target48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_TARGET48));
+                        install_own_hook_fast(c_ap, c_ap, false, false, b"target=\0", rubun_ap_set_target48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AP_SET_TARGET48));
+                        install_own_hook_fast(c_ap, c_ap, false, false, b"reset\0", rubun_ap_reset48 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AP_RESET48));
                         if !nil_p(C_AR_BASE44) && stock_method(C_AR_BASE44, ID_ASSOCIATION48, b"active_record_bang.rb") {
                             ASSOC_EPOCH48 = rubun_epoch_for_id(ID_ASSOCIATION48);
                             ASSOC_FAST_OK48 = true;
