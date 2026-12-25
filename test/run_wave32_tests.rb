@@ -3225,6 +3225,24 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq(Encoding::UTF_8, sp50.encoding, "W50-P6b String.new upgraded cleanly to UTF-8")
   assert_eq(55, W35Fixture.w50_call_fixed10, "W50-P1 10-arg fixed_sig AOT call")
   assert_eq(55, W35Fixture.w50_fixed10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), "W50-P1 10-arg fixed_sig Ruby call")
+
+  # Wave 50 P1 regression: standalone 1-method bundle without NativeKernel/ERB roots
+  # compiled without `--yjit` must still patch > 0 methods under `ruby --yjit`.
+  Dir.mktmpdir("rubun_w50_smoke") do |sdir|
+    greeter_rb = File.join(sdir, "greeter.rb")
+    File.write(greeter_rb, "class W50SmokeGreeter\n  def self.hello(name)\n    \"hello \#{name}\"\n  end\nend\n")
+    ext = RbConfig::CONFIG["DLEXT"] || "so"
+    smoke_so = File.join(sdir, "w50_smoke_aot.#{ext}")
+    ok_compile = system(COMPILER, "compile", "--patch-bundle", "--split-parts", "1",
+                        "--bundle-name", "w50_smoke_aot", greeter_rb, "-o", smoke_so,
+                        out: File::NULL, err: File::NULL)
+    assert_true(ok_compile, "W50-P1 standalone smoke bundle compiles")
+    if ok_compile
+      smoke_out = IO.popen([RbConfig.ruby, "--yjit", "-r", greeter_rb, "-r", smoke_so, "-e",
+                            'n = Rubun.activate_aot!; print "#{n}|#{W50SmokeGreeter.hello("world")}"'], &:read)
+      assert_eq("1|hello world", smoke_out, "W50-P1 standalone bundle patches > 0 methods under ruby --yjit")
+    end
+  end
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
