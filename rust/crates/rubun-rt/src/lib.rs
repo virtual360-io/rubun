@@ -39,6 +39,7 @@ pub use fast_wave14::{RubunArIC, rubun_ar_ic_call, rubun_ar_ic_call_public};
 pub use fast_wave15::{rubun_aot_in_time_zone_to_date, rubun_aot_localize_numeric};
 pub use fast_wave32::{
     RubunDataKwCache, rubun_ar_date_ivar_read47, rubun_ar_ts_call_iso8601_49,
+    rubun_ar_ts_call_iso8601_safe52,
     rubun_ar_ts_iso8601_49, rubun_ar_ts_ivar_read45,
     rubun_as_blank_p_aot, rubun_as_presence_aot, rubun_as_present_p_aot, rubun_assoc_loaded_p48,
     rubun_data_new_kw, rubun_empty_frozen_hash48, rubun_hash_keys_flat47, rubun_hash_pairs_flat47,

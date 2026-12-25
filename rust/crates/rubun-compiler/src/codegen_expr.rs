@@ -656,6 +656,9 @@ impl<'a> Codegen<'a> {
             };
         }
         if let Some(an) = node.as_and_node() {
+            if let Some(fast) = self.try_emit_safe_nav_iso8601_and52(ctx, &an) {
+                return fast;
+            }
             let t = self.next_tmp();
             let l = self.emit_expr(ctx, &an.left());
             let _ = writeln!(ctx.out, "    let mut {}: VALUE = {};\n    if rtest({}) {{", t, l, t);
@@ -1248,10 +1251,194 @@ impl<'a> Codegen<'a> {
         format!("rtest({})", self.emit_expr(ctx, node))
     }
 
+    /// Wave 52: Zero-`Time`/zero-`Date`-alloc match for `(__tmp = obj.<ts_or_date_col>) && __tmp.iso8601(0|3)`
+    /// when `__tmp` is read/written strictly once in the enclosing method.
+    fn try_emit_safe_nav_iso8601_and52(&mut self, ctx: &mut Ctx, an: &ruby_prism::AndNode<'a>) -> Option<String> {
+        if self.sema.ts_or_date_reader_names.is_empty() {
+            return None;
+        }
+        let rcall = an.right().as_call_node()?;
+        let rnm = cid_str(&rcall.name());
+        if !matches!(rnm, "iso8601" | "xmlschema") || rcall.block().is_some() || rcall.is_safe_navigation() {
+            return None;
+        }
+        let prec: i32 = match rcall.arguments() {
+            None => 0,
+            Some(a) => {
+                let av: Vec<Node<'a>> = a.arguments().iter().collect();
+                if av.len() == 1 {
+                    av[0].as_integer_node()
+                        .and_then(|inod| integer_to_i64(&inod.value()))
+                        .and_then(|v| if v == 0 || v == 3 { Some(v as i32) } else { None })?
+                } else {
+                    return None;
+                }
+            }
+        };
+        let rrecv_lv = rcall.receiver()?.as_local_variable_read_node()?;
+        let lv_name = cid_str(&rrecv_lv.name());
+        if ctx.captured_map.contains_key(lv_name) {
+            return None;
+        }
+        // Unwrap `(__tmp = obj.col)` (either ParenthesesNode -> StatementsNode(1) -> LocalVariableWriteNode, or direct LocalVariableWriteNode)
+        let lnode = an.left();
+        let lvw = if let Some(w) = lnode.as_local_variable_write_node() {
+            w
+        } else if let Some(pn) = lnode.as_parentheses_node() {
+            let st = pn.body()?.as_statements_node()?;
+            let mut bi = st.body().iter();
+            let first = bi.next()?;
+            if bi.next().is_some() {
+                return None;
+            }
+            first.as_local_variable_write_node()?
+        } else {
+            return None;
+        };
+        if cid_str(&lvw.name()) != lv_name {
+            return None;
+        }
+        let inner = lvw.value().as_call_node()?;
+        if inner.arguments().is_none() && inner.block().is_none() && !inner.is_safe_navigation() {
+            let mname = cid_str(&inner.name());
+            if !self.sema.ts_or_date_reader_names.contains(mname) {
+                return None;
+            }
+            // Verify `lv_name` is strictly single-use (1 read + 1 write) in the method body.
+            let mi = self.method_info(ctx)?;
+            let body = mi.def_node.body()?;
+            struct SingleUseCheck<'s> {
+                target: &'s str,
+                reads: usize,
+                writes: usize,
+            }
+            impl<'pr, 's> ruby_prism::Visit<'pr> for SingleUseCheck<'s> {
+                fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+                    if cid_str(&n.name()) == self.target {
+                        self.reads += 1;
+                    }
+                }
+                fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+                    if cid_str(&n.name()) == self.target {
+                        self.writes += 1;
+                    }
+                    ruby_prism::visit_local_variable_write_node(self, n);
+                }
+                fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+                    if cid_str(&n.name()) == self.target {
+                        self.writes += 1;
+                    }
+                }
+            }
+            let mut chk = SingleUseCheck { target: lv_name, reads: 0, writes: 0 };
+            ruby_prism::Visit::visit(&mut chk, &body);
+            if chk.reads != 1 || chk.writes != 1 {
+                return None;
+            }
+            let obj_expr = match inner.receiver() {
+                Some(r) => self.emit_expr(ctx, &r),
+                None => ctx.self_expr.clone(),
+            };
+            let obj_v = self.bind_tmp(ctx, &obj_expr);
+            let mid = self.intern_id(mname);
+            let t = self.next_tmp();
+            let _ = writeln!(
+                ctx.out,
+                "    let {t}: VALUE = rubun_ar_ts_call_iso8601_safe52({obj_v}, {mid}, {prec});"
+            );
+            return Some(t);
+        }
+        None
+    }
+
     fn emit_case_node(&mut self, ctx: &mut Ctx, node: &CaseNode<'a>) -> String {
         let t = self.next_tmp();
         let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", t);
         let pred = node.predicate().map(|p| self.emit_expr(ctx, &p));
+
+        // Wave 52: O(1) Rust byte-slice `match` jump-table for all-UTF8-String-literal `case` (>= 4 literals).
+        if let Some(ref p) = pred {
+            let mut all_utf8_str = true;
+            let mut total_lits: usize = 0;
+            let mut arms: Vec<(Vec<Vec<u8>>, Option<Node<'a>>)> = Vec::new();
+            for w_node in node.conditions().iter() {
+                let Some(w) = w_node.as_when_node() else {
+                    all_utf8_str = false;
+                    break;
+                };
+                let mut lits = Vec::new();
+                for cond in w.conditions().iter() {
+                    if let Some(sn) = cond.as_string_node() {
+                        let b = sn.unescaped();
+                        if std::str::from_utf8(b).is_ok() {
+                            lits.push(b.to_vec());
+                            total_lits += 1;
+                            continue;
+                        }
+                    }
+                    all_utf8_str = false;
+                    break;
+                }
+                if !all_utf8_str {
+                    break;
+                }
+                arms.push((lits, w.statements().map(|s| s.as_node())));
+            }
+            if all_utf8_str && total_lits >= 4 {
+                let id_eqq = self.intern_id("===");
+                let arm_v = self.next_tmp();
+                let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(total_lits);
+                let mut fb_entries: Vec<(String, usize)> = Vec::with_capacity(total_lits);
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {arm_v}: i32 = if exact_str_p({p}) && rb_method_basic_definition_p(rb_cString, {id_eqq}) != 0 && (string_encoding_index({p}) == rb_utf8_encindex() || string_encoding_index({p}) == rb_usascii_encindex()) {{"
+                );
+                let _ = writeln!(
+                    ctx.out,
+                    "        match core::slice::from_raw_parts(rstring_ptr({p}), rstring_len({p}) as usize) {{"
+                );
+                for (ai, (lits, _)) in arms.iter().enumerate() {
+                    let mut uniq_lits: Vec<&[u8]> = Vec::new();
+                    for lit in lits {
+                        let fstr = self.intern_fstr(lit);
+                        fb_entries.push((fstr, ai));
+                        if seen.insert(lit.clone()) {
+                            uniq_lits.push(lit.as_slice());
+                        }
+                    }
+                    if !uniq_lits.is_empty() {
+                        let pats: Vec<String> = uniq_lits.iter().map(|b| Self::rs_bytes(b)).collect();
+                        let _ = writeln!(ctx.out, "            {} => {}i32,", pats.join(" | "), ai);
+                    }
+                }
+                ctx.out.push_str("            _ => -1i32,\n        }\n    } else {\n");
+                let _ = writeln!(ctx.out, "        let mut _fb_arm: i32 = -1i32;");
+                for (fstr, ai) in &fb_entries {
+                    let _ = writeln!(
+                        ctx.out,
+                        "        if _fb_arm < 0 && rtest(rubun_case_eq({fstr}, {p})) {{ _fb_arm = {ai}i32; }}"
+                    );
+                }
+                ctx.out.push_str("        _fb_arm\n    };\n");
+                let _ = writeln!(ctx.out, "    match {arm_v} {{");
+                for (ai, (_, stmts_opt)) in arms.iter().enumerate() {
+                    let _ = writeln!(ctx.out, "        {ai}i32 => {{");
+                    if let Some(s) = stmts_opt {
+                        let v = self.emit_expr(ctx, s);
+                        let _ = writeln!(ctx.out, "            {t} = {v};");
+                    }
+                    ctx.out.push_str("        }\n");
+                }
+                ctx.out.push_str("        _ => {\n");
+                if let Some(ec) = node.else_clause() {
+                    let v = self.emit_expr(ctx, &ec.as_node());
+                    let _ = writeln!(ctx.out, "            {t} = {v};");
+                }
+                ctx.out.push_str("        }\n    }\n");
+                return t;
+            }
+        }
+
         let done_lbl = self.next_label("case_done");
         let _ = writeln!(ctx.out, "    {}: {{", done_lbl);
         for w_node in node.conditions().iter() {
@@ -2761,9 +2948,14 @@ impl<'a> Codegen<'a> {
                             let obj_v = self.bind_tmp(ctx, &obj_expr);
                             let mid = self.intern_id(mname);
                             let t = self.next_tmp();
+                            let helper = if node.is_safe_navigation() {
+                                "rubun_ar_ts_call_iso8601_safe52"
+                            } else {
+                                "rubun_ar_ts_call_iso8601_49"
+                            };
                             let _ = writeln!(
                                 ctx.out,
-                                "    let {t}: VALUE = rubun_ar_ts_call_iso8601_49({obj_v}, {mid}, {prec});"
+                                "    let {t}: VALUE = {helper}({obj_v}, {mid}, {prec});"
                             );
                             return Some(t);
                         }

@@ -1067,6 +1067,13 @@ impl<'a> Sema<'a> {
                             })
                     {
                         self.native_ops += 5;
+                    } else if matches!(nm, "iso8601" | "xmlschema")
+                        && argc <= 1
+                        && n.block().is_none()
+                        && n.receiver().is_some_and(|r| r.as_local_variable_read_node().is_some())
+                        && !self.ts_or_date_readers.is_empty()
+                    {
+                        self.native_ops += 5;
                     } else if n.receiver().is_some() && is_builtin_fast_name(nm) {
                         self.native_ops += 3;
                     } else if static_aot_target || self.pure_aot.contains(nm) {
@@ -3287,6 +3294,106 @@ fn single_memo_ivar_name(def_node: &DefNode<'_>) -> Option<String> {
 /// - Pattern A (checked column getter): `_missing_attribute(:col) if @guard; @val` -> `(guard, val, false, Some("col"))`
 ///   or generic `<anything> if @guard; @val` -> `(guard, val, false, None)`
 /// - Pattern B (cached association getter): `return @cache if @loaded; ...` -> `(loaded, cache, true, None)`
+/// Matches both `_missing_attribute(:col) if @__unloaded_columns` and
+/// `_missing_attribute(:col) if @__unloaded_columns && @__unloaded_columns.include?(:col)`.
+fn extract_unloaded_col_guard(ifn: &ruby_prism::IfNode<'_>) -> Option<String> {
+    if ifn.subsequent().is_some() {
+        return None;
+    }
+    let pred = ifn.predicate();
+    let pred_col: Option<String> = if let Some(iv) = pred.as_instance_variable_read_node() {
+        if cid_str(&iv.name()) != "@__unloaded_columns" {
+            return None;
+        }
+        None
+    } else if let Some(and_n) = pred.as_and_node() {
+        let liv = and_n.left().as_instance_variable_read_node()?;
+        if cid_str(&liv.name()) != "@__unloaded_columns" {
+            return None;
+        }
+        let rcall = and_n.right().as_call_node()?;
+        if cid_str(&rcall.name()) != "include?" || rcall.block().is_some() || rcall.is_safe_navigation() {
+            return None;
+        }
+        let rrecv = rcall.receiver()?.as_instance_variable_read_node()?;
+        if cid_str(&rrecv.name()) != "@__unloaded_columns" {
+            return None;
+        }
+        let rargs = rcall.arguments()?;
+        let mut rai = rargs.arguments().iter();
+        let ra0 = rai.next()?;
+        if rai.next().is_some() {
+            return None;
+        }
+        let rsym = ra0.as_symbol_node()?;
+        Some(std::str::from_utf8(rsym.unescaped()).ok()?.to_string())
+    } else {
+        return None;
+    };
+
+    let then_stmts = ifn.statements()?;
+    let mut ti = then_stmts.body().iter();
+    let t0 = ti.next()?;
+    if ti.next().is_some() {
+        return None;
+    }
+    let call = t0.as_call_node()?;
+    if call.receiver().is_some()
+        || cid_str(&call.name()) != "_missing_attribute"
+        || call.block().is_some()
+    {
+        return None;
+    }
+    let args = call.arguments()?;
+    let mut ai = args.arguments().iter();
+    let a0 = ai.next()?;
+    if ai.next().is_some() {
+        return None;
+    }
+    let sym = a0.as_symbol_node()?;
+    let col = std::str::from_utf8(sym.unescaped()).ok()?.to_string();
+    if let Some(ref pcol) = pred_col {
+        if pcol != &col {
+            return None;
+        }
+    }
+    Some(col)
+}
+
+/// Unwraps optional `if @raw.nil?; nil; else <inner>; end` wrapper around a DB time/date parse expression,
+/// returning `(Some(inner_expr), Some(checked_raw_ivar_name))` when wrapped, else `(None, None)`.
+fn unwrap_nil_raw_guard<'a>(expr: &Node<'a>) -> (Option<Node<'a>>, Option<String>) {
+    if let Some(ifn) = expr.as_if_node() {
+        if let Some(pred_call) = ifn.predicate().as_call_node() {
+            if cid_str(&pred_call.name()) == "nil?"
+                && pred_call.arguments().is_none()
+                && pred_call.block().is_none()
+                && !pred_call.is_safe_navigation()
+            {
+                if let Some(raw_iv_node) = pred_call.receiver().and_then(|r| r.as_instance_variable_read_node()) {
+                    let then_is_nil = if let Some(ts) = ifn.statements() {
+                        let mut ti = ts.body().iter();
+                        matches!((ti.next(), ti.next()), (Some(n), None) if n.as_nil_node().is_some())
+                    } else {
+                        true
+                    };
+                    if then_is_nil {
+                        if let Some(else_node) = ifn.subsequent().and_then(|s| s.as_else_node()) {
+                            if let Some(es) = else_node.statements() {
+                                let mut ei = es.body().iter();
+                                if let (Some(e0), None) = (ei.next(), ei.next()) {
+                                    return (Some(e0), Some(cid_string(raw_iv_node.name())));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
 fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, bool, Option<String>)> {
     if let Some(recv) = def_node.receiver() {
         if recv.as_self_node().is_none() {
@@ -3325,6 +3432,16 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
     if ifn.subsequent().is_some() {
         return None;
     }
+
+    // Pattern A2 (Wave 52): `_missing_attribute(:col) if @__unloaded_columns [&& @__unloaded_columns.include?(:col)]; @val`
+    if !has_third {
+        if let Some(val_iv) = second.as_instance_variable_read_node() {
+            if let Some(col) = extract_unloaded_col_guard(&ifn) {
+                return Some(("@__unloaded_columns".to_string(), cid_string(val_iv.name()), false, Some(col)));
+            }
+        }
+    }
+
     let guard_iv = cid_string(ifn.predicate().as_instance_variable_read_node()?.name());
 
     // Pattern B: `return @cache if @loaded; ...`
@@ -3347,41 +3464,16 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
     // Pattern A: `<anything> if @guard; @val` (exactly 2 statements)
     if !has_third {
         if let Some(val_iv) = second.as_instance_variable_read_node() {
-            let mut missing_col: Option<String> = None;
-            if guard_iv == "@__unloaded_columns" {
-                if let Some(then_stmts) = ifn.statements() {
-                    let mut ti = then_stmts.body().iter();
-                    if let (Some(t0), None) = (ti.next(), ti.next()) {
-                        if let Some(call) = t0.as_call_node() {
-                            if call.receiver().is_none()
-                                && cid_str(&call.name()) == "_missing_attribute"
-                                && call.block().is_none()
-                            {
-                                if let Some(args) = call.arguments() {
-                                    let mut ai = args.arguments().iter();
-                                    if let (Some(a0), None) = (ai.next(), ai.next()) {
-                                        if let Some(sym) = a0.as_symbol_node() {
-                                            if let Ok(s) = std::str::from_utf8(sym.unescaped()) {
-                                                missing_col = Some(s.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return Some((guard_iv, cid_string(val_iv.name()), false, missing_col));
+            return Some((guard_iv, cid_string(val_iv.name()), false, None));
         }
     }
 
     None
 }
 
-/// Wave 45-8: Match standalone timestamp getter pattern:
-///   `_missing_attribute(:col) if @__unloaded_columns` (optional)
-///   `ActiveSupport.present_db(@__t_col ||= ActiveSupport.parse_db_time(@col_raw))`
+/// Wave 45-8 + Wave 52: Match standalone timestamp getter pattern:
+///   `_missing_attribute(:col) if @__unloaded_columns [&& @__unloaded_columns.include?(:col)]` (optional)
+///   `[if @col_raw.nil?; nil; else] ActiveSupport.present_db(@__t_col ||= ActiveSupport.parse_db_time(@col_raw)) [end]`
 /// Returns `Some((Option<col_sym_name>, cache_ivar_name, raw_ivar_name))`.
 fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String, String)> {
     if let Some(recv) = def_node.receiver() {
@@ -3417,39 +3509,15 @@ fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>,
         1 => (None, &nodes[0]),
         2 => {
             let ifn = nodes[0].as_if_node()?;
-            if ifn.subsequent().is_some() {
-                return None;
-            }
-            if cid_str(&ifn.predicate().as_instance_variable_read_node()?.name()) != "@__unloaded_columns" {
-                return None;
-            }
-            let then_stmts = ifn.statements()?;
-            let mut ti = then_stmts.body().iter();
-            let t0 = ti.next()?;
-            if ti.next().is_some() {
-                return None;
-            }
-            let call = t0.as_call_node()?;
-            if call.receiver().is_some()
-                || cid_str(&call.name()) != "_missing_attribute"
-                || call.block().is_some()
-            {
-                return None;
-            }
-            let args = call.arguments()?;
-            let mut ai = args.arguments().iter();
-            let a0 = ai.next()?;
-            if ai.next().is_some() {
-                return None;
-            }
-            let sym = a0.as_symbol_node()?;
-            let col = std::str::from_utf8(sym.unescaped()).ok()?.to_string();
+            let col = extract_unloaded_col_guard(&ifn)?;
             (Some(col), &nodes[1])
         }
         _ => return None,
     };
+    let (inner_opt, nil_checked_raw) = unwrap_nil_raw_guard(expr_node);
+    let inner_expr = inner_opt.as_ref().unwrap_or(expr_node);
     // Match `ActiveSupport.present_db(@__t_x ||= ActiveSupport.parse_db_time(@x_raw))`
-    let outer = expr_node.as_call_node()?;
+    let outer = inner_expr.as_call_node()?;
     if cid_str(&outer.name()) != "present_db" || outer.block().is_some() {
         return None;
     }
@@ -3494,12 +3562,17 @@ fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>,
         return None;
     }
     let raw_iv = cid_string(pa0.as_instance_variable_read_node()?.name());
+    if let Some(ref checked) = nil_checked_raw {
+        if checked != &raw_iv {
+            return None;
+        }
+    }
     Some((missing_col, cache_iv, raw_iv))
 }
 
-/// Wave 47-2c: Match standalone date column getter pattern:
-///   `_missing_attribute(:col) if @__unloaded_columns` (optional)
-///   `ActiveSupport.parse_db_date(@col_raw)`
+/// Wave 47-2c + Wave 52: Match standalone date column getter pattern:
+///   `_missing_attribute(:col) if @__unloaded_columns [&& @__unloaded_columns.include?(:col)]` (optional)
+///   `[if @col_raw.nil?; nil; else] ActiveSupport.parse_db_date(@col_raw) [end]`
 /// Returns `Some((Option<col_sym_name>, raw_ivar_name))`.
 fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String)> {
     if let Some(recv) = def_node.receiver() {
@@ -3535,38 +3608,14 @@ fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, Stri
         1 => (None, &nodes[0]),
         2 => {
             let ifn = nodes[0].as_if_node()?;
-            if ifn.subsequent().is_some() {
-                return None;
-            }
-            if cid_str(&ifn.predicate().as_instance_variable_read_node()?.name()) != "@__unloaded_columns" {
-                return None;
-            }
-            let then_stmts = ifn.statements()?;
-            let mut ti = then_stmts.body().iter();
-            let t0 = ti.next()?;
-            if ti.next().is_some() {
-                return None;
-            }
-            let call = t0.as_call_node()?;
-            if call.receiver().is_some()
-                || cid_str(&call.name()) != "_missing_attribute"
-                || call.block().is_some()
-            {
-                return None;
-            }
-            let args = call.arguments()?;
-            let mut ai = args.arguments().iter();
-            let a0 = ai.next()?;
-            if ai.next().is_some() {
-                return None;
-            }
-            let sym = a0.as_symbol_node()?;
-            let col = std::str::from_utf8(sym.unescaped()).ok()?.to_string();
+            let col = extract_unloaded_col_guard(&ifn)?;
             (Some(col), &nodes[1])
         }
         _ => return None,
     };
-    let parse_call = expr_node.as_call_node()?;
+    let (inner_opt, nil_checked_raw) = unwrap_nil_raw_guard(expr_node);
+    let inner_expr = inner_opt.as_ref().unwrap_or(expr_node);
+    let parse_call = inner_expr.as_call_node()?;
     if cid_str(&parse_call.name()) != "parse_db_date" || parse_call.block().is_some() {
         return None;
     }
@@ -3588,6 +3637,11 @@ fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, Stri
         return None;
     }
     let raw_iv = cid_string(pa0.as_instance_variable_read_node()?.name());
+    if let Some(ref checked) = nil_checked_raw {
+        if checked != &raw_iv {
+            return None;
+        }
+    }
     Some((missing_col, raw_iv))
 }
 
