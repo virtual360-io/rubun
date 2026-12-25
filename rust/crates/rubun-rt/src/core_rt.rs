@@ -942,18 +942,76 @@ impl RubunIvarCache {
 
 #[repr(C)]
 struct IvarProbe {
+    obj: VALUE,
+    sid: u32,
     target: ID,
     fields: *mut VALUE,
     cur: i32,
     found: i32,
     valid: bool,
+    skipped_oid: bool,
+    oid_val: VALUE,
+    visited_len: usize,
+    visited_keys: [ID; 256],
+    visited_idxs: [i32; 256],
+    visited_vals: [VALUE; 256],
 }
 
 unsafe extern "C" fn rubun_ivar_probe_cb(key: ID, val: VALUE, arg: VALUE) -> c_int {
     let ctx = &mut *(arg as *mut IvarProbe);
-    if ctx.cur >= 128 || *ctx.fields.offset(ctx.cur as isize) != val {
+    // Wave 55: Skip QUNDEF holes (removed ivars); safe in-bounds because rb_ivar_foreach
+    // guarantees this live ivar exists at some slot >= ctx.cur.
+    let mut undef_skips = 0;
+    while ctx.cur < 256 && undef_skips < 16 && *ctx.fields.offset(ctx.cur as isize) == QUNDEF {
+        ctx.cur += 1;
+        undef_skips += 1;
+    }
+    if ctx.cur >= 256 {
         ctx.valid = false;
         return ST_STOP;
+    }
+    let fv = *ctx.fields.offset(ctx.cur as isize);
+    if fv != val {
+        // Wave 55: Ruby 4.0 stores Object#object_id as a hidden SHAPE_OBJ_ID field inside
+        // RObject fields[] that rb_ivar_foreach skips. Detect it without mutating shape:
+        // only when fv is a Fixnum and calling rb_obj_id(obj) leaves shape_id unchanged and
+        // matches fv, and no earlier ivar coincidentally held the same Fixnum value.
+        if !ctx.skipped_oid && fixnum_p(fv) {
+            let oid = rb_obj_id(ctx.obj);
+            if rubun_obj_shape_id(ctx.obj) == ctx.sid && fv == oid {
+                for j in 0..ctx.visited_len {
+                    if ctx.visited_vals[j] == oid {
+                        ctx.valid = false;
+                        return ST_STOP;
+                    }
+                }
+                ctx.skipped_oid = true;
+                ctx.oid_val = oid;
+                ctx.cur += 1;
+                let mut post_skips = 0;
+                while ctx.cur < 256 && post_skips < 16 && *ctx.fields.offset(ctx.cur as isize) == QUNDEF {
+                    ctx.cur += 1;
+                    post_skips += 1;
+                }
+                if ctx.cur >= 256 || *ctx.fields.offset(ctx.cur as isize) != val {
+                    ctx.valid = false;
+                    return ST_STOP;
+                }
+            } else {
+                ctx.valid = false;
+                return ST_STOP;
+            }
+        } else {
+            ctx.valid = false;
+            return ST_STOP;
+        }
+    }
+    if ctx.visited_len < 256 {
+        let vi = ctx.visited_len;
+        ctx.visited_keys[vi] = key;
+        ctx.visited_idxs[vi] = ctx.cur;
+        ctx.visited_vals[vi] = val;
+        ctx.visited_len = vi + 1;
     }
     if key == ctx.target {
         ctx.found = ctx.cur;
@@ -972,18 +1030,26 @@ unsafe fn rubun_ivar_cache_put(ic: *mut RubunIvarCache, sid: u32, idx: i32) {
     (*ic).idx1 = idx;
 }
 
-const SHAPE_CACHE_CAP: usize = 16384;
+const SHAPE_CACHE_CAP: usize = 32768;
 #[derive(Clone, Copy)]
 struct ShapeCacheEntry {
     sid: u32,
     ivar_id: ID,
     idx: i32,
 }
+// Wave 55: Zero-initialized so this 512 KB table resides in .bss (sid == 0 never matches).
 static mut shape_ivar_cache: [ShapeCacheEntry; SHAPE_CACHE_CAP] = [ShapeCacheEntry {
     sid: 0,
     ivar_id: 0,
-    idx: -2,
+    idx: 0,
 }; SHAPE_CACHE_CAP];
+
+#[inline(always)]
+fn shape_cache_slot(sid: u32, ivar_id: ID) -> usize {
+    (((sid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((ivar_id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))) as usize
+        & (SHAPE_CACHE_CAP - 1)
+}
 
 unsafe fn rubun_ivar_try_cache_shape(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID) -> i32 {
     if special_const_p(obj) || !rb_type_p(obj, RUBY_T_OBJECT) {
@@ -993,9 +1059,7 @@ unsafe fn rubun_ivar_try_cache_shape(ic: *mut RubunIvarCache, obj: VALUE, ivar_i
     if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
         return -2;
     }
-    let slot = (((sid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        ^ ((ivar_id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))) as usize
-        & (SHAPE_CACHE_CAP - 1);
+    let slot = shape_cache_slot(sid, ivar_id);
     let sc = &mut shape_ivar_cache[slot];
     if sc.sid == sid && sc.ivar_id == ivar_id {
         if sc.idx >= -1 {
@@ -1005,24 +1069,79 @@ unsafe fn rubun_ivar_try_cache_shape(ic: *mut RubunIvarCache, obj: VALUE, ivar_i
         return -2;
     }
     let mut probe = IvarProbe {
+        obj,
+        sid,
         target: ivar_id,
         fields: robject_fields(obj),
         cur: 0,
         found: -1,
         valid: true,
+        skipped_oid: false,
+        oid_val: QUNDEF,
+        visited_len: 0,
+        visited_keys: [0; 256],
+        visited_idxs: [0; 256],
+        visited_vals: [0; 256],
     };
     rb_ivar_foreach(obj, rubun_ivar_probe_cb, &mut probe as *mut IvarProbe as VALUE);
     if !probe.valid {
+        let sc = &mut shape_ivar_cache[slot];
         sc.sid = sid;
         sc.ivar_id = ivar_id;
         sc.idx = -2;
         return -2;
     }
+    // Wave 55: Bulk-populate shape_ivar_cache for every ivar visited in this single walk.
+    for j in 0..probe.visited_len {
+        let k = probe.visited_keys[j];
+        let s = shape_cache_slot(sid, k);
+        let e = &mut shape_ivar_cache[s];
+        e.sid = sid;
+        e.ivar_id = k;
+        e.idx = probe.visited_idxs[j];
+    }
+    let sc = &mut shape_ivar_cache[slot];
     sc.sid = sid;
     sc.ivar_id = ivar_id;
     sc.idx = probe.found;
     rubun_ivar_cache_put(ic, sid, probe.found);
     probe.found
+}
+
+#[inline(never)]
+unsafe fn rubun_ivar_get_shape_slow(obj: VALUE, ivar_id: ID) -> VALUE {
+    let mut tmp = RubunIvarCache::new();
+    let idx = rubun_ivar_try_cache_shape(&mut tmp, obj, ivar_id);
+    if idx >= 0 {
+        return *robject_fields(obj).offset(idx as isize);
+    }
+    if idx == -1 {
+        return QNIL;
+    }
+    rb_attr_get(obj, ivar_id)
+}
+
+/// Wave 55: O(1) shape-cached ivar read for runtime C hooks (eliminates 50+ deep
+/// `rb_shape_get_iv_index` walks on large ActiveRecord models).
+#[inline]
+pub(crate) unsafe fn rubun_ivar_get_shape_fast(obj: VALUE, ivar_id: ID) -> VALUE {
+    if !special_const_p(obj) && rb_type_p(obj, RUBY_T_OBJECT) {
+        let sid = rubun_obj_shape_id(obj);
+        if sid != 0 && (sid & 0x0800_0000) == 0 && (sid & 0x001F_FFFF) != 0 {
+            let sc = &shape_ivar_cache[shape_cache_slot(sid, ivar_id)];
+            if sc.sid == sid && sc.ivar_id == ivar_id {
+                if sc.idx >= 0 {
+                    return *robject_fields(obj).offset(sc.idx as isize);
+                }
+                if sc.idx == -1 {
+                    return QNIL;
+                }
+                return rb_attr_get(obj, ivar_id);
+            }
+            return rubun_ivar_get_shape_slow(obj, ivar_id);
+        }
+    }
+    rb_attr_get(obj, ivar_id)
 }
 
 pub(crate) unsafe fn rubun_ivar_probe_shape_idx(obj: VALUE, ivar_id: ID) -> i32 {

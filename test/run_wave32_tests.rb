@@ -3798,6 +3798,83 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq(nil, r54_fork.instance_variable_get(:@records), "W54 unloaded_spawn clears @records")
   assert_eq(nil, r54.instance_variable_get(:@__fb_unloaded_spawn), "W54 unloaded_spawn bypassed Ruby")
   assert_eq(nil, r54_fork.instance_variable_get(:@__fb_rarc_unload), "W54 unloaded_spawn unload_records bypassed Ruby")
+
+  # ── Wave 55: Ruby 4.0 SHAPE_OBJ_ID/QUNDEF ivar caching, TS_ISO_CACHE49 multi-col & cached UTC Time, frozen unloaded Hash cache, rb_protect errinfo cleanup ──
+  # W55-1: Object with SHAPE_OBJ_ID (object_id allocated before later ivars) & QUNDEF hole (remove_instance_variable)
+  oid_pm = W35Fixture::PartialArModel.new(77, "BeforeOid", "BodyVal", unloaded: { body: true }.freeze, created_at_raw: "2026-12-25 03:04:05.999999")
+  _oid = oid_pm.object_id
+  oid_pm.instance_variable_set(:@w55_after_oid, "post_oid_ok")
+  assert_eq("BeforeOid", oid_pm.title, "W55 SHAPE_OBJ_ID ivar reader before object_id slot")
+  assert_eq("post_oid_ok", oid_pm.instance_variable_get(:@w55_after_oid), "W55 SHAPE_OBJ_ID ivar after object_id slot")
+  # Coincident ivar value equal to object_id must remain exact
+  oid_coin = W35Fixture::PartialArModel.new(88, "CoinTitle", "BodyVal", unloaded: { body: true }.freeze, created_at_raw: "2026-12-25 03:04:05.123456")
+  coin_id = oid_coin.object_id
+  oid_coin.instance_variable_set(:@title, coin_id)
+  oid_coin.instance_variable_set(:@w55_extra, "after_coin")
+  assert_eq(coin_id, oid_coin.title, "W55 SHAPE_OBJ_ID coincident Fixnum ivar exact")
+  # Removed ivar (QUNDEF hole) followed by live ivars
+  hole_pm = W35Fixture::PartialArModel.new(99, "HoleTitle", "BodyVal", unloaded: nil, created_at_raw: "2026-12-25 03:04:05.000000")
+  hole_pm.instance_variable_set(:@w55_tmp_hole, 123)
+  hole_pm.instance_variable_set(:@w55_post_hole, "ok")
+  hole_pm.remove_instance_variable(:@w55_tmp_hole)
+  assert_eq("HoleTitle", hole_pm.title, "W55 QUNDEF hole ivar read exact")
+
+  # W55-2: Already-materialized UTC Time in rubun_ar_ts_iso8601_49 (0 & 3 prec truncation) + multi-col cache cycling
+  t55_mat = oid_pm.created_at
+  assert_true(t55_mat.is_a?(Time), "W55 created_at materialized Time")
+  assert_eq("2026-12-25T03:04:05Z", W35Fixture.w49_iso_ts(oid_pm), "W55 materialized UTC Time iso8601(0) C fastpath")
+  assert_eq("2026-12-25T03:04:05.999Z", W35Fixture.w49_iso_ts3(oid_pm), "W55 materialized UTC Time iso8601(3) truncates (not rounds)")
+  oid_pm.instance_variable_set(:@due_on_raw, "2026-12-25")
+  3.times do
+    assert_eq("2026-12-25T03:04:05Z", W35Fixture.w49_iso_ts(oid_pm), "W55 iso8601 cache cycling ts0")
+    assert_eq("2026-12-25", W35Fixture.w49_iso_date(oid_pm), "W55 iso8601 cache cycling date")
+    assert_eq("2026-12-25T03:04:05.999Z", W35Fixture.w49_iso_ts3(oid_pm), "W55 iso8601 cache cycling ts3")
+  end
+
+  # W55-3: Frozen small-Hash (1..4 keys) & mutable Hash unloaded cache + GC.compact survival
+  fh2 = { body: true, notes: true }.freeze
+  pm55_fh2 = W35Fixture::PartialArModel.new(101, "T2", "B2", unloaded: fh2)
+  assert_eq("T2", pm55_fh2.title, "W55 frozen 2-key unloaded Hash allows loaded col")
+  assert_raises(ActiveModel::MissingAttributeError, "W55 frozen 2-key unloaded Hash raises on unloaded col") { pm55_fh2.body }
+  mh = { body: true }
+  pm55_mh = W35Fixture::PartialArModel.new(102, "TM", "BM", unloaded: mh)
+  assert_eq("TM", pm55_mh.title, "W55 mutable unloaded Hash allows loaded col")
+  mh[:title] = true
+  assert_raises(ActiveModel::MissingAttributeError, "W55 mutable unloaded Hash sees live mutation") { pm55_mh.title }
+  GC.compact
+  assert_eq("T2", pm55_fh2.title, "W55 frozen unloaded Hash cache survives GC.compact")
+  assert_raises(ActiveModel::MissingAttributeError, "W55 frozen unloaded Hash cache still raises after GC.compact") { pm55_fh2.body }
+
+  # W55-4: Probing a model with a raising column in Model#[] must NOT leak $!
+  w55_enc_cls = Class.new(ActiveRecord::Base) do
+    def self.table_name = "enc_items"
+    def self.schema_columns = [:id, :secret].freeze
+    def self.schema_column_types = { id: :integer, secret: :string }.freeze
+    def self.columns_sql = "id, secret"
+    def self._rh_hydrate_specs = [[0, :@id, :integer], [1, :@secret, :string]]
+    def self.from_stmt(stmt)
+      row = stmt[:row]
+      obj = allocate
+      obj.instance_variable_set(:@persisted, true)
+      obj.instance_variable_set(:@destroyed, false)
+      obj.instance_variable_set(:@id, row[0])
+      obj.instance_variable_set(:@secret, row[1])
+      obj
+    end
+    def [](k)
+      case k.to_s
+      when "id" then @id
+      when "secret"
+        raise ArgumentError, "invalid ciphertext" if @secret && !@secret.start_with?("{")
+        @secret
+      end
+    end
+  end
+  Rubun.activate_aot!
+  enc_rec = w55_enc_cls.from_stmt({ row: [5, "{\"ok\":1}"] })
+  assert_eq(5, enc_rec[:id], "W55 encrypted-column model [] fastpath on non-encrypted col")
+  assert_eq(nil, $!, "W55 ArefPlan47 probe cleared $! after rescuing raising column")
+  assert_eq("{\"ok\":1}", enc_rec[:secret], "W55 encrypted-column model [] falls back cleanly on raising col")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

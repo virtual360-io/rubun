@@ -672,6 +672,7 @@ extern "C" {
         arg: VALUE,
     );
     pub fn rb_attr_get(obj: VALUE, id: ID) -> VALUE;
+    pub fn rb_obj_id(obj: VALUE) -> VALUE;
     pub fn rb_cvar_get(klass: VALUE, id: ID) -> VALUE;
     pub fn rb_inspect(obj: VALUE) -> VALUE;
     pub fn rb_cvar_set(klass: VALUE, id: ID, val: VALUE);

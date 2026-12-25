@@ -8795,11 +8795,14 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
     }
     let mut st: c_int = 0;
     let scols = rb_protect(probe_call0_cb, &ProbeCall0 { cls: model_cls, mid: ID_SCHEMA_COLUMNS } as *const ProbeCall0 as VALUE, &mut st);
-    if st != 0 || !exact_ary_p(scols) { return None; }
+    if st != 0 { rb_set_errinfo(QNIL); return None; }
+    if !exact_ary_p(scols) { return None; }
     let ctypes = rb_protect(probe_call0_cb, &ProbeCall0 { cls: model_cls, mid: ID_SCHEMA_COL_TYPES46 } as *const ProbeCall0 as VALUE, &mut st);
-    if st != 0 || !exact_hash_p(ctypes) { return None; }
+    if st != 0 { rb_set_errinfo(QNIL); return None; }
+    if !exact_hash_p(ctypes) { return None; }
     let cols_sql_v = rb_protect(probe_call0_cb, &ProbeCall0 { cls: model_cls, mid: ID_COLUMNS_SQL32 } as *const ProbeCall0 as VALUE, &mut st);
-    if st != 0 || !exact_str_p(cols_sql_v) { return None; }
+    if st != 0 { rb_set_errinfo(QNIL); return None; }
+    if !exact_str_p(cols_sql_v) { return None; }
 
     let csql_b = std::slice::from_raw_parts(rstring_ptr(cols_sql_v), rstring_len(cols_sql_v) as usize);
     if csql_b.is_empty() { return None; }
@@ -8887,7 +8890,11 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
         QNIL
     };
     PROBING_FULL_PLAN46 = false;
-    if st != 0 || special_const_p(rec1) || special_const_p(rec0) || rbasic_class(rec1) != model_cls || rbasic_class(rec0) != model_cls {
+    if st != 0 {
+        rb_set_errinfo(QNIL);
+        return None;
+    }
+    if special_const_p(rec1) || special_const_p(rec0) || rbasic_class(rec1) != model_cls || rbasic_class(rec0) != model_cls {
         return None;
     }
 
@@ -12451,13 +12458,104 @@ static mut AR_MISSING_ATTR_LAST_CLS44: VALUE = QUNDEF;
 static mut AR_MISSING_ATTR_LAST_OK44: bool = false;
 static mut AR_MISSING_ATTR_CLS_MAP44: Option<HashMap<VALUE, bool>> = None;
 
+// Wave 55: Pinned identity cache for small frozen partial-SELECT `@__unloaded_columns` Hashes
+// (1..=4 Symbol keys). Eliminates SipHash-1-3 + st_table lookup on every column read.
+#[derive(Clone, Copy)]
+struct UnloadedFrozenHash55 {
+    hash: VALUE,
+    len: u8,
+    keys: [VALUE; 4],
+}
+static mut UNLOADED_FHASH_LAST55: UnloadedFrozenHash55 = UnloadedFrozenHash55 {
+    hash: 0,
+    len: 0,
+    keys: [0; 4],
+};
+static mut UNLOADED_FHASH_RING55: [UnloadedFrozenHash55; 16] = [UnloadedFrozenHash55 {
+    hash: 0,
+    len: 0,
+    keys: [0; 4],
+}; 16];
+static mut UNLOADED_FHASH_COUNT55: usize = 0;
+
+struct CollectSymKeys55 {
+    keys: [VALUE; 4],
+    len: u8,
+    ok: bool,
+}
+
+unsafe extern "C" fn collect_sym_keys55_cb(k: VALUE, _v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut CollectSymKeys55);
+    if !symbol_p(k) || ctx.len >= 4 {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    ctx.keys[ctx.len as usize] = k;
+    ctx.len += 1;
+    ST_CONTINUE
+}
+
+#[inline(always)]
+fn check_fhash_entry55(e: &UnloadedFrozenHash55, col_sym: VALUE) -> bool {
+    let n = e.len as usize;
+    if n == 1 {
+        return e.keys[0] != col_sym;
+    }
+    for i in 0..n {
+        if e.keys[i] == col_sym {
+            return false;
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn unloaded_hash_allows_slow55(unloaded: VALUE, col_sym: VALUE) -> bool {
+    let cnt = UNLOADED_FHASH_COUNT55;
+    for i in 0..cnt {
+        let e = UNLOADED_FHASH_RING55[i];
+        if e.hash == unloaded {
+            UNLOADED_FHASH_LAST55 = e;
+            return check_fhash_entry55(&e, col_sym);
+        }
+    }
+    if obj_frozen(unloaded) && cnt < 16 {
+        let sz = rhash_size(unloaded);
+        if sz >= 1 && sz <= 4 {
+            let mut acc = CollectSymKeys55 {
+                keys: [0; 4],
+                len: 0,
+                ok: true,
+            };
+            rb_hash_foreach(unloaded, collect_sym_keys55_cb, &mut acc as *mut CollectSymKeys55 as VALUE);
+            if acc.ok && acc.len == sz as u8 {
+                rubun_gc_pin(unloaded);
+                let entry = UnloadedFrozenHash55 {
+                    hash: unloaded,
+                    len: acc.len,
+                    keys: acc.keys,
+                };
+                UNLOADED_FHASH_RING55[cnt] = entry;
+                UNLOADED_FHASH_COUNT55 = cnt + 1;
+                UNLOADED_FHASH_LAST55 = entry;
+                return check_fhash_entry55(&entry, col_sym);
+            }
+        }
+    }
+    rb_hash_lookup2(unloaded, col_sym, QUNDEF) == QUNDEF
+}
+
 #[inline(always)]
 unsafe fn unloaded_ary_allows_sym44(unloaded: VALUE, col_sym: VALUE) -> Option<bool> {
     if !symbol_p(col_sym) {
         return None;
     }
+    if unloaded == UNLOADED_FHASH_LAST55.hash && unloaded != 0 {
+        return Some(check_fhash_entry55(&UNLOADED_FHASH_LAST55, col_sym));
+    }
     if exact_hash_p(unloaded) {
-        return Some(rb_hash_lookup2(unloaded, col_sym, QUNDEF) == QUNDEF);
+        return Some(unloaded_hash_allows_slow55(unloaded, col_sym));
     }
     if !exact_ary_p(unloaded) {
         return None;
@@ -12545,7 +12643,7 @@ pub unsafe extern "C" fn rubun_unloaded_allows_col44(
 }
 
 unsafe extern "C" fn rubun_ar_missing_attr44(self_val: VALUE, name: VALUE) -> VALUE {
-    let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+    let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
     if nil_p(unloaded) {
         return QNIL;
     }
@@ -12556,7 +12654,7 @@ unsafe extern "C" fn rubun_ar_missing_attr44(self_val: VALUE, name: VALUE) -> VA
 }
 
 unsafe extern "C" fn rubun_ar_note_loaded44(self_val: VALUE, name: VALUE) -> VALUE {
-    let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+    let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
     if nil_p(unloaded) {
         return QNIL;
     }
@@ -14327,28 +14425,98 @@ unsafe extern "C" fn rubun_jb_escape_html45(self_val: VALUE, json_v: VALUE) -> V
     call_orig_um1(UM_ORIG_JB_ESCAPE_HTML45, self_val, json_v)
 }
 
-/// Wave 49-6: Zero-`Time`-alloc direct `@<col>_raw -> ISO8601` C kernel for
-/// `rec.<ts_col>.iso8601` / `.iso8601(3)` / `.xmlschema` / `.xmlschema(3)`.
-/// When `@__t_<col>` is not yet materialized, `@<col>_raw` is a canonical SQLite UTC timestamp
-/// `"YYYY-MM-DD HH:MM:SS[.ffffff]"`, and current zone is canonical UTC, formats directly into
-/// a 20-byte (or 24-byte) UTF-8 string on the C stack with ZERO `Time` allocation!
-#[no_mangle]
-pub unsafe extern "C" fn rubun_ar_ts_iso8601_49(
+/// Wave 55: Direct UTC `Time` -> ISO8601 `"YYYY-MM-DDTHH:MM:SS[.mmm]Z"` formatter (0/3 prec).
+/// Matches Ruby stdlib `Time#iso8601` truncation semantics without `rb_funcallv`/`strftime`.
+#[inline]
+unsafe fn fmt_iso8601_utc_time55(t_v: VALUE, prec: c_int) -> VALUE {
+    if prec != 0 && prec != 3 {
+        return QNIL;
+    }
+    let mut sec: i64 = 0;
+    let mut nsec: i64 = 0;
+    rubun_shim_time_timespec(t_v, &mut sec, &mut nsec);
+    if nsec < 0 || nsec >= 1_000_000_000 {
+        return QNIL;
+    }
+    let days = sec.div_euclid(86_400);
+    let rem = sec.rem_euclid(86_400) as u32;
+    let (y, mo, d) = civil_from_days45(days);
+    if y < 0 || y > 9999 {
+        return QNIL;
+    }
+    let h = rem / 3600;
+    let mi = (rem % 3600) / 60;
+    let s = rem % 60;
+    let y = y as u32;
+    let mut out = [0u8; 24];
+    out[0] = b'0' + (y / 1000) as u8;
+    out[1] = b'0' + ((y / 100) % 10) as u8;
+    out[2] = b'0' + ((y / 10) % 10) as u8;
+    out[3] = b'0' + (y % 10) as u8;
+    out[4] = b'-';
+    out[5] = b'0' + (mo / 10) as u8;
+    out[6] = b'0' + (mo % 10) as u8;
+    out[7] = b'-';
+    out[8] = b'0' + (d / 10) as u8;
+    out[9] = b'0' + (d % 10) as u8;
+    out[10] = b'T';
+    out[11] = b'0' + (h / 10) as u8;
+    out[12] = b'0' + (h % 10) as u8;
+    out[13] = b':';
+    out[14] = b'0' + (mi / 10) as u8;
+    out[15] = b'0' + (mi % 10) as u8;
+    out[16] = b':';
+    out[17] = b'0' + (s / 10) as u8;
+    out[18] = b'0' + (s % 10) as u8;
+    if prec == 0 {
+        out[19] = b'Z';
+        rb_utf8_str_new(out.as_ptr() as *const c_char, 20)
+    } else {
+        let ms = (nsec / 1_000_000) as u32;
+        out[19] = b'.';
+        out[20] = b'0' + (ms / 100) as u8;
+        out[21] = b'0' + ((ms / 10) % 10) as u8;
+        out[22] = b'0' + (ms % 10) as u8;
+        out[23] = b'Z';
+        rb_utf8_str_new(out.as_ptr() as *const c_char, 24)
+    }
+}
+
+#[inline]
+unsafe fn is_current_rh_zone_utc55() -> bool {
+    let zone = current_rh_zone();
+    if !nil_p(zone) && !nil_p(C_AS_TZDATA) && !special_const_p(zone) && rbasic_class(zone) == C_AS_TZDATA {
+        let name_v = rubun_ivar_get_shape_fast(zone, IV_TZ_NAME);
+        if exact_str_p(name_v) && rstring_len(name_v) == 3 {
+            let nb = std::slice::from_raw_parts(rstring_ptr(name_v), 3);
+            return nb == b"UTC";
+        }
+    }
+    false
+}
+
+#[inline]
+unsafe fn rubun_ar_ts_iso8601_inner55(
     self_val: VALUE,
     col_sym: VALUE,
     cache_iv: ID,
     raw_iv: ID,
     prec: c_int,
+    pre_raw: VALUE,
+    pre_cached: VALUE,
 ) -> VALUE {
     if !nil_p(col_sym) {
-        let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
         if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
             rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
         }
     }
-    let cached = rb_ivar_get(self_val, cache_iv);
-    if nil_p(cached)
-        && PARSE_PRESENT_HOOKS_OK45
+    let cached = if pre_cached != QUNDEF {
+        pre_cached
+    } else {
+        rubun_ivar_get_shape_fast(self_val, cache_iv)
+    };
+    let hooks_ok = PARSE_PRESENT_HOOKS_OK45
         && !nil_p(M_ACTIVE_SUPPORT)
         && c_hook_still_active40(
             rb_singleton_class(M_ACTIVE_SUPPORT),
@@ -14361,21 +14529,15 @@ pub unsafe extern "C" fn rubun_ar_ts_iso8601_49(
             ID_PRESENT_DB45,
             ptr::addr_of_mut!(PRESENT_DB_EPOCH45),
             ptr::addr_of_mut!(PRESENT_DB_OK49),
-        )
-    {
-        let raw = rb_ivar_get(self_val, raw_iv);
-        if exact_str_p(raw) {
-            let zone = current_rh_zone();
-            let is_utc = if !nil_p(zone) && !nil_p(C_AS_TZDATA) && !special_const_p(zone) && rbasic_class(zone) == C_AS_TZDATA {
-                let name_v = rb_ivar_get(zone, IV_TZ_NAME);
-                exact_str_p(name_v) && rstring_len(name_v) == 3 && {
-                    let nb = std::slice::from_raw_parts(rstring_ptr(name_v), 3);
-                    nb == b"UTC"
-                }
+        );
+    if hooks_ok && (prec == 0 || prec == 3) {
+        if nil_p(cached) {
+            let raw = if pre_raw != QUNDEF {
+                pre_raw
             } else {
-                false
+                rubun_ivar_get_shape_fast(self_val, raw_iv)
             };
-            if is_utc {
+            if exact_str_p(raw) && is_current_rh_zone_utc55() {
                 let len = rstring_len(raw) as usize;
                 if len >= 19 && len <= 30 {
                     let b = std::slice::from_raw_parts(rstring_ptr(raw), len);
@@ -14397,7 +14559,7 @@ pub unsafe extern "C" fn rubun_ar_ts_iso8601_49(
                     } else {
                         len == 20 && b[19] == b'Z'
                     };
-                    if tail_ok && (prec == 0 || prec == 3) {
+                    if tail_ok {
                         let mut out = [0u8; 28];
                         out[..19].copy_from_slice(&b[..19]);
                         out[10] = b'T';
@@ -14423,19 +14585,45 @@ pub unsafe extern "C" fn rubun_ar_ts_iso8601_49(
                     }
                 }
             }
+        } else if !special_const_p(cached)
+            && rbasic_class(cached) == rb_cTime
+            && fast_time_utc_p(cached)
+            && is_current_rh_zone_utc55()
+        {
+            // Wave 55: Already-materialized UTC Time (e.g. `updated_at` read earlier in request):
+            // format directly in C instead of falling back to Ruby `Time#iso8601` -> `strftime`.
+            let s = fmt_iso8601_utc_time55(cached, prec);
+            if !nil_p(s) {
+                return s;
+            }
         }
     }
     let t = rubun_ar_ts_ivar_read45(self_val, col_sym, cache_iv, raw_iv);
     if nil_p(t) {
         return QNIL;
     }
-    let id_iso = rb_intern(c"iso8601".as_ptr());
+    if ID_ISO8601_49 == 0 {
+        ID_ISO8601_49 = rb_intern(c"iso8601".as_ptr());
+    }
     if prec > 0 {
         let pv = long2fix(prec as i64);
-        rb_funcallv(t, id_iso, 1, &pv)
+        rb_funcallv(t, ID_ISO8601_49, 1, &pv)
     } else {
-        rb_funcallv(t, id_iso, 0, ptr::null())
+        rb_funcallv(t, ID_ISO8601_49, 0, ptr::null())
     }
+}
+
+/// Wave 49-6: Zero-`Time`-alloc direct `@<col>_raw -> ISO8601` C kernel for
+/// `rec.<ts_col>.iso8601` / `.iso8601(3)` / `.xmlschema` / `.xmlschema(3)`.
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_ts_iso8601_49(
+    self_val: VALUE,
+    col_sym: VALUE,
+    cache_iv: ID,
+    raw_iv: ID,
+    prec: c_int,
+) -> VALUE {
+    rubun_ar_ts_iso8601_inner55(self_val, col_sym, cache_iv, raw_iv, prec, QUNDEF, QUNDEF)
 }
 
 #[derive(Clone, Copy)]
@@ -14446,17 +14634,34 @@ struct TsIsoSlot49 {
     is_date: bool,
 }
 
-static mut TS_ISO_CACHE49: Option<HashMap<(VALUE, ID), Option<TsIsoSlot49>>> = None;
-static mut TS_ISO_EPOCH49: u64 = u64::MAX;
-static mut TS_ISO_LAST_CLS49: VALUE = QUNDEF;
-static mut TS_ISO_LAST_MID49: ID = 0;
-static mut TS_ISO_LAST_SLOT49: Option<TsIsoSlot49> = None;
+#[derive(Clone, Copy)]
+struct TsIsoEntry55 {
+    mid_epoch: u64,
+    slot: Option<TsIsoSlot49>,
+}
+
+#[derive(Clone, Copy)]
+struct TsIsoRing55 {
+    cls: VALUE,
+    mid: ID,
+    mid_epoch: u64,
+    slot: Option<TsIsoSlot49>,
+}
+
+static mut TS_ISO_CACHE49: Option<HashMap<(VALUE, ID), TsIsoEntry55>> = None;
+static mut TS_ISO_GLOBAL_EPOCH55: u64 = u64::MAX;
+static mut TS_ISO_RING55: [TsIsoRing55; 4] = [TsIsoRing55 {
+    cls: 0,
+    mid: 0,
+    mid_epoch: 0,
+    slot: None,
+}; 4];
+static mut TS_ISO_RING_NEXT55: usize = 0;
 static mut ID_ISO8601_49: ID = 0;
 
-/// Wave 49-6: Generic zero-`Time`/zero-`Date`-alloc `<obj>.<ts_or_date_col>.iso8601(prec)` C kernel.
-/// Dynamically verifies `(obj.class, mid)` once per epoch against `ActiveRecord::Base` + `_rh_hydrate_specs`
-/// + stock `Time#iso8601` / `Date#iso8601` + C-hooked reader; falls back cleanly to standard Ruby dispatch
-/// for any non-AR object, overridden reader, or non-UTC timezone.
+/// Wave 49-6 / Wave 55: Generic zero-`Time`/zero-`Date`-alloc `<obj>.<ts_or_date_col>.iso8601(prec)` C kernel.
+/// Global epoch tracks only `const`/`mixin`/`iso8601`, while each `(cls, mid)` entry tracks its own
+/// `rubun_epoch_for_id(mid)` so cycling `moved_at`/`created_at`/`updated_at` never clears the cache!
 #[inline]
 unsafe fn rubun_ar_ts_call_iso8601_impl(
     obj: VALUE,
@@ -14469,25 +14674,41 @@ unsafe fn rubun_ar_ts_call_iso8601_impl(
     }
     if !special_const_p(obj) && !nil_p(C_AR_BASE44) {
         let cls = rbasic_class(obj);
-        let ep = rubun_const_epoch
+        let global_ep = rubun_const_epoch
             .wrapping_add(rubun_mixin_epoch)
-            .wrapping_add(rubun_epoch_for_id(mid))
             .wrapping_add(rubun_epoch_for_id(ID_ISO8601_49));
-        let slot_opt = if TS_ISO_EPOCH49 == ep && TS_ISO_LAST_CLS49 == cls && TS_ISO_LAST_MID49 == mid {
-            TS_ISO_LAST_SLOT49
-        } else {
-            if TS_ISO_EPOCH49 != ep {
-                TS_ISO_EPOCH49 = ep;
-                TS_ISO_LAST_CLS49 = QUNDEF;
-                TS_ISO_LAST_MID49 = 0;
-                TS_ISO_LAST_SLOT49 = None;
-                if let Some(ref mut m) = TS_ISO_CACHE49 {
-                    m.clear();
+        let mid_ep = rubun_epoch_for_id(mid);
+        let mut slot_opt: Option<TsIsoSlot49> = None;
+        let mut found = false;
+        if TS_ISO_GLOBAL_EPOCH55 == global_ep {
+            for r in &TS_ISO_RING55 {
+                if r.cls == cls && r.mid == mid && r.mid_epoch == mid_ep {
+                    slot_opt = r.slot;
+                    found = true;
+                    break;
                 }
             }
+        } else {
+            TS_ISO_GLOBAL_EPOCH55 = global_ep;
+            TS_ISO_RING55 = [TsIsoRing55 { cls: 0, mid: 0, mid_epoch: 0, slot: None }; 4];
+            if let Some(ref mut m) = TS_ISO_CACHE49 {
+                m.clear();
+            }
+        }
+        if !found {
             let map = TS_ISO_CACHE49.get_or_insert_with(HashMap::new);
             let slot = if let Some(&hit) = map.get(&(cls, mid)) {
-                hit
+                if hit.mid_epoch == mid_ep {
+                    found = true;
+                    hit.slot
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let resolved = if found {
+                slot
             } else {
                 let computed = (|| -> Option<TsIsoSlot49> {
                     if rb_class_inherited_p(cls, C_AR_BASE44) != QTRUE {
@@ -14562,23 +14783,23 @@ unsafe fn rubun_ar_ts_call_iso8601_impl(
                 })();
                 if map.len() < 1024 && rubun_is_permanent_class(cls) {
                     rubun_gc_pin_class(cls);
-                    map.insert((cls, mid), computed);
+                    map.insert((cls, mid), TsIsoEntry55 { mid_epoch: mid_ep, slot: computed });
                 }
                 computed
             };
-            TS_ISO_LAST_CLS49 = cls;
-            TS_ISO_LAST_MID49 = mid;
-            TS_ISO_LAST_SLOT49 = slot;
-            slot
-        };
+            let idx = TS_ISO_RING_NEXT55 & 3;
+            TS_ISO_RING_NEXT55 = idx + 1;
+            TS_ISO_RING55[idx] = TsIsoRing55 { cls, mid, mid_epoch: mid_ep, slot: resolved };
+            slot_opt = resolved;
+        }
         if let Some(slot) = slot_opt {
             if slot.is_date {
                 if prec == 0 {
-                    let unloaded = rb_ivar_get(obj, IV_UNLOADED_COLS);
+                    let unloaded = rubun_ivar_get_shape_fast(obj, IV_UNLOADED_COLS);
                     if rtest(unloaded) && rubun_unloaded_allows_col44(obj, unloaded, slot.col_sym) == 0 {
                         rb_funcallv(obj, ID_MISSING_ATTR44, 1, &slot.col_sym);
                     }
-                    let raw = rb_ivar_get(obj, slot.raw_iv);
+                    let raw = rubun_ivar_get_shape_fast(obj, slot.raw_iv);
                     if safe_nav && nil_p(raw) {
                         return QNIL;
                     }
@@ -14595,17 +14816,17 @@ unsafe fn rubun_ar_ts_call_iso8601_impl(
                     }
                 }
             } else {
-                let raw = rb_ivar_get(obj, slot.raw_iv);
-                let cached = rb_ivar_get(obj, slot.cache_iv);
+                let raw = rubun_ivar_get_shape_fast(obj, slot.raw_iv);
+                let cached = rubun_ivar_get_shape_fast(obj, slot.cache_iv);
                 if safe_nav && nil_p(raw) && nil_p(cached) {
-                    let unloaded = rb_ivar_get(obj, IV_UNLOADED_COLS);
+                    let unloaded = rubun_ivar_get_shape_fast(obj, IV_UNLOADED_COLS);
                     if rtest(unloaded) && rubun_unloaded_allows_col44(obj, unloaded, slot.col_sym) == 0 {
                         rb_funcallv(obj, ID_MISSING_ATTR44, 1, &slot.col_sym);
                     }
                     return QNIL;
                 }
                 if !nil_p(raw) || rtest(cached) {
-                    let res = rubun_ar_ts_iso8601_49(obj, slot.col_sym, slot.cache_iv, slot.raw_iv, prec);
+                    let res = rubun_ar_ts_iso8601_inner55(obj, slot.col_sym, slot.cache_iv, slot.raw_iv, prec, raw, cached);
                     if !nil_p(res) {
                         return res;
                     }
@@ -14654,7 +14875,7 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
     raw_iv: ID,
 ) -> VALUE {
     if !nil_p(col_sym) {
-        let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
         if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
             rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
         }
@@ -14673,14 +14894,14 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
             ptr::addr_of_mut!(PRESENT_DB_EPOCH45),
             ptr::addr_of_mut!(PRESENT_DB_OK49),
         );
-    let cached = rb_ivar_get(self_val, cache_iv);
+    let cached = rubun_ivar_get_shape_fast(self_val, cache_iv);
     if fast_ok {
         if rtest(cached) {
             if !special_const_p(cached) && rbasic_class(cached) == rb_cTime {
                 let zone = current_rh_zone();
                 if !nil_p(zone) && !nil_p(C_AS_TZDATA) && !special_const_p(zone) && rbasic_class(zone) == C_AS_TZDATA {
                     if !nil_p(M_AS_RH_TIME_ZONES) {
-                        let name_v = rb_ivar_get(zone, IV_TZ_NAME);
+                        let name_v = rubun_ivar_get_shape_fast(zone, IV_TZ_NAME);
                         if exact_str_p(name_v) && rstring_len(name_v) == 3 {
                             let nb = std::slice::from_raw_parts(rstring_ptr(name_v), 3);
                             if nb == b"UTC" && fast_time_utc_p(cached) && !obj_frozen(cached) {
@@ -14689,7 +14910,7 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
                         }
                         return rubun_as_present_in_zone(M_ACTIVE_SUPPORT, cached, zone);
                     }
-                    if rb_ivar_get(cached, IV_RH_ZONE) == zone {
+                    if rubun_ivar_get_shape_fast(cached, IV_RH_ZONE) == zone {
                         return cached;
                     }
                     return rubun_as_present_in_zone(M_ACTIVE_SUPPORT, cached, zone);
@@ -14697,7 +14918,7 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
             }
             return rubun_as_present_db(M_ACTIVE_SUPPORT, cached);
         }
-        let raw = rb_ivar_get(self_val, raw_iv);
+        let raw = rubun_ivar_get_shape_fast(self_val, raw_iv);
         if nil_p(raw) {
             return QNIL;
         }
@@ -14721,7 +14942,7 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
     let val = if rtest(cached) {
         cached
     } else {
-        let raw = rb_ivar_get(self_val, raw_iv);
+        let raw = rubun_ivar_get_shape_fast(self_val, raw_iv);
         if nil_p(raw) {
             return QNIL;
         }
@@ -14995,7 +15216,7 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
             return Some(true);
         }
         if mset.col_syms.contains(&name_v) {
-            let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+            let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
             if nil_p(unloaded) {
                 return Some(true);
             }
@@ -15008,7 +15229,7 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
             }
         }
         if check_aliases {
-            let sel = rb_ivar_get(self_val, IV_SELECTED_ALIASES32);
+            let sel = rubun_ivar_get_shape_fast(self_val, IV_SELECTED_ALIASES32);
             if nil_p(sel) {
                 return Some(false);
             }
@@ -15023,7 +15244,7 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
     if exact_str_p(name_v) {
         // String key is never in Symbol `schema_columns` / `schema_attribute_api_names`, so only check selected_aliases
         if check_aliases {
-            let sel = rb_ivar_get(self_val, IV_SELECTED_ALIASES32);
+            let sel = rubun_ivar_get_shape_fast(self_val, IV_SELECTED_ALIASES32);
             if nil_p(sel) {
                 return Some(false);
             }
@@ -18646,12 +18867,12 @@ pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
         if ID_MISSING_ATTR44 == 0 {
             ID_MISSING_ATTR44 = rb_intern(c"_missing_attribute".as_ptr());
         }
-        let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
+        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
         if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
             rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
         }
     }
-    let raw = rb_ivar_get(self_val, raw_iv);
+    let raw = rubun_ivar_get_shape_fast(self_val, raw_iv);
     if nil_p(raw) {
         return QNIL;
     }
@@ -18832,6 +19053,7 @@ unsafe fn build_aref_plan47(cls: VALUE, orig_um: VALUE) -> Option<ArefPlan47> {
             QNIL
         };
         if st != 0 {
+            rb_set_errinfo(QNIL);
             cols.push(ArefCol47 { ivar: op.ivar, slot: op.slot, col_sym: col, is_pk: col == SYM_ID47, kind: ArefKind47::Fallback });
             ids.push(col_id);
             continue;
@@ -18989,12 +19211,12 @@ unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALU
             *robject_fields(self_val).offset(col.slot as isize)
         } else {
             if check_unloaded && !col.is_pk {
-                let unloaded = rb_attr_get(self_val, IV_UNLOADED_COLS);
+                let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
                 if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col.col_sym) == 0 {
                     return call_orig_um1(plan.orig_um, self_val, name_v);
                 }
             }
-            rb_attr_get(self_val, col.ivar)
+            rubun_ivar_get_shape_fast(self_val, col.ivar)
         };
         return match col.kind {
             ArefKind47::DirectIntOrNil => {
@@ -19036,12 +19258,12 @@ unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALU
                 }
             }
             ArefKind47::JsonHeld(held_iv) => {
-                let cur_held = rb_attr_get(self_val, held_iv);
+                let cur_held = rubun_ivar_get_shape_fast(self_val, held_iv);
                 if let Some(new_held) = rjc_hold_fast48(val, cur_held) {
                     if new_held != cur_held {
                         rb_ivar_set(self_val, held_iv, new_held);
                     }
-                    rb_attr_get(new_held, IV_RJC_VALUE48)
+                    rubun_ivar_get_shape_fast(new_held, IV_RJC_VALUE48)
                 } else {
                     call_orig_um1(plan.orig_um, self_val, name_v)
                 }
@@ -19052,7 +19274,7 @@ unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALU
 
     // Column miss (e.g. SQL SELECT alias like `card[:title_head]`): O(1) @__selected_aliases lookup!
     if plan.use_aliases_on_miss {
-        let aliases = rb_attr_get(self_val, IV_SELECTED_ALIASES32);
+        let aliases = rubun_ivar_get_shape_fast(self_val, IV_SELECTED_ALIASES32);
         if nil_p(aliases) {
             return QNIL;
         }
@@ -19241,7 +19463,8 @@ unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47
     quoted_table.push(b'"');
 
     let ctypes = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_COL_TYPES46 } as *const P0 as VALUE, &mut st);
-    if st != 0 || !exact_hash_p(ctypes) { return None; }
+    if st != 0 { rb_set_errinfo(QNIL); return None; }
+    if !exact_hash_p(ctypes) { return None; }
 
     let mut has_gen_schema = false;
     if !nil_p(C_AR_BASE44) && rb_respond_to(model, ID_SCHEMA_BOOL_COLS) != 0 {
@@ -19273,45 +19496,47 @@ unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47
 
     if rb_respond_to(model, ID_SCHEMA_COLUMNS) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_COLUMNS } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.all_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.all_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_BOOL_COLS) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_BOOL_COLS } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.bool_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.bool_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_TIME_COLS) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_TIME_COLS } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.time_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.time_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_DATE_COLS) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_DATE_COLS } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.date_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.date_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_DEC_COLS) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_DEC_COLS } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.decimal_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.decimal_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_INT_LIMITS47) != 0 {
         let lims = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_INT_LIMITS47 } as *const P0 as VALUE, &mut st);
         if st == 0 && exact_hash_p(lims) {
             rb_hash_foreach(lims, rel_schema_limits_cb47, &mut sc as *mut RelationModelSchema47 as VALUE);
+        } else if st != 0 {
+            rb_set_errinfo(QNIL);
         }
     }
     if rb_respond_to(model, ID_SCHEMA_CODED47) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_CODED47 } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.coded_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.coded_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_ENUM47) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_ENUM47 } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.enum_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.enum_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_UUID47) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_UUID47 } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_cols); } else { rb_set_errinfo(QNIL); }
     }
     if rb_respond_to(model, ID_SCHEMA_UUID_QUERY48) != 0 {
         let v = rb_protect(p0, &P0 { cls: model, mid: ID_SCHEMA_UUID_QUERY48 } as *const P0 as VALUE, &mut st);
-        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_query_cols); }
+        if st == 0 { collect_sym_ary_into_set47(v, &mut sc.uuid_query_cols); } else { rb_set_errinfo(QNIL); }
     }
     Some(sc)
 }
@@ -21501,21 +21726,21 @@ unsafe extern "C" fn rubun_ap_init48(self_val: VALUE, owner: VALUE, name: VALUE)
 }
 
 unsafe extern "C" fn rubun_ap_loaded48(self_val: VALUE) -> VALUE {
-    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
-    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
+    let owner = rubun_ivar_get_shape_fast(self_val, IV_AP_OWNER48);
+    let liv = rubun_ivar_get_shape_fast(self_val, IV_AP_LOADED_IV48);
     if !special_const_p(owner) && symbol_p(liv) {
-        return if rtest(rb_attr_get(owner, rb_sym2id(liv))) { QTRUE } else { QFALSE };
+        return if rtest(rubun_ivar_get_shape_fast(owner, rb_sym2id(liv))) { QTRUE } else { QFALSE };
     }
     call_orig_um0(UM_ORIG_AP_LOADED48, self_val)
 }
 
 unsafe extern "C" fn rubun_ap_target48(self_val: VALUE) -> VALUE {
-    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
-    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
-    let civ = rb_attr_get(self_val, IV_AP_CACHE_IV48);
+    let owner = rubun_ivar_get_shape_fast(self_val, IV_AP_OWNER48);
+    let liv = rubun_ivar_get_shape_fast(self_val, IV_AP_LOADED_IV48);
+    let civ = rubun_ivar_get_shape_fast(self_val, IV_AP_CACHE_IV48);
     if !special_const_p(owner) && symbol_p(liv) && symbol_p(civ) {
-        return if rtest(rb_attr_get(owner, rb_sym2id(liv))) {
-            rb_attr_get(owner, rb_sym2id(civ))
+        return if rtest(rubun_ivar_get_shape_fast(owner, rb_sym2id(liv))) {
+            rubun_ivar_get_shape_fast(owner, rb_sym2id(civ))
         } else {
             QNIL
         };
@@ -21524,9 +21749,9 @@ unsafe extern "C" fn rubun_ap_target48(self_val: VALUE) -> VALUE {
 }
 
 unsafe extern "C" fn rubun_ap_set_target48(self_val: VALUE, val: VALUE) -> VALUE {
-    let owner = rb_attr_get(self_val, IV_AP_OWNER48);
-    let liv = rb_attr_get(self_val, IV_AP_LOADED_IV48);
-    let civ = rb_attr_get(self_val, IV_AP_CACHE_IV48);
+    let owner = rubun_ivar_get_shape_fast(self_val, IV_AP_OWNER48);
+    let liv = rubun_ivar_get_shape_fast(self_val, IV_AP_LOADED_IV48);
+    let civ = rubun_ivar_get_shape_fast(self_val, IV_AP_CACHE_IV48);
     if !special_const_p(owner) && symbol_p(liv) && symbol_p(civ) {
         rb_ivar_set(owner, rb_sym2id(civ), val);
         rb_ivar_set(owner, rb_sym2id(liv), QTRUE);
