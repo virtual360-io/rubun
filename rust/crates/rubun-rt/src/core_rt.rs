@@ -936,7 +936,7 @@ pub struct RubunIvarCache {
 
 impl RubunIvarCache {
     pub const fn new() -> Self {
-        Self { sid1: 0, idx1: -2, sid2: 0, idx2: -2 }
+        Self { sid1: 0, idx1: 0, sid2: 0, idx2: 0 }
     }
 }
 
@@ -1179,12 +1179,12 @@ impl RubunIC {
             fast_fn: ptr::null_mut(),
             fast_arity: 0,
             ivar_id: 0,
-            epoch: u64::MAX,
+            epoch: 0,
             klass2: 0,
             fast_fn2: ptr::null_mut(),
             fast_arity2: 0,
             ivar_id2: 0,
-            epoch2: u64::MAX,
+            epoch2: 0,
             ivc: RubunIvarCache::new(),
         }
     }
@@ -1199,7 +1199,7 @@ pub struct RubunConstCache {
 
 impl RubunConstCache {
     pub const fn new() -> Self {
-        Self { val: QUNDEF, epoch: 0 }
+        Self { val: 0, epoch: 0 }
     }
 }
 
@@ -1211,7 +1211,7 @@ pub(crate) unsafe fn rubun_ic_epoch(rk: VALUE, id: ID) -> u64 {
             .wrapping_add(rubun_id_epoch[rubun_id_epoch_bucket(id_allocate_m)] as u64)
             .wrapping_add(rubun_cls_new_epoch[cls_new_bucket(rk)]);
     }
-    ep
+    if ep == 0 { 1 } else { ep }
 }
 
 #[inline]
@@ -1430,6 +1430,14 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+    }
+    rubun_ic_call0_miss(ic, recv, id, rk, ep)
+}
+
+#[inline(never)]
+unsafe fn rubun_ic_call0_miss(ic: *mut RubunIC, recv: VALUE, id: ID, rk: VALUE, ep: u64) -> VALUE {
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
         if a == -5 {
             if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
                 return rstruct_get(recv, (*ic).ivar_id as isize);
@@ -1542,6 +1550,14 @@ pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VA
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+    }
+    rubun_ic_call0_public_miss(ic, recv, id, rk, ep)
+}
+
+#[inline(never)]
+unsafe fn rubun_ic_call0_public_miss(ic: *mut RubunIC, recv: VALUE, id: ID, rk: VALUE, ep: u64) -> VALUE {
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
         if a == -5 {
             if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
                 return rstruct_get(recv, (*ic).ivar_id as isize);
@@ -1639,6 +1655,14 @@ pub unsafe fn rubun_ic_call1(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE) -
         if a == -3 {
             return rubun_ivar_set_ic(&mut (*ic).ivc, recv, (*ic).ivar_id, a0);
         }
+    }
+    rubun_ic_call1_miss(ic, recv, id, a0, rk, ep)
+}
+
+#[inline(never)]
+unsafe fn rubun_ic_call1_miss(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE, rk: VALUE, ep: u64) -> VALUE {
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
         if a == -4 {
             return rb_funcallv(recv, id, 1, &a0);
         }
@@ -1715,7 +1739,7 @@ pub unsafe fn rubun_ic_call1_slow(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VAL
     rb_funcallv(recv, id, 1, &a0)
 }
 
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_ic_call2(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE, a1: VALUE) -> VALUE {
     let rk = fast_class_of(recv);
     let ep = rubun_ic_epoch(rk, id);
@@ -1798,7 +1822,7 @@ pub unsafe fn rubun_ic_call2_slow(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VAL
     rb_funcallv(recv, id, 2, av.as_ptr())
 }
 
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_ic_call3(
     ic: *mut RubunIC,
     recv: VALUE,
@@ -1895,7 +1919,7 @@ pub unsafe fn rubun_ic_call3_slow(
     rb_funcallv(recv, id, 3, av.as_ptr())
 }
 
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_ic_call4(
     ic: *mut RubunIC,
     recv: VALUE,
@@ -4760,7 +4784,7 @@ pub unsafe fn rubun_str_strip(v: VALUE) -> VALUE {
     rb_funcallv(v, rubun_id_strip, 0, ptr::null())
 }
 
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_strip_downcase(v: VALUE) -> VALUE {
     if rubun_str_ops_clean != 0 && exact_str_p(v) && is_ascii_compat_enc(v) {
         let len = rstring_len(v) as usize;
@@ -4832,7 +4856,7 @@ pub unsafe fn rubun_str_strip_downcase(v: VALUE) -> VALUE {
     rb_funcallv(stripped, rubun_id_downcase, 0, ptr::null())
 }
 
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_strip_upcase(v: VALUE) -> VALUE {
     if rubun_str_ops_clean != 0 && exact_str_p(v) && is_ascii_compat_enc(v) {
         let len = rstring_len(v) as usize;
@@ -4893,7 +4917,7 @@ pub unsafe fn rubun_str_strip_upcase(v: VALUE) -> VALUE {
 /// Zero-alloc scanner for `str.each_line.map(&:strip).find(&:present?)` (strip_out=true)
 /// and `str.each_line.find { |l| l.strip.present? }` (strip_out=false).
 /// Returns QUNDEF when any watchpoint, encoding, `$/`, or ambiguous Unicode whitespace check fails.
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_first_present_line(v: VALUE, strip_out: bool) -> VALUE {
     if rubun_str_ops_clean == 0 || rubun_as_blank_sealed == 0 || !exact_str_p(v) {
         return QUNDEF;
@@ -4960,7 +4984,7 @@ pub unsafe fn rubun_str_first_present_line(v: VALUE, strip_out: bool) -> VALUE {
 }
 
 /// Zero-regex prefix strip for `str.sub(/\A<ch>+\s*/, "")` when `$~` is dead.
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_sub_prefix_char_ws(v: VALUE, ch: u8) -> VALUE {
     if rubun_str_ops_clean == 0 || !exact_str_p(v) || !is_ascii_compat_enc(v) {
         return QUNDEF;
@@ -4991,7 +5015,7 @@ pub unsafe fn rubun_str_sub_prefix_char_ws(v: VALUE, ch: u8) -> VALUE {
 }
 
 /// Fast single-byte ASCII split for `str.split("<ch>")` (where ch != b' ' and no limit).
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_split_byte(v: VALUE, sep: u8) -> VALUE {
     if rubun_str_ops_clean == 0 || !exact_str_p(v) || !is_ascii_compat_enc(v) {
         return QUNDEF;
@@ -5282,7 +5306,7 @@ pub unsafe fn rubun_str_include_cstr<const FROZEN: bool>(recv: VALUE, lit: *cons
 /// Zero-Onigmo literal-ASCII `String#match?(/lit/i)` / `String#match?(/lit/)` fastpath.
 /// When `CI && NEEDLE_HAS_KS`, non-7bit strings fall back to CRuby Onigmo so Unicode
 /// Kelvin-sign (U+212A) / long-s (U+017F) case-folding remains 100% exact.
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_match_p_lit<const CI: bool, const NEEDLE_HAS_KS: bool>(
     recv: VALUE,
     needle: *const u8,
@@ -5574,7 +5598,7 @@ pub unsafe fn rubun_str_casecmp_p(a: VALUE, b: VALUE) -> VALUE {
     rb_funcallv(a, rubun_id_casecmp_p, 1, &b)
 }
 
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_slice_eq_cstr<const TO_S: bool, const NEQ: bool, const FROZEN: bool>(
     s: VALUE,
     idx: VALUE,

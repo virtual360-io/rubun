@@ -3752,6 +3752,52 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_true((ms53_tiny.instance_variable_get(:@__fb_ms_evict) || 0) > 0, "W53 byte-cap shard overflow delegates to 4-arg store_in_shard")
   GC.compact
   assert_eq(true, pm49.has_attribute?(:title), "W53 ModelColSet45 survives GC.compact")
+
+  # ── Wave 54: RelationAssociationRootCaching#initialize_copy + Relation#unloaded_spawn C hooks ──
+  eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
+    module ::ActiveRecord
+      class Relation
+        def unloaded_spawn
+          @__fb_unloaded_spawn = true
+          fork = spawn
+          fork.unload_records
+          fork
+        end
+      end
+    end
+  RUBY
+  eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+    module ::ActiveRecord
+      module RelationAssociationRootCaching
+        def unload_records
+          @__fb_rarc_unload = true
+          @records = @null ? [] : nil
+          @cache_keys = nil
+          @cache_versions = nil
+          nil
+        end
+        def initialize_copy(other)
+          @__fb_rarc_init_copy = true
+          super
+          @__assoc_root = false
+        end
+      end
+      Relation.prepend(RelationAssociationRootCaching) unless Relation.ancestors.include?(RelationAssociationRootCaching)
+    end
+  RUBY
+  Rubun.activate_aot!
+  r54 = ActiveRecord::Relation.allocate
+  r54.instance_variable_set(:@__assoc_root, true)
+  r54.instance_variable_set(:@records, [:cached_row])
+  r54.instance_variable_set(:@null, false)
+  r54_clone = r54.clone
+  assert_eq(false, r54_clone.instance_variable_get(:@__assoc_root), "W54 RARC#initialize_copy clears @__assoc_root")
+  assert_eq(nil, r54_clone.instance_variable_get(:@__fb_rarc_init_copy), "W54 RARC#initialize_copy bypassed Ruby")
+  r54_fork = r54.unloaded_spawn
+  assert_eq(false, r54_fork.instance_variable_get(:@__assoc_root), "W54 unloaded_spawn clears @__assoc_root")
+  assert_eq(nil, r54_fork.instance_variable_get(:@records), "W54 unloaded_spawn clears @records")
+  assert_eq(nil, r54.instance_variable_get(:@__fb_unloaded_spawn), "W54 unloaded_spawn bypassed Ruby")
+  assert_eq(nil, r54_fork.instance_variable_get(:@__fb_rarc_unload), "W54 unloaded_spawn unload_records bypassed Ruby")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

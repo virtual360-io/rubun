@@ -1723,9 +1723,9 @@ impl RubunArSlot {
             klass: 0,
             payload: 0,
             meta: 0,
-            col_idx: -1,
+            col_idx: 0,
             kind: 0,
-            prec: -1,
+            prec: 0,
         }
     }
 }
@@ -1752,7 +1752,7 @@ impl RubunArIC {
             s0: RubunArSlot::empty(),
             s1: RubunArSlot::empty(),
             ivc_sid: 0,
-            ivc_idx: -2,
+            ivc_idx: 0,
             ar_epoch: 0,
             next_evict: 0,
             flags: 0,

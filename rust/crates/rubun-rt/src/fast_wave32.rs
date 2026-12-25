@@ -4248,7 +4248,7 @@ pub struct RubunDataKwCache {
 impl RubunDataKwCache {
     pub const fn new() -> Self {
         Self {
-            klass: QUNDEF,
+            klass: 0,
             epoch: 0,
             is_data: 0,
             n: 0,
@@ -12738,6 +12738,78 @@ unsafe fn rel_clone_still_stock49() -> bool {
     ok
 }
 
+static mut UM_ORIG_REL_UNLOADED_SPAWN54: VALUE = QNIL;
+static mut UM_ORIG_RARC_INIT_COPY54: VALUE = QNIL;
+static mut UM_ORIG_RARC_UNLOAD54: VALUE = QNIL;
+static mut M_REL_UNLOAD_OWNER54: VALUE = QNIL;
+static mut ID_UNLOAD_RECORDS54: ID = 0;
+static mut REL_UNLOAD_EPOCH54: u64 = u64::MAX;
+static mut REL_UNLOAD_OK54: bool = false;
+
+#[inline]
+unsafe fn rel_unload_hook_active54() -> bool {
+    let ep = rubun_epoch_for_id(ID_UNLOAD_RECORDS54);
+    if REL_UNLOAD_EPOCH54 == ep {
+        return REL_UNLOAD_OK54;
+    }
+    let ok = if !nil_p(C_AR_RELATION41) && !nil_p(M_REL_UNLOAD_OWNER54) {
+        let sym = id2sym(ID_UNLOAD_RECORDS54);
+        let um = rb_funcallv(C_AR_RELATION41, ID_INST_METHOD32, 1, &sym);
+        rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == M_REL_UNLOAD_OWNER54
+            && nil_p(crate::patch_rt::rubun_raw_source_location(um))
+    } else {
+        false
+    };
+    REL_UNLOAD_EPOCH54 = ep;
+    REL_UNLOAD_OK54 = ok;
+    ok
+}
+
+unsafe extern "C" fn rubun_rarc_unload_records54(self_val: VALUE) -> VALUE {
+    if rtest(rb_ivar_get(self_val, IV_REL_ASSOC_ROOT44)) {
+        return call_orig_um0(UM_ORIG_RARC_UNLOAD54, self_val);
+    }
+    let recs = if rtest(rb_ivar_get(self_val, IV_REL_NULL)) {
+        rb_ary_new()
+    } else {
+        QNIL
+    };
+    rb_ivar_set(self_val, IV_REL_RECORDS44, recs);
+    rb_ivar_set(self_val, IV_REL_CACHE_KEYS44, QNIL);
+    rb_ivar_set(self_val, IV_REL_CACHE_VERS44, QNIL);
+    QNIL
+}
+
+unsafe extern "C" fn rubun_rel_unloaded_spawn54(self_val: VALUE) -> VALUE {
+    if !nil_p(C_AR_RELATION41)
+        && (!nil_p(UM_ORIG_REL_UNLOAD44) || !nil_p(UM_ORIG_RARC_UNLOAD54))
+        && c_hook_still_active40(
+            C_AR_RELATION41,
+            ID_SHARE_LISTS44,
+            ptr::addr_of_mut!(REL_SHARE_LISTS_EPOCH44),
+            ptr::addr_of_mut!(REL_SHARE_LISTS_OK49),
+        )
+        && rel_clone_still_stock49()
+        && rel_unload_hook_active54()
+    {
+        rubun_rel_share_lists(self_val);
+        let fork = rb_obj_clone(self_val);
+        if !nil_p(UM_ORIG_RARC_UNLOAD54) {
+            rubun_rarc_unload_records54(fork);
+        } else {
+            rubun_rel_unload_records44(fork);
+        }
+        return fork;
+    }
+    call_orig_um0(UM_ORIG_REL_UNLOADED_SPAWN54, self_val)
+}
+
+unsafe extern "C" fn rubun_rarc_init_copy54(self_val: VALUE, other: VALUE) -> VALUE {
+    let _ = rb_call_super(1, &other);
+    rb_ivar_set(self_val, IV_REL_ASSOC_ROOT44, QFALSE);
+    QFALSE
+}
+
 unsafe extern "C" fn rubun_rel_spawn44(self_val: VALUE) -> VALUE {
     if !nil_p(C_AR_RELATION41)
         && c_hook_still_active40(
@@ -17816,15 +17888,24 @@ pub unsafe fn install() {
                         REL_CLONE_OK49 = false;
                     }
                     let id_ulr = rb_intern(c"unload_records".as_ptr());
+                    ID_UNLOAD_RECORDS54 = id_ulr;
                     let id_rarc = rb_intern(c"RelationAssociationRootCaching".as_ptr());
                     let mut ulr_installed = false;
                     if const_ready(m_ar, id_rarc) {
                         let m_rarc = rb_const_get_at(m_ar, id_rarc);
-                        if rb_type_p(m_rarc, RUBY_T_MODULE)
-                            && stock_method(m_rarc, id_ulr, b"active_record_relation_ext.rb")
-                        {
-                            install_own_hook(m_rarc, m_rarc, false, false, b"unload_records\0", rubun_rel_unload_records44 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOAD44));
-                            ulr_installed = true;
+                        if rb_type_p(m_rarc, RUBY_T_MODULE) {
+                            if stock_method(m_rarc, id_ulr, b"active_record_relation_ext.rb") {
+                                install_own_hook(m_rarc, m_rarc, false, false, b"unload_records\0", rubun_rarc_unload_records54 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_RARC_UNLOAD54));
+                                M_REL_UNLOAD_OWNER54 = m_rarc;
+                                rubun_gc_pin(M_REL_UNLOAD_OWNER54);
+                                REL_UNLOAD_EPOCH54 = u64::MAX;
+                                ulr_installed = true;
+                            }
+                            if !fast_skipped("w54_rarc_ic")
+                                && stock_method(m_rarc, ID_INIT_COPY36, b"active_record_relation_ext.rb")
+                            {
+                                install_own_hook(m_rarc, m_rarc, false, true, b"initialize_copy\0", rubun_rarc_init_copy54 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RARC_INIT_COPY54));
+                            }
                         }
                     }
                     if !ulr_installed
@@ -17832,6 +17913,17 @@ pub unsafe fn install() {
                             || stock_method(c_rel, id_ulr, b"active_record/relation.rb"))
                     {
                         install_own_hook(c_rel, c_rel, false, false, b"unload_records\0", rubun_rel_unload_records44 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOAD44));
+                        M_REL_UNLOAD_OWNER54 = c_rel;
+                        rubun_gc_pin(M_REL_UNLOAD_OWNER54);
+                    }
+                    if !fast_skipped("w54_rel_us")
+                        && !nil_p(UM_ORIG_REL_SHARE_LISTS)
+                        && (!nil_p(UM_ORIG_REL_UNLOAD44) || !nil_p(UM_ORIG_RARC_UNLOAD54))
+                        && stock_method(c_rel, rb_intern(c"unloaded_spawn".as_ptr()), b"active_record/relation.rb")
+                    {
+                        install_own_hook(c_rel, c_rel, false, false, b"unloaded_spawn\0", rubun_rel_unloaded_spawn54 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_UNLOADED_SPAWN54));
+                        REL_UNLOAD_EPOCH54 = u64::MAX;
+                        REL_UNLOAD_OK54 = false;
                     }
                     if stock_method(c_rel, rb_intern(c"own_wheres".as_ptr()), b"active_record/relation.rb") {
                         install_own_hook(c_rel, c_rel, false, false, b"own_wheres\0", rubun_rel_own_wheres44 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REL_OWN_WHERES44));
