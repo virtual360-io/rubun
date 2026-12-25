@@ -1363,6 +1363,7 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(ctx.out, "    let mut {}: VALUE = QNIL;", res);
         ctx.loop_stack.push(LoopEntry {
             is_while: true,
+            is_flat_map: false,
             res_var: res.clone(),
             elem_res_var: String::new(),
             break_label: brk_lbl.clone(),
@@ -1413,8 +1414,24 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_next_node(&mut self, ctx: &mut Ctx, args: Option<ruby_prism::ArgumentsNode<'a>>) -> String {
-        let val = self.emit_jump_value(ctx, args);
         if let Some(top) = ctx.loop_stack.last().cloned() {
+            if top.is_flat_map {
+                if let Some(ref a) = args {
+                    if a.arguments().len() == 1 {
+                        if let Some(an) = a.arguments().first().and_then(|n| n.as_array_node()) {
+                            if an.elements().is_empty() {
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "    {} = QUNDEF; break {};",
+                                    top.elem_res_var, top.next_label
+                                );
+                                return "QNIL".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            let val = self.emit_jump_value(ctx, args);
             if top.is_while {
                 let _ = writeln!(ctx.out, "    let _ = {}; break {};", val, top.next_label);
             } else {
@@ -1425,6 +1442,7 @@ impl<'a> Codegen<'a> {
                 );
             }
         } else {
+            let val = self.emit_jump_value(ctx, args);
             let _ = writeln!(ctx.out, "    return {};", val);
         }
         "QNIL".to_string()
@@ -2533,6 +2551,17 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        if self.sealed_builtins
+            && node.receiver().is_none()
+            && !has_splat
+            && !has_kw
+            && args.len() == 1
+            && name == "Array"
+        {
+            let a0 = self.emit_expr(ctx, &args[0]);
+            return self.bind_tmp(ctx, &format!("rubun_kernel_array51({}, {})", recv, a0));
+        }
+
         if node.receiver().is_none() && args.is_empty() && matches!(name.as_str(), "block_given?" | "iterator?") {
             return if ctx.no_block_variant {
                 "QFALSE".to_string()
@@ -2926,6 +2955,7 @@ impl<'a> Codegen<'a> {
                     "to_s" => format!("rubun_to_s({})", recv),
                     "to_i" => format!("rubun_to_i({})", recv),
                     "to_sym" => format!("rubun_to_sym({})", recv),
+                    "to_h" => format!("rubun_to_h0({})", recv),
                     "dup" => format!("rubun_str_dup({})", recv),
                     "freeze" => format!("rubun_str_freeze({})", recv),
                     "frozen?" => format!("rubun_frozen_p({})", recv),
@@ -4897,11 +4927,68 @@ impl<'a> Codegen<'a> {
         }
         b_locals.retain(|lv| !ctx.captured_map.contains_key(lv));
 
+        // Wave 51: Detect unaliased `<inner>.compact.<iter> { ... }` to skip intermediate
+        // `.compact` Array allocation and skip `nil` elements inline during iteration.
+        let fused_compact_inner: Option<Node<'a>> = if !node.is_safe_navigation()
+            && matches!(
+                m.as_str(),
+                "map"
+                    | "collect"
+                    | "flat_map"
+                    | "collect_concat"
+                    | "filter_map"
+                    | "select"
+                    | "filter"
+                    | "reject"
+                    | "any?"
+                    | "all?"
+                    | "none?"
+                    | "find"
+                    | "detect"
+                    | "count"
+                    | "uniq"
+                    | "group_by"
+                    | "to_h"
+                    | "index_by"
+                    | "sum"
+                    | "min_by"
+                    | "max_by"
+                    | "partition"
+                    | "reduce"
+                    | "inject"
+                    | "each_with_object"
+            )
+        {
+            node.receiver().and_then(|r| r.as_call_node()).and_then(|rc| {
+                if cid_str(&rc.name()) == "compact"
+                    && rc.arguments().is_none()
+                    && rc.block().is_none()
+                    && !rc.is_safe_navigation()
+                {
+                    let inner = rc.receiver()?;
+                    if self.can_fuse_compact_recv(ctx, &inner) {
+                        Some(inner)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let fused_compact = fused_compact_inner.is_some();
+
         // Always snapshot recv (and upto/downto limit) into fresh immutable temps so
         // block parameters/locals with the same name (e.g. `hash.reject { |hash| ... }`)
         // or reassignments inside the block (`arr.each { |x| arr = nil }`) never shadow
         // or clobber the iterated receiver inside the loop body.
-        let recv_raw = self.emit_expr(ctx, &node.receiver().unwrap());
+        let recv_raw = if let Some(ref inner) = fused_compact_inner {
+            self.emit_expr(ctx, inner)
+        } else {
+            self.emit_expr(ctx, &node.receiver().unwrap())
+        };
         let recv = self.next_tmp();
         let _ = writeln!(ctx.out, "    let {}: VALUE = {};", recv, recv_raw);
         let res = self.next_tmp();
@@ -4950,6 +5037,7 @@ impl<'a> Codegen<'a> {
                 &req_names,
                 &b_locals,
                 &res,
+                fused_compact,
             ),
         }
         if node.is_safe_navigation() {
@@ -5076,6 +5164,114 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn can_fuse_compact_recv(&self, ctx: &Ctx, inner: &Node<'a>) -> bool {
+        if inner.as_array_node().is_some() {
+            return true;
+        }
+        if let Some(cn) = inner.as_call_node() {
+            if !cn.is_safe_navigation()
+                && matches!(
+                    cid_str(&cn.name()),
+                    "map"
+                        | "collect"
+                        | "flat_map"
+                        | "collect_concat"
+                        | "select"
+                        | "filter"
+                        | "reject"
+                        | "filter_map"
+                        | "grep"
+                        | "keys"
+                        | "values"
+                        | "split"
+                        | "compact"
+                        | "uniq"
+                        | "flatten"
+                        | "sort"
+                        | "sort_by"
+                )
+            {
+                return true;
+            }
+        }
+        if let Some(lv) = inner.as_local_variable_read_node() {
+            let lv_name = cid_str(&lv.name());
+            if let Some(mi) = self.method_info(ctx) {
+                let is_rest = mi
+                    .def_node
+                    .parameters()
+                    .and_then(|p| p.rest())
+                    .and_then(|r| r.as_rest_parameter_node())
+                    .and_then(|rp| rp.name())
+                    .map_or(false, |rn| cid_str(&rn) == lv_name);
+                if is_rest {
+                    if let Some(body) = mi.def_node.body() {
+                        struct LvarUseCounter<'s> {
+                            target: &'s str,
+                            reads: usize,
+                            writes: usize,
+                        }
+                        impl<'pr, 's> ruby_prism::Visit<'pr> for LvarUseCounter<'s> {
+                            fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+                                if cid_str(&n.name()) == self.target {
+                                    self.reads += 1;
+                                }
+                            }
+                            fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+                                if cid_str(&n.name()) == self.target {
+                                    self.writes += 1;
+                                }
+                                ruby_prism::visit_local_variable_write_node(self, n);
+                            }
+                            fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+                                if cid_str(&n.name()) == self.target {
+                                    self.writes += 1;
+                                }
+                            }
+                            fn visit_local_variable_operator_write_node(
+                                &mut self,
+                                n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+                            ) {
+                                if cid_str(&n.name()) == self.target {
+                                    self.writes += 1;
+                                }
+                                ruby_prism::visit_local_variable_operator_write_node(self, n);
+                            }
+                            fn visit_local_variable_or_write_node(
+                                &mut self,
+                                n: &ruby_prism::LocalVariableOrWriteNode<'pr>,
+                            ) {
+                                if cid_str(&n.name()) == self.target {
+                                    self.writes += 1;
+                                }
+                                ruby_prism::visit_local_variable_or_write_node(self, n);
+                            }
+                            fn visit_local_variable_and_write_node(
+                                &mut self,
+                                n: &ruby_prism::LocalVariableAndWriteNode<'pr>,
+                            ) {
+                                if cid_str(&n.name()) == self.target {
+                                    self.writes += 1;
+                                }
+                                ruby_prism::visit_local_variable_and_write_node(self, n);
+                            }
+                        }
+                        let mut c = LvarUseCounter {
+                            target: lv_name,
+                            reads: 0,
+                            writes: 0,
+                        };
+                        ruby_prism::Visit::visit(&mut c, &body);
+                        if c.reads == 1 && c.writes == 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn emit_inlined_block_body(
         &mut self,
         ctx: &mut Ctx,
@@ -5086,10 +5282,26 @@ impl<'a> Codegen<'a> {
         nxt_lbl: &str,
         res_var: &str,
     ) {
+        self.emit_inlined_block_body_ex(ctx, bnode, b_locals, elem_res, brk_lbl, nxt_lbl, res_var, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inlined_block_body_ex(
+        &mut self,
+        ctx: &mut Ctx,
+        bnode: &BlockNode<'a>,
+        b_locals: &HashSet<String>,
+        elem_res: &str,
+        brk_lbl: &str,
+        nxt_lbl: &str,
+        res_var: &str,
+        is_flat_map: bool,
+    ) {
         let old_bl = ctx.block_locals.clone();
         ctx.block_locals.extend(b_locals.iter().cloned());
         ctx.loop_stack.push(LoopEntry {
             is_while: false,
+            is_flat_map,
             res_var: res_var.to_string(),
             elem_res_var: elem_res.to_string(),
             break_label: brk_lbl.to_string(),
@@ -5455,6 +5667,7 @@ impl<'a> Codegen<'a> {
         req_names: &[String],
         b_locals: &HashSet<String>,
         res: &str,
+        fused_compact: bool,
     ) {
         let brk_lbl = self.next_label("ibrk");
         let nxt_lbl = self.next_label("inxt");
@@ -5463,7 +5676,18 @@ impl<'a> Codegen<'a> {
         bl_sorted.sort();
         let mid = self.intern_id(m);
         let each_id = self.intern_id("each");
-        if m == "index_by" {
+        let compact_id = if fused_compact {
+            Some(self.intern_id("compact"))
+        } else {
+            None
+        };
+        if let Some(ref cid) = compact_id {
+            if m == "index_by" {
+                let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {cid}) != 0 && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+            } else {
+                let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {cid}) != 0 && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+            }
+        } else if m == "index_by" {
             let _ = writeln!(ctx.out, "    if (exact_ary_p({recv}) || rubun_is_stock_ary_subclass49({recv})) && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
         } else {
             let _ = writeln!(ctx.out, "    if (exact_ary_p({recv}) || rubun_is_stock_ary_subclass49({recv})) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
@@ -5498,7 +5722,7 @@ impl<'a> Codegen<'a> {
             }
             "uniq" => {
                 let _ = writeln!(ctx.out, "        {} = rb_ary_new();", res);
-                let _ = writeln!(ctx.out, "        let {}: VALUE = rb_hash_new();", uniq_seen.as_ref().unwrap());
+                let _ = writeln!(ctx.out, "        let mut {}: VALUE = QNIL;", uniq_seen.as_ref().unwrap());
             }
             "group_by" => {
                 let _ = writeln!(ctx.out, "        {} = rb_hash_new();", res);
@@ -5548,6 +5772,9 @@ impl<'a> Codegen<'a> {
         }
         let saved_ienv = self.push_inlined_iter_env(ctx, bnode);
         let _ = writeln!(ctx.out, "            let _el: VALUE = rarray_aref({}, _i);", recv);
+        if fused_compact {
+            ctx.out.push_str("            if nil_p(_el) { _i += 1; continue; }\n");
+        }
         if matches!(m, "reduce" | "inject") {
             if let Some(p0) = req_names.first() {
                 let _ = writeln!(ctx.out, "            {};", self.emit_inlined_param_write(ctx, p0, res));
@@ -5635,6 +5862,7 @@ impl<'a> Codegen<'a> {
                                 ctx.block_locals.extend(b_locals.iter().cloned());
                                 ctx.loop_stack.push(LoopEntry {
                                     is_while: false,
+                                    is_flat_map: false,
                                     res_var: res.to_string(),
                                     elem_res_var: er.clone(),
                                     break_label: brk_lbl.clone(),
@@ -5657,7 +5885,16 @@ impl<'a> Codegen<'a> {
             }
         }
         if !fused_to_h {
-            self.emit_inlined_block_body(ctx, bnode, b_locals, &er, &brk_lbl, &nxt_lbl, res);
+            self.emit_inlined_block_body_ex(
+                ctx,
+                bnode,
+                b_locals,
+                &er,
+                &brk_lbl,
+                &nxt_lbl,
+                res,
+                matches!(m, "flat_map" | "collect_concat"),
+            );
         }
         if let Some(saved) = saved_iter_tys {
             for (k, prev) in saved {
@@ -5701,7 +5938,7 @@ impl<'a> Codegen<'a> {
             "flat_map" | "collect_concat" => {
                 let _ = writeln!(
                     ctx.out,
-                    "            if exact_ary_p({er}) {{ rb_ary_concat({res}, {er}); }} else {{ let _fa = rb_check_array_type({er}); if !nil_p(_fa) {{ rb_ary_concat({res}, _fa); }} else {{ rb_ary_push({res}, {er}); }} }}"
+                    "            if {er} != QUNDEF {{ if exact_ary_p({er}) {{ if rarray_len({er}) > 0 {{ rb_ary_concat({res}, {er}); }} }} else {{ let _fa = rb_check_array_type({er}); if !nil_p(_fa) {{ if rarray_len(_fa) > 0 {{ rb_ary_concat({res}, _fa); }} }} else {{ rb_ary_push({res}, {er}); }} }} }}"
                 );
             }
             "group_by" => {
@@ -5719,7 +5956,7 @@ impl<'a> Codegen<'a> {
                 let us = uniq_seen.as_ref().unwrap();
                 let _ = writeln!(
                     ctx.out,
-                    "            if rb_hash_lookup2({us}, {er}, QUNDEF) == QUNDEF {{ rb_hash_aset({us}, {er}, QTRUE); rb_ary_push({res}, _el); }}"
+                    "            if nil_p({us}) {{ {us} = rb_hash_new(); }} if rb_hash_lookup2({us}, {er}, QUNDEF) == QUNDEF {{ rb_hash_aset({us}, {er}, QTRUE); rb_ary_push({res}, _el); }}"
                 );
             }
             "partition" => {
@@ -5770,7 +6007,13 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(ctx.out, "        {res} = rubun_sort_by_finish47({recv}, {sk});");
         }
         ctx.out.push_str("        }\n    } else {\n");
-        let fb = self.emit_inlined_fallback(ctx, node, recv, memo);
+        let fb = if let Some(ref cid) = compact_id {
+            let ctmp = self.next_tmp();
+            let _ = writeln!(ctx.out, "        let {ctmp}: VALUE = rb_funcallv({recv}, {cid}, 0, core::ptr::null());");
+            self.emit_inlined_fallback(ctx, node, &ctmp, memo)
+        } else {
+            self.emit_inlined_fallback(ctx, node, recv, memo)
+        };
         let _ = writeln!(ctx.out, "        {} = {};\n    }}", res, fb);
     }
 

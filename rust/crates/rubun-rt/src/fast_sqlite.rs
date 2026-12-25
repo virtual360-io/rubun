@@ -63,9 +63,12 @@ pub(crate) const SQLITE_NULL: c_int = 5;
 
 #[repr(C)]
 pub(crate) struct Sqlite3ApiRoutines {
-    _pad0a: [*const c_void; 5],                                                   // 0..4
+    _pad0a: [*const c_void; 2],                                                   // 0..1
+    pub bind_blob: Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, *const c_void) -> c_int>, // 2
+    pub bind_double: Option<unsafe extern "C" fn(*mut c_void, c_int, f64) -> c_int>, // 3
+    _pad0c: [*const c_void; 1],                                                   // 4 (bind_int)
     pub bind_int64: Option<unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int>, // 5
-    _pad0b: [*const c_void; 1],                                                   // 6
+    pub bind_null: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,     // 6
     pub bind_parameter_count: Option<unsafe extern "C" fn(*mut c_void) -> c_int>, // 7
     _pad1a: [*const c_void; 2],                                                   // 8..9
     pub bind_text: Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, *const c_void) -> c_int>, // 10
@@ -183,6 +186,25 @@ impl DirectStmt {
     #[inline(always)]
     pub(crate) unsafe fn bind_int64(&self, idx: c_int, val: i64) -> c_int {
         (self.api.bind_int64.unwrap_unchecked())(self.st, idx, val)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn bind_double(&self, idx: c_int, val: f64) -> c_int {
+        (self.api.bind_double.unwrap_unchecked())(self.st, idx, val)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn bind_null(&self, idx: c_int) -> c_int {
+        (self.api.bind_null.unwrap_unchecked())(self.st, idx)
+    }
+    #[inline(always)]
+    pub(crate) unsafe fn bind_blob(&self, idx: c_int, bytes: &[u8]) -> c_int {
+        let transient = (-1isize) as *const c_void;
+        (self.api.bind_blob.unwrap_unchecked())(
+            self.st,
+            idx,
+            bytes.as_ptr() as *const c_void,
+            bytes.len() as c_int,
+            transient,
+        )
     }
     #[inline(always)]
     pub(crate) unsafe fn bind_text(&self, idx: c_int, bytes: &[u8]) -> c_int {
@@ -435,7 +457,10 @@ unsafe extern "C" fn rubun_sq3_probe_direct(_self: VALUE, stmt_rb: VALUE) -> VAL
     if api.step.is_none()
         || api.reset.is_none()
         || api.clear_bindings.is_none()
+        || api.bind_blob.is_none()
+        || api.bind_double.is_none()
         || api.bind_int64.is_none()
+        || api.bind_null.is_none()
         || api.bind_text.is_none()
         || api.bind_parameter_count.is_none()
         || api.column_count.is_none()

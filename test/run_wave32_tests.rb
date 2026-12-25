@@ -725,6 +725,22 @@ eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
         selected = @__selected_aliases
         !selected.nil? && selected.key?(name.to_s)
       end
+
+      def respond_to?(name, include_all = false)
+        @__fallback_dsa_rt = (@__fallback_dsa_rt || 0) + 1
+        klass = self.class
+        if klass.respond_to?(:_rh_selected_alias_reader?) && klass._rh_selected_alias_reader?(name.to_s)
+          selected = @__selected_aliases
+          return !selected.nil? && selected.key?(name.to_s)
+        end
+        super
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        selected = @__selected_aliases
+        return true if !selected.nil? && selected.key?(name.to_s)
+        super
+      end
     end
     class Base
       prepend DynamicSelectedAliases
@@ -1795,6 +1811,41 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
 
       def self.w50_call_fixed10
         w50_fixed10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+      end
+
+      # Wave 51: Kernel#Array, Data/Struct/Hash/Nil#to_h, fused .compact.<iter>, zero-alloc next [] in flat_map, lazy uniq_seen
+      def self.w51_kernel_array(v)
+        Array(v)
+      end
+
+      def self.w51_to_h0(v)
+        v.to_h
+      end
+
+      def self.w51_compact_flat_map(*texts)
+        texts.compact.flat_map do |t|
+          s = t.to_s
+          next [] unless s.include?(":")
+          s.split(":")
+        end.uniq { |x| x.downcase }
+      end
+
+      def self.w51_compact_literal_any(a, b)
+        [a, b].compact.any? { |x| x == "ok" }
+      end
+
+      def self.w51_compact_hash_fallback(h)
+        h.compact.flat_map { |k, v| [k, v] }
+      end
+
+      class W51CustomArrayOverride
+        def Array(v)
+          [:custom, v]
+        end
+
+        def call_it(v)
+          Array(v)
+        end
       end
     end
   RUBY
@@ -3242,6 +3293,136 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
                             'n = Rubun.activate_aot!; print "#{n}|#{W50SmokeGreeter.hello("world")}"'], &:read)
       assert_eq("1|hello world", smoke_out, "W50-P1 standalone bundle patches > 0 methods under ruby --yjit")
     end
+  end
+
+  # ── Wave 51: Kernel#Array, Data/Struct#to_h, fused .compact.<iter>, DSA#respond_to?, SqliteAdapter Date, Db.bind_*, --yjit MemoIvarReader pruning ──
+  # W51 Compiler: Kernel#Array
+  a51_orig = [1, 2]
+  assert_eq([], W35Fixture.w51_kernel_array(nil), "W51 Kernel#Array(nil) -> []")
+  assert_true(W35Fixture.w51_kernel_array(a51_orig).equal?(a51_orig), "W51 Kernel#Array(ary) preserves identity")
+  assert_eq(["hi"], W35Fixture.w51_kernel_array("hi"), "W51 Kernel#Array(String)")
+  assert_eq([42], W35Fixture.w51_kernel_array(42), "W51 Kernel#Array(Integer)")
+  assert_eq([:sym], W35Fixture.w51_kernel_array(:sym), "W51 Kernel#Array(Symbol)")
+  assert_eq([true], W35Fixture.w51_kernel_array(true), "W51 Kernel#Array(true)")
+  assert_eq([false], W35Fixture.w51_kernel_array(false), "W51 Kernel#Array(false)")
+  assert_eq([[:a, 1]], W35Fixture.w51_kernel_array({ a: 1 }), "W51 Kernel#Array(Hash) fallback")
+  assert_eq([:custom, 7], W35Fixture::W51CustomArrayOverride.new.call_it(7), "W51 Kernel#Array respects subclass override")
+
+  # W51 Compiler: Data/Struct/Hash/Nil/Array#to_h
+  W51DataRec = Data.define(:id, :name) unless defined?(W51DataRec)
+  W51StructRec = Struct.new(:x, :y) unless defined?(W51StructRec)
+  W51CustomData = Data.define(:a) { def to_h = { overridden: a } } unless defined?(W51CustomData)
+  h51_orig = { k: 1 }
+  assert_true(W35Fixture.w51_to_h0(h51_orig).equal?(h51_orig), "W51 Hash#to_h preserves identity")
+  assert_eq({}, W35Fixture.w51_to_h0(nil), "W51 NilClass#to_h -> {}")
+  assert_eq({}, W35Fixture.w51_to_h0([]), "W51 empty Array#to_h -> {}")
+  assert_eq({ k: 3 }, W35Fixture.w51_to_h0([[:k, 3]]), "W51 non-empty Array#to_h fallback")
+  assert_eq({ id: 9, name: "ok" }, W35Fixture.w51_to_h0(W51DataRec.new(id: 9, name: "ok")), "W51 Data#to_h fastpath")
+  assert_eq({ x: 3, y: 4 }, W35Fixture.w51_to_h0(W51StructRec.new(3, 4)), "W51 Struct#to_h fastpath")
+  assert_eq({ overridden: 5 }, W35Fixture.w51_to_h0(W51CustomData.new(a: 5)), "W51 Data#to_h respects override")
+
+  # W51 Compiler: Fused .compact.<iter> + zero-alloc next [] in flat_map + lazy uniq_seen
+  assert_eq([], W35Fixture.w51_compact_flat_map(nil, "nope", nil, "still-no"), "W51 compact.flat_map empty + next [] + lazy uniq_seen")
+  assert_eq(["A", "b", "c"], W35Fixture.w51_compact_flat_map(nil, "A:b", "nope", "a:c", nil), "W51 compact.flat_map mixed + uniq")
+  assert_eq(true, W35Fixture.w51_compact_literal_any(nil, "ok"), "W51 [a, b].compact.any? true")
+  assert_eq(false, W35Fixture.w51_compact_literal_any(nil, "no"), "W51 [a, b].compact.any? false")
+  assert_eq([:a, 1, :c, 3], W35Fixture.w51_compact_hash_fallback({ a: 1, b: nil, c: 3 }), "W51 Hash#compact.flat_map fallback")
+
+  # W51 Runtime: DynamicSelectedAliases#respond_to? C fastpath
+  W51DsaModel = Class.new(ActiveRecord::Base) do
+    def id = 1
+    private def secret_helper = 2
+  end unless defined?(W51DsaModel)
+  W51DsaAliasModel = Class.new(ActiveRecord::Base) do
+    def self._rh_selected_alias_reader?(name)
+      name == "computed_count"
+    end
+    def computed_count = 0
+    def title = "hi"
+  end unless defined?(W51DsaAliasModel)
+  dsa_m = W51DsaModel.new
+  assert_eq(true, dsa_m.respond_to?(:id), "W51 DSA respond_to? existing public method")
+  assert_eq(false, dsa_m.respond_to?(:secret_helper), "W51 DSA respond_to? private method false")
+  assert_eq(true, dsa_m.respond_to?(:secret_helper, true), "W51 DSA respond_to? private method include_all=true")
+  assert_eq(false, dsa_m.respond_to?(:extra_col), "W51 DSA respond_to? missing alias false")
+  dsa_m.instance_variable_set(:@__selected_aliases, { "extra_col" => 99 })
+  assert_eq(true, dsa_m.respond_to?(:extra_col), "W51 DSA respond_to? present selected alias true")
+  assert_eq(nil, dsa_m.instance_variable_get(:@__fallback_dsa_rt), "W51 DSA respond_to? bypassed Ruby")
+  dsa_a = W51DsaAliasModel.new
+  assert_eq(true, dsa_a.respond_to?(:title), "W51 DSA alias model normal method true")
+  assert_eq(false, dsa_a.respond_to?(:computed_count), "W51 DSA alias reader absent in @__selected_aliases -> false")
+  dsa_a.instance_variable_set(:@__selected_aliases, { "computed_count" => 7 })
+  assert_eq(true, dsa_a.respond_to?(:computed_count), "W51 DSA alias reader present in @__selected_aliases -> true")
+  assert_eq(nil, dsa_a.instance_variable_get(:@__fallback_dsa_rt), "W51 DSA alias model bypassed Ruby")
+
+  # W51 Runtime: SqliteAdapter.escape_value Date + Relation#value_predicate Date & Date Range
+  d51 = Date.new(2026, 12, 25)
+  assert_eq("'2026-12-25'", SqliteAdapter.escape_value(d51), "W51 SqliteAdapter.escape_value(Date)")
+  assert_eq("\"items\".\"name\" = \x01'2026-12-25'\x02", rel47.value_predicate("name", '"items"."name"', d51), "W51 value_predicate Date")
+  assert_eq("(\"items\".\"name\" >= \x01'2026-12-01'\x02 AND \"items\".\"name\" <= \x01'2026-12-25'\x02)",
+    rel47.value_predicate("name", '"items"."name"', Date.new(2026, 12, 1)..d51), "W51 value_predicate Date Range")
+
+  # W51 Runtime: Db.bind_{value,int,int_opt,text,text_opt,bool,bool_opt} direct libsqlite3
+  if defined?(SQLite3::Database)
+    Db.module_eval(<<~'RUBY', "/tmp/mock_runtime/db.rb", 1)
+      def self.bind_value(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v); nil; end
+      def self.bind_int(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v); nil; end
+      def self.bind_int_opt(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v); nil; end
+      def self.bind_text(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v); nil; end
+      def self.bind_text_opt(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v); nil; end
+      def self.bind_bool(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v ? 1 : 0); nil; end
+      def self.bind_bool_opt(h, idx, v); @__fb_db_bind = (@__fb_db_bind || 0) + 1; h[:stmt].bind_param(idx, v.nil? ? nil : (v ? 1 : 0)); nil; end
+    RUBY
+    Db.instance_variable_set(:@__fb_db_bind, nil)
+    Rubun.activate_aot!
+    b51_conn = SQLite3::Database.new(":memory:")
+    begin
+      b51_st = b51_conn.prepare("SELECT ?, ?, ?, ?, ?, ?, ?, ?")
+      b51_h = Db::StmtHandle.new
+      b51_h.stmt = b51_st
+      Db.bind_int(b51_h, 1, 123)
+      Db.bind_int_opt(b51_h, 2, nil)
+      Db.bind_text(b51_h, 3, "café")
+      Db.bind_text_opt(b51_h, 4, nil)
+      Db.bind_bool(b51_h, 5, true)
+      Db.bind_bool_opt(b51_h, 6, false)
+      Db.bind_bool_opt(b51_h, 7, nil)
+      Db.bind_value(b51_h, 8, 3.5)
+      row51 = b51_st.step
+      assert_eq([123, nil, "café", nil, 1, 0, nil, 3.5], row51, "W51 Db.bind_* direct C libsqlite3 bindings")
+      assert_eq(nil, Db.instance_variable_get(:@__fb_db_bind), "W51 Db.bind_* bypassed Ruby")
+      b51_st.close
+    ensure
+      b51_conn.close
+    end
+  end
+
+  # W51 Compiler --yjit reachability: MemoIvarReader root must NOT traverse def_node AST to pull dead initialize
+  Dir.mktmpdir("rubun_w51_yjit_prune") do |sdir|
+    m_rb = File.join(sdir, "model.rb")
+    File.write(m_rb, <<~'RUBY')
+      class W51PruneRec
+        def created_at
+          raise ActiveModel::MissingAttributeError.new("missing") if @__unloaded_columns && !@__unloaded_columns.include?(:created_at)
+          @__t_created_at ||= ActiveSupport.present_db_time(ActiveSupport.parse_db_time(@created_at_raw))
+        end
+      end
+      class W51DeadClass
+        def initialize(a, b)
+          @a = a
+          @b = b
+        end
+        def dead_helper(x)
+          x + 1
+        end
+      end
+    RUBY
+    ext = RbConfig::CONFIG["DLEXT"] || "so"
+    out_so = File.join(sdir, "w51_prune_aot.#{ext}")
+    stats_out = IO.popen([COMPILER, "compile", "--patch-bundle", "--yjit", "--split-parts", "1",
+                          "--bundle-name", "w51_prune_aot", m_rb, "-o", out_so, err: [:child, :out]], &:read)
+    assert_true($?.success?, "W51 --yjit MemoIvarReader prune fixture compiles: #{stats_out}")
+    assert_true(stats_out.include?("yjit:unreachable"), "W51 --yjit prunes dead initialize/helper not called by non-memo roots: #{stats_out}")
   end
 end
 

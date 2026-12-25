@@ -76,6 +76,7 @@ pub struct PatchEntry {
 #[derive(Clone)]
 pub struct LoopEntry {
     pub is_while: bool,
+    pub is_flat_map: bool,
     pub res_var: String,
     pub elem_res_var: String,
     pub break_label: String,
