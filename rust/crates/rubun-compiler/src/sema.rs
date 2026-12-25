@@ -220,6 +220,13 @@ const RUNTIME_FASTPATH_NAMES: &[&str] = &[
     "attribute_aliases", "logger", "_reflections", "default_connection_handler",
     "__callbacks", "_validators", "table_name_prefix", "time_zone_aware_attributes",
     "immutable_strings_by_default", "backtrace_cleaner", "paper_trail_options",
+    "parse_db_time", "parse_db_date", "format_db_date", "present_in_zone",
+    "time_minus", "time_plus", "time_json", "utc_zone?", "utc_zone_name?",
+    "squish", "squish!", "presence_in", "symbol_presence_in",
+    "step?", "write_sql?", "column_value", "column_int", "column_int_opt",
+    "column_bool", "column_bool_opt", "column_text", "column_text_opt",
+    "lift_binds", "_attributes_snapshot", "pluck_sql", "preload_associations",
+    "listening?", "render_start", "render_finish", "from_query_string",
 ];
 
 const C_RUNTIME_OVERRIDDEN_NAMES: &[&str] = &[
@@ -786,28 +793,6 @@ impl<'a> Sema<'a> {
                 self.methods[idx].has_native_kernel = true;
                 self.ts_or_date_reader_names.insert(self.methods[idx].name.clone());
                 self.stats.aot_memo_ivar += 1;
-                continue;
-            }
-            // Wave 62: Under `--yjit`, keep small pure fixed-arity non-frame `thin_glue`
-            // methods as `DualEntry::Method` instead of YARV fallback: YJIT callers keep
-            // executing the untouched YARV ISEQ at full speed, while AOT callers stay in C
-            // via `rubun_mt` instead of dropping into `rb_funcallv` / `vm_call0_body`.
-            // Unreachable methods are still pruned cleanly by `mark_yjit_reachability`.
-            if !keyword_glue
-                && self.abi_cost_model
-                && self.methods[idx].arity_kind == ArityKind::Fixed
-                && self.methods[idx].fixed_arity <= 4
-                && !self.methods[idx].has_rescue
-                && !self.methods[idx].uses_super
-                && !self.methods[idx].uses_yield
-                && !self.methods[idx].has_block_param
-                && !self.methods[idx].uses_keywords
-                && !self.methods[idx].has_non_inlined_block
-                && !self.methods[idx].needs_cfunc_frame
-                && native_ops + ext_calls * 3 <= 24
-            {
-                self.methods[idx].dual_entry = DualEntry::Method;
-                self.stats.aot_dual_entry += 1;
                 continue;
             }
             match self.methods[idx].arity_kind {
