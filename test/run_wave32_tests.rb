@@ -1921,6 +1921,60 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
           -1
         end
       end
+
+      def self.w53_first_line(text)
+        line = text.to_s.each_line.map { |x| x.strip }.find { |x| ActiveSupport.present?(x) } || "(empty)"
+        line.sub(/\A#+\s*/, "".freeze)
+      end
+
+      def self.w53_split_pipe(raw)
+        raw.to_s.split(",".freeze).map { |x| x.to_s.strip }.reject { |x| ActiveSupport.blank?(x) }.uniq
+      end
+
+      def self.w53_ary_blocks(arr)
+        [
+          arr.reject { |x| ActiveSupport.blank?(x) },
+          arr.select { |x| ActiveSupport.present?(x) },
+          arr.map { |x| x.to_s }.map { |x| x.strip }
+        ]
+      end
+
+      def self.w53_frozen_lits(s)
+        [
+          s == "done".freeze,
+          s != "todo".freeze,
+          s.include?("://".freeze),
+          s.start_with?("http".freeze),
+          s.end_with?(".org".freeze),
+          s[0, 4] == "http".freeze
+        ]
+      end
+
+      def self.w53_case_frozen(k)
+        case k
+        when "alpha".freeze
+          10
+        when "beta".freeze
+          20
+        when "gamma".freeze, "delta".freeze
+          30
+        else
+          0
+        end
+      end
+
+      def self.w53_any0(x)
+        x.any?
+      end
+
+      def self.w53_match_lits(s)
+        [
+          s.match?(/example\.com\/repo\//i),
+          s.match?(/alpha\+beta/),
+          s.match?(/k/i),
+          s.match?(/s/i)
+        ]
+      end
     end
   RUBY
 
@@ -3596,6 +3650,108 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq(["INNER JOIN a ON a.id = x.a_id -- note\n"],
     rel52.split_join_clauses("INNER JOIN a ON a.id = x.a_id -- note"), "W52 split_join_clauses appends newline on SQL comment")
   assert_eq(nil, rel52.instance_variable_get(:@__fb_split_joins), "W52 split_join_clauses bypassed Ruby")
+
+  # ── Wave 53: MemoryStore byte-cap C fastpath, Date immutability, Base#has_attribute? base.rb,
+  #             "lit".freeze unwrapping, explicit-block FusedStringKernel, 0-arg any?, literal match? ──
+  assert_eq("Title Here", W35Fixture.w53_first_line("\n  \n  ##   Title Here  \nsecond line\n"), "W53 FirstPresentLine explicit block + sub .freeze")
+  assert_eq("(empty)", W35Fixture.w53_first_line("   \n\t\n"), "W53 FirstPresentLine blank string")
+  assert_eq(["a", "b", "c"], W35Fixture.w53_split_pipe(" a , , b,  a , c "), "W53 SplitPipeline .freeze + explicit blocks")
+  assert_eq([["a", "b"], ["a", "b"], ["a", "", "b"]], W35Fixture.w53_ary_blocks(["a", "  ", "b"]), "W53 AryBlockPass explicit blocks")
+  assert_eq([false, true, true, true, true, true], W35Fixture.w53_frozen_lits("https://example.org"), "W53 op lit.freeze fastpaths")
+  assert_eq([true, true, false, false, false, false], W35Fixture.w53_frozen_lits("done"), "W53 ==/!= lit.freeze")
+  assert_eq(10, W35Fixture.w53_case_frozen("alpha"), "W53 case when lit.freeze arm 0")
+  assert_eq(30, W35Fixture.w53_case_frozen("delta"), "W53 case when lit.freeze multi arm")
+  assert_eq(0, W35Fixture.w53_case_frozen("other"), "W53 case when lit.freeze else")
+  assert_eq(false, W35Fixture.w53_any0([]), "W53 rubun_any0 empty array")
+  assert_eq(false, W35Fixture.w53_any0([nil, false]), "W53 rubun_any0 falsy array")
+  assert_eq(true, W35Fixture.w53_any0([nil, 1]), "W53 rubun_any0 truthy array")
+  assert_eq(false, W35Fixture.w53_any0({}), "W53 rubun_any0 empty hash")
+  assert_eq(true, W35Fixture.w53_any0({ false => false }), "W53 rubun_any0 non-empty hash")
+  w53_custom_any = Class.new { def any?; :custom53; end }.new
+  assert_eq(:custom53, W35Fixture.w53_any0(w53_custom_any), "W53 rubun_any0 custom receiver fallback")
+  assert_eq([true, false, false, false], W35Fixture.w53_match_lits("URL HTTP://EXAMPLE.COM/REPO/1"), "W53 literal match? /i hit")
+  assert_eq([false, true, false, false], W35Fixture.w53_match_lits("x alpha+beta y"), "W53 literal match? case-sensitive escaped plus")
+  assert_eq([false, false, true, false], W35Fixture.w53_match_lits("\u212A"), "W53 literal match? /i Unicode Kelvin sign k fallback")
+  assert_eq([false, false, false, true], W35Fixture.w53_match_lits("\u017F"), "W53 literal match? /i Unicode long-s fallback")
+  assert_eq([false, false, true, false], W35Fixture.w53_match_lits(:key), "W53 literal match? Symbol fallback")
+
+  # W53 MemoryStore byte-cap C fastpath + Date immutability + increment_str byte tracking
+  w53_data_cls = Data.define(:dates, :label)
+  eval(<<~'RUBY', TOPLEVEL_BINDING, "rails_cache.rb", 1)
+    module ::Rails
+      class MemoryStore
+        DEFAULT_MAX_BYTES = 32 * 1024 * 1024 unless const_defined?(:DEFAULT_MAX_BYTES, false)
+        class ImmutableBox
+          attr_reader :value
+          def initialize(value); @value = value; end
+        end unless const_defined?(:ImmutableBox, false)
+        class CopyBox
+          attr_reader :value
+          def initialize(value); @value = value; end
+        end unless const_defined?(:CopyBox, false)
+        def init_byte_cap_state!(max_bytes: 16384)
+          @max_bytes = max_bytes
+          @max_bytes_per_shard = [max_bytes / @shards.length, 1].max
+          @shard_bytes = Array.new(@shards.length, 0)
+        end
+        def store_in_shard(shard, key, encoded, expires_at)
+          @__fb_ms_evict = (@__fb_ms_evict || 0) + 1
+          bucket = @shards[shard]
+          eb = 128
+          if (old = bucket.delete(key))
+            @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
+          end
+          return false if eb > @max_bytes
+          while @shard_bytes[shard] + eb > @max_bytes_per_shard && !bucket.empty?
+            _, ev = bucket.shift
+            @shard_bytes[shard] -= ev[2].to_i
+          end
+          @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+          bucket[key] = [encoded, expires_at, eb]
+          @shard_bytes[shard] += eb
+          true
+        end
+        private :store_in_shard
+      end
+    end
+  RUBY
+  Rubun.activate_aot!
+  ms53 = Rails::MemoryStore.new
+  ms53.init_byte_cap_state!(max_bytes: 32 * 1024 * 1024)
+  d53_plain = Date.new(2026, 12, 25)
+  rec53 = w53_data_cls.new(dates: [d53_plain].freeze, label: "ok".freeze)
+  ms53.write("w53:imm", rec53, expires_in: 60)
+  got53 = ms53.read("w53:imm")
+  assert_true(got53.equal?(rec53), "W53 MemoryStore byte-cap stores Data+Date as zero-copy ImmutableBox")
+  assert_true(ms53.instance_variable_get(:@shard_bytes).sum > 0, "W53 MemoryStore byte-cap updates @shard_bytes")
+  assert_eq(nil, ms53.instance_variable_get(:@__fb_ms_evict), "W53 MemoryStore byte-cap bypassed Ruby store_in_shard on normal write")
+  mut53 = { a: [1, 2, "x"] }
+  ms53.write("w53:mut", mut53, expires_in: 60)
+  got_mut53 = ms53.read("w53:mut")
+  assert_eq(mut53, got_mut53, "W53 MemoryStore byte-cap CopyBox roundtrip")
+  assert_true(!got_mut53.equal?(mut53), "W53 MemoryStore byte-cap CopyBox isolates mutations")
+  got_mut53[:a] << 99
+  assert_eq([1, 2, "x"], ms53.read("w53:mut")[:a], "W53 MemoryStore byte-cap CopyBox read isolation")
+  ss53_in = ::SafeString.new("<b>hi</b>")
+  ms53.write("w53:ss", ss53_in, expires_in: 60)
+  ss53_out = ms53.read("w53:ss")
+  assert_eq("<b>hi</b>", ss53_out.to_s, "W53 MemoryStore byte-cap SafeString value")
+  assert_eq(true, ss53_out.html_safe?, "W53 MemoryStore byte-cap SafeString html_safe?")
+  assert_eq(1, ms53.increment_str("w53:cnt", 1, 60), "W53 MemoryStore byte-cap increment_str 1")
+  assert_eq(3, ms53.increment_str("w53:cnt", 2, 60), "W53 MemoryStore byte-cap increment_str 3")
+  assert_true(ms53.instance_variable_get(:@shard_bytes).sum > 0, "W53 increment_str byte-cap updates @shard_bytes")
+  # Date with custom ivar must NOT be treated as zero-copy immutable
+  d53_ivar = Date.new(2026, 12, 25)
+  d53_ivar.instance_variable_set(:@extra, 1)
+  ms53.write("w53:divar", d53_ivar, expires_in: 60)
+  assert_eq(d53_ivar, ms53.read("w53:divar"), "W53 Date with ivar falls back safely")
+  # Shard eviction delegates cleanly to 4-arg store_in_shard
+  ms53_tiny = Rails::MemoryStore.new
+  ms53_tiny.init_byte_cap_state!(max_bytes: 4 * 256)
+  10.times { |i| ms53_tiny.write("k#{i}_z", "x" * 180, expires_in: 60) }
+  assert_true((ms53_tiny.instance_variable_get(:@__fb_ms_evict) || 0) > 0, "W53 byte-cap shard overflow delegates to 4-arg store_in_shard")
+  GC.compact
+  assert_eq(true, pm49.has_attribute?(:title), "W53 ModelColSet45 survives GC.compact")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

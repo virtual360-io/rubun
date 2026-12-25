@@ -3872,11 +3872,11 @@ pub enum AryBlockPassKind {
 }
 
 pub enum FusedStringKernel<'a> {
-    FirstPresentLine { recv: Node<'a>, strip_out: bool },
+    FirstPresentLine { recv: Node<'a>, strip_out: bool, uses_as_present: bool },
     StripDowncase(Node<'a>),
     StripUpcase(Node<'a>),
     SubPrefixCharWs { recv: Node<'a>, ch: u8 },
-    SplitPipeline { recv: Node<'a>, sep: u8, flags: u32 },
+    SplitPipeline { recv: Node<'a>, sep: u8, flags: u32, uses_as_mod: bool },
     SplitSingleByte { recv: Node<'a>, sep: u8 },
     AryBlockPass { recv: Node<'a>, kind: AryBlockPassKind, chained_pipeline: bool },
 }
@@ -3898,7 +3898,125 @@ impl<'a> FusedStringKernel<'a> {
     }
 }
 
-/// Wave 50 (P4): Match generic `expr[.to_s].split("<1-byte-sep>")[.map(&:strip|downcase|{...})][.reject(&:empty?|blank?)|select(&:present?)][.uniq]`.
+/// Wave 53: Unwrap a plain `"lit"` or `"lit".freeze` into `(StringNode, explicit_freeze)`.
+pub fn unwrap_str_lit<'a>(node: &Node<'a>) -> Option<(ruby_prism::StringNode<'a>, bool)> {
+    if let Some(sn) = node.as_string_node() {
+        return Some((sn, false));
+    }
+    if let Some(fc) = node.as_call_node() {
+        if !fc.is_safe_navigation()
+            && cid_str(&fc.name()) == "freeze"
+            && fc.arguments().is_none()
+            && fc.block().is_none()
+        {
+            if let Some(sn) = fc.receiver().and_then(|r| r.as_string_node()) {
+                return Some((sn, true));
+            }
+        }
+    }
+    None
+}
+
+fn single_param_block_stmt<'a>(call: &CallNode<'a>) -> Option<(Option<String>, Node<'a>)> {
+    let blk = call.block()?.as_block_node()?;
+    let p_match: Option<Option<String>> = match blk.parameters() {
+        Some(bp) if bp.as_it_parameters_node().is_some() => Some(None),
+        Some(bp) if bp.as_numbered_parameters_node().map_or(false, |np| np.maximum() == 1) => {
+            Some(Some("_1".to_string()))
+        }
+        Some(bp) if bp.as_block_parameters_node().is_some() => {
+            bp.as_block_parameters_node().unwrap().parameters().and_then(|p| {
+                if p.optionals().is_empty()
+                    && p.rest().is_none()
+                    && p.posts().is_empty()
+                    && p.keywords().is_empty()
+                    && p.keyword_rest().is_none()
+                    && p.block().is_none()
+                    && p.requireds().len() == 1
+                {
+                    p.requireds()
+                        .first()
+                        .and_then(|r| r.as_required_parameter_node())
+                        .map(|rp| Some(cid_string(rp.name())))
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    let pm = p_match?;
+    let stmt = single_body_stmt(blk.body())?;
+    Some((pm, stmt))
+}
+
+fn node_matches_block_param(n: &Node<'_>, pm: &Option<String>) -> bool {
+    match pm {
+        None => n.as_it_local_variable_read_node().is_some(),
+        Some(pn) => n
+            .as_local_variable_read_node()
+            .map_or(false, |lv| cid_str(&lv.name()) == pn.as_str()),
+    }
+}
+
+fn is_active_support_const(node: &Node<'_>) -> bool {
+    if let Some(cr) = node.as_constant_read_node() {
+        return cid_str(&cr.name()) == "ActiveSupport";
+    }
+    if let Some(cp) = node.as_constant_path_node() {
+        return cp.parent().is_none() && cp.name().map_or(false, |n| cid_str(&n) == "ActiveSupport");
+    }
+    false
+}
+
+/// Match `&:m` or `{ |x| x.m }` (no args, no block, not safe-nav).
+fn block_matches_unary_call(call: &CallNode<'_>, method_name: &str) -> bool {
+    if block_arg_sym_name(call).as_deref() == Some(method_name) {
+        return true;
+    }
+    if let Some((pm, stmt)) = single_param_block_stmt(call) {
+        if let Some(bc) = stmt.as_call_node() {
+            if !bc.is_safe_navigation()
+                && cid_str(&bc.name()) == method_name
+                && bc.arguments().is_none()
+                && bc.block().is_none()
+                && bc.receiver().map_or(false, |r| node_matches_block_param(&r, &pm))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Match `&:pred`, `{ |x| x.pred }`, or `{ |x| ActiveSupport.pred(x) }`.
+/// Returns `Some(uses_as_mod)`.
+fn block_matches_as_or_unary(call: &CallNode<'_>, pred_name: &str) -> Option<bool> {
+    if block_matches_unary_call(call, pred_name) {
+        return Some(false);
+    }
+    let (pm, stmt) = single_param_block_stmt(call)?;
+    let bc = stmt.as_call_node()?;
+    if bc.is_safe_navigation() || cid_str(&bc.name()) != pred_name || bc.block().is_some() {
+        return None;
+    }
+    if !bc.receiver().map_or(false, |r| is_active_support_const(&r)) {
+        return None;
+    }
+    let args = bc.arguments()?;
+    let mut ai = args.arguments().iter();
+    let a0 = ai.next()?;
+    if ai.next().is_some() {
+        return None;
+    }
+    if node_matches_block_param(&a0, &pm) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Wave 50 (P4) + Wave 53: Match generic `expr[.to_s].split("<1-byte-sep>"[.freeze])[.map(&:strip|downcase|{...})][.reject(&:empty?|blank?|{...})|select(&:present?|{...})][.uniq]`.
 fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'a>> {
     const FLAG_TO_S: u32 = 1 << 0;
     const FLAG_STRIP: u32 = 1 << 1;
@@ -3910,11 +4028,12 @@ fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'
     let mut cur_node: Node<'a> = call.as_node();
     let mut flags: u32 = 0;
     let mut stages: usize = 0;
+    let mut uses_as_mod = false;
 
     // Peel outer stages right-to-left:
     //   1. optional `.uniq`
-    //   2. optional `.reject(&:empty?|blank?)` / `.select(&:present?)` / `.filter(&:present?)`
-    //   3. optional `.map(&:downcase)` / `.map(&:strip)` / `.map { |x| x.strip[.downcase] }` (may appear in either order)
+    //   2. optional `.reject(&:empty?|blank?)` / `.select(&:present?)` / `.filter(&:present?)` (or explicit blocks)
+    //   3. optional `.map(&:downcase)` / `.map(&:strip)` / `.map { |x| x[.to_s].strip[.downcase] }` (may appear in either order)
     if let Some(c) = cur_node.as_call_node() {
         if !c.is_safe_navigation()
             && cid_str(&c.name()) == "uniq"
@@ -3931,19 +4050,26 @@ fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'
     if let Some(c) = cur_node.as_call_node() {
         if !c.is_safe_navigation() && c.arguments().is_none() {
             let nm = cid_str(&c.name());
-            if let Some(sym) = block_arg_sym_name(&c) {
-                let matched_flag = match (nm, sym.as_str()) {
-                    ("reject", "empty?") => Some(FLAG_REJECT_EMPTY),
-                    ("reject", "blank?") => Some(FLAG_REJECT_BLANK),
-                    ("select" | "filter", "present?") => Some(FLAG_REJECT_BLANK),
-                    _ => None,
-                };
-                if let Some(f) = matched_flag {
-                    if let Some(r) = c.receiver() {
-                        flags |= f;
-                        stages += 1;
-                        cur_node = r;
+            let matched: Option<(u32, bool)> = match nm {
+                "reject" => {
+                    if block_matches_unary_call(&c, "empty?") {
+                        Some((FLAG_REJECT_EMPTY, false))
+                    } else if let Some(as_m) = block_matches_as_or_unary(&c, "blank?") {
+                        Some((FLAG_REJECT_BLANK, as_m))
+                    } else {
+                        None
                     }
+                }
+                "select" | "filter" => block_matches_as_or_unary(&c, "present?")
+                    .map(|as_m| (FLAG_REJECT_BLANK, as_m)),
+                _ => None,
+            };
+            if let Some((f, as_m)) = matched {
+                if let Some(r) = c.receiver() {
+                    flags |= f;
+                    uses_as_mod |= as_m;
+                    stages += 1;
+                    cur_node = r;
                 }
             }
         }
@@ -3960,71 +4086,48 @@ fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'
                 "downcase" => step_flag = FLAG_DOWNCASE,
                 _ => {}
             }
-        } else if let Some(blk) = c.block().and_then(|b| b.as_block_node()) {
-            let p_match: Option<Option<String>> = match blk.parameters() {
-                Some(bp) if bp.as_it_parameters_node().is_some() => Some(None),
-                Some(bp) if bp.as_numbered_parameters_node().map_or(false, |np| np.maximum() == 1) => {
-                    Some(Some("_1".to_string()))
+        } else if let Some((pm, stmt)) = single_param_block_stmt(&c) {
+            let matches_var_or_tos = |n: &Node<'_>| -> bool {
+                if node_matches_block_param(n, &pm) {
+                    return true;
                 }
-                Some(bp) if bp.as_block_parameters_node().is_some() => {
-                    bp.as_block_parameters_node().unwrap().parameters().and_then(|p| {
-                        if p.optionals().is_empty()
-                            && p.rest().is_none()
-                            && p.posts().is_empty()
-                            && p.keywords().is_empty()
-                            && p.keyword_rest().is_none()
-                            && p.block().is_none()
-                            && p.requireds().len() == 1
-                        {
-                            p.requireds()
-                                .first()
-                                .and_then(|r| r.as_required_parameter_node())
-                                .map(|rp| Some(cid_string(rp.name())))
-                        } else {
-                            None
-                        }
-                    })
+                if let Some(tc) = n.as_call_node() {
+                    return !tc.is_safe_navigation()
+                        && cid_str(&tc.name()) == "to_s"
+                        && tc.arguments().is_none()
+                        && tc.block().is_none()
+                        && tc.receiver().map_or(false, |r| node_matches_block_param(&r, &pm));
                 }
-                _ => None,
+                false
             };
-            if let Some(pm) = p_match {
-                let matches_var = |n: &Node<'_>| -> bool {
-                    match &pm {
-                        None => n.as_it_local_variable_read_node().is_some(),
-                        Some(pn) => n
-                            .as_local_variable_read_node()
-                            .map_or(false, |lv| cid_str(&lv.name()) == pn.as_str()),
-                    }
-                };
-                if let Some(bc) = single_body_stmt(blk.body()).and_then(|s| s.as_call_node()) {
-                    if !bc.is_safe_navigation() && bc.arguments().is_none() && bc.block().is_none() {
-                        let bnm = cid_str(&bc.name());
-                        if let Some(br) = bc.receiver() {
-                            if bnm == "strip" && matches_var(&br) {
-                                step_flag = FLAG_STRIP;
-                            } else if bnm == "downcase" && matches_var(&br) {
-                                step_flag = FLAG_DOWNCASE;
-                            } else if bnm == "downcase" {
-                                if let Some(inner) = br.as_call_node() {
-                                    if !inner.is_safe_navigation()
-                                        && cid_str(&inner.name()) == "strip"
-                                        && inner.arguments().is_none()
-                                        && inner.block().is_none()
-                                        && inner.receiver().map_or(false, |ir| matches_var(&ir))
-                                    {
-                                        step_flag = FLAG_STRIP | FLAG_DOWNCASE;
-                                    }
+            if let Some(bc) = stmt.as_call_node() {
+                if !bc.is_safe_navigation() && bc.arguments().is_none() && bc.block().is_none() {
+                    let bnm = cid_str(&bc.name());
+                    if let Some(br) = bc.receiver() {
+                        if bnm == "strip" && matches_var_or_tos(&br) {
+                            step_flag = FLAG_STRIP;
+                        } else if bnm == "downcase" && matches_var_or_tos(&br) {
+                            step_flag = FLAG_DOWNCASE;
+                        } else if bnm == "downcase" {
+                            if let Some(inner) = br.as_call_node() {
+                                if !inner.is_safe_navigation()
+                                    && cid_str(&inner.name()) == "strip"
+                                    && inner.arguments().is_none()
+                                    && inner.block().is_none()
+                                    && inner.receiver().map_or(false, |ir| matches_var_or_tos(&ir))
+                                {
+                                    step_flag = FLAG_STRIP | FLAG_DOWNCASE;
                                 }
-                            } else if bnm == "strip" {
-                                if let Some(inner) = br.as_call_node() {
-                                    if !inner.is_safe_navigation()
-                                        && cid_str(&inner.name()) == "downcase"
-                                        && inner.arguments().is_none()
-                                        && inner.block().is_none()
-                                        && inner.receiver().map_or(false, |ir| matches_var(&ir))
-                                    {
-                                        step_flag = FLAG_STRIP | FLAG_DOWNCASE;
-                                    }
+                            }
+                        } else if bnm == "strip" {
+                            if let Some(inner) = br.as_call_node() {
+                                if !inner.is_safe_navigation()
+                                    && cid_str(&inner.name()) == "downcase"
+                                    && inner.arguments().is_none()
+                                    && inner.block().is_none()
+                                    && inner.receiver().map_or(false, |ir| matches_var_or_tos(&ir))
+                                {
+                                    step_flag = FLAG_STRIP | FLAG_DOWNCASE;
                                 }
                             }
                         }
@@ -4048,7 +4151,7 @@ fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'
         return None;
     }
 
-    // Inner root must be `<expr>[.to_s].split("<1-byte-non-space-ascii>")`
+    // Inner root must be `<expr>[.to_s].split("<1-byte-non-space-ascii>"[.freeze])`
     let split_call = cur_node.as_call_node()?;
     if split_call.is_safe_navigation()
         || cid_str(&split_call.name()) != "split"
@@ -4061,7 +4164,7 @@ fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'
     if slist.len() != 1 {
         return None;
     }
-    let sn = slist[0].as_string_node()?;
+    let (sn, _) = unwrap_str_lit(&slist[0])?;
     let sb = sn.unescaped();
     if sb.len() != 1 || sb[0] >= 0x80 || sb[0] == b' ' {
         return None;
@@ -4083,6 +4186,7 @@ fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'
         recv: base_recv,
         sep: sb[0],
         flags,
+        uses_as_mod,
     })
 }
 
@@ -4099,28 +4203,28 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
     let name = cid_str(&call.name());
     let recv = call.receiver()?;
 
-    // 1a. <expr>.each_line.map(&:strip).find(&:present?)
-    if matches!(name, "find" | "detect")
-        && call.arguments().is_none()
-        && block_arg_sym_name(call).as_deref() == Some("present?")
-    {
-        if let Some(map_call) = recv.as_call_node() {
-            if !map_call.is_safe_navigation()
-                && matches!(cid_str(&map_call.name()), "map" | "collect")
-                && map_call.arguments().is_none()
-                && block_arg_sym_name(&map_call).as_deref() == Some("strip")
-            {
-                if let Some(el_call) = map_call.receiver().and_then(|r| r.as_call_node()) {
-                    if !el_call.is_safe_navigation()
-                        && cid_str(&el_call.name()) == "each_line"
-                        && el_call.arguments().is_none()
-                        && el_call.block().is_none()
-                    {
-                        if let Some(base_recv) = el_call.receiver() {
-                            return Some(FusedStringKernel::FirstPresentLine {
-                                recv: base_recv,
-                                strip_out: true,
-                            });
+    // 1a. <expr>.each_line.map(&:strip|{ |x| x.strip }).find(&:present?|{ |x| x.present? }|{ |x| ActiveSupport.present?(x) })
+    if matches!(name, "find" | "detect") && call.arguments().is_none() {
+        if let Some(uses_as_present) = block_matches_as_or_unary(call, "present?") {
+            if let Some(map_call) = recv.as_call_node() {
+                if !map_call.is_safe_navigation()
+                    && matches!(cid_str(&map_call.name()), "map" | "collect")
+                    && map_call.arguments().is_none()
+                    && block_matches_unary_call(&map_call, "strip")
+                {
+                    if let Some(el_call) = map_call.receiver().and_then(|r| r.as_call_node()) {
+                        if !el_call.is_safe_navigation()
+                            && cid_str(&el_call.name()) == "each_line"
+                            && el_call.arguments().is_none()
+                            && el_call.block().is_none()
+                        {
+                            if let Some(base_recv) = el_call.receiver() {
+                                return Some(FusedStringKernel::FirstPresentLine {
+                                    recv: base_recv,
+                                    strip_out: true,
+                                    uses_as_present,
+                                });
+                            }
                         }
                     }
                 }
@@ -4128,9 +4232,9 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
         }
     }
 
-    // 1b. <expr>.each_line.find { |l| l.strip.present? } (also `it.strip.present?`, `_1.strip.present?`)
+    // 1b. <expr>.each_line.find { |l| l.strip.present? | ActiveSupport.present?(l.strip) }
     if matches!(name, "find" | "detect") && call.arguments().is_none() {
-        if let Some(blk) = call.block().and_then(|b| b.as_block_node()) {
+        if let Some((param_match, stmt)) = single_param_block_stmt(call) {
             if let Some(el_call) = recv.as_call_node() {
                 if !el_call.is_safe_navigation()
                     && cid_str(&el_call.name()) == "each_line"
@@ -4138,60 +4242,36 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
                     && el_call.block().is_none()
                 {
                     if let Some(base_recv) = el_call.receiver() {
-                        let expected_param: Option<Option<String>> = match blk.parameters() {
-                            Some(bp) if bp.as_it_parameters_node().is_some() => Some(None),
-                            Some(bp) if bp.as_numbered_parameters_node().map_or(false, |np| np.maximum() == 1) => {
-                                Some(Some("_1".to_string()))
-                            }
-                            Some(bp) if bp.as_block_parameters_node().is_some() => {
-                                let bparams = bp.as_block_parameters_node().unwrap();
-                                bparams.parameters().and_then(|p| {
-                                    if p.optionals().is_empty()
-                                        && p.rest().is_none()
-                                        && p.posts().is_empty()
-                                        && p.keywords().is_empty()
-                                        && p.keyword_rest().is_none()
-                                        && p.block().is_none()
-                                        && p.requireds().len() == 1
-                                    {
-                                        p.requireds()
-                                            .first()
-                                            .and_then(|r| r.as_required_parameter_node())
-                                            .map(|rp| Some(cid_string(rp.name())))
+                        if let Some(pres) = stmt.as_call_node() {
+                            if !pres.is_safe_navigation()
+                                && cid_str(&pres.name()) == "present?"
+                                && pres.block().is_none()
+                            {
+                                let strip_node_opt: Option<(Node<'a>, bool)> =
+                                    if pres.arguments().is_none() {
+                                        pres.receiver().map(|r| (r, false))
+                                    } else if pres.receiver().map_or(false, |r| is_active_support_const(&r)) {
+                                        pres.arguments().and_then(|a| {
+                                            let mut it = a.arguments().iter();
+                                            let a0 = it.next()?;
+                                            if it.next().is_none() { Some((a0, true)) } else { None }
+                                        })
                                     } else {
                                         None
-                                    }
-                                })
-                            }
-                            _ => None,
-                        };
-                        if let Some(param_match) = expected_param {
-                            if let Some(pres) = single_body_stmt(blk.body()).and_then(|s| s.as_call_node()) {
-                                if !pres.is_safe_navigation()
-                                    && cid_str(&pres.name()) == "present?"
-                                    && pres.arguments().is_none()
-                                    && pres.block().is_none()
-                                {
-                                    if let Some(st) = pres.receiver().and_then(|r| r.as_call_node()) {
+                                    };
+                                if let Some((st_node, uses_as_present)) = strip_node_opt {
+                                    if let Some(st) = st_node.as_call_node() {
                                         if !st.is_safe_navigation()
                                             && cid_str(&st.name()) == "strip"
                                             && st.arguments().is_none()
                                             && st.block().is_none()
+                                            && st.receiver().map_or(false, |sr| node_matches_block_param(&sr, &param_match))
                                         {
-                                            if let Some(st_r) = st.receiver() {
-                                                let matches_p = match &param_match {
-                                                    None => st_r.as_it_local_variable_read_node().is_some(),
-                                                    Some(pname) => st_r
-                                                        .as_local_variable_read_node()
-                                                        .map_or(false, |lv| cid_str(&lv.name()) == pname.as_str()),
-                                                };
-                                                if matches_p {
-                                                    return Some(FusedStringKernel::FirstPresentLine {
-                                                        recv: base_recv,
-                                                        strip_out: false,
-                                                    });
-                                                }
-                                            }
+                                            return Some(FusedStringKernel::FirstPresentLine {
+                                                recv: base_recv,
+                                                strip_out: false,
+                                                uses_as_present,
+                                            });
                                         }
                                     }
                                 }
@@ -4222,12 +4302,12 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
         }
     }
 
-    // 3. <expr>.sub(/\A<ch>+\s*/, "")
+    // 3. <expr>.sub(/\A<ch>+\s*/, ""[.freeze])
     if name == "sub" && call.block().is_none() {
         if let Some(args) = call.arguments() {
             let list: Vec<Node<'a>> = args.arguments().iter().collect();
             if list.len() == 2 {
-                if let (Some(re), Some(rep)) = (list[0].as_regular_expression_node(), list[1].as_string_node()) {
+                if let (Some(re), Some((rep, _))) = (list[0].as_regular_expression_node(), unwrap_str_lit(&list[1])) {
                     if rep.unescaped().is_empty()
                         && !re.is_ignore_case()
                         && !re.is_multi_line()
@@ -4251,17 +4331,17 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
         }
     }
 
-    // 3b. Wave 50 (P4): Fused `str[.to_s].split(sep)[.map(strip|downcase)][.reject(blank?|empty?)|select(present?)][.uniq]`
+    // 3b. Wave 50 (P4) + Wave 53: Fused `str[.to_s].split(sep)[.map(strip|downcase)][.reject(blank?|empty?)|select(present?)][.uniq]`
     if let Some(sp) = match_split_pipeline50(call) {
         return Some(sp);
     }
 
-    // 4. <expr>.split("<1-byte-non-space-ascii>")
+    // 4. <expr>.split("<1-byte-non-space-ascii>"[.freeze])
     if name == "split" && call.block().is_none() {
         if let Some(args) = call.arguments() {
             let list: Vec<Node<'a>> = args.arguments().iter().collect();
             if list.len() == 1 {
-                if let Some(sn) = list[0].as_string_node() {
+                if let Some((sn, _)) = unwrap_str_lit(&list[0]) {
                     let b = sn.unescaped();
                     if b.len() == 1 && b[0] < 0x80 && b[0] != b' ' {
                         return Some(FusedStringKernel::SplitSingleByte { recv, sep: b[0] });
@@ -4271,26 +4351,24 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
         }
     }
 
-    // 5. Array Symbol#to_proc fastpaths: reject(&:blank?), select/filter(&:present?), map/collect(&:strip|&:to_s)
+    // 5. Array block-pass / single-param block fastpaths: reject(blank?), select/filter(present?), map/collect(strip|to_s)
     if call.arguments().is_none() {
-        if let Some(sym) = block_arg_sym_name(call) {
-            let kind = match (name, sym.as_str()) {
-                ("reject", "blank?") => Some(AryBlockPassKind::RejectBlank),
-                ("select" | "filter", "present?") => Some(AryBlockPassKind::SelectPresent),
-                ("map" | "collect", "strip") => Some(AryBlockPassKind::MapStrip),
-                ("map" | "collect", "to_s") => Some(AryBlockPassKind::MapToS),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let chained_pipeline = recv.as_call_node().map_or(false, |rc| {
-                    matches!(cid_str(&rc.name()), "map" | "collect" | "split" | "compact" | "flatten")
-                });
-                return Some(FusedStringKernel::AryBlockPass {
-                    recv,
-                    kind,
-                    chained_pipeline,
-                });
-            }
+        let kind = match name {
+            "reject" if block_matches_as_or_unary(call, "blank?").is_some() => Some(AryBlockPassKind::RejectBlank),
+            "select" | "filter" if block_matches_as_or_unary(call, "present?").is_some() => Some(AryBlockPassKind::SelectPresent),
+            "map" | "collect" if block_matches_unary_call(call, "strip") => Some(AryBlockPassKind::MapStrip),
+            "map" | "collect" if block_matches_unary_call(call, "to_s") => Some(AryBlockPassKind::MapToS),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let chained_pipeline = recv.as_call_node().map_or(false, |rc| {
+                matches!(cid_str(&rc.name()), "map" | "collect" | "split" | "compact" | "flatten")
+            });
+            return Some(FusedStringKernel::AryBlockPass {
+                recv,
+                kind,
+                chained_pipeline,
+            });
         }
     }
 

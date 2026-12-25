@@ -1052,6 +1052,12 @@ static mut C_MS_COPY_BOX49: VALUE = QNIL;
 static mut C_MS_SAFESTR_BOX49: VALUE = QNIL;
 static mut IV_MS_BOX_VAL49: ID = 0;
 static mut MS_HAS_BYTE_CAP49: bool = false;
+static mut MS_STORE_ARITY53: c_int = 0;
+static mut IV_MS_MAX_BYTES53: ID = 0;
+static mut IV_MS_MAX_BYTES_SHARD53: ID = 0;
+static mut IV_MS_SHARD_BYTES53: ID = 0;
+static mut ID_ARITY53: ID = 0;
+static mut IV_HTML_SAFE53: ID = 0;
 static mut C_RUBY_STRUCT49: VALUE = QNIL;
 static mut SYM_EXPIRES_IN: VALUE = QNIL;
 static mut SYM_UNLESS_EXIST: VALUE = QNIL;
@@ -1190,7 +1196,8 @@ unsafe fn ms_val_deeply_immutable(v: VALUE, depth: u8) -> bool {
     }
     let cls = rbasic_class(v);
     // Date is 100% immutable in Ruby stdlib (zero mutator methods).
-    if !nil_p(C_DATE32) && cls == C_DATE32 {
+    // Verify no ivars (rbasic_class == C_DATE32 already proves no singleton class).
+    if !nil_p(C_DATE32) && cls == C_DATE32 && rb_ivar_count(v) == 0 {
         return true;
     }
     if rb_type_p(v, RUBY_T_FLOAT) || rb_type_p(v, RUBY_T_BIGNUM) {
@@ -1256,7 +1263,8 @@ unsafe fn is_ruby_data_cls45(cls: VALUE) -> bool {
         return ok;
     }
     let ok = rb_class_inherited_p(cls, C_RUBY_DATA32) == QTRUE;
-    if map.len() < 512 {
+    if rubun_is_permanent_class(cls) && map.len() < 512 {
+        rubun_gc_pin_class(cls);
         map.insert(cls, ok);
     }
     ok
@@ -1597,6 +1605,111 @@ unsafe extern "C" fn rubun_ms_read(argc: c_int, argv: *const VALUE, self_val: VA
     call_orig_um_kw(UM_ORIG_MS_READ, self_val, argc, argv)
 }
 
+unsafe fn ms_estimate_graph_bytes53(val: VALUE, depth: u8, budget: &mut i32) -> i64 {
+    if nil_p(val) || val == QTRUE || val == QFALSE || fixnum_p(val) || flonum_p(val) || symbol_p(val) {
+        return 8;
+    }
+    if special_const_p(val) {
+        return 64;
+    }
+    if rb_type_p(val, RUBY_T_FLOAT) || rb_type_p(val, RUBY_T_BIGNUM) {
+        return 8;
+    }
+    if rb_type_p(val, RUBY_T_STRING) {
+        return 40 + (rstring_len(val) as i64);
+    }
+    let cls = rbasic_class(val);
+    if cls == rb_cTime || (!nil_p(C_DATE32) && cls == C_DATE32) {
+        return 64;
+    }
+    if depth >= 32 {
+        return 64;
+    }
+    *budget -= 1;
+    if *budget < 0 {
+        return 64;
+    }
+    if cls == rb_cArray {
+        let n = rarray_len(val);
+        let mut total: i64 = 40 + (n as i64) * 8;
+        let mut i: isize = 0;
+        while i < n && *budget > 0 {
+            total += ms_estimate_graph_bytes53(rarray_aref(val, i), depth + 1, budget);
+            i += 1;
+        }
+        if i < n {
+            total += ((n - i) as i64) * 32;
+        }
+        return total;
+    }
+    if cls == rb_cHash {
+        struct EstHashAcc53 {
+            depth: u8,
+            budget: *mut i32,
+            total: i64,
+            counted: usize,
+        }
+        unsafe extern "C" fn est_hash_cb53(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+            let acc = &mut *(arg as *mut EstHashAcc53);
+            if *acc.budget <= 0 {
+                return ST_STOP;
+            }
+            acc.total += ms_estimate_graph_bytes53(k, acc.depth + 1, &mut *acc.budget);
+            acc.total += ms_estimate_graph_bytes53(v, acc.depth + 1, &mut *acc.budget);
+            acc.counted += 1;
+            ST_CONTINUE
+        }
+        let n = rhash_size(val);
+        let mut acc = EstHashAcc53 {
+            depth,
+            budget: budget as *mut i32,
+            total: 168 + (n as i64) * 32,
+            counted: 0,
+        };
+        rb_hash_foreach(val, est_hash_cb53, &mut acc as *mut EstHashAcc53 as VALUE);
+        if acc.counted < n {
+            acc.total += ((n - acc.counted) as i64) * 64;
+        }
+        return acc.total;
+    }
+    if rb_type_p(val, RUBY_T_STRUCT)
+        && (is_ruby_data_cls45(cls)
+            || (!nil_p(C_RUBY_STRUCT49) && rb_class_inherited_p(cls, C_RUBY_STRUCT49) == QTRUE))
+    {
+        let sz_v = rb_struct_size(val);
+        if fixnum_p(sz_v) {
+            let n = fix2long(sz_v);
+            let mut total: i64 = 40 + n * 8;
+            let mut i: i64 = 0;
+            while i < n && *budget > 0 {
+                total += ms_estimate_graph_bytes53(rb_struct_aref(val, long2fix(i)), depth + 1, budget);
+                i += 1;
+            }
+            return total;
+        }
+    }
+    64
+}
+
+#[inline]
+unsafe fn ms_estimate_entry_bytes53(key_len: usize, encoded: VALUE) -> i64 {
+    let base: i64 = 64 + (key_len as i64);
+    if !special_const_p(encoded) {
+        if rb_type_p(encoded, RUBY_T_STRING) {
+            return base + 40 + (rstring_len(encoded) as i64);
+        }
+        let cls = rbasic_class(encoded);
+        if (!nil_p(C_MS_IMM_BOX49) && cls == C_MS_IMM_BOX49)
+            || (!nil_p(C_MS_COPY_BOX49) && cls == C_MS_COPY_BOX49)
+        {
+            let inner = rb_attr_get(encoded, IV_MS_BOX_VAL49);
+            let mut budget: i32 = 256;
+            return base + ms_estimate_graph_bytes53(inner, 0, &mut budget);
+        }
+    }
+    base + 64
+}
+
 unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
     if (argc == 2 || argc == 3) && exact_str_p(*argv) {
         let key_v = *argv;
@@ -1629,20 +1742,56 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
                 opts_ok = false;
             }
         }
-        if opts_ok && !unless_exist && !MS_HAS_BYTE_CAP49 {
-            let encoded_opt = if exact_str_p(val_v) {
+        if opts_ok && !unless_exist {
+            let byte_cap = MS_HAS_BYTE_CAP49;
+            let encoded_opt = if exact_str_p(val_v) && rb_ivar_count(val_v) == 0 {
                 Some(rb_str_new_frozen(rb_str_dup(val_v)))
             } else if !nil_p(C_SAFE_STRING) && !special_const_p(val_v) && rbasic_class(val_v) == C_SAFE_STRING {
-                let s = rb_utf8_str_new(rstring_ptr(val_v) as *const c_char, rstring_len(val_v) as c_long);
-                rb_obj_freeze(s);
-                let pair = [SYM_RUBUN_SAFESTR_TAG49, s];
-                Some(rb_ary_new_from_values(2, pair.as_ptr()))
+                let icnt = rb_ivar_count(val_v);
+                let plain_ss = icnt == 0 || (icnt == 1 && rtest(rb_ivar_defined(val_v, IV_HTML_SAFE53)));
+                if plain_ss {
+                    if byte_cap {
+                        let s = rb_str_new(rstring_ptr(val_v) as *const c_char, rstring_len(val_v) as c_long);
+                        rb_enc_copy(s, val_v);
+                        let copy = rb_funcallv(C_SAFE_STRING, ID_NEW32, 1, &s);
+                        if icnt == 1 && !rtest(rb_attr_get(val_v, IV_HTML_SAFE53)) {
+                            rb_ivar_set(copy, IV_HTML_SAFE53, QFALSE);
+                        }
+                        rb_obj_freeze(copy);
+                        Some(copy)
+                    } else if icnt == 0 || rtest(rb_attr_get(val_v, IV_HTML_SAFE53)) {
+                        let s = rb_utf8_str_new(rstring_ptr(val_v) as *const c_char, rstring_len(val_v) as c_long);
+                        rb_obj_freeze(s);
+                        let pair = [SYM_RUBUN_SAFESTR_TAG49, s];
+                        Some(rb_ary_new_from_values(2, pair.as_ptr()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else if ms_val_deeply_immutable(val_v, 0) {
-                let pair = [SYM_RUBUN_IMM_TAG, val_v];
-                Some(rb_ary_new_from_values(2, pair.as_ptr()))
+                if byte_cap {
+                    if !nil_p(C_MS_IMM_BOX49) {
+                        Some(rb_funcallv(C_MS_IMM_BOX49, ID_NEW32, 1, &val_v))
+                    } else {
+                        None
+                    }
+                } else {
+                    let pair = [SYM_RUBUN_IMM_TAG, val_v];
+                    Some(rb_ary_new_from_values(2, pair.as_ptr()))
+                }
             } else if let Some(snap) = ms_deep_clone::<true>(val_v, 0) {
-                let pair = [SYM_RUBUN_CLONE_TAG, snap];
-                Some(rb_ary_new_from_values(2, pair.as_ptr()))
+                if byte_cap {
+                    if !nil_p(C_MS_COPY_BOX49) {
+                        Some(rb_funcallv(C_MS_COPY_BOX49, ID_NEW32, 1, &snap))
+                    } else {
+                        None
+                    }
+                } else {
+                    let pair = [SYM_RUBUN_CLONE_TAG, snap];
+                    Some(rb_ary_new_from_values(2, pair.as_ptr()))
+                }
             } else {
                 None
             };
@@ -1656,36 +1805,111 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
                         let s = ms_shard_index(kb, scnt);
                         let shard = rarray_aref(shards, s as isize);
                         let mutex = rarray_aref(mutexes, s as isize);
-                        if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
-                            let exp_v = match ttl_opt {
-                                Some(t) => rb_float_new(ms_now_secs() + t),
-                                None => QNIL,
-                            };
-                            let entry_pair = [encoded, exp_v];
-                            let entry = rb_ary_new_from_values(2, entry_pair.as_ptr());
-                            if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
-                                rb_hash_aset(shard, key_v, entry);
-                            } else {
-                                let av = [shard, key_v, entry];
-                                let mut state: c_int = 0;
-                                struct StoreArgs {
-                                    self_val: VALUE,
-                                    av: [VALUE; 3],
+                        if !byte_cap {
+                            if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
+                                let exp_v = match ttl_opt {
+                                    Some(t) => rb_float_new(ms_now_secs() + t),
+                                    None => QNIL,
+                                };
+                                let entry_pair = [encoded, exp_v];
+                                let entry = rb_ary_new_from_values(2, entry_pair.as_ptr());
+                                if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
+                                    rb_hash_aset(shard, key_v, entry);
+                                } else {
+                                    let av = [shard, key_v, entry];
+                                    let mut state: c_int = 0;
+                                    struct StoreArgs {
+                                        self_val: VALUE,
+                                        av: [VALUE; 3],
+                                    }
+                                    unsafe extern "C" fn store_cb(arg: VALUE) -> VALUE {
+                                        let sa = &*(arg as *const StoreArgs);
+                                        rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
+                                    }
+                                    let sa = StoreArgs { self_val, av };
+                                    rb_protect(store_cb, &sa as *const StoreArgs as VALUE, &mut state);
+                                    rb_mutex_unlock(mutex);
+                                    if state != 0 {
+                                        rb_jump_tag(state);
+                                    }
+                                    return val_v;
                                 }
-                                unsafe extern "C" fn store_cb(arg: VALUE) -> VALUE {
-                                    let sa = &*(arg as *const StoreArgs);
-                                    rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 3, sa.av.as_ptr())
-                                }
-                                let sa = StoreArgs { self_val, av };
-                                rb_protect(store_cb, &sa as *const StoreArgs as VALUE, &mut state);
                                 rb_mutex_unlock(mutex);
-                                if state != 0 {
-                                    rb_jump_tag(state);
-                                }
                                 return val_v;
                             }
-                            rb_mutex_unlock(mutex);
-                            return val_v;
+                        } else {
+                            let shard_bytes = rb_attr_get(self_val, IV_MS_SHARD_BYTES53);
+                            let max_bytes_v = rb_attr_get(self_val, IV_MS_MAX_BYTES53);
+                            let max_shard_v = rb_attr_get(self_val, IV_MS_MAX_BYTES_SHARD53);
+                            if exact_ary_p(shard_bytes)
+                                && rarray_len(shard_bytes) as usize == scnt
+                                && fixnum_p(max_bytes_v)
+                                && fixnum_p(max_shard_v)
+                                && exact_hash_p(shard)
+                            {
+                                let max_bytes = fix2long(max_bytes_v);
+                                let max_shard = fix2long(max_shard_v);
+                                let entry_bytes = ms_estimate_entry_bytes53(kb.len(), encoded);
+                                if rb_mutex_trylock(mutex) == QTRUE {
+                                    let exp_v = match ttl_opt {
+                                        Some(t) => rb_float_new(ms_now_secs() + t),
+                                        None => QNIL,
+                                    };
+                                    let cur_sb_v = rarray_aref(shard_bytes, s as isize);
+                                    let old_entry = rb_hash_lookup2(shard, key_v, QUNDEF);
+                                    let old_exists = old_entry != QUNDEF;
+                                    let old_bytes = if old_exists
+                                        && exact_ary_p(old_entry)
+                                        && rarray_len(old_entry) >= 3
+                                        && fixnum_p(rarray_aref(old_entry, 2))
+                                    {
+                                        fix2long(rarray_aref(old_entry, 2))
+                                    } else {
+                                        0
+                                    };
+                                    let base_sb = if fixnum_p(cur_sb_v) {
+                                        (fix2long(cur_sb_v) - old_bytes).max(0)
+                                    } else {
+                                        -1
+                                    };
+                                    let sz = rhash_size(shard);
+                                    let remaining_entries = if old_exists { sz.saturating_sub(1) } else { sz };
+                                    if base_sb >= 0
+                                        && entry_bytes <= max_bytes
+                                        && remaining_entries < 1024
+                                        && (base_sb + entry_bytes <= max_shard || remaining_entries == 0)
+                                    {
+                                        if old_exists {
+                                            rb_hash_delete(shard, key_v);
+                                        }
+                                        let entry_vals = [encoded, exp_v, long2fix(entry_bytes)];
+                                        let entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                                        rb_hash_aset(shard, key_v, entry);
+                                        rb_ary_store(shard_bytes, s as c_long, long2fix(base_sb + entry_bytes));
+                                        rb_mutex_unlock(mutex);
+                                        return val_v;
+                                    } else if MS_STORE_ARITY53 == 4 {
+                                        let av = [long2fix(s as i64), key_v, encoded, exp_v];
+                                        let mut state: c_int = 0;
+                                        struct StoreArgs4 {
+                                            self_val: VALUE,
+                                            av: [VALUE; 4],
+                                        }
+                                        unsafe extern "C" fn store_cb4(arg: VALUE) -> VALUE {
+                                            let sa = &*(arg as *const StoreArgs4);
+                                            rb_funcallv(sa.self_val, ID_STORE_IN_SHARD32, 4, sa.av.as_ptr())
+                                        }
+                                        let sa = StoreArgs4 { self_val, av };
+                                        rb_protect(store_cb4, &sa as *const StoreArgs4 as VALUE, &mut state);
+                                        rb_mutex_unlock(mutex);
+                                        if state != 0 {
+                                            rb_jump_tag(state);
+                                        }
+                                        return val_v;
+                                    }
+                                    rb_mutex_unlock(mutex);
+                                }
+                            }
                         }
                     }
                 }
@@ -1864,7 +2088,7 @@ unsafe extern "C" fn rubun_ms_fetch_str46(self_val: VALUE, key_v: VALUE, ttl_v: 
 }
 
 unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amount_v: VALUE, ttl_v: VALUE) -> VALUE {
-    if !MS_HAS_BYTE_CAP49 && exact_str_p(key_v) && fixnum_p(amount_v) && fixnum_p(ttl_v) {
+    if exact_str_p(key_v) && fixnum_p(amount_v) && fixnum_p(ttl_v) {
         let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
         let mutexes = rb_ivar_get(self_val, IV_MS_MUTEXES32);
         if exact_ary_p(shards) && exact_ary_p(mutexes) {
@@ -1874,7 +2098,106 @@ unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amo
                 let s = ms_shard_index(kb, scnt);
                 let shard = rarray_aref(shards, s as isize);
                 let mutex = rarray_aref(mutexes, s as isize);
-                if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
+                let byte_cap = MS_HAS_BYTE_CAP49;
+                if byte_cap {
+                    let shard_bytes = rb_attr_get(self_val, IV_MS_SHARD_BYTES53);
+                    let max_bytes_v = rb_attr_get(self_val, IV_MS_MAX_BYTES53);
+                    let max_shard_v = rb_attr_get(self_val, IV_MS_MAX_BYTES_SHARD53);
+                    if exact_ary_p(shard_bytes)
+                        && rarray_len(shard_bytes) as usize == scnt
+                        && fixnum_p(max_bytes_v)
+                        && fixnum_p(max_shard_v)
+                        && exact_hash_p(shard)
+                        && rb_mutex_trylock(mutex) == QTRUE
+                    {
+                        let max_bytes = fix2long(max_bytes_v);
+                        let max_shard = fix2long(max_shard_v);
+                        let amt = fix2long(amount_v);
+                        let ttl = fix2long(ttl_v);
+                        let now = ms_now_secs();
+                        let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                        let old_exists = !nil_p(entry);
+                        let old_bytes = if old_exists
+                            && exact_ary_p(entry)
+                            && rarray_len(entry) >= 3
+                            && fixnum_p(rarray_aref(entry, 2))
+                        {
+                            fix2long(rarray_aref(entry, 2))
+                        } else {
+                            0
+                        };
+                        let mut live_n: Option<(i64, VALUE)> = None;
+                        if old_exists && exact_ary_p(entry) && rarray_len(entry) >= 2 {
+                            let exp = rarray_aref(entry, 1);
+                            let expired = if nil_p(exp) {
+                                false
+                            } else if rb_float_type_p(exp) {
+                                now >= rfloat_value(exp)
+                            } else if fixnum_p(exp) {
+                                now >= (fix2long(exp) as f64)
+                            } else {
+                                true
+                            };
+                            if !expired {
+                                let enc = rarray_aref(entry, 0);
+                                if exact_str_p(enc) {
+                                    let eb = std::slice::from_raw_parts(rstring_ptr(enc), rstring_len(enc) as usize);
+                                    let mut cur: i64 = 0;
+                                    let mut neg = false;
+                                    let mut bi = 0usize;
+                                    if bi < eb.len() && eb[bi] == b'-' { neg = true; bi += 1; }
+                                    while bi < eb.len() && eb[bi].is_ascii_digit() {
+                                        cur = cur.wrapping_mul(10).wrapping_add((eb[bi] - b'0') as i64);
+                                        bi += 1;
+                                    }
+                                    if neg { cur = -cur; }
+                                    live_n = Some((cur, exp));
+                                }
+                            }
+                        }
+                        let (new_n, new_exp, is_live) = match live_n {
+                            Some((cur, exp)) => (cur.wrapping_add(amt), exp, true),
+                            None => (amt, if ttl > 0 { rb_float_new(now + (ttl as f64)) } else { QNIL }, false),
+                        };
+                        let mut num_buf = [0u8; 24];
+                        let n_str_bytes = fmt_i64_stack(new_n, &mut num_buf);
+                        let new_bytes: i64 = 64 + (kb.len() as i64) + 40 + (n_str_bytes.len() as i64);
+                        let cur_sb_v = rarray_aref(shard_bytes, s as isize);
+                        let base_sb = if fixnum_p(cur_sb_v) {
+                            (fix2long(cur_sb_v) - old_bytes).max(0)
+                        } else {
+                            -1
+                        };
+                        let sz = rhash_size(shard);
+                        let remaining = if old_exists { sz.saturating_sub(1) } else { sz };
+                        if is_live && base_sb >= 0 {
+                            let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
+                            let entry_vals = [fstr, new_exp, long2fix(new_bytes)];
+                            let new_entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                            rb_hash_aset(shard, key_v, new_entry);
+                            rb_ary_store(shard_bytes, s as c_long, long2fix((base_sb + new_bytes).max(0)));
+                            rb_mutex_unlock(mutex);
+                            return long2num(new_n);
+                        } else if !is_live
+                            && base_sb >= 0
+                            && new_bytes <= max_bytes
+                            && remaining < 1024
+                            && (base_sb + new_bytes <= max_shard || remaining == 0)
+                        {
+                            let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
+                            if old_exists {
+                                rb_hash_delete(shard, key_v);
+                            }
+                            let entry_vals = [fstr, new_exp, long2fix(new_bytes)];
+                            let new_entry = rb_ary_new_from_values(3, entry_vals.as_ptr());
+                            rb_hash_aset(shard, key_v, new_entry);
+                            rb_ary_store(shard_bytes, s as c_long, long2fix(base_sb + new_bytes));
+                            rb_mutex_unlock(mutex);
+                            return long2num(new_n);
+                        }
+                        rb_mutex_unlock(mutex);
+                    }
+                } else if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                     let amt = fix2long(amount_v);
                     let ttl = fix2long(ttl_v);
                     let now = ms_now_secs();
@@ -14464,10 +14787,14 @@ unsafe extern "C" fn rubun_rel_sql_proj_width45(self_val: VALUE, sql_v: VALUE) -
 struct ModelColSet45 {
     cols: std::collections::HashSet<Vec<u8>>,
     api_names: std::collections::HashSet<Vec<u8>>,
+    col_syms: std::collections::HashSet<VALUE>,
+    api_syms: std::collections::HashSet<VALUE>,
 }
 
 static mut MODEL_COLS_EPOCH45: u64 = u64::MAX;
 static mut MODEL_COLS_CACHE45: Option<HashMap<VALUE, ModelColSet45>> = None;
+static mut MODEL_COLS_LAST_CLS53: VALUE = QNIL;
+static mut MODEL_COLS_LAST_PTR53: *const ModelColSet45 = ptr::null();
 
 unsafe fn get_model_col_set45(cls: VALUE) -> Option<&'static ModelColSet45> {
     if special_const_p(cls) || !rb_type_p(cls, RUBY_T_CLASS) {
@@ -14476,15 +14803,23 @@ unsafe fn get_model_col_set45(cls: VALUE) -> Option<&'static ModelColSet45> {
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COLUMNS));
+    if MODEL_COLS_EPOCH45 == ep && MODEL_COLS_LAST_CLS53 == cls && !MODEL_COLS_LAST_PTR53.is_null() {
+        return Some(&*MODEL_COLS_LAST_PTR53);
+    }
     let map = MODEL_COLS_CACHE45.get_or_insert_with(HashMap::new);
     if MODEL_COLS_EPOCH45 != ep {
         map.clear();
+        MODEL_COLS_LAST_CLS53 = QNIL;
+        MODEL_COLS_LAST_PTR53 = ptr::null();
         MODEL_COLS_EPOCH45 = ep;
     }
     if map.contains_key(&cls) {
-        return map.get(&cls);
+        let existing = map.get(&cls)?;
+        MODEL_COLS_LAST_CLS53 = cls;
+        MODEL_COLS_LAST_PTR53 = existing as *const ModelColSet45;
+        return Some(existing);
     }
-    if map.len() >= 256 || rb_respond_to(cls, ID_SCHEMA_COLUMNS) == 0 {
+    if map.len() >= 256 || !rubun_is_permanent_class(cls) || rb_respond_to(cls, ID_SCHEMA_COLUMNS) == 0 {
         return None;
     }
     let sc = rb_funcallv(cls, ID_SCHEMA_COLUMNS, 0, ptr::null());
@@ -14492,24 +14827,44 @@ unsafe fn get_model_col_set45(cls: VALUE) -> Option<&'static ModelColSet45> {
         return None;
     }
     let mut cols = std::collections::HashSet::with_capacity(rarray_len(sc) as usize);
+    let mut col_syms = std::collections::HashSet::with_capacity(rarray_len(sc) as usize);
     for i in 0..rarray_len(sc) {
         let v = rarray_aref(sc, i);
-        let sv = if symbol_p(v) { rb_sym2str(v) } else if exact_str_p(v) { v } else { continue };
+        let sv = if symbol_p(v) {
+            col_syms.insert(v);
+            rb_sym2str(v)
+        } else if exact_str_p(v) {
+            v
+        } else {
+            continue;
+        };
         cols.insert(std::slice::from_raw_parts(rstring_ptr(sv), rstring_len(sv) as usize).to_vec());
     }
     let mut api_names = std::collections::HashSet::new();
+    let mut api_syms = std::collections::HashSet::new();
     if rb_respond_to(cls, ID_SCHEMA_ATTR_API_NAMES45) != 0 {
         let an = rb_funcallv(cls, ID_SCHEMA_ATTR_API_NAMES45, 0, ptr::null());
         if exact_ary_p(an) {
             for i in 0..rarray_len(an) {
                 let v = rarray_aref(an, i);
-                let sv = if symbol_p(v) { rb_sym2str(v) } else if exact_str_p(v) { v } else { continue };
+                let sv = if symbol_p(v) {
+                    api_syms.insert(v);
+                    rb_sym2str(v)
+                } else if exact_str_p(v) {
+                    v
+                } else {
+                    continue;
+                };
                 api_names.insert(std::slice::from_raw_parts(rstring_ptr(sv), rstring_len(sv) as usize).to_vec());
             }
         }
     }
-    map.insert(cls, ModelColSet45 { cols, api_names });
-    map.get(&cls)
+    rubun_gc_pin_class(cls);
+    map.insert(cls, ModelColSet45 { cols, api_names, col_syms, api_syms });
+    let inserted = map.get(&cls)?;
+    MODEL_COLS_LAST_CLS53 = cls;
+    MODEL_COLS_LAST_PTR53 = inserted as *const ModelColSet45;
+    Some(inserted)
 }
 
 struct ResolveBtAcc45 {
@@ -14564,12 +14919,10 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
     // Both schema arrays hold Symbols in Roundhouse; strings won't match `include?` on Symbol arrays unless converted!
     // Match exact Roundhouse behavior: Symbol matches schema_columns/api_names; String only matches selected_aliases!
     if symbol_p(name_v) {
-        let sv = rb_sym2str(name_v);
-        let kb = std::slice::from_raw_parts(rstring_ptr(sv), rstring_len(sv) as usize);
-        if mset.api_names.contains(kb) {
+        if mset.api_syms.contains(&name_v) {
             return Some(true);
         }
-        if mset.cols.contains(kb) {
+        if mset.col_syms.contains(&name_v) {
             let unloaded = rb_ivar_get(self_val, IV_UNLOADED_COLS);
             if nil_p(unloaded) {
                 return Some(true);
@@ -14588,6 +14941,7 @@ unsafe fn ar_has_attribute_fast45(self_val: VALUE, name_v: VALUE, check_aliases:
                 return Some(false);
             }
             if exact_hash_p(sel) {
+                let sv = rb_sym2str(name_v);
                 return Some(rb_hash_lookup2(sel, sv, QUNDEF) != QUNDEF);
             }
             return None;
@@ -16397,6 +16751,11 @@ pub unsafe fn install() {
         ID_LIVE_ENCODED32 = rb_intern(c"live_encoded_after_expiry_recheck".as_ptr());
         IV_MS_SHARDS32 = rb_intern(c"@shards".as_ptr());
         IV_MS_MUTEXES32 = rb_intern(c"@mutexes".as_ptr());
+        IV_MS_MAX_BYTES53 = rb_intern(c"@max_bytes".as_ptr());
+        IV_MS_MAX_BYTES_SHARD53 = rb_intern(c"@max_bytes_per_shard".as_ptr());
+        IV_MS_SHARD_BYTES53 = rb_intern(c"@shard_bytes".as_ptr());
+        ID_ARITY53 = rb_intern(c"arity".as_ptr());
+        IV_HTML_SAFE53 = rb_intern(c"@html_safe".as_ptr());
         ID_INST_METHOD32 = rb_intern(c"instance_method".as_ptr());
         ID_OWNER32 = rb_intern(c"owner".as_ptr());
         ID_SRCLOC32 = rb_intern(c"source_location".as_ptr());
@@ -17042,6 +17401,14 @@ pub unsafe fn install() {
                 MS_HAS_BYTE_CAP49 = const_ready(c_ms, rb_intern(c"MAX_BYTES".as_ptr()))
                     || const_ready(c_ms, rb_intern(c"MAX_BYTES_PER_SHARD".as_ptr()))
                     || const_ready(c_ms, rb_intern(c"DEFAULT_MAX_BYTES".as_ptr()));
+                if rb_method_boundp(c_ms, ID_STORE_IN_SHARD32, 0) != 0 {
+                    let sym_st = id2sym(ID_STORE_IN_SHARD32);
+                    let um_st = rb_funcallv(c_ms, ID_INST_METHOD32, 1, &sym_st);
+                    let ar = rb_funcallv(um_st, ID_ARITY53, 0, ptr::null());
+                    if fixnum_p(ar) {
+                        MS_STORE_ARITY53 = fix2long(ar) as c_int;
+                    }
+                }
                 install_own_hook(c_ms, c_ms, false, false, b"read\0", rubun_ms_read as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_READ));
                 install_own_hook(c_ms, c_ms, false, false, b"read_multi\0", rubun_ms_read_multi as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_READ_MULTI));
                 install_own_hook(c_ms, c_ms, false, false, b"write\0", rubun_ms_write as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_WRITE));
@@ -17730,7 +18097,10 @@ pub unsafe fn install() {
             }
         }
         if !nil_p(C_AR_BASE44) {
-            if stock_method(C_AR_BASE44, rb_intern(c"has_attribute?".as_ptr()), b"active_record/connection.rb") {
+            let id_ha53 = rb_intern(c"has_attribute?".as_ptr());
+            if stock_method(C_AR_BASE44, id_ha53, b"active_record/connection.rb")
+                || stock_method(C_AR_BASE44, id_ha53, b"active_record/base.rb")
+            {
                 install_own_hook(C_AR_BASE44, C_AR_BASE44, false, false, b"has_attribute?\0", rubun_ar_has_attr_base45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_HAS_ATTR_BASE45));
             }
             let sc_base = rb_singleton_class(C_AR_BASE44);

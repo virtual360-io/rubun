@@ -1368,7 +1368,7 @@ impl<'a> Codegen<'a> {
                 };
                 let mut lits = Vec::new();
                 for cond in w.conditions().iter() {
-                    if let Some(sn) = cond.as_string_node() {
+                    if let Some((sn, _)) = crate::sema::unwrap_str_lit(&cond) {
                         let b = sn.unescaped();
                         if std::str::from_utf8(b).is_ok() {
                             lits.push(b.to_vec());
@@ -1471,7 +1471,7 @@ impl<'a> Codegen<'a> {
                 } else if let Some(ref p) = pred {
                     // Wave 36: Zero-alloc String / Symbol / Fixnum `when` literal matching!
                     // Never `rb_str_dup` a `when "lit"` literal even without frozen_string_literal!
-                    if let Some(sn) = cond.as_string_node() {
+                    if let Some((sn, _)) = crate::sema::unwrap_str_lit(&cond) {
                         let b = sn.unescaped();
                         if std::str::from_utf8(b).is_ok() {
                             let lit = Self::rs_bytes(b);
@@ -2798,9 +2798,9 @@ impl<'a> Codegen<'a> {
         if args.len() != 1 {
             return None;
         }
-        // Pattern 1: `s[i, k] == "lit"` / `s[i, k].to_s == "lit"` (and `!=`)
+        // Pattern 1: `s[i, k] == "lit"[.freeze]` / `s[i, k].to_s == "lit"[.freeze]` (and `!=`)
         if matches!(name, "==" | "!=") {
-            if let Some(sn) = args[0].as_string_node() {
+            if let Some((sn, explicit_freeze)) = crate::sema::unwrap_str_lit(&args[0]) {
                 if let Some(recv_node) = node.receiver() {
                     let (slice_call, has_to_s) = if let Some(rc) = recv_node.as_call_node() {
                         let rnm = cid_str(&rc.name());
@@ -2831,11 +2831,12 @@ impl<'a> Codegen<'a> {
                                 let lit = sn.unescaped();
                                 let fvar = self.intern_fstr(lit);
                                 let neq = name == "!=";
+                                let lit_frozen = ctx.frozen_string_literal || explicit_freeze;
                                 let expr = format!(
                                     "rubun_str_slice_eq_cstr::<{}, {}, {}>({}, {}, {}, {}.as_ptr(), {} as isize, {})",
                                     has_to_s,
                                     neq,
-                                    ctx.frozen_string_literal,
+                                    lit_frozen,
                                     s_v,
                                     i_v,
                                     n_v,
@@ -3117,6 +3118,7 @@ impl<'a> Codegen<'a> {
                     "nil?" => format!("rubun_nil_p({})", recv),
                     "zero?" => format!("rubun_zero_p({})", recv),
                     "empty?" => format!("rubun_empty_p({})", recv),
+                    "any?" => format!("rubun_any0({})", recv),
                     "blank?" => format!("rubun_blank_p({})", recv),
                     "present?" => format!("rubun_present_p({})", recv),
                     "presence" => format!("rubun_presence({})", recv),
@@ -3202,10 +3204,11 @@ impl<'a> Codegen<'a> {
             }
             1 => {
                 let a0_node = &args[0];
-                if let Some(sn) = a0_node.as_string_node() {
+                if let Some((sn, explicit_freeze)) = crate::sema::unwrap_str_lit(a0_node) {
                     let lit = sn.unescaped();
+                    let lit_frozen = ctx.frozen_string_literal || explicit_freeze;
                     match name {
-                        "[]" if !ctx.frozen_string_literal => {
+                        "[]" if !lit_frozen => {
                             let key = self.intern_fstr(lit);
                             return Some(self.bind_tmp(ctx, &format!("rubun_aref_mutable_literal({recv}, {key})")));
                         }
@@ -3222,7 +3225,7 @@ impl<'a> Codegen<'a> {
                             let expr = format!(
                                 "{}::<{}>({}, {}.as_ptr(), {} as isize, {})",
                                 fn_nm,
-                                ctx.frozen_string_literal,
+                                lit_frozen,
                                 recv,
                                 Self::rs_bytes(lit),
                                 lit.len(),
@@ -3231,6 +3234,70 @@ impl<'a> Codegen<'a> {
                             return Some(self.bind_tmp(ctx, &expr));
                         }
                         _ => {}
+                    }
+                }
+                if name == "match?" {
+                    if let Some(re) = a0_node.as_regular_expression_node() {
+                        if !re.is_extended() {
+                            let pat = re.unescaped();
+                            let mut lit_bytes: Vec<u8> = Vec::with_capacity(pat.len());
+                            let mut ok = !pat.is_empty();
+                            let mut idx = 0usize;
+                            while idx < pat.len() {
+                                let b = pat[idx];
+                                if b == b'\\' {
+                                    idx += 1;
+                                    if idx >= pat.len() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let nb = pat[idx];
+                                    if matches!(
+                                        nb,
+                                        b'.' | b'/' | b'-' | b'_' | b':' | b'\\' | b'@'
+                                            | b'+' | b'?' | b'*' | b'(' | b')' | b'[' | b']'
+                                            | b'{' | b'}' | b'^' | b'$' | b'|'
+                                    ) {
+                                        lit_bytes.push(nb);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else if (0x20..=0x7E).contains(&b)
+                                    && !matches!(
+                                        b,
+                                        b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')'
+                                            | b'[' | b']' | b'{' | b'}' | b'|'
+                                    )
+                                {
+                                    lit_bytes.push(b);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                            if ok && !lit_bytes.is_empty() && lit_bytes.len() <= 64 {
+                                let ci = re.is_ignore_case();
+                                if ci {
+                                    for b in &mut lit_bytes {
+                                        *b = b.to_ascii_lowercase();
+                                    }
+                                }
+                                let has_ks = ci && lit_bytes.iter().any(|&b| b == b'k' || b == b's');
+                                let re_v = self.emit_expr(ctx, a0_node);
+                                let expr = format!(
+                                    "rubun_str_match_p_lit::<{}, {}>({}, {}.as_ptr(), {}, {})",
+                                    ci,
+                                    has_ks,
+                                    recv,
+                                    Self::rs_bytes(&lit_bytes),
+                                    lit_bytes.len(),
+                                    re_v
+                                );
+                                return Some(self.bind_tmp(ctx, &expr));
+                            }
+                        }
                     }
                 }
                 if let Some(fn_nm) = builtin_1arg_fn(name) {
@@ -4733,7 +4800,7 @@ impl<'a> Codegen<'a> {
         fk: FusedStringKernel<'a>,
     ) -> Option<String> {
         match fk {
-            FusedStringKernel::FirstPresentLine { recv, strip_out } => {
+            FusedStringKernel::FirstPresentLine { recv, strip_out, uses_as_present } => {
                 let rv = self.emit_expr(ctx, &recv);
                 let rtmp = self.bind_tmp(ctx, &rv);
                 let res = self.next_tmp();
@@ -4749,9 +4816,7 @@ impl<'a> Codegen<'a> {
                 );
                 if strip_out {
                     let id_map = self.intern_id("map");
-                    let id_find = self.intern_id("find");
                     let id_strip = self.intern_id("strip");
-                    let id_present = self.intern_id("present?");
                     let id_to_proc = self.intern_id("to_proc");
                     let _ = writeln!(
                         ctx.out,
@@ -4761,14 +4826,21 @@ impl<'a> Codegen<'a> {
                         ctx.out,
                         "        let _mapped = rb_funcall_with_block_kw(_el, {id_map}, 0, core::ptr::null(), _p_strip, RB_NO_KEYWORDS);"
                     );
-                    let _ = writeln!(
-                        ctx.out,
-                        "        let _p_pres = rb_funcallv(id2sym({id_present}), {id_to_proc}, 0, core::ptr::null());"
-                    );
-                    let _ = writeln!(
-                        ctx.out,
-                        "        {res} = rb_funcall_with_block_kw(_mapped, {id_find}, 0, core::ptr::null(), _p_pres, RB_NO_KEYWORDS);"
-                    );
+                    if uses_as_present {
+                        let fb = self.emit_inlined_fallback(ctx, node, "_mapped", None);
+                        let _ = writeln!(ctx.out, "        {res} = {fb};");
+                    } else {
+                        let id_find = self.intern_id("find");
+                        let id_present = self.intern_id("present?");
+                        let _ = writeln!(
+                            ctx.out,
+                            "        let _p_pres = rb_funcallv(id2sym({id_present}), {id_to_proc}, 0, core::ptr::null());"
+                        );
+                        let _ = writeln!(
+                            ctx.out,
+                            "        {res} = rb_funcall_with_block_kw(_mapped, {id_find}, 0, core::ptr::null(), _p_pres, RB_NO_KEYWORDS);"
+                        );
+                    }
                 } else {
                     let fb = self.emit_inlined_fallback(ctx, node, "_el", None);
                     let _ = writeln!(ctx.out, "        {res} = {fb};");
@@ -4801,7 +4873,7 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
                 Some(res)
             }
-            FusedStringKernel::SplitPipeline { recv, sep, flags } => {
+            FusedStringKernel::SplitPipeline { recv, sep, flags, uses_as_mod } => {
                 let rv = self.emit_expr(ctx, &recv);
                 let rtmp = self.bind_tmp(ctx, &rv);
                 let res = self.next_tmp();
@@ -4833,10 +4905,20 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_map}, 0, core::ptr::null(), _sp_p2, RB_NO_KEYWORDS);");
                 }
                 if (flags & (1 << 4)) != 0 {
-                    let id_rej = self.intern_id("reject");
-                    let id_blk = self.intern_id("blank?");
-                    let _ = writeln!(ctx.out, "        let _sp_p3 = rb_funcallv(id2sym({id_blk}), {id_to_proc}, 0, core::ptr::null());");
-                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_rej}, 0, core::ptr::null(), _sp_p3, RB_NO_KEYWORDS);");
+                    if uses_as_mod {
+                        let id_as = self.intern_id("ActiveSupport");
+                        let id_blk = self.intern_id("blank?");
+                        let _ = writeln!(ctx.out, "        let _sp_as = rb_const_get(rb_cObject, {id_as});");
+                        let _ = writeln!(ctx.out, "        let _sp_ary = rubun_to_ary_for_masgn(_sp_cur);");
+                        let _ = writeln!(ctx.out, "        let _sp_out = rb_ary_new_capa(rarray_len(_sp_ary) as c_long);");
+                        let _ = writeln!(ctx.out, "        for _spi in 0..rarray_len(_sp_ary) {{ let _sp_el = rarray_aref(_sp_ary, _spi); if !rtest(rb_funcallv(_sp_as, {id_blk}, 1, &_sp_el)) {{ rb_ary_push(_sp_out, _sp_el); }} }}");
+                        let _ = writeln!(ctx.out, "        _sp_cur = _sp_out;");
+                    } else {
+                        let id_rej = self.intern_id("reject");
+                        let id_blk = self.intern_id("blank?");
+                        let _ = writeln!(ctx.out, "        let _sp_p3 = rb_funcallv(id2sym({id_blk}), {id_to_proc}, 0, core::ptr::null());");
+                        let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_rej}, 0, core::ptr::null(), _sp_p3, RB_NO_KEYWORDS);");
+                    }
                 } else if (flags & (1 << 3)) != 0 {
                     let id_rej = self.intern_id("reject");
                     let id_emp = self.intern_id("empty?");
@@ -4876,7 +4958,11 @@ impl<'a> Codegen<'a> {
                 let res = self.next_tmp();
                 let _ = writeln!(ctx.out, "    let mut {res}: VALUE = {helper}({rtmp});");
                 let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
-                let fb = self.emit_block_pass_call_with_recv_ex(ctx, node, &rtmp, false);
+                let fb = if node.block().and_then(|b| b.as_block_argument_node()).is_some() {
+                    self.emit_block_pass_call_with_recv_ex(ctx, node, &rtmp, false)
+                } else {
+                    self.emit_inlined_fallback(ctx, node, &rtmp, None)
+                };
                 let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
                 Some(res)
             }

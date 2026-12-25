@@ -79,6 +79,7 @@ pub static mut rubun_id_length: ID = 0;
 pub static mut rubun_id_size: ID = 0;
 pub static mut rubun_id_bytesize: ID = 0;
 pub static mut rubun_id_empty_p: ID = 0;
+pub static mut rubun_id_any_p: ID = 0;
 pub static mut rubun_id_nil_p: ID = 0;
 pub static mut rubun_id_zero_p: ID = 0;
 pub static mut rubun_id_present_p: ID = 0;
@@ -3111,6 +3112,7 @@ unsafe fn rubun_init_common(disallow_eval: c_int, sealed_builtins: c_int) {
     rubun_id_size = rb_intern(c"size".as_ptr());
     rubun_id_bytesize = rb_intern(c"bytesize".as_ptr());
     rubun_id_empty_p = rb_intern(c"empty?".as_ptr());
+    rubun_id_any_p = rb_intern(c"any?".as_ptr());
     rubun_id_nil_p = rb_intern(c"nil?".as_ptr());
     rubun_id_zero_p = rb_intern(c"zero?".as_ptr());
     rubun_id_present_p = rb_intern(c"present?".as_ptr());
@@ -3782,6 +3784,24 @@ pub unsafe fn rubun_empty_p(v: VALUE) -> VALUE {
         return if rhash_empty_p(v) { QTRUE } else { QFALSE };
     }
     rb_funcallv(v, rubun_id_empty_p, 0, ptr::null())
+}
+
+#[inline]
+pub unsafe fn rubun_any0(v: VALUE) -> VALUE {
+    if exact_ary_p(v) && rb_method_basic_definition_p(rb_cArray, rubun_id_any_p) != 0 {
+        let n = rarray_len(v);
+        let p = rarray_const_ptr(v);
+        for i in 0..n {
+            if rtest(*p.offset(i)) {
+                return QTRUE;
+            }
+        }
+        return QFALSE;
+    }
+    if exact_hash_p(v) && rb_method_basic_definition_p(rb_cHash, rubun_id_any_p) != 0 {
+        return if rhash_empty_p(v) { QFALSE } else { QTRUE };
+    }
+    rb_funcallv(v, rubun_id_any_p, 0, ptr::null())
 }
 
 #[inline]
@@ -5257,6 +5277,83 @@ pub unsafe fn rubun_str_include_cstr<const FROZEN: bool>(recv: VALUE, lit: *cons
     }
     let argument = string_literal_arg::<FROZEN>(lit_val);
     rb_funcallv(recv, rubun_id_include_p, 1, &argument)
+}
+
+/// Zero-Onigmo literal-ASCII `String#match?(/lit/i)` / `String#match?(/lit/)` fastpath.
+/// When `CI && NEEDLE_HAS_KS`, non-7bit strings fall back to CRuby Onigmo so Unicode
+/// Kelvin-sign (U+212A) / long-s (U+017F) case-folding remains 100% exact.
+#[inline]
+pub unsafe fn rubun_str_match_p_lit<const CI: bool, const NEEDLE_HAS_KS: bool>(
+    recv: VALUE,
+    needle: *const u8,
+    needle_len: usize,
+    re_val: VALUE,
+) -> VALUE {
+    if exact_str_p(recv) && rb_method_basic_definition_p(rb_cString, rubun_id_match_p) != 0 {
+        let mut range = rb_enc_coderange(recv);
+        if range == RUBY_ENC_CODERANGE_UNKNOWN {
+            range = rb_enc_str_coderange(recv) as usize;
+        }
+        let enc_ok = range == RUBY_ENC_CODERANGE_7BIT
+            || (range == RUBY_ENC_CODERANGE_VALID
+                && is_ascii_compat_enc(recv)
+                && (!CI || !NEEDLE_HAS_KS));
+        if enc_ok {
+            if needle_len == 0 {
+                return QTRUE;
+            }
+            let hlen = rstring_len(recv) as usize;
+            if hlen < needle_len {
+                return QFALSE;
+            }
+            let hay = std::slice::from_raw_parts(rstring_ptr(recv), hlen);
+            let ndl = std::slice::from_raw_parts(needle, needle_len);
+            let last = hlen - needle_len;
+            if !CI {
+                let b0 = ndl[0];
+                let mut pos = 0usize;
+                while pos <= last {
+                    let mp = libc::memchr(hay.as_ptr().add(pos) as *const c_void, b0 as c_int, last - pos + 1);
+                    if mp.is_null() {
+                        return QFALSE;
+                    }
+                    let idx = (mp as usize) - (hay.as_ptr() as usize);
+                    if &hay[idx..idx + needle_len] == ndl {
+                        return QTRUE;
+                    }
+                    pos = idx + 1;
+                }
+                return QFALSE;
+            } else {
+                let b0_lo = ndl[0];
+                let b0_hi = b0_lo.to_ascii_uppercase();
+                if b0_lo == b0_hi {
+                    let mut pos = 0usize;
+                    while pos <= last {
+                        let mp = libc::memchr(hay.as_ptr().add(pos) as *const c_void, b0_lo as c_int, last - pos + 1);
+                        if mp.is_null() {
+                            return QFALSE;
+                        }
+                        let idx = (mp as usize) - (hay.as_ptr() as usize);
+                        if hay[idx..idx + needle_len].eq_ignore_ascii_case(ndl) {
+                            return QTRUE;
+                        }
+                        pos = idx + 1;
+                    }
+                    return QFALSE;
+                } else {
+                    for idx in 0..=last {
+                        let c = hay[idx];
+                        if (c == b0_lo || c == b0_hi) && hay[idx..idx + needle_len].eq_ignore_ascii_case(ndl) {
+                            return QTRUE;
+                        }
+                    }
+                    return QFALSE;
+                }
+            }
+        }
+    }
+    rb_funcallv(recv, rubun_id_match_p, 1, &re_val)
 }
 
 #[inline]
