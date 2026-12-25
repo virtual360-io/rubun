@@ -3293,6 +3293,20 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
                             'n = Rubun.activate_aot!; print "#{n}|#{W50SmokeGreeter.hello("world")}"'], &:read)
       assert_eq("1|hello world", smoke_out, "W50-P1 standalone bundle patches > 0 methods under ruby --yjit")
     end
+    # Also verify standalone bundle + unrelated ERB view (like release smoke test) patches > 0 under --yjit
+    erb_dir = File.join(sdir, "views")
+    FileUtils.mkdir_p(erb_dir)
+    File.write(File.join(erb_dir, "hello.html.erb"), "<h1><%= @title %></h1>\n")
+    smoke_erb_so = File.join(sdir, "w51_smoke_erb_aot.#{ext}")
+    ok_erb = system(COMPILER, "compile", "--patch-bundle", "--split-parts", "1",
+                    "--bundle-name", "w51_smoke_erb_aot", "--erb-dir", erb_dir, greeter_rb, "-o", smoke_erb_so,
+                    out: File::NULL, err: File::NULL)
+    assert_true(ok_erb, "W51 standalone + unrelated ERB view bundle compiles")
+    if ok_erb
+      smoke_erb_out = IO.popen([RbConfig.ruby, "--yjit", "-r", greeter_rb, "-r", smoke_erb_so, "-e",
+                                'n = Rubun.activate_aot!; print "#{n}|#{W50SmokeGreeter.hello("world")}"'], &:read)
+      assert_eq("1|hello world", smoke_erb_out, "W51 standalone + unrelated ERB view patches > 0 under ruby --yjit")
+    end
   end
 
   # ── Wave 51: Kernel#Array, Data/Struct#to_h, fused .compact.<iter>, DSA#respond_to?, SqliteAdapter Date, Db.bind_*, --yjit MemoIvarReader pruning ──
