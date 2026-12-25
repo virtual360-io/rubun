@@ -520,6 +520,7 @@ extern "C" {
     pub fn rb_str_dup(str_val: VALUE) -> VALUE;
     pub fn rb_str_new_frozen(orig: VALUE) -> VALUE;
     pub fn rb_str_replace(dst: VALUE, src: VALUE) -> VALUE;
+    pub fn rb_ary_replace(copy: VALUE, orig: VALUE) -> VALUE;
     pub fn rb_str_modify(str_val: VALUE);
     pub fn rb_str_modify_expand(str_val: VALUE, capa: c_long);
     pub fn rb_str_set_len(str_val: VALUE, len: c_long);

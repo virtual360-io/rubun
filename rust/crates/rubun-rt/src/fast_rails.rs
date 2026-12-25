@@ -1916,7 +1916,10 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
         jbuf_push_byte(b, b'}');
         return;
     }
-    if cls == rb_cArray {
+    if cls == rb_cArray
+        || (!nil_p(crate::fast_wave32::C_AR_COLLECTION_PROXY47)
+            && cls == crate::fast_wave32::C_AR_COLLECTION_PROXY47)
+    {
         jbuf_push_byte(b, b'[');
         let len = rarray_len(v);
         for i in 0..len {

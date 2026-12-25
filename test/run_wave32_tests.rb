@@ -1566,6 +1566,9 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
 
       # 12. Wave 44-2 & Wave 45-8: ActiveRecord::Base partial-select guarded ivar reader & TimestampIvarReader
       class PartialArModel < ::ActiveRecord::Base
+        def self.schema_column_types
+          { id: :integer, title: :string, body: :string, created_at: :datetime, archived_at: :datetime, due_on: :date }.freeze
+        end
         def initialize(id, title, body, unloaded: nil, created_at_raw: nil, archived_at_raw: nil)
           @id = id
           @title = title
@@ -1716,6 +1719,53 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
 
       def self.w48_render_typed_item(item, pfx)
         item.format_tag(prefix: pfx)
+      end
+
+      # Wave 49-4a: Interleaved required/optional kwargs (dedup vararg + _nokw -> _kwfast)
+      def self.w49_interleaved_kw(a, b = 10, opt1: "x", req:, opt2: "y")
+        "#{a + b}:#{opt1}:#{req}:#{opt2}"
+      end
+
+      def self.w49_nokw_only(a, opt1: "a", opt2: 2)
+        "#{a}:#{opt1}:#{opt2}"
+      end
+
+      def self.w49_call_nokw_only(a)
+        w49_nokw_only(a)
+      end
+
+      # Wave 49-6: Zero-Time/Date-alloc .created_at.iso8601(0|3) & .due_on.iso8601
+      def self.w49_iso_ts(rec)
+        rec.created_at.iso8601
+      end
+
+      def self.w49_iso_ts3(rec)
+        rec.created_at.iso8601(3)
+      end
+
+      def self.w49_iso_date(rec)
+        rec.due_on.iso8601
+      end
+
+      def self.w49_serialize_ts_batch(recs)
+        recs.map do |r|
+          { t0: r.created_at.iso8601, t3: r.created_at.iso8601(3), d: r.due_on.iso8601 }
+        end
+      end
+
+      # Wave 49-9: Stock Array subclass (CollectionProxy) inlined loop
+      def self.w49_map_items(items)
+        items.map { |x| x * 10 }
+      end
+
+      # Wave 49-3: ViewHelpers nested_tag_attr with Float, SafeString, aria bool
+      def self.w49_stream_nested(buf, score, hidden)
+        buf << "<span"
+        buf << ActionView::ViewHelpers.nested_tag_attr("data-score", score)
+        buf << ActionView::ViewHelpers.nested_tag_attr("aria-hidden", hidden)
+        buf << ActionView::ViewHelpers.nested_tag_attr("aria-label", ::SafeString.new('A & "B"'))
+        buf << "></span>"
+        buf
       end
     end
   RUBY
@@ -2857,6 +2907,95 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq(nil, ActionController::RateLimiter.instance_variable_get(:@__fallback_rl), "W48 RateLimiter bypassed Ruby")
   assert_eq("captured!", ActionView::ViewHelpers.capture { "captured!" }, "W48 ViewHelpers.capture fastpath")
   assert_eq(nil, ActionView::ViewHelpers.instance_variable_get(:@__fallback_capture), "W48 ViewHelpers.capture bypassed Ruby")
+
+  # ── Wave 49: Mixin-epoch resilience, guarded_ivar NativeKernel, Hash unloaded, iso8601, _kwfast dedup, CollectionProxy, MemoryStore SafeString/Struct/Data ──
+  # W49-1a: Bump rubun_mixin_epoch AFTER activate_aot! and verify C fastpaths stay alive
+  w49_dummy_mod = Module.new { def w49_ping = :pong }
+  Class.new { include w49_dummy_mod }
+  assert_eq('<div class="a &amp; b" data-id="99" data-ok="true">ok</div>', W35Fixture.w47_stream_attrs(+"", "a & b", 99, true), "W49-1a view stream survives mixin_epoch bump")
+  assert_eq('<span data-score="1.5" aria-hidden="true" aria-label="A &amp; &quot;B&quot;"></span>', W35Fixture.w49_stream_nested(+"", 1.5, true), "W49-3 nested_tag_attr Float + SafeString + aria bool")
+  assert_eq('<span data-score="2.25" aria-hidden="false" aria-label="A &amp; &quot;B&quot;"></span>', W35Fixture.w49_stream_nested(+"", 2.25, false), "W49-3 nested_tag_attr aria false")
+
+  # W49-7a: guarded_ivar_reader promoted to NativeKernelMethod + frozen Hash @__unloaded_columns
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture::PartialArModel.instance_method(:title)), "W49-7a guarded_ivar_reader promoted to NativeKernelMethod")
+  pm49 = W35Fixture::PartialArModel.new(10, "LoadedTitle", "HiddenBody", unloaded: { body: true }.freeze, created_at_raw: "2026-12-25 03:04:05.123456")
+  pm49.instance_variable_set(:@due_on_raw, "2026-12-25 14:30:00")
+  assert_eq("LoadedTitle", pm49.title, "W49-7a Hash @__unloaded_columns allows loaded col")
+  assert_eq(nil, pm49.instance_variable_get(:@__fallback_missing_attr_calls), "W49-7a Hash @__unloaded_columns zero _missing_attribute calls")
+  assert_raises(ActiveModel::MissingAttributeError, "W49-7a Hash @__unloaded_columns raises on unloaded col without recursion") { pm49.body }
+
+  # W49-6: Zero-Time/zero-Date-alloc .created_at.iso8601(0|3) & .due_on.iso8601
+  batch49 = W35Fixture.w49_serialize_ts_batch([pm49])
+  assert_eq([{ t0: "2026-12-25T03:04:05Z", t3: "2026-12-25T03:04:05.123Z", d: "2026-12-25" }], batch49, "W49-6 batch iso8601 fastpath")
+  assert_eq(nil, pm49.instance_variable_get(:@__t_created_at), "W49-6 iso8601 avoided Time allocation")
+  assert_eq("2026-12-25T03:04:05Z", W35Fixture.w49_iso_ts(pm49), "W49-6 created_at.iso8601 fastpath")
+  assert_eq("2026-12-25T03:04:05.123Z", W35Fixture.w49_iso_ts3(pm49), "W49-6 created_at.iso8601(3) fastpath")
+  assert_eq("2026-12-25", W35Fixture.w49_iso_date(pm49), "W49-6 due_on.iso8601 datetime prefix fastpath")
+  pm49_unloaded_ts = W35Fixture::PartialArModel.new(11, "T", "B", unloaded: { created_at: true }.freeze, created_at_raw: "2026-12-25 03:04:05")
+  assert_raises(ActiveModel::MissingAttributeError, "W49-6 iso8601 respects unloaded column") { W35Fixture.w49_serialize_ts_batch([pm49_unloaded_ts]) }
+
+  # W49-1b: ActiveSupport::RH_TIME_ZONES parity (0 ivars on UTC & non-UTC Time when WeakMap is present)
+  ActiveSupport.const_set(:RH_TIME_ZONES, ObjectSpace::WeakMap.new) unless ActiveSupport.const_defined?(:RH_TIME_ZONES, false)
+  Rubun.activate_aot!
+  pm49_tz = W35Fixture::PartialArModel.new(12, "T", "B", unloaded: nil, created_at_raw: "2026-12-25 03:04:05.123456")
+  t49_utc = pm49_tz.created_at
+  assert_eq(true, t49_utc.utc?, "W49-1b created_at UTC Time#utc?")
+  assert_eq([], t49_utc.instance_variables, "W49-1b canonical UTC Time has zero FL_EXIVAR")
+  assert_eq(nil, ActiveSupport::RH_TIME_ZONES[t49_utc], "W49-1b canonical UTC Time not stored in WeakMap")
+  t49_brt = ActiveSupport.present_in_zone(t49_utc, tz_brt_data)
+  assert_eq([], t49_brt.instance_variables, "W49-1b non-UTC Time has zero FL_EXIVAR with RH_TIME_ZONES")
+  assert_eq(tz_brt_data, ActiveSupport::RH_TIME_ZONES[t49_brt], "W49-1b non-UTC Time zone stored in RH_TIME_ZONES WeakMap")
+
+  # W49-4a: Deduped vararg & _nokw forwarding to _kwfast (interleaved req/opt kwargs + arity errors)
+  assert_eq("13:x:R:y", W35Fixture.w49_interleaved_kw(3, req: "R"), "W49-4a interleaved kw defaults")
+  assert_eq("8:A:R:B", W35Fixture.w49_interleaved_kw(3, 5, opt2: "B", req: "R", opt1: "A"), "W49-4a interleaved kw explicit")
+  assert_eq("13::R:y", W35Fixture.w49_interleaved_kw(3, req: "R", opt1: nil), "W49-4a explicit nil kw does not trigger default")
+  assert_raises(ArgumentError, "W49-4a missing required keyword raises ArgumentError") { W35Fixture.w49_interleaved_kw(3) }
+  assert_raises(ArgumentError, "W49-4a unknown keyword raises ArgumentError") { W35Fixture.w49_interleaved_kw(3, req: "R", bogus: 1) }
+  assert_raises(ArgumentError, "W49-4a too many positional args raises ArgumentError") { W35Fixture.w49_interleaved_kw(1, 2, 3, req: "R") }
+  assert_eq("7:a:2", W35Fixture.w49_call_nokw_only(7), "W49-4a _nokw forwarded to _kwfast")
+  assert_eq("7:z:9", W35Fixture.w49_nokw_only(7, opt1: "z", opt2: 9), "W49-4a vararg forwarded to _kwfast")
+
+  # W49-3: MemoryStore SafeString + Struct + Data + deep nesting (depth 20)
+  ms49 = Rails::MemoryStore.new
+  ss_val = ::SafeString.new("<b>hi</b>")
+  ms49.write("w49:ss", ss_val)
+  ss_got = ms49.read("w49:ss")
+  assert_eq(::SafeString, ss_got.class, "W49-3 MemoryStore preserves SafeString class without Marshal")
+  assert_eq("<b>hi</b>", ss_got.to_s, "W49-3 MemoryStore SafeString value")
+  assert_true(!ss_got.equal?(ss_val), "W49-3 MemoryStore SafeString duped")
+  ms49.write("w49:ss_pair", [::SafeString.new("<p>ok</p>"), "ok"])
+  sp_got = ms49.read("w49:ss_pair")
+  assert_eq([::SafeString, String], sp_got.map(&:class), "W49-3 MemoryStore nested SafeString in Array zero-Marshal")
+  assert_eq(["<p>ok</p>", "ok"], sp_got.map(&:to_s), "W49-3 MemoryStore nested SafeString value")
+  assert_eq(Date.new(2026, 12, 9), ActiveSupport.parse_db_date("2026-12-09"), "W49-3 parse_db_date digit 8/9 regression")
+  assert_eq(Date.new(2026, 8, 19), ActiveSupport.parse_db_date("2026-08-19 10:00:00"), "W49-3 parse_db_date datetime digit 8/9")
+  assert_eq(nil, Time.utc(2026, 12, 25) <=> nil, "W49-3 Time#<=> nil fastpath")
+  W49Point = Struct.new(:x, :y) unless defined?(W49Point)
+  W49Pair = Data.define(:k, :v) unless defined?(W49Pair)
+  ms49.write("w49:struct", W49Point.new(3, [4, 5]))
+  st_got = ms49.read("w49:struct")
+  assert_eq([3, [4, 5]], [st_got.x, st_got.y], "W49-3 MemoryStore Struct roundtrip")
+  ms49.write("w49:data", W49Pair.new("a", 99))
+  dt_got = ms49.read("w49:data")
+  assert_eq(["a", 99], [dt_got.k, dt_got.v], "W49-3 MemoryStore Data roundtrip")
+  deep_v = "leaf"
+  20.times { |i| deep_v = { "lvl#{i}" => [deep_v] } }
+  ms49.write("w49:deep", deep_v)
+  assert_eq(deep_v, ms49.read("w49:deep"), "W49-3 MemoryStore depth-20 clone")
+
+  # W49-9: CollectionProxy < Array inlined loop + Relation#value_predicate with Array & AR::Base
+  if defined?(ActiveRecord::Associations::CollectionProxy)
+    cp49 = ActiveRecord::Associations::CollectionProxy.new
+    cp49.replace([2, 3, 4])
+    assert_eq([20, 30, 40], W35Fixture.w49_map_items(cp49), "W49-9 CollectionProxy inlined Array#map")
+    assert_eq('"items"."id" IN (2, 3, 4)', rel47.value_predicate("id", '"items"."id"', cp49), "W49-3 value_predicate CollectionProxy -> IN list")
+  end
+  assert_eq('"items"."id" IN (10, 20)', rel47.value_predicate("id", '"items"."id"', [10, 20]), "W49-3 value_predicate Array -> IN list")
+  rec_for_vp = w47_rel_model.allocate
+  rec_for_vp.instance_variable_set(:@id, 555)
+  rec_for_vp.define_singleton_method(:id) { @id }
+  assert_eq("\"items\".\"id\" = \x01555\x02", rel47.value_predicate("id", '"items"."id"', rec_for_vp), "W49-3 value_predicate AR::Base -> .id")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

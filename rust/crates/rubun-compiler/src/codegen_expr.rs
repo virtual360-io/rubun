@@ -2702,6 +2702,47 @@ impl<'a> Codegen<'a> {
     fn try_emit_wave23_pattern(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
         let name = cid_str(&node.name());
 
+        // Wave 49-6: Zero-`Time`/zero-`Date`-alloc `<obj>.<ts_or_date_col>.iso8601(0|3)` / `.xmlschema(0|3)`
+        if matches!(name, "iso8601" | "xmlschema") {
+            let prec_opt: Option<i32> = match node.arguments() {
+                None => Some(0),
+                Some(a) => {
+                    let av: Vec<Node<'a>> = a.arguments().iter().collect();
+                    if av.len() == 1 {
+                        av[0].as_integer_node()
+                            .and_then(|inod| integer_to_i64(&inod.value()))
+                            .and_then(|v| if v == 0 || v == 3 { Some(v as i32) } else { None })
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(prec) = prec_opt {
+                if let Some(inner) = node.receiver().and_then(|r| r.as_call_node()) {
+                    if inner.arguments().is_none()
+                        && inner.block().is_none()
+                        && !inner.is_safe_navigation()
+                    {
+                        let mname = cid_str(&inner.name());
+                        if self.sema.ts_or_date_reader_names.contains(mname) {
+                            let obj_expr = match inner.receiver() {
+                                Some(r) => self.emit_expr(ctx, &r),
+                                None => ctx.self_expr.clone(),
+                            };
+                            let obj_v = self.bind_tmp(ctx, &obj_expr);
+                            let mid = self.intern_id(mname);
+                            let t = self.next_tmp();
+                            let _ = writeln!(
+                                ctx.out,
+                                "    let {t}: VALUE = rubun_ar_ts_call_iso8601_49({obj_v}, {mid}, {prec});"
+                            );
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+        }
+
         // Pattern A: `<recv>.in_time_zone(<zone?>).to_date`
         if name == "to_date" && node.arguments().is_none() {
             if let Some(inner) = node.receiver().and_then(|r| r.as_call_node()) {
@@ -5311,9 +5352,9 @@ impl<'a> Codegen<'a> {
         let mid = self.intern_id(m);
         let each_id = self.intern_id("each");
         if m == "index_by" {
-            let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+            let _ = writeln!(ctx.out, "    if (exact_ary_p({recv}) || rubun_is_stock_ary_subclass49({recv})) && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
         } else {
-            let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+            let _ = writeln!(ctx.out, "    if (exact_ary_p({recv}) || rubun_is_stock_ary_subclass49({recv})) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
         }
         let _ = writeln!(ctx.out, "        let _len: isize = rarray_len({});", recv);
         let mut has_cnt = false;
@@ -5917,7 +5958,7 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(ctx.out, "    let mut {t}: VALUE = QNIL;");
                         let _ = writeln!(
                             ctx.out,
-                            "    if exact_ary_p({rcv}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 && rb_method_basic_definition_p(rb_cSymbol, {to_proc_id}) != 0 {{"
+                            "    if (exact_ary_p({rcv}) || rubun_is_stock_ary_subclass49({rcv})) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 && rb_method_basic_definition_p(rb_cSymbol, {to_proc_id}) != 0 {{"
                         );
                         let mut has_cnt = false;
                         match mname {

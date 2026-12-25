@@ -1,5 +1,5 @@
 use crate::ast_util::{
-    bytes_string, cid_str, cid_string, fnv1a_64, fnv1a_hex, integer_to_i64, loc_key,
+    bytes_string, cid_str, cid_string, fnv1a_hex, integer_to_i64, loc_key,
     offset_to_line, resolve_const_path_str,
 };
 use crate::erb::{
@@ -118,6 +118,8 @@ pub struct Codegen<'a> {
     pub sema: &'a Sema<'a>,
     pub erb_templates: &'a [ErbTemplateUnit<'a>],
     pub split_parts: usize,
+    pub file_parts: Vec<usize>,
+    pub erb_parts: Vec<usize>,
     pub mode: BuildMode,
     pub disallow_eval: bool,
     pub sealed_builtins: bool,
@@ -156,10 +158,35 @@ impl<'a> Codegen<'a> {
         opts: CodegenOptions<'a>,
     ) -> Self {
         let split_parts = opts.split_parts.max(1);
+        // Wave 49-4c: Directory-sorted weight-balanced contiguous sharding so
+        // models, views, and runtime helpers share L1i/iTLB pages and intra-part calls.
+        let mut file_parts = vec![0usize; sema.files.len()];
+        if split_parts > 1 && !sema.files.is_empty() {
+            let mut order: Vec<usize> = (0..sema.files.len()).collect();
+            order.sort_by(|&a, &b| sema.files[a].rel_path.cmp(sema.files[b].rel_path));
+            let total_w: usize = order.iter().map(|&i| sema.files[i].source.len().max(256)).sum();
+            let mut acc = 0usize;
+            for fid in order {
+                let p = ((acc as u128 * split_parts as u128) / (total_w.max(1) as u128)) as usize;
+                file_parts[fid] = p.min(split_parts - 1);
+                acc += sema.files[fid].source.len().max(256);
+            }
+        }
+        let mut erb_parts = vec![0usize; erb_templates.len()];
+        if split_parts > 1 && !erb_templates.is_empty() {
+            let mut order: Vec<usize> = (0..erb_templates.len()).collect();
+            order.sort_by(|&a, &b| erb_templates[a].rel_path.cmp(erb_templates[b].rel_path));
+            let n = order.len();
+            for (rank, eid) in order.into_iter().enumerate() {
+                erb_parts[eid] = (rank * split_parts / n).min(split_parts - 1);
+            }
+        }
         Self {
             sema,
             erb_templates,
             split_parts,
+            file_parts,
+            erb_parts,
             mode: opts.mode,
             disallow_eval: opts.disallow_eval,
             sealed_builtins: opts.sealed_builtins,
@@ -198,15 +225,12 @@ impl<'a> Codegen<'a> {
 
     #[inline]
     pub fn file_part(&self, file_id: usize) -> usize {
-        (fnv1a_64(self.sema.files[file_id].rel_path.as_bytes()) as usize) % self.split_parts
+        self.file_parts.get(file_id).copied().unwrap_or(0)
     }
 
     #[inline]
     pub fn erb_part(&self, erb_idx: usize) -> usize {
-        let mut key = Vec::with_capacity(4 + self.erb_templates[erb_idx].rel_path.len());
-        key.extend_from_slice(b"erb:");
-        key.extend_from_slice(self.erb_templates[erb_idx].rel_path.as_bytes());
-        (fnv1a_64(&key) as usize) % self.split_parts
+        self.erb_parts.get(erb_idx).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -1444,11 +1468,15 @@ impl<'a> Codegen<'a> {
             let needs_cfunc_frame = info.needs_cfunc_frame;
 
             if arity_kind == ArityKind::MemoIvarReader {
-                let is_ts_kernel = self.sema.methods[midx].timestamp_ivar_reader.is_some()
-                    || self.sema.methods[midx].date_ivar_reader.is_some();
+                let is_native_kernel = self.sema.methods[midx].timestamp_ivar_reader.is_some()
+                    || self.sema.methods[midx].date_ivar_reader.is_some()
+                    || self.sema.methods[midx]
+                        .guarded_ivar_reader
+                        .as_ref()
+                        .map_or(false, |g| !g.2 && g.3.is_some());
                 let fast_fn = self.emit_memo_ivar_function(midx, ctx.part);
                 self.patch_entries.push(PatchEntry {
-                    kind: if is_ts_kernel {
+                    kind: if is_native_kernel {
                         PatchKind::NativeKernelMethod
                     } else {
                         PatchKind::DualMethod
@@ -1458,7 +1486,7 @@ impl<'a> Codegen<'a> {
                     ivar_name: None,
                     is_singleton,
                     visibility,
-                    wrapper: if is_ts_kernel { Some(fast_fn.clone()) } else { None },
+                    wrapper: if is_native_kernel { Some(fast_fn.clone()) } else { None },
                     cruby_arity: 0,
                     fast_fn: Some(fast_fn),
                     fast_arity: 0,
@@ -1993,22 +2021,36 @@ impl<'a> Codegen<'a> {
             );
             if let Some(col_name) = missing_col {
                 let col_id = self.intern_id(&col_name);
+                let ma_id = self.intern_id("_missing_attribute");
                 let _ = writeln!(
                     s,
                     "    if !rtest(g) || rubun_unloaded_allows_col44(self_val, g, id2sym({})) != 0 {{",
                     col_id
                 );
+                let _ = writeln!(
+                    s,
+                    "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                    ivc_v, vid
+                );
+                s.push_str("    }\n");
+                let _ = writeln!(s, "    let _ma_sym: VALUE = id2sym({});", col_id);
+                let _ = writeln!(s, "    rb_funcallv(self_val, {}, 1, &_ma_sym);", ma_id);
+                let _ = writeln!(
+                    s,
+                    "    rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {})",
+                    ivc_v, vid
+                );
             } else {
                 let cond = if when_truthy { "rtest(g)" } else { "!rtest(g)" };
                 let _ = writeln!(s, "    if {} {{", cond);
+                let _ = writeln!(
+                    s,
+                    "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                    ivc_v, vid
+                );
+                s.push_str("    }\n");
+                let _ = writeln!(s, "    rb_funcallv(self_val, {}, 0, core::ptr::null())", mid);
             }
-            let _ = writeln!(
-                s,
-                "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
-                ivc_v, vid
-            );
-            s.push_str("    }\n");
-            let _ = writeln!(s, "    rb_funcallv(self_val, {}, 0, core::ptr::null())", mid);
         } else {
             let ivid = self.intern_id(&memo_iv.unwrap());
             let ivc = self.next_ivc();
@@ -2046,6 +2088,7 @@ impl<'a> Codegen<'a> {
         let kwfast_req_pos = info.kwfast_req_pos;
         let kwfast_opt_pos = info.kwfast_opt_pos;
         let kwfast_kw_names = info.kwfast_kw_names.clone();
+        let kwfast_has_kwrest = info.kwfast_has_kwrest;
         let arity_kind = info.arity_kind;
         let fixed_arity = info.fixed_arity;
         let hoist_guard_count = info.hoist_guard_count;
@@ -2197,6 +2240,92 @@ impl<'a> Codegen<'a> {
             (hdr, -1, fa)
         };
 
+        // Wave 49-4a: When a keyword method has `_kwfast` and no `**kwrest`, forward the
+        // vararg CRuby wrapper directly to `_kwfast` instead of duplicating the entire body.
+        let forward_vararg_to_kwfast = has_kwfast_entry
+            && !kwfast_has_kwrest
+            && !fixed_sig
+            && !has_rescue
+            && !unboxed_int_fn;
+
+        if forward_vararg_to_kwfast {
+            let p = params.as_ref().unwrap();
+            let kwfast_name = format!("{}_kwfast", c_name);
+            let opt_count = p.optionals().len();
+            let max_pos: i32 = (req_count + opt_count) as i32;
+            let mut required = Vec::new();
+            let mut optional = Vec::new();
+            for kw in p.keywords().iter() {
+                if let Some(k) = kw.as_required_keyword_parameter_node() {
+                    required.push(cid_string(k.name()));
+                }
+                if let Some(k) = kw.as_optional_keyword_parameter_node() {
+                    optional.push(cid_string(k.name()));
+                }
+            }
+            mctx.out.push_str("    let mut kw_hash: VALUE = QNIL;\n");
+            mctx.out.push_str("    let pos_argc: c_int = fix2long(rubun_kw_extract(argc, argv, &mut kw_hash)) as c_int;\n");
+            let arity_error = if required.is_empty() {
+                format!("rb_error_arity(pos_argc, {req_count}, {max_pos})")
+            } else {
+                let range = if max_pos == req_count as i32 {
+                    req_count.to_string()
+                } else {
+                    format!("{req_count}..{max_pos}")
+                };
+                let keyword = if required.len() == 1 { "keyword" } else { "keywords" };
+                let message = format!(
+                    "wrong number of arguments (given %d, expected {range}; required {keyword}: {})",
+                    required.join(", ")
+                );
+                format!("rb_raise(rb_eArgError, c{message:?}.as_ptr(), pos_argc)")
+            };
+            if req_count > 0 {
+                let _ = writeln!(mctx.out, "    if pos_argc < {req_count} {{ {arity_error}; }}");
+            }
+            let _ = writeln!(mctx.out, "    if pos_argc > {max_pos} {{ {arity_error}; }}");
+            let ids: Vec<_> = required.iter().chain(&optional).map(|name| self.intern_id(name)).collect();
+            let count = ids.len();
+            let optional_count = optional.len() as i32;
+            let _ = writeln!(mctx.out, "    let mut kw_values = [QUNDEF; {count}];");
+            let _ = writeln!(mctx.out, "    let kw_ids: [ID; {count}] = [{}];", ids.join(", "));
+            if required.is_empty() {
+                let _ = writeln!(
+                    mctx.out,
+                    "    if !nil_p(kw_hash) {{ let kw_rest = rb_hash_dup(kw_hash); rb_get_kwargs(kw_rest, kw_ids.as_ptr(), 0, {optional_count}, kw_values.as_mut_ptr()); }}"
+                );
+            } else {
+                let _ = writeln!(
+                    mctx.out,
+                    "    let kw_rest = if nil_p(kw_hash) {{ QNIL }} else {{ rb_hash_dup(kw_hash) }};"
+                );
+                let _ = writeln!(
+                    mctx.out,
+                    "    rb_get_kwargs(kw_rest, kw_ids.as_ptr(), {}, {optional_count}, kw_values.as_mut_ptr());",
+                    required.len()
+                );
+            }
+            let mut call_args = vec!["self_val".to_string()];
+            for i in 0..req_count {
+                call_args.push(format!("*argv.add({})", i));
+            }
+            for i in 0..opt_count {
+                let idx = req_count + i;
+                call_args.push(format!("if pos_argc > {idx} {{ *argv.add({idx}) }} else {{ QUNDEF }}"));
+            }
+            let mut req_idx = 0usize;
+            let mut opt_idx = required.len();
+            for kw in p.keywords().iter() {
+                if kw.as_required_keyword_parameter_node().is_some() {
+                    call_args.push(format!("kw_values[{}]", req_idx));
+                    req_idx += 1;
+                } else {
+                    call_args.push(format!("kw_values[{}]", opt_idx));
+                    opt_idx += 1;
+                }
+            }
+            let _ = writeln!(mctx.out, "    {}({})\n}}", kwfast_name, call_args.join(", "));
+        } else {
         if has_rescue {
             if may_clobber_backref {
                 mctx.out.push_str("    let _rubun_backref_guard = RubunBackrefGuard::save();\n");
@@ -2308,6 +2437,7 @@ impl<'a> Codegen<'a> {
                 .push_str("    if (*f).returned != 0 { return (*f).ret_val; }\n");
         }
         let _ = writeln!(mctx.out, "    {}\n}}", res);
+        }
 
         self.part_defs[part].push_str(&header);
         self.part_defs[part].push_str(&mctx.out);
@@ -2452,6 +2582,26 @@ impl<'a> Codegen<'a> {
                 nokw_name,
                 sig_parts.join(", ")
             );
+            // Wave 49-4a: Forward `_nokw` directly to `_kwfast` when available so
+            // all keyword callers share a single copy of the compiled method body.
+            if has_kwfast_entry && fixed_arity == kwfast_req_pos + kwfast_opt_pos {
+                let kwfast_name = format!("{}_kwfast", c_name);
+                let mut call_args = vec!["self_val".to_string()];
+                for i in 0..fixed_arity {
+                    call_args.push(format!("p_{}", i));
+                }
+                for _ in 0..kwfast_kw_names.len() {
+                    call_args.push("QUNDEF".to_string());
+                }
+                self.part_defs[part].push_str(&nokw_hdr);
+                let _ = writeln!(
+                    self.part_defs[part],
+                    "    {}({})\n}}",
+                    kwfast_name,
+                    call_args.join(", ")
+                );
+                return (c_name, cruby_arity, nokw_name, fixed_arity as i8);
+            }
             let mut nctx = Ctx {
                 part,
                 file_id: Some(file_id),
