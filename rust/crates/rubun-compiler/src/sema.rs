@@ -443,7 +443,7 @@ impl<'a> Sema<'a> {
         // tests or helper libraries loaded alongside another bundle), keep
         // compiled methods reachable in `rubun_mt` rather than returning 0
         // patched methods under `ruby --yjit`.
-        if !prune_unreachable && !has_any_root && erb_call_names.is_empty() {
+        if !prune_unreachable && !has_any_root && queue.is_empty() {
             for m in self.methods.iter_mut() {
                 if m.arity_kind != ArityKind::YarvFallback {
                     m.yjit_reachable = true;
