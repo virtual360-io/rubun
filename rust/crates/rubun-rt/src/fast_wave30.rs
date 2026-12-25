@@ -2038,14 +2038,87 @@ unsafe extern "C" fn db_call_stmt_step_cb(stmt: VALUE) -> VALUE {
 
 #[inline]
 pub(crate) fn is_plain_select_sql(b: &[u8]) -> bool {
-    b.len() >= 7
-        && (b[0] | 0x20) == b's'
-        && (b[1] | 0x20) == b'e'
-        && (b[2] | 0x20) == b'l'
-        && (b[3] | 0x20) == b'e'
-        && (b[4] | 0x20) == b'c'
-        && (b[5] | 0x20) == b't'
-        && matches!(b[6], b' ' | b'\t' | b'\n' | b'\r')
+    let n = b.len();
+    let mut i = 0usize;
+    // Skip leading ASCII whitespace and /*...*/ block comments (e.g. /*rh:...*/)
+    loop {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= n {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    let rem = &b[i..];
+    if rem.len() >= 7
+        && (rem[0] | 0x20) == b's'
+        && (rem[1] | 0x20) == b'e'
+        && (rem[2] | 0x20) == b'l'
+        && (rem[3] | 0x20) == b'e'
+        && (rem[4] | 0x20) == b'c'
+        && (rem[5] | 0x20) == b't'
+        && matches!(rem[6], b' ' | b'\t' | b'\n' | b'\r')
+    {
+        return true;
+    }
+    // Wave 50 (P5): Allow read-only CTE queries (`WITH ... SELECT`) provided no DML keyword appears
+    // outside single-quoted literals.
+    if rem.len() >= 5
+        && (rem[0] | 0x20) == b'w'
+        && (rem[1] | 0x20) == b'i'
+        && (rem[2] | 0x20) == b't'
+        && (rem[3] | 0x20) == b'h'
+        && matches!(rem[4], b' ' | b'\t' | b'\n' | b'\r')
+    {
+        let mut j = 5usize;
+        let rn = rem.len();
+        let is_w = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        while j < rn {
+            let c = rem[j];
+            if c == b'\'' || c == b'"' {
+                j += 1;
+                while j < rn {
+                    if rem[j] == c {
+                        j += 1;
+                        if j < rn && rem[j] == c {
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                continue;
+            }
+            if is_w(c) && (j == 0 || !is_w(rem[j - 1])) {
+                let start = j;
+                while j < rn && is_w(rem[j]) {
+                    j += 1;
+                }
+                let tok = &rem[start..j];
+                if tok.eq_ignore_ascii_case(b"insert")
+                    || tok.eq_ignore_ascii_case(b"update")
+                    || tok.eq_ignore_ascii_case(b"delete")
+                    || tok.eq_ignore_ascii_case(b"replace")
+                {
+                    return false;
+                }
+                continue;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    false
 }
 
 pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) -> VALUE {
@@ -3273,7 +3346,8 @@ unsafe extern "C" fn rubun_rel_lift_binds(self_val: VALUE, sql_v: VALUE) -> VALU
             if find_bytes(sb, b"--").is_none() && find_bytes(sb, b"/*").is_none() {
                 let mut bound: Vec<u8> = Vec::with_capacity(sb.len());
                 let mut inline: Vec<u8> = Vec::with_capacity(sb.len());
-                let mut binds: Vec<(u8, VALUE)> = Vec::new();
+                // Store raw bytes (never Ruby VALUEs) in Rust Vec so GC cannot sweep unrooted values.
+                let mut binds: Vec<(u8, Vec<u8>)> = Vec::new();
                 let mut quotes: usize = 0;
                 let mut pos: usize = 0;
                 let mut bailed = false;
@@ -3305,12 +3379,11 @@ unsafe extern "C" fn rubun_rel_lift_binds(self_val: VALUE, sql_v: VALUE) -> VALU
                         bound.extend_from_slice(text);
                     } else if kind == b'i' {
                         bound.push(b'?');
-                        let val_v = rb_utf8_str_new(text.as_ptr() as *const c_char, text.len() as c_long);
-                        binds.push((b'i', val_v));
+                        binds.push((b'i', text.to_vec()));
                     } else {
                         bound.push(b'?');
                         let inner = &text[1..text.len() - 1];
-                        let val_v = if inner.contains(&b'\'') {
+                        let val_bytes = if inner.contains(&b'\'') {
                             let mut unesc = Vec::with_capacity(inner.len());
                             let mut k = 0usize;
                             while k < inner.len() {
@@ -3322,11 +3395,11 @@ unsafe extern "C" fn rubun_rel_lift_binds(self_val: VALUE, sql_v: VALUE) -> VALU
                                     k += 1;
                                 }
                             }
-                            rb_utf8_str_new(unesc.as_ptr() as *const c_char, unesc.len() as c_long)
+                            unesc
                         } else {
-                            rb_utf8_str_new(inner.as_ptr() as *const c_char, inner.len() as c_long)
+                            inner.to_vec()
                         };
-                        binds.push((b's', val_v));
+                        binds.push((b's', val_bytes));
                     }
                     inline.extend_from_slice(text);
                     pos = close + 1;
@@ -3336,10 +3409,13 @@ unsafe extern "C" fn rubun_rel_lift_binds(self_val: VALUE, sql_v: VALUE) -> VALU
                     bound.extend_from_slice(&sb[pos..]);
                     inline.extend_from_slice(&sb[pos..]);
                     let out = rb_ary_new_capa((2 + binds.len() * 2) as c_long);
-                    rb_ary_push(out, rb_utf8_str_new(bound.as_ptr() as *const c_char, bound.len() as c_long));
-                    rb_ary_push(out, rb_utf8_str_new(inline.as_ptr() as *const c_char, inline.len() as c_long));
-                    for (k, v) in binds {
+                    let b_v = rb_utf8_str_new(bound.as_ptr() as *const c_char, bound.len() as c_long);
+                    rb_ary_push(out, b_v);
+                    let i_v = rb_utf8_str_new(inline.as_ptr() as *const c_char, inline.len() as c_long);
+                    rb_ary_push(out, i_v);
+                    for (k, bytes) in binds {
                         rb_ary_push(out, if k == b'i' { FSTR_BIND_I } else { FSTR_BIND_S });
+                        let v = rb_utf8_str_new(bytes.as_ptr() as *const c_char, bytes.len() as c_long);
                         rb_ary_push(out, v);
                     }
                     return out;

@@ -601,13 +601,29 @@ pub unsafe fn rubun_erb_html_escape_into(dst: VALUE, src: VALUE) -> c_int {
     }
     let dst_enc = string_encoding_index(dst);
     let src_enc = string_encoding_index(src);
-    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
+    let dst_is_bin = dst_enc == rb_ascii8bit_encindex();
+    if (!rubun_erb_enc_ok(dst_enc) && !dst_is_bin) || !rubun_erb_enc_ok(src_enc) {
         return 0;
     }
 
     let len = rstring_len(src);
     if len == 0 {
         return 1;
+    }
+
+    let old_len = rstring_len(dst);
+    let mut old_cr = rb_enc_coderange(dst);
+    if dst_is_bin {
+        if old_len == 0 {
+            old_cr = RUBY_ENC_CODERANGE_7BIT;
+        } else {
+            if old_cr == RUBY_ENC_CODERANGE_UNKNOWN {
+                old_cr = rb_enc_str_coderange(dst) as usize;
+            }
+            if old_cr != RUBY_ENC_CODERANGE_7BIT {
+                return 0;
+            }
+        }
     }
 
     let mut p = rstring_ptr(src);
@@ -679,23 +695,43 @@ pub unsafe fn rubun_erb_html_escape_into(dst: VALUE, src: VALUE) -> c_int {
         i += 1;
     }
 
-    let old_cr = rb_enc_coderange(dst);
-    let src_cr = rb_enc_coderange(src);
-    let old_len = rstring_len(dst);
+    let mut src_cr = rb_enc_coderange(src);
+    if dst_is_bin && src_cr == RUBY_ENC_CODERANGE_UNKNOWN {
+        src_cr = rb_enc_str_coderange(src) as usize;
+    }
+    if dst_is_bin && src_cr == RUBY_ENC_CODERANGE_BROKEN {
+        return 0;
+    }
 
     /* Fast path: ZERO special characters in src! */
     if i == len {
         let src_7bit = (hi_bits < 0x80) || (src_cr == RUBY_ENC_CODERANGE_7BIT);
+        if dst_is_bin && !src_7bit && src_enc != rubun_utf8_idx {
+            return 0;
+        }
         rubun_erb_ensure_cap(dst, old_len, len);
         p = rstring_ptr(src);
         ptr::copy_nonoverlapping(p, rstring_ptr_mut(dst).offset(old_len), len as usize);
         rb_str_set_len(dst, (old_len + len) as c_long);
+        if dst_is_bin {
+            if src_7bit {
+                rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+            } else {
+                rb_enc_associate_index(dst, rubun_utf8_idx);
+                rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_VALID);
+            }
+            return 1;
+        }
         let new_cr =
             rubun_merge_coderange(dst, dst_enc, old_len, old_cr, src_7bit, src_cr, src_enc);
         if new_cr != RUBY_ENC_CODERANGE_UNKNOWN {
             rb_enc_coderange_set(dst, new_cr);
         }
         return 1;
+    }
+
+    if dst_is_bin && src_cr != RUBY_ENC_CODERANGE_7BIT && src_enc != rubun_utf8_idx {
+        return 0;
     }
 
     /* Dirty path: reserve upfront once (len + 12.5% + 96), grow only on extreme escaping */
@@ -828,6 +864,15 @@ pub unsafe fn rubun_erb_html_escape_into(dst: VALUE, src: VALUE) -> c_int {
     rb_str_set_len(dst, final_len as c_long);
 
     let src_7bit = (hi_bits < 0x80) || (src_cr == RUBY_ENC_CODERANGE_7BIT);
+    if dst_is_bin {
+        if src_7bit {
+            rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+        } else {
+            rb_enc_associate_index(dst, rubun_utf8_idx);
+            rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_VALID);
+        }
+        return 1;
+    }
     let new_cr = rubun_merge_coderange(dst, dst_enc, old_len, old_cr, src_7bit, src_cr, src_enc);
     if new_cr != RUBY_ENC_CODERANGE_UNKNOWN {
         rb_enc_coderange_set(dst, new_cr);

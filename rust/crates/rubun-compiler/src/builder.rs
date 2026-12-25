@@ -33,6 +33,7 @@ pub struct BuildConfig {
     pub gem_files: BTreeMap<String, String>,
     pub excluded_roots: Vec<PathBuf>,
     pub root_dir: Option<String>,
+    pub yjit_only: bool,
     pub verbose: bool,
 }
 
@@ -686,7 +687,28 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
             } else {
                 &empty_schema_columns
             };
-            let sema = Sema::new_with_hints(&files, patch, app_hints).analyze();
+            let mut sema = Sema::new_with_hints(&files, patch, app_hints).analyze();
+            if patch && (!views.is_empty() || cfg.yjit_only) {
+                let mut erb_names: Vec<String> = Vec::new();
+                for v in &views {
+                    struct ErbCallCollector<'s>(&'s mut Vec<String>);
+                    impl<'pr, 's> ruby_prism::Visit<'pr> for ErbCallCollector<'s> {
+                        fn visit_call_node(&mut self, n: &ruby_prism::CallNode<'pr>) {
+                            let nm = crate::ast_util::cid_str(&n.name());
+                            if !nm.is_empty() {
+                                self.0.push(nm.to_string());
+                                if nm == "new" {
+                                    self.0.push("initialize".to_string());
+                                }
+                            }
+                            ruby_prism::visit_call_node(self, n);
+                        }
+                    }
+                    let mut c = ErbCallCollector(&mut erb_names);
+                    ruby_prism::Visit::visit(&mut c, &v.result.node());
+                }
+                sema.compute_yjit_reachability(&erb_names, cfg.yjit_only);
+            }
             let codegen_start = Instant::now();
             let prefix =
                 key.map(|key| format!("gem_{}", crate::ast_util::fnv1a_hex(&[key.as_bytes()])));

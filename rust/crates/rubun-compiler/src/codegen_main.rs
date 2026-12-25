@@ -173,7 +173,8 @@ pub unsafe extern "C" fn Init_{bname}() {{
                 );
                 for e in &g_entries {
                     let kind_i = e.kind as u8;
-                    let sing_i = if e.is_singleton { 1u8 } else { 0u8 };
+                    let sing_i = (if e.is_singleton { 1u8 } else { 0u8 })
+                        | (if e.yjit_reachable { 2u8 } else { 0u8 });
                     let mid_index = self.id_pool[&e.name];
                     let iv_index = match &e.ivar_name {
                         Some(iv) => self.id_pool[iv].to_string(),

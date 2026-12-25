@@ -2020,6 +2020,15 @@ pub unsafe fn rubun_ic_callv(
                     4 => (std::mem::transmute::<*mut c_void, RubunFn4>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3)),
                     5 => (std::mem::transmute::<*mut c_void, RubunFn5>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4)),
                     6 => (std::mem::transmute::<*mut c_void, RubunFn6>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5)),
+                    7 => (std::mem::transmute::<*mut c_void, RubunFn7>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6)),
+                    8 => (std::mem::transmute::<*mut c_void, RubunFn8>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7)),
+                    9 => (std::mem::transmute::<*mut c_void, RubunFn9>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8)),
+                    10 => (std::mem::transmute::<*mut c_void, RubunFn10>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9)),
+                    11 => (std::mem::transmute::<*mut c_void, RubunFn11>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10)),
+                    12 => (std::mem::transmute::<*mut c_void, RubunFn12>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11)),
+                    13 => (std::mem::transmute::<*mut c_void, RubunFn13>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11), *argv.add(12)),
+                    14 => (std::mem::transmute::<*mut c_void, RubunFn14>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11), *argv.add(12), *argv.add(13)),
+                    15 => (std::mem::transmute::<*mut c_void, RubunFn15>((*ic).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11), *argv.add(12), *argv.add(13), *argv.add(14)),
                     _ => rb_funcallv(recv, id, argc, argv as *const VALUE),
                 };
             }
@@ -2040,6 +2049,15 @@ pub unsafe fn rubun_ic_callv(
                 4 => (std::mem::transmute::<*mut c_void, RubunFn4>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3)),
                 5 => (std::mem::transmute::<*mut c_void, RubunFn5>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4)),
                 6 => (std::mem::transmute::<*mut c_void, RubunFn6>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5)),
+                7 => (std::mem::transmute::<*mut c_void, RubunFn7>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6)),
+                8 => (std::mem::transmute::<*mut c_void, RubunFn8>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7)),
+                9 => (std::mem::transmute::<*mut c_void, RubunFn9>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8)),
+                10 => (std::mem::transmute::<*mut c_void, RubunFn10>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9)),
+                11 => (std::mem::transmute::<*mut c_void, RubunFn11>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10)),
+                12 => (std::mem::transmute::<*mut c_void, RubunFn12>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11)),
+                13 => (std::mem::transmute::<*mut c_void, RubunFn13>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11), *argv.add(12)),
+                14 => (std::mem::transmute::<*mut c_void, RubunFn14>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11), *argv.add(12), *argv.add(13)),
+                15 => (std::mem::transmute::<*mut c_void, RubunFn15>((*e).fast_fn))(recv, *argv, *argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4), *argv.add(5), *argv.add(6), *argv.add(7), *argv.add(8), *argv.add(9), *argv.add(10), *argv.add(11), *argv.add(12), *argv.add(13), *argv.add(14)),
                 _ => rb_funcallv(recv, id, argc, argv as *const VALUE),
             };
         }
@@ -4217,6 +4235,46 @@ pub unsafe fn rubun_to_ary_for_masgn(v: VALUE) -> VALUE {
     rb_ary_new_from_values(1, &v)
 }
 
+/// Wave 50 (P1): Zero-allocation keyword extraction when there is no `**kwrest`.
+/// Reads directly via `rb_hash_lookup2` without mutating or duping `kw_hash`, and
+/// only falls back to `rb_get_kwargs(rb_hash_dup(kw_hash), ...)` on ArgumentError.
+#[inline]
+pub unsafe fn rubun_extract_kwargs_no_rest(
+    kw_hash: VALUE,
+    ids: *const ID,
+    req_count: c_int,
+    opt_count: c_int,
+    values: *mut VALUE,
+) {
+    if nil_p(kw_hash) {
+        if req_count == 0 {
+            return;
+        }
+        rb_get_kwargs(QNIL, ids, req_count, opt_count, values);
+        return;
+    }
+    if rb_type_p(kw_hash, RUBY_T_HASH) {
+        let total = (req_count + opt_count) as usize;
+        let mut matched: usize = 0;
+        let mut ok = true;
+        for i in 0..total {
+            let v = rb_hash_lookup2(kw_hash, id2sym(*ids.add(i)), QUNDEF);
+            if v != QUNDEF {
+                *values.add(i) = v;
+                matched += 1;
+            } else if i < (req_count as usize) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && (rhash_size(kw_hash) as usize) == matched {
+            return;
+        }
+    }
+    let kw_rest = if nil_p(kw_hash) { QNIL } else { rb_hash_dup(kw_hash) };
+    rb_get_kwargs(kw_rest, ids, req_count, opt_count, values);
+}
+
 pub unsafe fn rubun_kw_extract(argc: c_int, argv: *mut VALUE, out_kw_hash: *mut VALUE) -> VALUE {
     if argc > 0 && rb_keyword_given_p() != 0 {
         let last = *argv.offset((argc - 1) as isize);
@@ -5488,4 +5546,290 @@ pub unsafe fn rubun_str_lshift_hex2<const UPPER: bool>(out: VALUE, val: VALUE, s
     let args = [fmt_val, val];
     let formatted = rb_funcallv(self_val, rubun_id_format_fn, 2, args.as_ptr());
     rubun_lshift(out, formatted)
+}
+
+/* ── Wave 50 (P4): Fused Single-Pass Split-Pipeline & Hash#slice Kernels ─── */
+
+pub const RUBUN_SPLIT_PIPE_TO_S: u32 = 1 << 0;
+pub const RUBUN_SPLIT_PIPE_STRIP: u32 = 1 << 1;
+pub const RUBUN_SPLIT_PIPE_DOWNCASE: u32 = 1 << 2;
+pub const RUBUN_SPLIT_PIPE_REJECT_EMPTY: u32 = 1 << 3;
+pub const RUBUN_SPLIT_PIPE_REJECT_BLANK: u32 = 1 << 4;
+pub const RUBUN_SPLIT_PIPE_UNIQ: u32 = 1 << 5;
+
+static mut ID_PIPE_MAP50: ID = 0;
+static mut ID_PIPE_REJECT50: ID = 0;
+static mut ID_PIPE_SELECT50: ID = 0;
+static mut ID_PIPE_UNIQ50: ID = 0;
+static mut ID_PIPE_SLICE50: ID = 0;
+
+#[inline(always)]
+fn is_ascii_ws50(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline(always)]
+fn slice_eq_ci50(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fused single-pass `str[.to_s].split(sep)[.map(&:strip|downcase)][.reject(&:empty?|blank?)|select(&:present?)][.uniq]`
+/// Zero intermediate Ruby Arrays, Hashes, or dropped Strings. Returns `QUNDEF` on any edge case.
+#[inline]
+pub unsafe fn rubun_str_split_pipeline50(v: VALUE, sep: u8, flags: u32) -> VALUE {
+    if rubun_str_ops_clean == 0 {
+        return QUNDEF;
+    }
+    if (flags & RUBUN_SPLIT_PIPE_REJECT_BLANK) != 0 && rubun_as_blank_sealed == 0 {
+        return QUNDEF;
+    }
+    if ID_PIPE_MAP50 == 0 {
+        ID_PIPE_MAP50 = rb_intern(c"map".as_ptr());
+        ID_PIPE_REJECT50 = rb_intern(c"reject".as_ptr());
+        ID_PIPE_SELECT50 = rb_intern(c"select".as_ptr());
+        ID_PIPE_UNIQ50 = rb_intern(c"uniq".as_ptr());
+    }
+    if (flags & (RUBUN_SPLIT_PIPE_STRIP | RUBUN_SPLIT_PIPE_DOWNCASE)) != 0
+        && rb_method_basic_definition_p(rb_cArray, ID_PIPE_MAP50) == 0
+    {
+        return QUNDEF;
+    }
+    if (flags & (RUBUN_SPLIT_PIPE_REJECT_EMPTY | RUBUN_SPLIT_PIPE_REJECT_BLANK)) != 0
+        && (rb_method_basic_definition_p(rb_cArray, ID_PIPE_REJECT50) == 0
+            || rb_method_basic_definition_p(rb_cArray, ID_PIPE_SELECT50) == 0)
+    {
+        return QUNDEF;
+    }
+    if (flags & RUBUN_SPLIT_PIPE_UNIQ) != 0
+        && rb_method_basic_definition_p(rb_cArray, ID_PIPE_UNIQ50) == 0
+    {
+        return QUNDEF;
+    }
+    if nil_p(v) {
+        if (flags & RUBUN_SPLIT_PIPE_TO_S) != 0
+            && rb_method_basic_definition_p(rb_cNilClass, rubun_id_to_s) != 0
+        {
+            return rb_ary_new();
+        }
+        return QUNDEF;
+    }
+    if !exact_str_p(v) || !is_ascii_compat_enc(v) {
+        return QUNDEF;
+    }
+    let len = rstring_len(v) as usize;
+    if len == 0 {
+        return rb_ary_new();
+    }
+    let mut range = rb_enc_coderange(v);
+    if range == RUBY_ENC_CODERANGE_UNKNOWN {
+        range = rb_enc_str_coderange(v) as usize;
+    }
+    if range != RUBY_ENC_CODERANGE_7BIT && range != RUBY_ENC_CODERANGE_VALID {
+        return QUNDEF;
+    }
+    let do_strip = (flags & RUBUN_SPLIT_PIPE_STRIP) != 0;
+    let do_down = (flags & RUBUN_SPLIT_PIPE_DOWNCASE) != 0;
+    let do_rej_empty = (flags & RUBUN_SPLIT_PIPE_REJECT_EMPTY) != 0;
+    let do_rej_blank = (flags & RUBUN_SPLIT_PIPE_REJECT_BLANK) != 0;
+    let do_uniq = (flags & RUBUN_SPLIT_PIPE_UNIQ) != 0;
+
+    // Conservative bailout on non-ASCII when downcase is requested (Unicode case folding).
+    if do_down && range != RUBY_ENC_CODERANGE_7BIT {
+        return QUNDEF;
+    }
+
+    let bytes = std::slice::from_raw_parts(rstring_ptr(v), len);
+    let mut spans: [(usize, usize); 16] = [(0, 0); 16];
+    let mut n = 0usize;
+    let mut extra: Option<Vec<(usize, usize)>> = None;
+    let mut pos = 0usize;
+    let p = bytes.as_ptr();
+    loop {
+        let hit = libc::memchr(p.add(pos) as *const c_void, sep as c_int, len - pos);
+        let end = if hit.is_null() {
+            len
+        } else {
+            (hit as usize) - (p as usize)
+        };
+        if let Some(ref mut vec) = extra {
+            vec.push((pos, end));
+        } else if n < 16 {
+            spans[n] = (pos, end);
+            n += 1;
+        } else {
+            let mut vec = Vec::with_capacity(32);
+            vec.extend_from_slice(&spans);
+            vec.push((pos, end));
+            extra = Some(vec);
+        }
+        if hit.is_null() {
+            break;
+        }
+        pos = end + 1;
+    }
+    // Ruby String#split(sep) suppresses trailing empty fields before subsequent stages.
+    if let Some(ref mut vec) = extra {
+        while let Some(&(s, e)) = vec.last() {
+            if s == e { vec.pop(); } else { break; }
+        }
+    } else {
+        while n > 0 && spans[n - 1].0 == spans[n - 1].1 {
+            n -= 1;
+        }
+    }
+
+    let raw_slice: &[(usize, usize)] = match extra.as_ref() {
+        Some(vec) => vec.as_slice(),
+        None => &spans[..n],
+    };
+    let mut kept_stack: [(usize, usize); 16] = [(0, 0); 16];
+    let mut kept_n = 0usize;
+    let mut kept_vec: Option<Vec<(usize, usize)>> = None;
+
+    for &(mut s, mut e) in raw_slice {
+        if do_strip {
+            // CRuby String#strip trims ASCII whitespace + NUL; bail on non-ASCII boundary bytes
+            // only if blank? check follows (Ruby String#strip itself only strips ASCII whitespace + \0).
+            while s < e && (is_ascii_ws50(bytes[s]) || bytes[s] == 0) {
+                s += 1;
+            }
+            while e > s && (is_ascii_ws50(bytes[e - 1]) || bytes[e - 1] == 0) {
+                e -= 1;
+            }
+        }
+        if do_rej_blank {
+            if s == e {
+                continue;
+            }
+            if !do_strip {
+                if range != RUBY_ENC_CODERANGE_7BIT {
+                    // Check if any non-ASCII byte is present in this token; bail conservatively for Unicode whitespace
+                    let mut all_ws = true;
+                    for k in s..e {
+                        let b = bytes[k];
+                        if b >= 0x80 {
+                            return QUNDEF;
+                        }
+                        if !is_ascii_ws50(b) {
+                            all_ws = false;
+                            break;
+                        }
+                    }
+                    if all_ws {
+                        continue;
+                    }
+                } else {
+                    let mut all_ws = true;
+                    for k in s..e {
+                        if !is_ascii_ws50(bytes[k]) {
+                            all_ws = false;
+                            break;
+                        }
+                    }
+                    if all_ws {
+                        continue;
+                    }
+                }
+            } else if range != RUBY_ENC_CODERANGE_7BIT && bytes[s..e].iter().all(|&b| b >= 0x80 || is_ascii_ws50(b)) {
+                return QUNDEF;
+            }
+        } else if do_rej_empty && s == e {
+            continue;
+        }
+        if do_uniq {
+            let tok = &bytes[s..e];
+            let prev: &[(usize, usize)] = match kept_vec.as_ref() {
+                Some(kv) => kv.as_slice(),
+                None => &kept_stack[..kept_n],
+            };
+            let mut dup = false;
+            if do_down {
+                for &(ps, pe) in prev {
+                    if slice_eq_ci50(&bytes[ps..pe], tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+            } else {
+                for &(ps, pe) in prev {
+                    if &bytes[ps..pe] == tok {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if dup {
+                continue;
+            }
+        }
+        if let Some(ref mut kv) = kept_vec {
+            kv.push((s, e));
+        } else if kept_n < 16 {
+            kept_stack[kept_n] = (s, e);
+            kept_n += 1;
+        } else {
+            let mut kv = Vec::with_capacity(raw_slice.len());
+            kv.extend_from_slice(&kept_stack);
+            kv.push((s, e));
+            kept_vec = Some(kv);
+        }
+    }
+
+    let final_spans: &[(usize, usize)] = match kept_vec.as_ref() {
+        Some(kv) => kv.as_slice(),
+        None => &kept_stack[..kept_n],
+    };
+    let ary = rb_ary_new_capa(final_spans.len() as c_long);
+    let mut low_buf = [0u8; 256];
+    for &(s, e) in final_spans {
+        // Re-fetch rstring_ptr(v) before every allocation for GC.compact safety.
+        let cur_p = rstring_ptr(v);
+        let sub_len = e - s;
+        let sub = if do_down && sub_len > 0 {
+            if sub_len <= low_buf.len() {
+                let src_sl = std::slice::from_raw_parts(cur_p.add(s), sub_len);
+                for k in 0..sub_len {
+                    low_buf[k] = src_sl[k].to_ascii_lowercase();
+                }
+                rb_str_new(low_buf.as_ptr() as *const c_char, sub_len as c_long)
+            } else {
+                let src_sl = std::slice::from_raw_parts(cur_p.add(s), sub_len);
+                let lowered: Vec<u8> = src_sl.iter().map(|b| b.to_ascii_lowercase()).collect();
+                rb_str_new(lowered.as_ptr() as *const c_char, sub_len as c_long)
+            }
+        } else {
+            rb_str_new(cur_p.add(s) as *const c_char, sub_len as c_long)
+        };
+        rb_enc_copy(sub, v);
+        rb_ary_push(ary, sub);
+    }
+    ary
+}
+
+/// Wave 50 (P4): Fast exact `Hash#slice(k1, ..., kn)` avoiding Ruby vararg dispatch.
+#[inline]
+pub unsafe fn rubun_hash_slice50(recv: VALUE, keys: *const VALUE, n: c_int) -> VALUE {
+    if ID_PIPE_SLICE50 == 0 {
+        ID_PIPE_SLICE50 = rb_intern(c"slice".as_ptr());
+    }
+    if exact_hash_p(recv) && rb_method_basic_definition_p(rb_cHash, ID_PIPE_SLICE50) != 0 {
+        let out = rb_hash_new();
+        for i in 0..(n as usize) {
+            let k = *keys.add(i);
+            let v = rb_hash_lookup2(recv, k, QUNDEF);
+            if v != QUNDEF {
+                rb_hash_aset(out, k, v);
+            }
+        }
+        return out;
+    }
+    QUNDEF
 }

@@ -2950,6 +2950,30 @@ impl<'a> Codegen<'a> {
                             format!("rubun_str_dup({})", recv)
                         }
                     }
+                    "new" => {
+                        let est = self.method_info(ctx).map_or(0, |mi| mi.view_buf_est_cap);
+                        if est > 0 {
+                            let is_str_const = node.receiver().map_or(false, |r| {
+                                r.as_constant_read_node()
+                                    .map_or(false, |cr| cid_str(&cr.name()) == "String")
+                                    || r.as_constant_path_node().map_or(false, |cp| {
+                                        cp.parent().is_none()
+                                            && cp.name().map_or(false, |n| cid_str(&n) == "String")
+                                    })
+                            });
+                            if is_str_const {
+                                let cap = (est.saturating_mul(2)).clamp(256, 16384);
+                                let id_new = self.intern_id("new");
+                                let t = self.next_tmp();
+                                let _ = writeln!(
+                                    ctx.out,
+                                    "    let {t}: VALUE = if {recv} == rb_cString && rb_method_basic_definition_p(rb_singleton_class(rb_cString), {id_new}) != 0 {{ rb_str_buf_new({cap} as c_long) }} else {{ rb_funcallv({recv}, {id_new}, 0, core::ptr::null()) }};"
+                                );
+                                return Some(t);
+                            }
+                        }
+                        return None;
+                    }
                     _ => return None,
                 };
                 Some(self.bind_tmp(ctx, &expr))
@@ -3036,7 +3060,32 @@ impl<'a> Codegen<'a> {
                     let d = self.emit_expr(ctx, &args[1]);
                     return Some(self.bind_tmp(ctx, &format!("rubun_hash_fetch2({}, {}, {})", recv, k, d)));
                 }
+                if name == "slice" {
+                    let k0 = self.emit_expr(ctx, &args[0]);
+                    let k1 = self.emit_expr(ctx, &args[1]);
+                    let av = self.next_tmp();
+                    let res = self.next_tmp();
+                    let id_sl = self.intern_id("slice");
+                    let _ = writeln!(ctx.out, "    let {av}: [VALUE; 2] = [{k0}, {k1}];");
+                    let _ = writeln!(ctx.out, "    let mut {res}: VALUE = rubun_hash_slice50({recv}, {av}.as_ptr(), 2);");
+                    let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{ {res} = rb_funcallv({recv}, {id_sl}, 2, {av}.as_ptr()); }}");
+                    return Some(res);
+                }
                 None
+            }
+            3..=8 if name == "slice" => {
+                let mut kvals = Vec::with_capacity(args.len());
+                for a in args {
+                    kvals.push(self.emit_expr(ctx, a));
+                }
+                let n = kvals.len();
+                let av = self.next_tmp();
+                let res = self.next_tmp();
+                let id_sl = self.intern_id("slice");
+                let _ = writeln!(ctx.out, "    let {av}: [VALUE; {n}] = [{}];", kvals.join(", "));
+                let _ = writeln!(ctx.out, "    let mut {res}: VALUE = rubun_hash_slice50({recv}, {av}.as_ptr(), {n});");
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{ {res} = rb_funcallv({recv}, {id_sl}, {n}, {av}.as_ptr()); }}");
+                Some(res)
             }
             _ => None,
         }
@@ -3611,16 +3660,30 @@ impl<'a> Codegen<'a> {
                         Expr(String),
                     }
                     let mut evaled: Vec<StreamPart> = Vec::with_capacity(parts.len());
+                    let push_lit = |ev: &mut Vec<StreamPart>, bytes: &[u8]| {
+                        if bytes.is_empty() {
+                            return;
+                        }
+                        if let Some(StreamPart::Lit(prev)) = ev.last_mut() {
+                            prev.extend_from_slice(bytes);
+                        } else {
+                            ev.push(StreamPart::Lit(bytes.to_vec()));
+                        }
+                    };
                     for p in &parts {
                         if let Some(sn) = p.as_string_node() {
-                            let b = sn.unescaped();
-                            if !b.is_empty() {
-                                evaled.push(StreamPart::Lit(b.to_vec()));
-                            }
+                            push_lit(&mut evaled, sn.unescaped());
                         } else if let Some(es) = p.as_embedded_statements_node() {
                             if let Some(stmts) = es.statements() {
                                 let body_nodes: Vec<Node<'a>> = stmts.body().iter().collect();
                                 if body_nodes.len() == 1 {
+                                    if let Some(inner_sn) = body_nodes[0].as_string_node() {
+                                        let b = inner_sn.unescaped();
+                                        if std::str::from_utf8(b).is_ok() {
+                                            push_lit(&mut evaled, b);
+                                            continue;
+                                        }
+                                    }
                                     if let Some((vh_rnode, inner_node, had_to_s)) =
                                         Self::extract_vh_html_escape_call(&body_nodes[0])
                                     {
@@ -4514,6 +4577,55 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
                 let fb = self.emit_call_with_recv(ctx, node, &rtmp);
                 let _ = writeln!(ctx.out, "        {res} = {fb};\n    }}");
+                Some(res)
+            }
+            FusedStringKernel::SplitPipeline { recv, sep, flags } => {
+                let rv = self.emit_expr(ctx, &recv);
+                let rtmp = self.bind_tmp(ctx, &rv);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let mut {res}: VALUE = rubun_str_split_pipeline50({rtmp}, {sep}u8, {flags}u32);"
+                );
+                let _ = writeln!(ctx.out, "    if {res} == QUNDEF {{");
+                let sep_lit = self.intern_fstr(&[sep]);
+                let id_split = self.intern_id("split");
+                let id_to_proc = self.intern_id("to_proc");
+                let _ = writeln!(ctx.out, "        let mut _sp_cur: VALUE = {rtmp};");
+                if (flags & (1 << 0)) != 0 {
+                    let id_tos = self.intern_id("to_s");
+                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcallv(_sp_cur, {id_tos}, 0, core::ptr::null());");
+                }
+                let _ = writeln!(ctx.out, "        let _sp_sep = {sep_lit};");
+                let _ = writeln!(ctx.out, "        _sp_cur = rb_funcallv(_sp_cur, {id_split}, 1, &_sp_sep);");
+                if (flags & (1 << 1)) != 0 {
+                    let id_map = self.intern_id("map");
+                    let id_strip = self.intern_id("strip");
+                    let _ = writeln!(ctx.out, "        let _sp_p1 = rb_funcallv(id2sym({id_strip}), {id_to_proc}, 0, core::ptr::null());");
+                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_map}, 0, core::ptr::null(), _sp_p1, RB_NO_KEYWORDS);");
+                }
+                if (flags & (1 << 2)) != 0 {
+                    let id_map = self.intern_id("map");
+                    let id_down = self.intern_id("downcase");
+                    let _ = writeln!(ctx.out, "        let _sp_p2 = rb_funcallv(id2sym({id_down}), {id_to_proc}, 0, core::ptr::null());");
+                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_map}, 0, core::ptr::null(), _sp_p2, RB_NO_KEYWORDS);");
+                }
+                if (flags & (1 << 4)) != 0 {
+                    let id_rej = self.intern_id("reject");
+                    let id_blk = self.intern_id("blank?");
+                    let _ = writeln!(ctx.out, "        let _sp_p3 = rb_funcallv(id2sym({id_blk}), {id_to_proc}, 0, core::ptr::null());");
+                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_rej}, 0, core::ptr::null(), _sp_p3, RB_NO_KEYWORDS);");
+                } else if (flags & (1 << 3)) != 0 {
+                    let id_rej = self.intern_id("reject");
+                    let id_emp = self.intern_id("empty?");
+                    let _ = writeln!(ctx.out, "        let _sp_p3 = rb_funcallv(id2sym({id_emp}), {id_to_proc}, 0, core::ptr::null());");
+                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcall_with_block_kw(_sp_cur, {id_rej}, 0, core::ptr::null(), _sp_p3, RB_NO_KEYWORDS);");
+                }
+                if (flags & (1 << 5)) != 0 {
+                    let id_uniq = self.intern_id("uniq");
+                    let _ = writeln!(ctx.out, "        _sp_cur = rb_funcallv(_sp_cur, {id_uniq}, 0, core::ptr::null());");
+                }
+                let _ = writeln!(ctx.out, "        {res} = _sp_cur;\n    }}");
                 Some(res)
             }
             FusedStringKernel::SplitSingleByte { recv, sep } => {
