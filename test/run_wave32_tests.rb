@@ -4739,7 +4739,7 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         io << "<ul>"
         items.each_with_index do |it, idx|
           io << W58Views.kw_leaf(it, count: idx + 1, active: idx.even?)
-          io << W58Views.fixed_leaf("ok")
+          io << W58Views.fixed_leaf("ok".freeze)
         end
         io << "</ul>"
         io
@@ -5407,6 +5407,348 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   RUBY
   assert_eq(0, $?.exitstatus, "W60 subprocess exited 0 (#{w60_sub})")
   assert_true(w60_sub.strip.start_with?("OK:"), "W60 checks passed (got: #{w60_sub.strip})")
+end
+
+# ── Wave 61: Data.define public IC, ActiveSupport.{squish,truncate}, fused squish.truncate,
+#    non-escaping local lambda inlining, kw NativeKernelMethod promotion, MemoryStore#write_multi + SafeString ──
+Dir.mktmpdir("rubun_w61_test_") do |tmp|
+  aot_src = File.join(tmp, "w61_aot.rb")
+  File.write(aot_src, <<~'RB')
+    # frozen_string_literal: true
+    class W61Aot
+      Pair = Data.define(:x, :y)
+
+      def self.sum_data(items)
+        s = 0
+        items.each { |it| s += it.x + it.y }
+        s
+      end
+
+      def self.lambda_call_loop(keys, tops)
+        center = ->(k) { tops[k] * 2 + 1 }
+        keys.map { |k| center.call(k) }
+      end
+
+      def self.lambda_block_pass(items, lo, hi)
+        edge = ->(p) { p < 0 ? lo : hi }
+        mapped = items.map(&edge)
+        mapped.sum + mapped.size * 2 - mapped.size * 2 + mapped.first.to_i - mapped.first.to_i
+        mapped
+      end
+
+      def self.lambda_block_pass_enum(enum_obj, lo, hi)
+        edge = ->(p) { p < 0 ? lo : hi }
+        enum_obj.map(&edge)
+      end
+
+      def self.lambda_with_return(pairs)
+        port = lambda do |a, b, c|
+          return a * 100 if b == 0
+          tmp = a + b
+          tmp * c
+        end
+        pairs.map { |a, b, c| port.call(a, b, c) }
+      end
+
+      def self.lambda_mutates_outer(nums)
+        acc = 0
+        add = ->(v) { acc += v }
+        nums.each { |n| add.call(n) }
+        acc
+      end
+
+      def self.lambda_recursive(n)
+        fact = ->(k) { k <= 1 ? 1 : k * fact.call(k - 1) }
+        fact.call(n)
+      end
+
+      def self.lambda_escaping(base)
+        f = ->(x) { x + base }
+        f
+      end
+
+      def self.lambda_with_nested_block(fields, h1, h2)
+        side = ->(texts) { fields.map { |k, lbl| "#{lbl}:#{texts[k]}" }.join(",") }
+        "#{side.call(h1)}|#{side.call(h2)}"
+      end
+
+      def self.squish_trunc_str(s, lim)
+        s.squish.truncate(lim)
+      end
+
+      def self.tr_squish_trunc_str(s, lim)
+        s.tr("\0", " ").squish.truncate(lim)
+      end
+
+      def self.as_squish_trunc(s, lim)
+        ActiveSupport.truncate(ActiveSupport.squish(s), lim, nil, nil)
+      end
+
+      def self.kw_payload(a, b, flag: false, scale: 2, tag: "ok")
+        out = {
+          a: a,
+          b: b,
+          s1: a * scale,
+          s2: b * scale,
+          s3: (a + b) * scale,
+          flag: flag,
+          tag: tag,
+          sum: a + b,
+          diff: a - b,
+        }
+        out[:bonus] = out[:sum] * 3 if flag
+        out
+      end
+    end
+  RB
+  bundle = File.join(tmp, "w61_aot.#{RbConfig::CONFIG['DLEXT']}")
+  compile_out = `"#{COMPILER}" compile --patch-bundle --yjit --bundle-name w61_aot --split-parts 1 -j 2 -O 1 "#{aot_src}" -o "#{bundle}" 2>&1`
+  assert_eq(0, $?.exitstatus, "W61 bundle compiled (#{compile_out})")
+
+  w61_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle, "RUBUN_TEST_SRC" => aot_src }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      module Rails; class AppPath; end; end
+      class SafeString < String
+        def initialize(s = "")
+          super(s)
+          @html_safe = true
+        end
+        def html_safe?; @html_safe; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_ext.rb", 1)
+      module ActiveSupport
+        def self.squish(text)
+          text.gsub(/[[:space:]]+/, " ").strip
+        end
+        def self.squish!(text)
+          text.gsub!(/[[:space:]]+/, " ")
+          text.strip!
+          text
+        end
+        def self.truncate(text, truncate_to, omission, separator)
+          return text.dup unless text.length > truncate_to
+          mark = omission || "..."
+          room = truncate_to - mark.length
+          return mark.dup if room <= 0
+          stop = separator ? (text.rindex(separator, room) || room) : room
+          text[0, stop] + mark
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_core_ext.rb", 1)
+      class String
+        def squish
+          dup.tap(&:squish!)
+        end
+        def squish!
+          gsub!(/[[:space:]]+/, " ")
+          strip!
+          self
+        end
+        def truncate(truncate_to, options = {})
+          return dup unless length > truncate_to
+          om = options[:omission] || "..."
+          room = truncate_to - om.length
+          return om.dup if room <= 0
+          stop = options[:separator] ? (rindex(options[:separator], room) || room) : room
+          +"#{self[0, stop]}#{om}"
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "rails_cache.rb", 1)
+      module Rails
+        class MemoryStore
+          SHARD_COUNT = 32
+          class ImmutableBox
+            attr_reader :value, :bytes
+            def initialize(value, bytes = 0); @value = value; @bytes = bytes; end
+          end
+          class CopyBox
+            attr_reader :value, :bytes
+            def initialize(value, bytes = 0); @value = value; @bytes = bytes; end
+          end
+          def initialize
+            @shards = Array.new(SHARD_COUNT) { {} }
+            @mutexes = Array.new(SHARD_COUNT) { Mutex.new }
+            @shard_bytes = Array.new(SHARD_COUNT, 0)
+            @max_bytes = 32 * 1024 * 1024
+            @max_bytes_per_shard = 1024 * 1024
+            @oversized_active = false
+          end
+          def shard_of(k); k.hash & 31; end
+          def entry_key(k, _opts = nil); k.to_s; end
+          def entry_version(_k, opts = nil); opts && opts[:version]; end
+          def decode(enc); enc.is_a?(ImmutableBox) ? enc.value : (enc.is_a?(CopyBox) ? enc.value.dup : enc); end
+          def store_in_shard(s, k, enc, exp, ver = nil, eb = 0)
+            @shards[s][k] = [enc, exp, ver, eb]
+            @shard_bytes[s] += eb
+            true
+          end
+          def write(k, v, opts = nil)
+            s = shard_of(k.to_s)
+            @mutexes[s].synchronize { store_in_shard(s, k.to_s, CopyBox.new(v, 64), nil, nil, 64) }
+          end
+          def read(k, _opts = nil)
+            s = shard_of(k.to_s)
+            e = @mutexes[s].synchronize { @shards[s][k.to_s] }
+            e ? decode(e[0]) : nil
+          end
+          def write_multi(hash, opts = nil)
+            hash.each { |k, v| write(k, v, opts) }
+            true
+          end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "db.rb", 1)
+      require "sqlite3"
+      module Db
+        STMT_CACHE_CAP = 64
+        def self.dbh=(c); @dbh = c; end
+        def self.current_dbh; @dbh; end
+        def self.own_qcache; @qcache; end
+        def self.qcache=(q); @qcache = q; end
+        def self.qc_generation; 0; end
+        def self.replay_handle(hit, sql); { replay: hit, pos: 0, row: nil, sql: sql }; end
+        def self.sql_instrumenting?; false; end
+        def self.begin_snapshot(_conn); nil; end
+        def self.open_statements(conn); conn.instance_variable_get(:@rh_open); end
+        def self.prepare_plain(sql)
+          conn = current_dbh
+          cache = conn.instance_variable_get(:@rh_stmt_cache)
+          stmt = cache[sql] || (cache[sql] = conn.prepare(sql))
+          open = open_statements(conn)
+          h = { stmt: stmt, row: nil, cached: true, capture: nil, open: open, sql: sql }
+          open[stmt] = h
+          h
+        end
+        def self.prepare_marked(sql); prepare_plain(sql); end
+        def self.prepare(sql); prepare_plain(sql); end
+        def self.finalize(h)
+          stmt = h[:stmt]
+          h[:open].delete(stmt) if h[:open] && stmt
+          if stmt
+            stmt.reset!
+            stmt.clear_bindings! if stmt.respond_to?(:clear_bindings!)
+          end
+        end
+        def self._fetch_rows(sql)
+          @ruby_fetch_calls = (@ruby_fetch_calls || 0) + 1
+          h = prepare(sql)
+          begin; h[:stmt].to_a; ensure; finalize(h); end
+        end
+        def self._fetch_rows_with_meta(sql)
+          @ruby_fetch_meta_calls = (@ruby_fetch_meta_calls || 0) + 1
+          h = prepare(sql)
+          begin; [h[:stmt].to_a, h[:stmt].columns, h[:stmt].types]; ensure; finalize(h); end
+        end
+        def self.ruby_fetch_calls; @ruby_fetch_calls.to_i; end
+        def self.ruby_fetch_meta_calls; @ruby_fetch_meta_calls.to_i; end
+      end
+      SRC
+
+      require ENV["RUBUN_TEST_SRC"]
+      require ENV["RUBUN_TEST_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+      # 1. Data.define public IC inline hit
+      pairs = (1..20).map { |i| W61Aot::Pair.new(x: i, y: i * 2) }
+      checks << [:w61_data_ic_sum, W61Aot.sum_data(pairs) == pairs.sum { |p| p.x + p.y }]
+
+      # 2. Non-escaping local lambdas (all AOT-compiled, ZERO closure_env fallback!)
+      checks << [:w61_lam_call_aot, RubyVM::InstructionSequence.of(W61Aot.method(:lambda_call_loop)).nil?]
+      checks << [:w61_lam_bp_aot, RubyVM::InstructionSequence.of(W61Aot.method(:lambda_block_pass)).nil?]
+      checks << [:w61_lam_ret_aot, RubyVM::InstructionSequence.of(W61Aot.method(:lambda_with_return)).nil?]
+      checks << [:w61_lam_mut_aot, RubyVM::InstructionSequence.of(W61Aot.method(:lambda_mutates_outer)).nil?]
+      checks << [:w61_lam_call_val, W61Aot.lambda_call_loop([:a, :b], { a: 3, b: 10 }) == [7, 21]]
+      checks << [:w61_lam_bp_ary, W61Aot.lambda_block_pass([-5, 0, 4, -1], 10, 99) == [10, 99, 99, 10]]
+      custom_enum = Class.new { include Enumerable; def each(&b); [-2, 3].each(&b); end }.new
+      checks << [:w61_lam_bp_cold, W61Aot.lambda_block_pass_enum(custom_enum, 10, 99) == [10, 99]]
+      checks << [:w61_lam_ret_val, W61Aot.lambda_with_return([[3, 0, 5], [2, 4, 3]]) == [300, 18]]
+      checks << [:w61_lam_mut_val, W61Aot.lambda_mutates_outer([1, 2, 3, 4]) == 10]
+      checks << [:w61_lam_rec_safe, W61Aot.lambda_recursive(5) == 120]
+      checks << [:w61_lam_esc_safe, W61Aot.lambda_escaping(7).call(5) == 12]
+      checks << [:w61_lam_nested_blk_safe, W61Aot.lambda_with_nested_block([[:a, "A"], [:b, "B"]], { a: 1, b: 2 }, { a: 3, b: 4 }) == "A:1,B:2|A:3,B:4"]
+      # Zero-alloc check for inline lambda calls
+      W61Aot.lambda_mutates_outer([1, 2, 3])
+      GC.disable
+      la0 = GC.stat(:total_allocated_objects)
+      50.times { W61Aot.lambda_mutates_outer([1, 2, 3]) }
+      la1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      # 50 literal arrays = ~50 allocs; without inline lambda it would allocate 50 extra Procs + 50 closure envs!
+      checks << [:w61_lam_no_proc_alloc, (la1 - la0) <= 60]
+
+      # 3. Keyword NativeKernelMethod promotion under --yjit
+      checks << [:w61_kw_nk_aot, RubyVM::InstructionSequence.of(W61Aot.method(:kw_payload)).nil?]
+      checks << [:w61_kw_nk_val, W61Aot.kw_payload(4, 2, flag: true, scale: 3) == { a: 4, b: 2, s1: 12, s2: 6, s3: 18, flag: true, tag: "ok", sum: 6, diff: 2, bonus: 18 }]
+
+      # 4. ActiveSupport.{squish, squish!, truncate} + fused squish.truncate
+      checks << [:w61_as_squish_hooked, ActiveSupport.method(:squish).source_location.nil?]
+      checks << [:w61_as_trunc_hooked, ActiveSupport.method(:truncate).source_location.nil?]
+      checks << [:w61_as_squish_val, ActiveSupport.squish("  hello \n\t  world  ") == "hello world"]
+      checks << [:w61_as_trunc_val, ActiveSupport.truncate("abcdefghi", 6, nil, nil) == "abc..."]
+      checks << [:w61_fused_short, W61Aot.squish_trunc_str("  hi   there  ", 20) == "hi there"]
+      checks << [:w61_fused_exact, W61Aot.squish_trunc_str("  123456   ", 6) == "123456"]
+      checks << [:w61_fused_over1, W61Aot.squish_trunc_str("  1234567  ", 6) == "123..."]
+      checks << [:w61_fused_space_bound, W61Aot.squish_trunc_str("  12345   ", 6) == "12345" && W61Aot.squish_trunc_str("  12345   x", 6) == "123..."]
+      checks << [:w61_fused_tr_nul, W61Aot.tr_squish_trunc_str("a\0\0b   cdefgh", 7) == "a b ..."]
+      checks << [:w61_fused_utf8, W61Aot.squish_trunc_str("  ação   rápida  demais  ", 10) == "ação rá..."]
+      checks << [:w61_fused_as, W61Aot.as_squish_trunc("  foo\n\nbar   bazqux  ", 10) == "foo bar..."]
+      long_s = ("  word  " * 3000).freeze
+      checks << [:w61_fused_long, W61Aot.tr_squish_trunc_str(long_s, 12) == "word word..."]
+      # Monkey-patch safety check on String#squish (including non-ASCII!)
+      orig_sq = String.instance_method(:squish)
+      String.define_method(:squish) { "PATCHED_#{self}" }
+      checks << [:w61_fused_mp_ascii, W61Aot.squish_trunc_str("abc", 20) == "PATCHED_abc"]
+      checks << [:w61_fused_mp_utf8, W61Aot.squish_trunc_str("ação", 20) == "PATCHED_ação"]
+      String.define_method(:squish, orig_sq)
+
+      # 5. MemoryStore#write_multi + frozen SafeString ImmutableBox zero-copy
+      ms = Rails::MemoryStore.new
+      checks << [:w61_ms_wm_hooked, Rails::MemoryStore.instance_method(:write_multi).source_location.nil?]
+      safe_pair = [SafeString.new("<b>ok</b>").freeze, true].freeze
+      checks << [:w61_ms_wm_ret, ms.write_multi({ "a" => "hello", "b" => safe_pair }) == true]
+      checks << [:w61_ms_safestr_zerocopy, ms.read("a") == "hello" && ms.read("b").equal?(safe_pair)]
+
+      # 6. Direct C libsqlite3 Db._fetch_rows & Db._fetch_rows_with_meta
+      checks << [:w61_db_fetch_hooked, Db.method(:_fetch_rows).source_location.nil? && Db.method(:_fetch_rows_with_meta).source_location.nil?]
+      dbh = SQLite3::Database.new(":memory:")
+      dbh.execute("CREATE TABLE items61 (id INTEGER PRIMARY KEY, label TEXT, score REAL)")
+      dbh.execute("INSERT INTO items61 VALUES (1, 'café', 1.5), (2, NULL, 3.25)")
+      dbh.instance_variable_set(:@rh_stmt_cache, {})
+      dbh.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+      dbh.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+      dbh.instance_variable_set(:@rh_stmt_bytes, 0)
+      dbh.instance_variable_set(:@rh_open, {}.compare_by_identity)
+      dbh.instance_variable_set(:@rh_snapshot, :active)
+      Db.dbh = dbh
+      rows1 = Db._fetch_rows("SELECT id, label, score FROM items61 ORDER BY id")
+      checks << [:w61_db_fetch_rows_val, rows1 == [[1, "café", 1.5], [2, nil, 3.25]] && rows1[0][1].encoding == Encoding::UTF_8 && Db.ruby_fetch_calls == 0]
+      rows2, cols2, types2 = Db._fetch_rows_with_meta("SELECT id, label, score FROM items61 ORDER BY id")
+      checks << [:w61_db_fetch_meta_val, rows2 == [[1, "café", 1.5], [2, nil, 3.25]] && cols2 == ["id", "label", "score"] && types2 == ["INTEGER", "TEXT", "REAL"] && Db.ruby_fetch_meta_calls == 0]
+      # Query cache capture + replay mutation isolation
+      qc = {}
+      Db.qcache = qc
+      rows_qc1 = Db._fetch_rows("SELECT id, label FROM items61 ORDER BY id")
+      rows_qc1[0][1] << "!"
+      rows_qc2, cols_qc2, types_qc2 = Db._fetch_rows_with_meta("SELECT id, label FROM items61 ORDER BY id")
+      checks << [:w61_db_fetch_qc_iso, rows_qc2 == [[1, "café"], [2, nil]] && cols_qc2 == ["id", "label"] && Db.ruby_fetch_calls == 0 && Db.ruby_fetch_meta_calls == 0]
+      Db.qcache = nil
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W61 subprocess exited 0 (#{w61_sub})")
+  assert_true(w61_sub.strip.start_with?("OK:"), "W61 checks passed (got: #{w61_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

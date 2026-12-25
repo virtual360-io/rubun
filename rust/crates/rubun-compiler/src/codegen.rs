@@ -100,6 +100,8 @@ pub struct Ctx {
     pub captured_map: HashMap<String, (usize, usize)>,
     pub local_vars: Vec<String>,
     pub block_locals: HashSet<String>,
+    pub local_rename: HashMap<String, String>,
+    pub inline_lambda_ret_label: Option<(String, usize)>,
     pub loop_stack: Vec<LoopEntry>,
     pub in_lambda: bool,
     pub in_c_block: bool,
@@ -590,6 +592,8 @@ impl<'a> Codegen<'a> {
             captured_map: top_captured.clone(),
             local_vars: top_locals,
             block_locals: HashSet::new(),
+            local_rename: HashMap::new(),
+            inline_lambda_ret_label: None,
             loop_stack: Vec::new(),
             in_lambda: false,
             in_c_block: false,
@@ -692,6 +696,8 @@ impl<'a> Codegen<'a> {
             captured_map: captured_map.clone(),
             local_vars: tunit.all_locals.clone(),
             block_locals: HashSet::new(),
+            local_rename: HashMap::new(),
+            inline_lambda_ret_label: None,
             loop_stack: Vec::new(),
             in_lambda: false,
             in_c_block: false,
@@ -2248,6 +2254,8 @@ impl<'a> Codegen<'a> {
             captured_map: captured_map.clone(),
             local_vars: all_locals,
             block_locals: HashSet::new(),
+            local_rename: HashMap::new(),
+            inline_lambda_ret_label: None,
             loop_stack: Vec::new(),
             in_lambda: false,
             in_c_block: false,
@@ -2611,6 +2619,8 @@ impl<'a> Codegen<'a> {
                 captured_map: captured_map.clone(),
                 local_vars: self.sema.methods[midx].all_locals.clone(),
                 block_locals: HashSet::new(),
+                local_rename: HashMap::new(),
+                inline_lambda_ret_label: None,
                 loop_stack: Vec::new(),
                 in_lambda: false,
                 in_c_block: false,
@@ -2779,6 +2789,8 @@ impl<'a> Codegen<'a> {
                 captured_map: captured_map.clone(),
                 local_vars: self.sema.methods[midx].all_locals.clone(),
                 block_locals: HashSet::new(),
+                local_rename: HashMap::new(),
+                inline_lambda_ret_label: None,
                 loop_stack: Vec::new(),
                 in_lambda: false,
                 in_c_block: false,
@@ -2927,6 +2939,8 @@ impl<'a> Codegen<'a> {
             captured_map: HashMap::new(),
             local_vars: all_locals.clone(),
             block_locals: HashSet::new(),
+            local_rename: HashMap::new(),
+            inline_lambda_ret_label: None,
             loop_stack: Vec::new(),
             in_lambda: false,
             in_c_block: false,
@@ -3550,6 +3564,9 @@ impl<'a> Codegen<'a> {
     }
 
     pub fn lvar_lvalue(&self, ctx: &Ctx, name: &str) -> String {
+        if let Some(rn) = ctx.local_rename.get(name) {
+            return rn.clone();
+        }
         if ctx.block_locals.contains(name) {
             Self::rs_ident(name)
         } else if let Some(&(depth, slot)) = ctx.captured_map.get(name) {
@@ -3562,6 +3579,9 @@ impl<'a> Codegen<'a> {
     }
 
     pub fn emit_lvar_write(&self, ctx: &Ctx, name: &str, val_expr: &str) -> String {
+        if let Some(rn) = ctx.local_rename.get(name) {
+            return format!("{} = {}", rn, val_expr);
+        }
         if ctx.block_locals.contains(name) {
             format!("{} = {}", Self::rs_ident(name), val_expr)
         } else if let Some(&(depth, slot)) = ctx.captured_map.get(name) {
