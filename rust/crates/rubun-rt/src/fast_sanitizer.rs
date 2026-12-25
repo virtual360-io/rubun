@@ -971,10 +971,15 @@ unsafe fn run_safelist_fast(
             return hit;
         }
         let res = rb_funcallv(self_val, orig_id, argc, argv);
-        if exact_str_p(res) && rstring_len(res) <= 32768 {
+        // Re-fetch `rstring_ptr(html)` after `rb_funcallv` (Loofah/Nokogiri may trigger GC.compact or mutate `html`).
+        if exact_str_p(res) && rstring_len(res) <= 32768 && exact_str_p(html) && rstring_len(html) == hlen {
+            let src_now = std::slice::from_raw_parts(rstring_ptr(html), hlen as usize);
             let out_bytes = std::slice::from_raw_parts(rstring_ptr(res), rstring_len(res) as usize);
-            san_cache_store(slot, key_hash, h_tags, h_attrs, orig_id, src, out_bytes, string_encoding_index(res));
+            if san_fnv1a(src_now) == h_html {
+                san_cache_store(slot, key_hash, h_tags, h_attrs, orig_id, src_now, out_bytes, string_encoding_index(res));
+            }
         }
+        std::hint::black_box(html);
         return res;
     }
 

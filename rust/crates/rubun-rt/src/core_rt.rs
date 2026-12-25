@@ -6143,9 +6143,10 @@ unsafe fn ka51_self_uses_stock_kernel_array(self_val: VALUE) -> bool {
     if !cacheable {
         return false;
     }
-    let map = KA51_CLS_CACHE.get_or_insert_with(std::collections::HashMap::new);
-    if let Some(&ok) = map.get(&cls) {
-        return ok;
+    if let Some(m) = KA51_CLS_CACHE.as_ref() {
+        if let Some(&ok) = m.get(&cls) {
+            return ok;
+        }
     }
     let mut state: c_int = 0;
     let res = rb_protect(rubun_ka_owner_probe51, cls, &mut state);
@@ -6155,9 +6156,23 @@ unsafe fn ka51_self_uses_stock_kernel_array(self_val: VALUE) -> bool {
     } else {
         res == QTRUE
     };
-    if map.len() < 1024 {
-        rubun_gc_pin_class(cls);
-        map.insert(cls, ok);
+    // Re-check epoch and borrow HashMap ONLY after rb_protect returns (zero &mut aliasing across GVL switch).
+    let ep_after = rubun_const_epoch
+        .wrapping_add(1)
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_kernel_array));
+    if ep_after == ep {
+        if KA51_CLS_EPOCH != ep_after {
+            if let Some(m) = KA51_CLS_CACHE.as_mut() {
+                m.clear();
+            }
+            KA51_CLS_EPOCH = ep_after;
+        }
+        let map = KA51_CLS_CACHE.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(cls);
+            map.insert(cls, ok);
+        }
     }
     ok
 }
@@ -6269,8 +6284,12 @@ unsafe fn ka51_obj_is_plain_wrap56(v: VALUE) -> bool {
             KA51_OBJ_LAST_MODE56 = 0;
             KA51_OBJ_EPOCH56 = ep;
         }
-        let map = KA51_OBJ_CACHE56.get_or_insert_with(std::collections::HashMap::new);
-        if let Some(&m) = map.get(&vc) {
+        let cached_m = if let Some(map) = KA51_OBJ_CACHE56.as_ref() {
+            map.get(&vc).copied()
+        } else {
+            None
+        };
+        if let Some(m) = cached_m {
             KA51_OBJ_LAST_CLS56 = vc;
             KA51_OBJ_LAST_MODE56 = m;
             m
@@ -6288,11 +6307,33 @@ unsafe fn ka51_obj_is_plain_wrap56(v: VALUE) -> bool {
             } else {
                 0
             };
-            if map.len() < 1024 {
-                rubun_gc_pin_class(vc);
-                map.insert(vc, m);
-                KA51_OBJ_LAST_CLS56 = vc;
-                KA51_OBJ_LAST_MODE56 = m;
+            // Re-borrow HashMap ONLY after rb_protect returns (zero &mut aliasing across GVL switch).
+            let ep_after = rubun_const_epoch
+                .wrapping_add(rubun_mixin_epoch)
+                .wrapping_mul(31)
+                .wrapping_add(rubun_epoch_for_id(rubun_id_to_ary))
+                .wrapping_mul(31)
+                .wrapping_add(rubun_epoch_for_id(rubun_id_to_a))
+                .wrapping_mul(31)
+                .wrapping_add(rubun_epoch_for_id(rubun_id_respond_to_p))
+                .wrapping_mul(31)
+                .wrapping_add(rubun_epoch_for_id(KA51_ID_RTM56));
+            if ep_after == ep {
+                if KA51_OBJ_EPOCH56 != ep_after {
+                    if let Some(cm) = KA51_OBJ_CACHE56.as_mut() {
+                        cm.clear();
+                    }
+                    KA51_OBJ_LAST_CLS56 = 0;
+                    KA51_OBJ_LAST_MODE56 = 0;
+                    KA51_OBJ_EPOCH56 = ep_after;
+                }
+                let map = KA51_OBJ_CACHE56.get_or_insert_with(std::collections::HashMap::new);
+                if map.len() < 1024 {
+                    rubun_gc_pin_class(vc);
+                    map.insert(vc, m);
+                    KA51_OBJ_LAST_CLS56 = vc;
+                    KA51_OBJ_LAST_MODE56 = m;
+                }
             }
             m
         }
@@ -6379,8 +6420,12 @@ unsafe fn rubun_data_struct_to_h51(recv: VALUE) -> VALUE {
         }
         TO_H_STRUCT_EPOCH51 = ep;
     }
-    let map = TO_H_STRUCT_CACHE51.get_or_insert_with(std::collections::HashMap::new);
-    let members_opt = if let Some(&entry) = map.get(&rk) {
+    let cached_entry = if let Some(map) = TO_H_STRUCT_CACHE51.as_ref() {
+        map.get(&rk).copied()
+    } else {
+        None
+    };
+    let members_opt = if let Some(entry) = cached_entry {
         entry
     } else {
         let mut state: c_int = 0;
@@ -6394,9 +6439,22 @@ unsafe fn rubun_data_struct_to_h51(recv: VALUE) -> VALUE {
         } else {
             None
         };
-        if map.len() < 1024 {
-            rubun_gc_pin_class(rk);
-            map.insert(rk, entry);
+        let ep_after = rubun_const_epoch
+            .wrapping_add(1)
+            .wrapping_mul(31)
+            .wrapping_add(rubun_epoch_for_id(rubun_id_to_h));
+        if ep_after == ep {
+            if TO_H_STRUCT_EPOCH51 != ep_after {
+                if let Some(m) = TO_H_STRUCT_CACHE51.as_mut() {
+                    m.clear();
+                }
+                TO_H_STRUCT_EPOCH51 = ep_after;
+            }
+            let map = TO_H_STRUCT_CACHE51.get_or_insert_with(std::collections::HashMap::new);
+            if map.len() < 1024 {
+                rubun_gc_pin_class(rk);
+                map.insert(rk, entry);
+            }
         }
         entry
     };
@@ -6429,4 +6487,15 @@ pub unsafe fn rubun_to_h0(recv: VALUE) -> VALUE {
         return rubun_data_struct_to_h51(recv);
     }
     rb_funcallv(recv, rubun_id_to_h, 0, ptr::null())
+}
+
+/// Duplicates a `**kwrest` Ruby Hash (including `Hash` subclasses like `HashWithIndifferentAccess`)
+/// matching CRuby 4.0's exact `**kw` capture semantics (fresh dup preserving subclass).
+#[no_mangle]
+pub unsafe extern "C" fn rubun_kwrest_dup59(raw: VALUE) -> VALUE {
+    if exact_hash_p(raw) {
+        rb_hash_dup(raw)
+    } else {
+        rb_obj_dup(raw)
+    }
 }

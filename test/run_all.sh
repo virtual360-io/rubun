@@ -40,8 +40,12 @@ echo "=== [9/10] Wave 30 Puma/Rack/HTTP/Runtime fastpaths suite (test/run_wave30
 ruby "$ROOT/test/run_wave30_tests.rb"
 
 echo ""
-echo "=== [10/10] Waves 32-36 Runtime, Direct SQLite & AOT Compiler suite (test/run_wave32_tests.rb) ==="
+echo "=== [10/11] Waves 32-36 Runtime, Direct SQLite & AOT Compiler suite (test/run_wave32_tests.rb) ==="
 ruby "$ROOT/test/run_wave32_tests.rb"
+
+echo ""
+echo "=== [11/11] Wave 59 Security, Concurrency & GC.compact suite (test/run_security_thread_safety_tests.rb) ==="
+ruby "$ROOT/test/run_security_thread_safety_tests.rb"
 
 echo ""
 echo "ALL RUBUN REGRESSION SUITES PASSED!"

@@ -94,6 +94,7 @@ pub struct MethodInfo<'a> {
     pub view_stream_count: usize,
     pub view_buf_est_cap: usize,
     pub view_buf_var: Option<String>,
+    pub view_buf_append_only: bool,
     pub has_into_companion: bool,
     pub yjit_reachable: bool,
     pub needs_cfunc_frame: bool,
@@ -1704,6 +1705,7 @@ impl<'a> Sema<'a> {
             view_stream_count: 0,
             view_buf_est_cap: 0,
             view_buf_var: None,
+            view_buf_append_only: false,
             has_into_companion: false,
             yjit_reachable: false,
             needs_cfunc_frame: false,
@@ -2136,22 +2138,24 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     // strictly append-only gets a zero-copy `*_into(dst_io, ...)` companion entry so callers
     // doing `outer_io << Target.m(...)` stream straight into `outer_io` with zero extra copies.
     if let Some(ref buf_var) = info.view_buf_var {
-        if info.view_stream_count >= 3
-            && !info.has_rescue
-            && !info.uses_super
-            && !info.uses_yield
-            && !info.has_block_param
-            && !info.needs_cfunc_frame
-            && !info.ambiguous
-            && !info.conditional
-            && !info.owner_path.is_empty()
-            && !info.unboxed_int_fn
-            && ((info.arity_kind == ArityKind::Fixed && !info.uses_keywords)
-                || (info.has_kwfast_entry && !info.kwfast_has_kwrest))
-        {
+        if !info.has_rescue && !info.captured_locals.contains(buf_var) {
             if let Some(body) = node.body() {
                 if is_append_only_view_buf(&body, buf_var) {
-                    info.has_into_companion = true;
+                    info.view_buf_append_only = true;
+                    if info.view_stream_count >= 3
+                        && !info.uses_super
+                        && !info.uses_yield
+                        && !info.has_block_param
+                        && !info.needs_cfunc_frame
+                        && !info.ambiguous
+                        && !info.conditional
+                        && !info.owner_path.is_empty()
+                        && !info.unboxed_int_fn
+                        && ((info.arity_kind == ArityKind::Fixed && !info.uses_keywords)
+                            || (info.has_kwfast_entry && !info.kwfast_has_kwrest))
+                    {
+                        info.has_into_companion = true;
+                    }
                 }
             }
         }
@@ -3032,10 +3036,11 @@ fn scan_block_body<'a>(
                 return;
             }
             if self.outer_inlined_locals.contains(name) {
-                // Wave 58-3: Synchronous non-inlined blocks inside an inlined loop pack outer
-                // inlined locals into a child env with writeback; escaping lambdas/procs safely
-                // capture read-only per-iteration snapshots.
-                if is_write && self.in_escaping_closure {
+                // Wave 58-3 + Wave 59 hardening: Non-inlined blocks inside an inlined loop safely
+                // capture read-only per-iteration snapshots via a GC-rooted child env. Reject any
+                // write to an outer inlined local (prevents Thread.new/Proc.new writeback races,
+                // split-env lexical write desync across sibling closures, and lost writebacks on raise).
+                if is_write {
                     self.fallback = Some("nested_block_capture".to_string());
                 }
                 return;

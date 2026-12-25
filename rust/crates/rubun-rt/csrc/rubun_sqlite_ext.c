@@ -361,12 +361,81 @@ static ptrdiff_t simd_find_ci(const uint8_t *hay, size_t hlen, const uint8_t *pa
     return -1;
 }
 
-/* General exact SQLite LIKE matcher with SIMD literal-anchor acceleration on '%'. */
-static int like_match_ci(
-    const uint8_t *pat, size_t plen,
-    const uint8_t *str, size_t slen,
-    int has_esc, const uint8_t *esc_bytes, size_t esc_len
-) {
+/* Iterative fallback matcher for deeply nested wildcard patterns (0 stack growth).
+ * Exact SQLite ASCII-CI + UTF-8 + ESCAPE semantics without recursion. */
+static int like_match_ci_iter(const uint8_t *pat, size_t plen,
+                              const uint8_t *str, size_t slen,
+                              int has_esc, const uint8_t *esc_bytes, size_t esc_len) {
+    size_t pi = 0, si = 0;
+    size_t star_pi = (size_t)-1;
+    size_t star_si = 0;
+
+    while (si < slen) {
+        if (pi < plen) {
+            if (has_esc && pi + esc_len <= plen && memcmp(pat + pi, esc_bytes, esc_len) == 0) {
+                if (pi + esc_len >= plen) return 0;
+                size_t lit_pi = pi + esc_len;
+                size_t clen = utf8_char_len(pat + lit_pi, plen - lit_pi);
+                int ok = 0;
+                if (si + clen <= slen) {
+                    ok = (clen == 1)
+                        ? (ascii_lower(str[si]) == ascii_lower(pat[lit_pi]))
+                        : (memcmp(str + si, pat + lit_pi, clen) == 0);
+                }
+                if (ok) {
+                    pi = lit_pi + clen;
+                    si += clen;
+                    continue;
+                }
+            } else if (pat[pi] == '%') {
+                while (pi < plen && !(has_esc && pi + esc_len <= plen && memcmp(pat + pi, esc_bytes, esc_len) == 0) && pat[pi] == '%') {
+                    pi++;
+                }
+                if (pi >= plen) return 1;
+                star_pi = pi;
+                star_si = si;
+                continue;
+            } else if (pat[pi] == '_') {
+                si += utf8_char_len(str + si, slen - si);
+                pi++;
+                continue;
+            } else {
+                size_t clen = utf8_char_len(pat + pi, plen - pi);
+                int ok = 0;
+                if (si + clen <= slen) {
+                    ok = (clen == 1)
+                        ? (ascii_lower(str[si]) == ascii_lower(pat[pi]))
+                        : (memcmp(str + si, pat + pi, clen) == 0);
+                }
+                if (ok) {
+                    pi += clen;
+                    si += clen;
+                    continue;
+                }
+            }
+        }
+        if (star_pi != (size_t)-1) {
+            star_si += utf8_char_len(str + star_si, slen - star_si);
+            si = star_si;
+            pi = star_pi;
+            continue;
+        }
+        return 0;
+    }
+    while (pi < plen && !(has_esc && pi + esc_len <= plen && memcmp(pat + pi, esc_bytes, esc_len) == 0) && pat[pi] == '%') {
+        pi++;
+    }
+    return (pi == plen) ? 1 : 0;
+}
+
+/* Tri-state return: 1 = MATCH, 0 = NOMATCH at this offset, -1 = ABORT (no later offset can match). */
+static int like_match_ci_depth(const uint8_t *pat, size_t plen,
+                               const uint8_t *str, size_t slen,
+                               int has_esc, const uint8_t *esc_bytes, size_t esc_len,
+                               int depth) {
+    if (depth > 64) {
+        return like_match_ci_iter(pat, plen, str, slen, has_esc, esc_bytes, esc_len) ? 1 : -1;
+    }
     size_t pi = 0, si = 0;
 
     /* Fast path: %literal% (with no '_' and no escape) — overwhelmingly the #1 SQLite LIKE shape! */
@@ -385,7 +454,7 @@ static int like_match_ci(
                 lo[k] = ascii_lower(c);
             }
             if (pure_lit) {
-                return simd_find_ci(str, slen, lo, inner_len) >= 0 ? 1 : 0;
+                return simd_find_ci(str, slen, lo, inner_len) >= 0 ? 1 : -1;
             }
         }
     }
@@ -396,10 +465,10 @@ static int like_match_ci(
             pi += esc_len;
             if (pi >= plen) {
                 /* Trailing escape matches literal escape or fails like SQLite */
-                return 0;
+                return -1;
             }
             size_t clen = utf8_char_len(pat + pi, plen - pi);
-            if (si + clen > slen) return 0;
+            if (si + clen > slen) return -1;
             if (clen == 1) {
                 if (ascii_lower(str[si]) != ascii_lower(pat[pi])) return 0;
             } else {
@@ -420,7 +489,7 @@ static int like_match_ci(
                 if (pat[pi] == '%') {
                     pi++;
                 } else if (pat[pi] == '_') {
-                    if (si >= slen) return 0;
+                    if (si >= slen) return -1;
                     si += utf8_char_len(str + si, slen - si);
                     pi++;
                 } else {
@@ -449,40 +518,58 @@ static int like_match_ci(
                 } else if (pat[scan_pi] == '%' || pat[scan_pi] == '_') {
                     break;
                 } else {
-                    anchor[alen++] = ascii_lower(pat[scan_pi]);
-                    scan_pi++;
+                    size_t cl = utf8_char_len(pat + scan_pi, plen - scan_pi);
+                    if (alen + cl > sizeof(anchor)) break;
+                    if (cl == 1) {
+                        anchor[alen++] = ascii_lower(pat[scan_pi]);
+                    } else {
+                        memcpy(anchor + alen, pat + scan_pi, cl);
+                        alen += cl;
+                    }
+                    scan_pi += cl;
                 }
             }
 
             if (alen == 0) {
                 /* Edge case: trailing escape right after '%' */
-                return 0;
+                return -1;
             }
 
             /* Optimization: if the anchor reaches the end of pattern, just check suffix! */
             if (scan_pi == plen) {
-                if (slen - si < alen) return 0;
-                return ascii_ci_eq_lowered(str + slen - alen, anchor, alen);
+                if (slen - si < alen) return -1;
+                return ascii_ci_eq_lowered(str + slen - alen, anchor, alen) ? 1 : -1;
             }
 
-            /* Use SIMD anchor search to jump straight to candidate positions! */
+            /* Linear-time zero-recursion optimization: if the token right after `anchor`
+             * is an unescaped '%', the EARLIEST match of `anchor` is strictly optimal —
+             * no later match can ever match anything the earliest match didn't cover! */
+            if (pat[scan_pi] == '%' &&
+                !(has_esc && scan_pi + esc_len <= plen && memcmp(pat + scan_pi, esc_bytes, esc_len) == 0)) {
+                ptrdiff_t found = simd_find_ci(str + si, slen - si, anchor, alen);
+                if (found < 0) return -1;
+                si = si + (size_t)found + alen;
+                pi = scan_pi;
+                continue;
+            }
+
+            /* Use SIMD anchor search to jump straight to candidate positions with LIKE_ABORT cutoff! */
             size_t pos = si;
             while (pos + alen <= slen) {
                 ptrdiff_t found = simd_find_ci(str + pos, slen - pos, anchor, alen);
-                if (found < 0) return 0;
+                if (found < 0) return -1;
                 size_t match_start = pos + (size_t)found;
-                if (like_match_ci(pat + scan_pi, plen - scan_pi,
-                                  str + match_start + alen, slen - (match_start + alen),
-                                  has_esc, esc_bytes, esc_len)) {
-                    return 1;
-                }
+                int rc = like_match_ci_depth(pat + scan_pi, plen - scan_pi,
+                                             str + match_start + alen, slen - (match_start + alen),
+                                             has_esc, esc_bytes, esc_len, depth + 1);
+                if (rc != 0) return rc;
                 pos = match_start + utf8_char_len(str + match_start, slen - match_start);
             }
-            return 0;
+            return -1;
         }
 
         if (pc == '_') {
-            if (si >= slen) return 0;
+            if (si >= slen) return -1;
             si += utf8_char_len(str + si, slen - si);
             pi++;
             continue;
@@ -490,7 +577,7 @@ static int like_match_ci(
 
         /* Literal char */
         size_t clen = utf8_char_len(pat + pi, plen - pi);
-        if (si + clen > slen) return 0;
+        if (si + clen > slen) return -1;
         if (clen == 1) {
             if (ascii_lower(str[si]) != ascii_lower(pc)) return 0;
         } else {
@@ -501,6 +588,12 @@ static int like_match_ci(
     }
 
     return (si == slen) ? 1 : 0;
+}
+
+static int like_match_ci(const uint8_t *pat, size_t plen,
+                         const uint8_t *str, size_t slen,
+                         int has_esc, const uint8_t *esc_bytes, size_t esc_len) {
+    return like_match_ci_depth(pat, plen, str, slen, has_esc, esc_bytes, esc_len, 0) == 1 ? 1 : 0;
 }
 
 static void rubun_sqlite_like_func(sqlite3_context *ctx, int argc, sqlite3_value **argv) {

@@ -124,7 +124,13 @@ module ::Rails
       encoded = value.is_a?(String) ? value.dup.freeze : [Marshal.dump(value)]
       k = key.to_s
       s = shard_of(k)
-      @mutexes[s].synchronize { store_in_shard(@shards[s], k, [encoded, expires_at]) }
+      @mutexes[s].synchronize do
+        if method(:store_in_shard).arity == 4
+          store_in_shard(s, k, encoded, expires_at)
+        else
+          store_in_shard(@shards[s], k, [encoded, expires_at])
+        end
+      end
       value
     end
 
@@ -3001,7 +3007,7 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq({ a: "1" }, CgiIo.parse_cookies("a=1"), "W46 CgiIo.parse_cookies non-empty falls back")
 
   # W46-1: Universal probe hydration (no _rh_hydrate_specs + _before_type_cast mirror + custom init rejection + from_stmt + _rh_snapshot_from_row)
-  w46_probe_cls = Class.new(ActiveRecord::Base) do
+  w46_probe_cls = Object.const_set(:W46ProbedModel, Class.new(ActiveRecord::Base) do
     singleton_class.prepend(ActiveRecord::FromStmtInstrumentation)
     def self.name = "W46ProbedModel"
     def self.schema_columns = [:id, :name, :active, :score, :updated_at].freeze
@@ -3027,7 +3033,7 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     end
     def _attributes_snapshot = { "id" => @id, "name" => @name, "active" => @active, "score" => @score, "updated_at" => @updated_at_raw }
     attr_reader :id, :name, :active, :score, :score_before_type_cast, :updated_at_raw
-  end
+  end)
   pr1 = w46_probe_cls.from_stmt({ row: [42, "alpha", 1, 77, "2026-12-24 12:00:00"] })
   calls_after_first = w46_probe_cls.instance_variable_get(:@__from_stmt_calls)
   pr2 = w46_probe_cls.from_stmt({ row: [43, nil, 0, nil, nil] })
@@ -4710,7 +4716,8 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     module W58Views
       def self.fixed_leaf(label)
         buf = String.new
-        buf << "<span class=\"leaf\">"
+        buf << "<span"
+        buf << " class=\"leaf\">"
         buf << label.to_s
         buf << "</span>"
         buf
@@ -4771,6 +4778,20 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
           end
           io << "<li>#{acc}</li>"
           out << acc
+        end
+        io << "</ul>"
+        [out, io]
+      end
+
+      def self.readonly_nested_capture(items)
+        io = String.new
+        io << "<ul>"
+        out = []
+        items.each do |x|
+          base = x * 3
+          v = wrap { base + 1 }
+          io << "<li>#{v}</li>"
+          out << v
         end
         io << "</ul>"
         [out, io]
@@ -4840,18 +4861,17 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     expected_html = '<ul><li class="on">a:1</li><span class="leaf">ok</span><li>b:2</li><span class="leaf">ok</span><span class="leaf">ok</span></ul>'
     got_html = W58Views.nested_list(["a", "b", nil])
     checks << [:w58_into_parity, got_html == expected_html]
-    # Zero intermediate String allocations when streaming 50 items into pre-sized buffer!
+    # Zero intermediate String allocations when streaming 50 items into owned view buffer (`nested_list`)!
     items50 = (0...50).map { |i| "item#{i}".freeze }.freeze
-    buf_pre = String.new(capacity: 16_384)
-    W58Views.stream_into(buf_pre, items50) # warmup
-    buf_pre.clear
+    W58Views.nested_list(items50) # warmup
     GC.disable
     a0 = GC.stat(:total_allocated_objects)
-    W58Views.stream_into(buf_pre, items50)
+    res50 = W58Views.nested_list(items50)
     a1 = GC.stat(:total_allocated_objects)
     GC.enable
-    # Without *_into this allocates >= 50 intermediate Strings; with *_into it allocates 0 (or <= 2 for Fixnum#to_s if any).
-    checks << [:w58_into_zero_alloc, (a1 - a0) <= 5]
+    # Without *_into this allocates >= 100 intermediate Strings (50x kw_leaf + 50x fixed_leaf);
+    # with *_into it allocates only the single returned buffer (<= 5 objects total).
+    checks << [:w58_into_zero_alloc, (a1 - a0) <= 5 && res50.start_with?("<ul><li")]
     # Custom << receiver fallback (not an exact String)
     class CustomBuf58
       attr_reader :chunks, :frozen_flags
@@ -4865,8 +4885,10 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     W58Views.define_singleton_method(:kw_leaf) { |t, count: 0, active: false| "[PATCHED:#{t}:#{count}:#{active}]" }
     checks << [:w58_into_monkey_patch_deopt, W58Views.nested_list(["z"]) == '<ul>[PATCHED:z:1:true]<span class="leaf">ok</span></ul>']
 
-    # W58-3: nested_block_capture inside inlined loops + **kwrest escaping lambdas
-    checks << [:w58_sync_nested_aot, RubyVM::InstructionSequence.of(W58Closures.method(:sync_nested_capture)).nil?]
+    # W58-3: read-only nested_block_capture AOT + write-capturing arbitrary block safe fallback + **kwrest escaping lambdas
+    checks << [:w58_readonly_nested_aot, RubyVM::InstructionSequence.of(W58Closures.method(:readonly_nested_capture)).nil?]
+    ro_out, ro_html = W58Closures.readonly_nested_capture([1, 2, 4])
+    checks << [:w58_readonly_nested_val, ro_out == [4, 7, 13] && ro_html == "<ul><li>4</li><li>7</li><li>13</li></ul>"]
     sync_out, sync_html = W58Closures.sync_nested_capture([1, 2, 4])
     checks << [:w58_sync_nested_val, sync_out == [4, 7, 13] && sync_html == "<ul><li>4</li><li>7</li><li>13</li></ul>"]
     checks << [:w58_kwrest_aot, RubyVM::InstructionSequence.of(W58Closures.method(:escaping_kwrest_lambdas)).nil?]
