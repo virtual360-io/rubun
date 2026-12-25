@@ -232,6 +232,40 @@ pub(crate) unsafe fn install_own_hook(
     rubun_rt_protect_method(target, mid);
 }
 
+/// Wave 56: Same as `install_own_hook`, plus registers pure fixed-arity (`0..=4`)
+/// non-block/non-keyword C hooks in `rubun_mt` so AOT callsites dispatch directly
+/// via `RubunIC` without `rb_funcallv` / CRuby cfunc frame overhead.
+/// NEVER use on hooks that inspect `rb_block_given_p`, `rb_yield*`, `rb_keyword_given_p`,
+/// `rb_pass_called_keywords`, `call_orig_um_kw`, `rb_call_super`, or `initialize`.
+pub(crate) unsafe fn install_own_hook_fast(
+    target: VALUE,
+    define_on: VALUE,
+    is_singleton: bool,
+    is_private: bool,
+    name: &[u8],
+    fptr: *const c_void,
+    arity: c_int,
+    orig_slot: *mut VALUE,
+) {
+    let was_nil = nil_p(*orig_slot);
+    install_own_hook(target, define_on, is_singleton, is_private, name, fptr, arity, orig_slot);
+    if was_nil && !nil_p(*orig_slot) && arity >= 0 && arity <= 4 {
+        let mid = rb_intern(name.as_ptr() as *const c_char);
+        let vis: u8 = if is_private { 1 } else { 0 };
+        crate::core_rt::rubun_mt_put_ex(
+            target,
+            mid,
+            fptr as *mut c_void,
+            arity as i8,
+            0,
+            vis,
+            ptr::null_mut(),
+            0,
+        );
+        crate::core_rt::rubun_bump_id_epoch(mid);
+    }
+}
+
 /* ============================================================================
  * 1. Puma::Response#str_headers (Puma 6/7/8.0 6-arg & Puma 8.2+ 5-arg)
  * ============================================================================ */

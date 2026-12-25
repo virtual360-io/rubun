@@ -6171,7 +6171,122 @@ unsafe fn ka51_refresh_target_flags() {
     KA51_EPOCH = ep;
 }
 
-/// Wave 51: Fast receiverless `Kernel#Array(v)` intrinsic.
+static mut KA51_OBJ_EPOCH56: u64 = u64::MAX;
+static mut KA51_OBJ_LAST_CLS56: VALUE = 0;
+static mut KA51_OBJ_LAST_MODE56: u8 = 0;
+static mut KA51_OBJ_CACHE56: Option<std::collections::HashMap<VALUE, u8>> = None;
+static mut KA51_ID_RTM56: ID = 0;
+static mut KA51_IV_SEL_ALIASES56: ID = 0;
+
+unsafe extern "C" fn rubun_ka_obj_probe56(vc: VALUE) -> VALUE {
+    if rb_method_boundp(vc, rubun_id_to_ary, 0) != 0
+        || rb_method_boundp(vc, rubun_id_to_a, 0) != 0
+    {
+        return long2fix(0);
+    }
+    let rt_basic = rb_method_basic_definition_p(vc, rubun_id_respond_to_p) != 0;
+    let rtm_basic = rb_method_basic_definition_p(vc, KA51_ID_RTM56) != 0;
+    if rt_basic && rtm_basic {
+        return long2fix(1);
+    }
+    let id_ar = rb_intern(c"ActiveRecord".as_ptr());
+    if rb_const_defined_at(rb_cObject, id_ar) == 0 {
+        return long2fix(0);
+    }
+    let m_ar = rb_const_get_at(rb_cObject, id_ar);
+    let id_dsa = rb_intern(c"DynamicSelectedAliases".as_ptr());
+    if !rb_type_p(m_ar, RUBY_T_MODULE) || rb_const_defined_at(m_ar, id_dsa) == 0 {
+        return long2fix(0);
+    }
+    let m_dsa = rb_const_get_at(m_ar, id_dsa);
+    let id_im = rb_intern(c"instance_method".as_ptr());
+    let id_own = rb_intern(c"owner".as_ptr());
+    let rt_ok = if rt_basic {
+        true
+    } else {
+        let sym_rt = id2sym(rubun_id_respond_to_p);
+        let um = rb_funcallv(vc, id_im, 1, &sym_rt);
+        let own = rb_funcallv(um, id_own, 0, ptr::null());
+        own == rb_mKernel || own == m_dsa
+    };
+    if !rt_ok {
+        return long2fix(0);
+    }
+    let rtm_ok = if rtm_basic {
+        true
+    } else {
+        let sym_rtm = id2sym(KA51_ID_RTM56);
+        let um = rb_funcallv(vc, id_im, 1, &sym_rtm);
+        let own = rb_funcallv(um, id_own, 0, ptr::null());
+        own == rb_mKernel || own == m_dsa
+    };
+    long2fix(if rtm_ok { 2 } else { 0 })
+}
+
+#[inline]
+unsafe fn ka51_obj_is_plain_wrap56(v: VALUE) -> bool {
+    if KA51_ID_RTM56 == 0 {
+        KA51_ID_RTM56 = rb_intern(c"respond_to_missing?".as_ptr());
+        KA51_IV_SEL_ALIASES56 = rb_intern(c"@__selected_aliases".as_ptr());
+    }
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_to_ary))
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_to_a))
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_respond_to_p))
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(KA51_ID_RTM56));
+    let vc = rbasic_class(v);
+    let mode = if KA51_OBJ_EPOCH56 == ep && KA51_OBJ_LAST_CLS56 == vc {
+        KA51_OBJ_LAST_MODE56
+    } else {
+        if KA51_OBJ_EPOCH56 != ep {
+            if let Some(m) = KA51_OBJ_CACHE56.as_mut() {
+                m.clear();
+            }
+            KA51_OBJ_LAST_CLS56 = 0;
+            KA51_OBJ_LAST_MODE56 = 0;
+            KA51_OBJ_EPOCH56 = ep;
+        }
+        let map = KA51_OBJ_CACHE56.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(&m) = map.get(&vc) {
+            KA51_OBJ_LAST_CLS56 = vc;
+            KA51_OBJ_LAST_MODE56 = m;
+            m
+        } else {
+            if vc != rb_obj_class(v) || !rubun_is_permanent_class(vc) {
+                return false;
+            }
+            let mut state: c_int = 0;
+            let res = rb_protect(rubun_ka_obj_probe56, vc, &mut state);
+            let m = if state != 0 {
+                rb_set_errinfo(QNIL);
+                0
+            } else if fixnum_p(res) {
+                fix2long(res) as u8
+            } else {
+                0
+            };
+            if map.len() < 1024 {
+                rubun_gc_pin_class(vc);
+                map.insert(vc, m);
+                KA51_OBJ_LAST_CLS56 = vc;
+                KA51_OBJ_LAST_MODE56 = m;
+            }
+            m
+        }
+    };
+    match mode {
+        1 => true,
+        2 => nil_p(rubun_ivar_get_shape_fast(v, KA51_IV_SEL_ALIASES56)),
+        _ => false,
+    }
+}
+
+/// Wave 51 + Wave 56: Fast receiverless `Kernel#Array(v)` intrinsic.
 #[inline]
 pub unsafe fn rubun_kernel_array51(self_val: VALUE, v: VALUE) -> VALUE {
     if ka51_self_uses_stock_kernel_array(self_val) {
@@ -6188,6 +6303,9 @@ pub unsafe fn rubun_kernel_array51(self_val: VALUE, v: VALUE) -> VALUE {
             || (v == QTRUE && KA51_TRUE_OK)
             || (v == QFALSE && KA51_FALSE_OK)
         {
+            return rb_ary_new_from_values(1, &v);
+        }
+        if !special_const_p(v) && rb_type_p(v, RUBY_T_OBJECT) && ka51_obj_is_plain_wrap56(v) {
             return rb_ary_new_from_values(1, &v);
         }
     }

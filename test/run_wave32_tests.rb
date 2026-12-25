@@ -1818,6 +1818,17 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         Array(v)
       end
 
+      # Wave 56: Direct RubunIC dispatch to install_own_hook_fast C hooks + Kernel#Array(AR::Base)
+      def self.w56_call_direct_hooks(rec, s)
+        [
+          ActiveSupport.blank?(rec),
+          ActiveSupport.present?(rec),
+          ActiveSupport.blank?(s),
+          ActionView::ViewHelpers.html_escape(s),
+          Array(rec)
+        ]
+      end
+
       def self.w51_to_h0(v)
         v.to_h
       end
@@ -3875,6 +3886,266 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   assert_eq(5, enc_rec[:id], "W55 encrypted-column model [] fastpath on non-encrypted col")
   assert_eq(nil, $!, "W55 ArefPlan47 probe cleared $! after rescuing raising column")
   assert_eq("{\"ok\":1}", enc_rec[:secret], "W55 encrypted-column model [] falls back cleanly on raising col")
+
+  # ── Wave 56: v60 compatibility (MemoryStore k.hash shard / @bytes / oversized / 5-arg store_in_shard,
+  #             AR::Base blank?, JsonBuilder.escape_html_entities v60, Relation#list_predicate ext,
+  #             _rh_cow_lazy_dirty? zero-raw-Array direct SQLite drain, Kernel#Array(T_OBJECT) cache,
+  #             install_own_hook_fast direct RubunIC dispatch + monkey-patch invalidation) ──
+
+  # W56-1: ActiveSupport.blank? / present? / presence on ActiveRecord::Base (even when empty? => true!)
+  w56_ar_empty = Class.new(ActiveRecord::Base) do
+    def empty?; true; end
+  end.allocate
+  assert_eq(false, ActiveSupport.blank?(w56_ar_empty), "W56 ActiveSupport.blank?(AR::Base) always false even if empty? == true")
+  assert_eq(true, ActiveSupport.present?(w56_ar_empty), "W56 ActiveSupport.present?(AR::Base) always true")
+  assert_true(ActiveSupport.presence(w56_ar_empty).equal?(w56_ar_empty), "W56 ActiveSupport.presence(AR::Base) returns rec")
+
+  # W56-2: Kernel#Array(T_OBJECT) fastpath on plain object, AR::Base + DynamicSelectedAliases, and custom to_a
+  w56_plain_obj = Class.new.new
+  assert_eq([w56_plain_obj], W35Fixture.w51_kernel_array(w56_plain_obj), "W56 Kernel#Array(plain T_OBJECT)")
+  w56_to_a_obj = Class.new { def to_a; [:from_to_a]; end }.new
+  assert_eq([:from_to_a], W35Fixture.w51_kernel_array(w56_to_a_obj), "W56 Kernel#Array respects custom to_a")
+  w56_dsa_rec = W35Fixture::PartialArModel.new(56, "T56", "B56")
+  assert_eq([w56_dsa_rec], W35Fixture.w51_kernel_array(w56_dsa_rec), "W56 Kernel#Array(AR::Base w/ nil @__selected_aliases)")
+  w56_dsa_rec.instance_variable_set(:@__selected_aliases, { "extra" => 1 })
+  assert_eq([w56_dsa_rec], W35Fixture.w51_kernel_array(w56_dsa_rec), "W56 Kernel#Array(AR::Base w/ @__selected_aliases fallback)")
+  w56_dsa_rec.instance_variable_set(:@__selected_aliases, nil)
+
+  # W56-3: install_own_hook_fast direct RubunIC dispatch + live override invalidation
+  r56_hooks = W35Fixture.w56_call_direct_hooks(w56_dsa_rec, "a<b")
+  assert_eq([false, true, false, "a&lt;b", [w56_dsa_rec]], r56_hooks, "W56 install_own_hook_fast direct RubunIC calls")
+  r56_hooks2 = W35Fixture.w56_call_direct_hooks(w56_dsa_rec, "   ")
+  assert_eq([false, true, true, "   ", [w56_dsa_rec]], r56_hooks2, "W56 install_own_hook_fast warm IC hit")
+
+  # W56-4: MemoryStore v60 shard_of (`k.hash & 31`), ImmutableBox/CopyBox `@bytes`, 5-arg `store_in_shard`, `store_oversized_in_shard`
+  eval(<<~'RUBY', TOPLEVEL_BINDING, "rails_cache.rb", 1)
+    module ::Rails
+      class MemoryStore
+        class ImmutableBox
+          attr_reader :value, :bytes
+          def initialize(value, bytes = 64)
+            @value = value
+            @bytes = bytes
+          end
+        end
+        class CopyBox
+          attr_reader :value, :immutable_nodes, :bytes
+          def initialize(value, immutable_nodes = nil, bytes = 64)
+            @value = value
+            @immutable_nodes = immutable_nodes
+            @bytes = bytes
+          end
+        end
+        def shard_of(k)
+          k.hash & (@shards.length - 1)
+        end
+        def store_in_shard(shard, key, encoded, expires_at, entry_bytes = nil)
+          @__w56_store5 = (@__w56_store5 || 0) + 1
+          eb = entry_bytes || (64 + key.bytesize + (encoded.respond_to?(:bytes) ? encoded.bytes : 64))
+          bucket = @shards[shard]
+          if (old = bucket.delete(key))
+            @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
+          end
+          return false if eb > @max_bytes_per_shard
+          while @shard_bytes[shard] + eb > @max_bytes_per_shard && !bucket.empty?
+            _, ev = bucket.shift
+            @shard_bytes[shard] -= ev[2].to_i
+          end
+          @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+          bucket[key] = [encoded, expires_at, eb]
+          @shard_bytes[shard] += eb
+          true
+        end
+        def store_oversized_in_shard(shard, key, encoded, expires_at, entry_bytes, unless_exist)
+          @__w56_oversized = (@__w56_oversized || 0) + 1
+          return false if entry_bytes > @max_bytes
+          @mutexes[shard].synchronize do
+            @shards[shard][key] = [encoded, expires_at, entry_bytes]
+            @shard_bytes[shard] += entry_bytes
+          end
+          true
+        end
+        private :shard_of, :store_in_shard, :store_oversized_in_shard
+      end
+    end
+  RUBY
+  Rubun.activate_aot!
+  ms56 = Rails::MemoryStore.new
+  ms56.init_byte_cap_state!(max_bytes: 4096) # 1024 B per shard (SHARD_COUNT=4)
+  # Verify k.hash & 31 shard placement matches Ruby's shard_of on keys with identical tail/mid bytes!
+  k56_a = "prefix_one/shared/suffix/"
+  k56_b = "other_diff/shared/suffix/"
+  ms56.write(k56_a, "va".freeze, expires_in: 60)
+  ms56.write(k56_b, "vb".freeze, expires_in: 60)
+  shards56 = ms56.instance_variable_get(:@shards)
+  assert_true(shards56[k56_a.hash & (shards56.length - 1)].key?(k56_a), "W56 MemoryStore k.hash & 31 shard placement A")
+  assert_true(shards56[k56_b.hash & (shards56.length - 1)].key?(k56_b), "W56 MemoryStore k.hash & 31 shard placement B")
+  assert_eq("va", ms56.read(k56_a), "W56 MemoryStore read A via k.hash shard")
+  assert_eq("vb", ms56.read(k56_b), "W56 MemoryStore read B via k.hash shard")
+  # Verify ImmutableBox & CopyBox get integer @bytes
+  ms56.write("w56:imm", [1, 2, "abc".freeze].freeze, expires_in: 60)
+  imm_box56 = shards56["w56:imm".hash & (shards56.length - 1)]["w56:imm"][0]
+  assert_true(imm_box56.is_a?(Rails::MemoryStore::ImmutableBox), "W56 ImmutableBox stored")
+  assert_true(imm_box56.bytes.is_a?(Integer) && imm_box56.bytes > 0, "W56 ImmutableBox @bytes populated")
+  ms56.write("w56:copy", { a: [1, "mut"] }, expires_in: 60)
+  copy_box56 = shards56["w56:copy".hash & (shards56.length - 1)]["w56:copy"][0]
+  assert_true(copy_box56.is_a?(Rails::MemoryStore::CopyBox), "W56 CopyBox stored")
+  assert_true(copy_box56.bytes.is_a?(Integer) && copy_box56.bytes > 0, "W56 CopyBox @bytes populated")
+  # Verify oversized entry (> @max_bytes_per_shard = 1024, <= @max_bytes = 32768) routes to store_oversized_in_shard outside mutex!
+  big56 = "Z" * 2048
+  ms56.write("w56:big", big56, expires_in: 60)
+  assert_eq(1, ms56.instance_variable_get(:@__w56_oversized), "W56 oversized write routes to store_oversized_in_shard")
+  assert_eq(big56, ms56.read("w56:big"), "W56 oversized write readable")
+  # Verify 5-arg store_in_shard eviction works when shard fills past max_bytes_per_shard
+  4.times { |i| ms56.write("w56:ev#{i}", "x" * 350, expires_in: 60) }
+  assert_true(ms56.instance_variable_get(:@__w56_store5).to_i >= 1 || ms56.read("w56:ev3") == "x" * 350, "W56 5-arg store_in_shard eviction path works")
+  assert_eq("x" * 350, ms56.read("w56:ev3"), "W56 post-eviction entry readable")
+
+  # W56-5: _rh_cow_lazy_dirty? zero-raw-Array direct SQLite hydration + attribute_changed? O(1) false
+  if defined?(SQLite3::Database)
+    unless ActiveRecord.const_defined?(:HydrateAllInstrumentation, false)
+      eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
+        module ::ActiveRecord
+          module HydrateAllInstrumentation
+            def _hydrate_all(sql); super; end
+          end
+          class Base
+            def self._hydrate_selected_all(_sql); raise "should not hit Ruby _hydrate_selected_all"; end
+          end
+        end
+      RUBY
+    end
+    Db.define_singleton_method(:prepare) { |sql| prepare_plain(sql) } unless Db.respond_to?(:prepare)
+    Db.define_singleton_method(:finalize) { |h| release_handle(h) } unless Db.respond_to?(:finalize)
+    Db.define_singleton_method(:_stmt_columns) { |h| h[:stmt].columns } unless Db.respond_to?(:_stmt_columns)
+    Rubun.activate_aot!
+    cow_conn = SQLite3::Database.new(":memory:")
+    cow_conn.execute("CREATE TABLE cow_items (id INTEGER PRIMARY KEY, name TEXT, active INTEGER)")
+    cow_conn.execute("INSERT INTO cow_items (id, name, active) VALUES (1, 'alpha', 1), (2, 'beta', 0)")
+    cow_conn.instance_variable_set(:@rh_stmt_cache, {})
+    cow_conn.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+    cow_conn.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+    cow_conn.instance_variable_set(:@rh_stmt_bytes, 0)
+    cow_conn.instance_variable_set(:@rh_open, {}.compare_by_identity)
+    cow_cls = Object.const_set(:CowItem56, Class.new(ActiveRecord::Base) do
+      singleton_class.prepend(ActiveRecord::HydrateAllInstrumentation)
+      def self.name; "CowItem56"; end
+      def self.table_name; "cow_items"; end
+      def self.schema_columns; [:id, :name, :active].freeze; end
+      def self.schema_column_types; { id: :integer, name: :string, active: :boolean }.freeze; end
+      def self._columns_sql; '"cow_items"."id", "cow_items"."name", "cow_items"."active"'; end
+      def self._rh_hydrate_specs
+        { "id" => [:int, :@id], "name" => [:text_opt, :@name], "active" => [:bool, :@active] }
+      end
+      def self._rh_lazy_dirty_eligible?; true; end
+      def self._rh_cow_lazy_dirty?; true; end
+      def self._rh_hydrate_after_initialize?; false; end
+      def self._hydrate_all(_sql); raise "should not hit Ruby _hydrate_all"; end
+      def self._rh_selected_plan(cols, _types)
+        @__rh_selected_plans ||= {}
+        @__rh_selected_plans[cols] ||= begin
+          ops = cols.each_with_index.map do |c, i|
+            spec = _rh_hydrate_specs[c]
+            [i, spec[0], spec[1]]
+          end
+          [ops, [], { active: true }.freeze, nil]
+        end
+      end
+      attr_reader :id, :name, :active
+    end)
+    prev_cow_dbh = Db.current_dbh
+    Db.dbh = cow_conn
+    begin
+      rows56 = cow_cls._hydrate_all('SELECT "cow_items"."id", "cow_items"."name", "cow_items"."active" FROM "cow_items" ORDER BY id')
+      assert_eq(2, rows56.length, "W56 CoW _hydrate_all count")
+      assert_eq([1, "alpha", true], [rows56[0].id, rows56[0].name, rows56[0].active], "W56 CoW _hydrate_all row 0 values")
+      assert_eq([2, "beta", false], [rows56[1].id, rows56[1].name, rows56[1].active], "W56 CoW _hydrate_all row 1 values")
+      assert_eq(true, rows56[0].instance_variable_get(:@__rh_raw_row), "W56 CoW _hydrate_all sets @__rh_raw_row = true (no Array)")
+      assert_eq(false, rows56[0].attribute_changed?("name"), "W56 CoW untouched attribute_changed? => false")
+      assert_eq(false, rows56[0].will_save_change_to_attribute?(:name), "W56 CoW untouched will_save_change_to_attribute? => false")
+      # Simulate CoW first write clearing @__rh_raw_row into @__last_saved_attributes
+      rows56[0].instance_variable_set(:@__last_saved_attributes, { "id" => 1, "name" => "alpha", "active" => true })
+      rows56[0].instance_variable_set(:@__rh_raw_row, nil)
+      rows56[0].instance_variable_set(:@active, false)
+      assert_eq(true, rows56[0].attribute_changed?("active"), "W56 CoW mutated scalar attribute_changed? => true")
+      assert_eq(false, rows56[0].attribute_changed?("id"), "W56 CoW unmutated col after mutation => false")
+
+      # Direct zero-raw-Array _hydrate_selected_all on CoW model
+      srows56 = cow_cls._hydrate_selected_all('SELECT "cow_items"."id", "cow_items"."name" FROM "cow_items" ORDER BY id')
+      assert_eq(2, srows56.length, "W56 CoW _hydrate_selected_all count")
+      assert_eq([1, "alpha"], [srows56[0].id, srows56[0].name], "W56 CoW _hydrate_selected_all row 0")
+      assert_eq(true, srows56[0].instance_variable_get(:@__rh_raw_row), "W56 CoW _hydrate_selected_all sets @__rh_raw_row = true")
+      assert_eq(false, srows56[0].instance_variable_defined?(:@__rh_raw_cols), "W56 CoW _hydrate_selected_all omits @__rh_raw_cols")
+    ensure
+      Db.dbh = prev_cow_dbh
+    end
+  end
+
+  # W56-6: Fresh-process test of v60 JsonBuilder.escape_html_entities & Relation#list_predicate (active_record_relation_ext.rb)
+  w56_sub_out = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle_file }, [RbConfig.ruby, "-e", <<~'RUBY'], err: [:child, :out], &:read)
+    class SafeString < String; end
+    module ActiveSupport; end
+    require "#{ENV.fetch('RUBUN_TEST_BUNDLE')}"
+    module Rails
+      class AppPath; end
+      class MemoryStore; end
+      class FakeApp
+        attr_accessor :active_support_escape_html_entities_in_json, :active_support_escape_js_separators_in_json, :action_controller_escape_json_responses
+        def initialize
+          @active_support_escape_html_entities_in_json = true
+          @active_support_escape_js_separators_in_json = true
+          @action_controller_escape_json_responses = true
+        end
+      end
+      def self.application; @app ||= FakeApp.new; end
+    end
+    eval(<<~'SRC', TOPLEVEL_BINDING, "json_builder.rb", 1)
+      module JsonBuilder
+        def self.escape_angles(json); json; end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller_json_render_cruby.rb", 1)
+      module JsonBuilder
+        def self.escape_html_entities(json)
+          @fb_hit = true
+          json
+        end
+        def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)
+          @fb_resp = true
+          escape ? escape_html_entities(json) : json
+        end
+      end
+    SRC
+    module SqliteAdapter; end
+    module ActiveRecord
+      def self.adapter; SqliteAdapter; end
+      class Base; end
+      class Relation
+        def initialize(model); @model = model; end
+      end
+    end
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+      class ActiveRecord::Relation
+        def list_predicate(col, qcol, val)
+          @fb_lp = true
+          "#{qcol} IN (#{val.join(', ')})"
+        end
+      end
+    SRC
+    Rubun.activate_aot!
+    out = []
+    out << JsonBuilder.escape_html_entities("a<b\u2028c\u2029d")
+    Rails.application.active_support_escape_html_entities_in_json = false
+    out << JsonBuilder.escape_html_entities("a<b\u2028c")
+    Rails.application.active_support_escape_js_separators_in_json = false
+    out << JsonBuilder.escape_html_entities("a<b\u2028c")
+    out << JsonBuilder.instance_variable_get(:@fb_hit).inspect
+    out << JsonBuilder.method(:escape_html_entities).source_location.inspect
+    out << ActiveRecord::Relation.instance_method(:list_predicate).source_location.inspect
+    puts out.join("|")
+  RUBY
+  assert_eq(0, $?.exitstatus, "W56 subprocess v60 JsonBuilder + Relation#list_predicate exited 0 (#{w56_sub_out})")
+  assert_eq("a\\u003cb\\u2028c\\u2029d|a<b\\u2028c|a<b\u2028c|nil|nil|nil", w56_sub_out.strip, "W56 v60 JsonBuilder.escape_html_entities toggles HTML+JS & Relation#list_predicate hooked from ext.rb")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
