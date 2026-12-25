@@ -305,7 +305,15 @@ impl<'a> Sema<'a> {
         }
     }
 
-    pub fn analyze(mut self) -> Self {
+    pub fn analyze(self) -> Self {
+        self.analyze_with_yjit(&[], false)
+    }
+
+    pub fn analyze_with_yjit(
+        mut self,
+        erb_call_names: &[String],
+        prune_unreachable: bool,
+    ) -> Self {
         for f in self.files {
             let root = f.result.node();
             self.walk_top(f.id, &root, &[], &[], false, Visibility::Public, false);
@@ -320,7 +328,7 @@ impl<'a> Sema<'a> {
             }
             self.classify_dual_entry();
         }
-        self.compute_yjit_reachability(&[], false);
+        self.compute_yjit_reachability(erb_call_names, prune_unreachable);
         self
     }
 

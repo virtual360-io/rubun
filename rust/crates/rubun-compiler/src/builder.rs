@@ -687,9 +687,8 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
             } else {
                 &empty_schema_columns
             };
-            let mut sema = Sema::new_with_hints(&files, patch, app_hints).analyze();
-            if patch && (!views.is_empty() || cfg.yjit_only) {
-                let mut erb_names: Vec<String> = Vec::new();
+            let mut erb_names: Vec<String> = Vec::new();
+            if patch && !views.is_empty() {
                 for v in &views {
                     struct ErbCallCollector<'s>(&'s mut Vec<String>);
                     impl<'pr, 's> ruby_prism::Visit<'pr> for ErbCallCollector<'s> {
@@ -707,8 +706,9 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
                     let mut c = ErbCallCollector(&mut erb_names);
                     ruby_prism::Visit::visit(&mut c, &v.result.node());
                 }
-                sema.compute_yjit_reachability(&erb_names, cfg.yjit_only);
             }
+            let sema = Sema::new_with_hints(&files, patch, app_hints)
+                .analyze_with_yjit(&erb_names, patch && cfg.yjit_only);
             let codegen_start = Instant::now();
             let prefix =
                 key.map(|key| format!("gem_{}", crate::ast_util::fnv1a_hex(&[key.as_bytes()])));

@@ -4238,7 +4238,7 @@ pub unsafe fn rubun_to_ary_for_masgn(v: VALUE) -> VALUE {
 /// Wave 50 (P1): Zero-allocation keyword extraction when there is no `**kwrest`.
 /// Reads directly via `rb_hash_lookup2` without mutating or duping `kw_hash`, and
 /// only falls back to `rb_get_kwargs(rb_hash_dup(kw_hash), ...)` on ArgumentError.
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_extract_kwargs_no_rest(
     kw_hash: VALUE,
     ids: *const ID,
@@ -5583,7 +5583,7 @@ fn slice_eq_ci50(a: &[u8], b: &[u8]) -> bool {
 
 /// Fused single-pass `str[.to_s].split(sep)[.map(&:strip|downcase)][.reject(&:empty?|blank?)|select(&:present?)][.uniq]`
 /// Zero intermediate Ruby Arrays, Hashes, or dropped Strings. Returns `QUNDEF` on any edge case.
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_str_split_pipeline50(v: VALUE, sep: u8, flags: u32) -> VALUE {
     if rubun_str_ops_clean == 0 {
         return QUNDEF;
@@ -5815,7 +5815,7 @@ pub unsafe fn rubun_str_split_pipeline50(v: VALUE, sep: u8, flags: u32) -> VALUE
 }
 
 /// Wave 50 (P4): Fast exact `Hash#slice(k1, ..., kn)` avoiding Ruby vararg dispatch.
-#[inline]
+#[inline(never)]
 pub unsafe fn rubun_hash_slice50(recv: VALUE, keys: *const VALUE, n: c_int) -> VALUE {
     if ID_PIPE_SLICE50 == 0 {
         ID_PIPE_SLICE50 = rb_intern(c"slice".as_ptr());
