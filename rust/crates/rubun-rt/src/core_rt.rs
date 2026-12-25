@@ -1549,6 +1549,12 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+        if a == -5 {
+            if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
+                return rstruct_get(recv, (*ic).ivar_id as isize);
+            }
+            return rubun_ic_call0_slow(ic, recv, id);
+        }
     }
     rubun_ic_call0_miss(ic, recv, id, rk, ep)
 }
@@ -5325,6 +5331,18 @@ pub unsafe fn rubun_thread_current(recv: VALUE) -> VALUE {
 #[inline]
 pub unsafe fn rubun_lshift_cstr<const FROZEN: bool>(recv: VALUE, lit: *const u8, len: isize, lit_val: VALUE) -> VALUE {
     if exact_str_p(recv) && !obj_frozen(recv) {
+        let enc = string_encoding_index(recv);
+        if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            let b = std::slice::from_raw_parts(lit, len as usize);
+            if b.is_ascii() {
+                crate::erb_rt::rubun_erb_cat_lit(recv, lit as *const c_char, len as c_long, 1);
+                return recv;
+            }
+            if std::str::from_utf8(b).is_ok() {
+                crate::erb_rt::rubun_erb_cat_lit(recv, lit as *const c_char, len as c_long, 0);
+                return recv;
+            }
+        }
         return rb_str_cat(recv, lit as *const c_char, len as c_long);
     }
     if exact_ary_p(recv) && !obj_frozen(recv) {

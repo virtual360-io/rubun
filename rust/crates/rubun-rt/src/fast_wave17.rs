@@ -213,11 +213,151 @@ impl Drop for PooledCipherCtx {
     }
 }
 
+struct HmacKey32Cache57 {
+    valid: bool,
+    key: [u8; 32],
+    ipad_state: [u32; 8],
+    opad_state: [u32; 8],
+}
+
+struct CsrfSecretCache57 {
+    valid: bool,
+    encoded_len: usize,
+    encoded: [u8; 64],
+    raw: [u8; 32],
+}
+
 thread_local! {
     static TL_CIPHER_CTX: RefCell<PooledCipherCtx> = RefCell::new(PooledCipherCtx(ptr::null_mut()));
     static TL_SCRATCH_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
     static TL_SCRATCH_BUF2: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
     static TL_CACHE_KEY_BUF: RefCell<String> = RefCell::new(String::with_capacity(256));
+    static TL_HMAC_KEY32: RefCell<HmacKey32Cache57> = const {
+        RefCell::new(HmacKey32Cache57 {
+            valid: false,
+            key: [0u8; 32],
+            ipad_state: [0u32; 8],
+            opad_state: [0u32; 8],
+        })
+    };
+    static TL_CSRF_SECRET: RefCell<CsrfSecretCache57> = const {
+        RefCell::new(CsrfSecretCache57 {
+            valid: false,
+            encoded_len: 0,
+            encoded: [0u8; 64],
+            raw: [0u8; 32],
+        })
+    };
+}
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+#[inline]
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        let j = i * 4;
+        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+#[inline]
+fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, msg: &[u8]) -> [u8; 32] {
+    let mut off = 0usize;
+    let len = msg.len();
+    while off + 64 <= len {
+        let blk: &[u8; 64] = msg[off..off + 64].try_into().unwrap();
+        sha256_compress(&mut state, blk);
+        off += 64;
+    }
+    let rem = len - off;
+    let mut last = [0u8; 64];
+    last[..rem].copy_from_slice(&msg[off..]);
+    last[rem] = 0x80;
+    if rem >= 56 {
+        sha256_compress(&mut state, &last);
+        last = [0u8; 64];
+    }
+    let bit_len = (prefix_bytes + (len as u64)).wrapping_mul(8);
+    last[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut state, &last);
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
+    }
+    out
+}
+
+/// Precomputed-key pure-Rust HMAC-SHA256 for 32-byte keys (zero mallocs, zero FFI,
+/// and 2x fewer SHA-256 compressions when the same session secret signs many forms).
+#[inline]
+fn hmac_sha256_key32_cached(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let (ipad_state, opad_state) = TL_HMAC_KEY32.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if !c.valid || c.key != *key {
+            let mut ipad = [0x36u8; 64];
+            let mut opad = [0x5cu8; 64];
+            for i in 0..32 {
+                ipad[i] ^= key[i];
+                opad[i] ^= key[i];
+            }
+            let mut ist = SHA256_H0;
+            let mut ost = SHA256_H0;
+            sha256_compress(&mut ist, &ipad);
+            sha256_compress(&mut ost, &opad);
+            c.key = *key;
+            c.ipad_state = ist;
+            c.opad_state = ost;
+            c.valid = true;
+        }
+        (c.ipad_state, c.opad_state)
+    });
+    let inner = sha256_finish_from(ipad_state, 64, msg);
+    sha256_finish_from(opad_state, 64, &inner)
 }
 
 #[inline]
@@ -1084,6 +1224,19 @@ unsafe extern "C" fn rubun_ac_jr_emit(self_val: VALUE, val: VALUE) -> VALUE {
         return r;
     }
     rb_funcallv(self_val, ID_ORIG_AC_JR_EMIT, 1, &val)
+}
+
+static mut ID_ORIG_AC_JR_BODY57: ID = 0;
+
+unsafe extern "C" fn rubun_ac_jr_body57(argc: c_int, argv: *mut VALUE, self_val: VALUE) -> VALUE {
+    if rb_keyword_given_p() == 0 && (argc == 1 || argc == 2) {
+        let val = *argv;
+        if !special_const_p(val) && rb_type_p(val, RUBY_T_STRING) {
+            return val;
+        }
+        return rubun_ac_jr_encode(argc, argv, self_val);
+    }
+    rb_funcall_passing_block_kw(self_val, ID_ORIG_AC_JR_BODY57, argc, argv, rb_pass_called_keywords())
 }
 
 /* ============================================================================
@@ -2780,6 +2933,33 @@ unsafe extern "C" fn rubun_me_encrypt(
     rb_funcallv(self_val, ID_ORIG_ME_ENCRYPT, 4, av.as_ptr())
 }
 
+static mut M_AT_W17: VALUE = QNIL;
+static mut SC_AT_W17: VALUE = QNIL;
+static mut AT_MASKED_FOR_EP57: u64 = u64::MAX;
+static mut AT_MASKED_EP57: u64 = u64::MAX;
+static mut AT_SECRET_BYTES_EP57: u64 = u64::MAX;
+static mut AT_ACTION_PATH_EP57: u64 = u64::MAX;
+static mut ID_AT_MASKED57: ID = 0;
+static mut ID_AT_MASKED_FOR57: ID = 0;
+
+#[inline]
+fn b64url_encode_64_nopad57(src: &[u8; 64], dst: &mut [u8; 86]) {
+    let mut o = 0usize;
+    let mut i = 0usize;
+    while i < 63 {
+        let v = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8) | (src[i + 2] as u32);
+        dst[o] = B64_URL[((v >> 18) & 0x3f) as usize];
+        dst[o + 1] = B64_URL[((v >> 12) & 0x3f) as usize];
+        dst[o + 2] = B64_URL[((v >> 6) & 0x3f) as usize];
+        dst[o + 3] = B64_URL[(v & 0x3f) as usize];
+        o += 4;
+        i += 3;
+    }
+    let v = (src[63] as u32) << 16;
+    dst[84] = B64_URL[((v >> 18) & 0x3f) as usize];
+    dst[85] = B64_URL[((v >> 12) & 0x3f) as usize];
+}
+
 #[inline]
 unsafe fn mask_raw_32_token(raw_bytes: &[u8]) -> Option<VALUE> {
     if raw_bytes.len() != 32 {
@@ -2794,9 +2974,76 @@ unsafe fn mask_raw_32_token(raw_bytes: &[u8]) -> Option<VALUE> {
         let b = ptr::read_unaligned(raw_bytes.as_ptr().add(w * 8) as *const u64);
         ptr::write_unaligned(masked.as_mut_ptr().add(32 + w * 8) as *mut u64, a ^ b);
     }
-    let mut out = Vec::with_capacity(86);
-    b64_encode_into(&masked, B64_URL, false, &mut out);
-    Some(rb_usascii_str_new(out.as_ptr() as *const c_char, out.len() as c_long))
+    let mut out = [0u8; 86];
+    b64url_encode_64_nopad57(&masked, &mut out);
+    Some(rb_usascii_str_new(out.as_ptr() as *const c_char, 86))
+}
+
+#[inline]
+unsafe fn at_secret_bytes_32_fast57(self_val: VALUE, raw_b64: VALUE) -> Option<[u8; 32]> {
+    let blen = rstring_len(raw_b64) as usize;
+    let sb_stock = !nil_p(SC_AT_W17)
+        && AT_SECRET_BYTES_EP57 != u64::MAX
+        && rubun_epoch_for_id(ID_AT_SECRET_BYTES) == AT_SECRET_BYTES_EP57;
+    if sb_stock && blen > 0 && blen <= 64 {
+        let b = std::slice::from_raw_parts(rstring_ptr(raw_b64), blen);
+        let hit = TL_CSRF_SECRET.with(|cell| {
+            let c = cell.borrow();
+            if c.valid && c.encoded_len == blen && &c.encoded[..blen] == b {
+                Some(c.raw)
+            } else {
+                None
+            }
+        });
+        if let Some(k) = hit {
+            return Some(k);
+        }
+    }
+    let raw = rb_funcallv(self_val, ID_AT_SECRET_BYTES, 1, &raw_b64);
+    if !exact_str_p(raw) || rstring_len(raw) != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    ptr::copy_nonoverlapping(rstring_ptr(raw), key.as_mut_ptr(), 32);
+    if sb_stock && blen > 0 && blen <= 64 {
+        let b = std::slice::from_raw_parts(rstring_ptr(raw_b64), blen);
+        TL_CSRF_SECRET.with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.encoded[..blen].copy_from_slice(b);
+            c.encoded_len = blen;
+            c.raw = key;
+            c.valid = true;
+        });
+    }
+    Some(key)
+}
+
+#[inline]
+unsafe fn at_action_path_slice_fast57<'a>(action_bytes: &'a [u8]) -> Option<&'a [u8]> {
+    if nil_p(SC_AT_W17)
+        || AT_ACTION_PATH_EP57 == u64::MAX
+        || rubun_epoch_for_id(ID_AT_ACTION_PATH) != AT_ACTION_PATH_EP57
+    {
+        return None;
+    }
+    if action_bytes.is_empty() {
+        return Some(b"");
+    }
+    // Fast path for absolute paths starting with '/' (not protocol-relative "//")
+    if action_bytes[0] == b'/' && !(action_bytes.len() >= 2 && action_bytes[1] == b'/') {
+        let mut end = action_bytes.len();
+        for (i, &c) in action_bytes.iter().enumerate() {
+            if c == b'?' || c == b'#' {
+                end = i;
+                break;
+            }
+        }
+        if end > 0 && action_bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        return Some(&action_bytes[..end]);
+    }
+    None
 }
 
 unsafe extern "C" fn rubun_at_masked(self_val: VALUE) -> VALUE {
@@ -2805,15 +3052,12 @@ unsafe extern "C" fn rubun_at_masked(self_val: VALUE) -> VALUE {
         if rstring_len(raw_b64) == 0 {
             return FSTR_EMPTY;
         }
-        let raw = rb_funcallv(self_val, ID_AT_SECRET_BYTES, 1, &raw_b64);
-        if exact_str_p(raw) {
-            if rstring_len(raw) != 32 {
-                return FSTR_EMPTY;
-            }
-            let rb = std::slice::from_raw_parts(rstring_ptr(raw), 32);
-            if let Some(tok) = mask_raw_32_token(rb) {
+        if let Some(key) = at_secret_bytes_32_fast57(self_val, raw_b64) {
+            if let Some(tok) = mask_raw_32_token(&key) {
                 return tok;
             }
+        } else {
+            return FSTR_EMPTY;
         }
     }
     rb_funcallv(UM_ORIG_AT_MASKED, ID_BIND_CALL, 1, &self_val)
@@ -2826,17 +3070,22 @@ unsafe extern "C" fn rubun_at_masked_for(self_val: VALUE, action_v: VALUE, metho
             if rstring_len(raw_b64) == 0 {
                 return FSTR_EMPTY;
             }
-            let raw = rb_funcallv(self_val, ID_AT_SECRET_BYTES, 1, &raw_b64);
-            if exact_str_p(raw) {
-                if rstring_len(raw) != 32 {
-                    return FSTR_EMPTY;
-                }
-                let ap_v = rb_funcallv(self_val, ID_AT_ACTION_PATH, 1, &action_v);
-                if exact_str_p(ap_v) {
-                    let apb = std::slice::from_raw_parts(rstring_ptr(ap_v), rstring_len(ap_v) as usize);
-                    let mb = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
-                    let rb = std::slice::from_raw_parts(rstring_ptr(raw), 32);
-                    let dig_opt = TL_SCRATCH_BUF.with(|cell| {
+            let Some(key) = at_secret_bytes_32_fast57(self_val, raw_b64) else {
+                return FSTR_EMPTY;
+            };
+            let act_b = std::slice::from_raw_parts(rstring_ptr(action_v), rstring_len(action_v) as usize);
+            let mb = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
+            let dig_opt = if let Some(apb) = at_action_path_slice_fast57(act_b) {
+                if apb.len() + 1 + mb.len() <= 256 {
+                    let mut mstack = [0u8; 256];
+                    mstack[..apb.len()].copy_from_slice(apb);
+                    mstack[apb.len()] = b'#';
+                    for (i, &c) in mb.iter().enumerate() {
+                        mstack[apb.len() + 1 + i] = c.to_ascii_lowercase();
+                    }
+                    Some(hmac_sha256_key32_cached(&key, &mstack[..apb.len() + 1 + mb.len()]))
+                } else {
+                    TL_SCRATCH_BUF.with(|cell| {
                         let mut msg = cell.borrow_mut();
                         msg.clear();
                         msg.extend_from_slice(apb);
@@ -2844,19 +3093,66 @@ unsafe extern "C" fn rubun_at_masked_for(self_val: VALUE, action_v: VALUE, metho
                         for &c in mb {
                             msg.push(c.to_ascii_lowercase());
                         }
-                        hmac_raw(true, rb, &msg)
-                    });
-                    if let Some((32, dig)) = dig_opt {
-                        if let Some(tok) = mask_raw_32_token(&dig) {
-                            return tok;
+                        Some(hmac_sha256_key32_cached(&key, &msg))
+                    })
+                }
+            } else {
+                let ap_v = rb_funcallv(self_val, ID_AT_ACTION_PATH, 1, &action_v);
+                if exact_str_p(ap_v) {
+                    let apb = std::slice::from_raw_parts(rstring_ptr(ap_v), rstring_len(ap_v) as usize);
+                    let mb2 = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
+                    TL_SCRATCH_BUF.with(|cell| {
+                        let mut msg = cell.borrow_mut();
+                        msg.clear();
+                        msg.extend_from_slice(apb);
+                        msg.push(b'#');
+                        for &c in mb2 {
+                            msg.push(c.to_ascii_lowercase());
                         }
-                    }
+                        Some(hmac_sha256_key32_cached(&key, &msg))
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(dig) = dig_opt {
+                if let Some(tok) = mask_raw_32_token(&dig) {
+                    return tok;
                 }
             }
         }
     }
     let av = [self_val, action_v, method_v];
     rb_funcallv(UM_ORIG_AT_MASKED_FOR, ID_BIND_CALL, 3, av.as_ptr())
+}
+
+#[inline]
+pub(crate) unsafe fn rubun_at_masked_for_direct57(action_v: VALUE, method_v: VALUE) -> Option<VALUE> {
+    if !nil_p(M_AT_W17)
+        && AT_MASKED_FOR_EP57 != u64::MAX
+        && rubun_epoch_for_id(ID_AT_MASKED_FOR57) == AT_MASKED_FOR_EP57
+    {
+        return Some(rubun_at_masked_for(M_AT_W17, action_v, method_v));
+    }
+    None
+}
+
+#[inline]
+pub(crate) unsafe fn refresh_at_action_path_epoch57() {
+    if AT_ACTION_PATH_EP57 != u64::MAX && ID_AT_ACTION_PATH != 0 {
+        AT_ACTION_PATH_EP57 = rubun_epoch_for_id(ID_AT_ACTION_PATH);
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn rubun_at_masked_direct57() -> Option<VALUE> {
+    if !nil_p(M_AT_W17)
+        && AT_MASKED_EP57 != u64::MAX
+        && rubun_epoch_for_id(ID_AT_MASKED57) == AT_MASKED_EP57
+    {
+        return Some(rubun_at_masked(M_AT_W17));
+    }
+    None
 }
 
 /* ============================================================================
@@ -3226,6 +3522,13 @@ pub unsafe fn install() {
                 rb_define_singleton_method(m_jr, c"emit_json".as_ptr(), rubun_ac_jr_emit as *const c_void, 1);
                 rubun_rt_protect_method(sc_jr, id_emit);
             }
+            let id_body = rb_intern(c"body".as_ptr());
+            ID_ORIG_AC_JR_BODY57 = rb_intern(c"_rubun_orig_jr_body".as_ptr());
+            if rb_method_boundp(sc_jr, id_body, 0) != 0 && rb_method_boundp(sc_jr, ID_ORIG_AC_JR_BODY57, 0) == 0 {
+                rubun_alias_once(sc_jr, ID_ORIG_AC_JR_BODY57, id_body);
+                rb_define_singleton_method(m_jr, c"body".as_ptr(), rubun_ac_jr_body57 as *const c_void, -1);
+                rubun_rt_protect_method(sc_jr, id_body);
+            }
         }
 
         // HeaderStoreLookup (prepended on HeaderStore) + HeaderStore#[]/#[]=
@@ -3317,11 +3620,42 @@ pub unsafe fn install() {
         if const_ready(m_ac, id_at) {
             let m_at = rb_const_get_at(m_ac, id_at);
             let sc_at = rb_singleton_class(m_at);
+            if nil_p(M_AT_W17) {
+                M_AT_W17 = m_at;
+                rubun_gc_pin(M_AT_W17);
+                SC_AT_W17 = sc_at;
+                rubun_gc_pin(SC_AT_W17);
+            }
             let id_m = rb_intern(c"masked".as_ptr());
             let id_mf = rb_intern(c"masked_for".as_ptr());
+            ID_AT_MASKED57 = id_m;
+            ID_AT_MASKED_FOR57 = id_mf;
             ID_AT_ENSURE_TOK = rb_intern(c"ensure_session_token".as_ptr());
             ID_AT_SECRET_BYTES = rb_intern(c"secret_bytes".as_ptr());
             ID_AT_ACTION_PATH = rb_intern(c"action_path".as_ptr());
+            let id_im = rb_intern(c"instance_method".as_ptr());
+            let at_method_from_auth_rb = |mid: ID| -> bool {
+                if rb_method_boundp(sc_at, mid, 0) == 0 {
+                    return false;
+                }
+                let sym = id2sym(mid);
+                let um = rb_funcallv(sc_at, id_im, 1, &sym);
+                let loc = crate::patch_rt::rubun_raw_source_location(um);
+                if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+                    let pv = rarray_aref(loc, 0);
+                    if exact_str_p(pv) {
+                        let pb = std::slice::from_raw_parts(rstring_ptr(pv), rstring_len(pv) as usize);
+                        return pb.ends_with(b"authenticity_token.rb");
+                    }
+                }
+                false
+            };
+            if at_method_from_auth_rb(ID_AT_SECRET_BYTES) {
+                AT_SECRET_BYTES_EP57 = rubun_epoch_for_id(ID_AT_SECRET_BYTES);
+            }
+            if at_method_from_auth_rb(ID_AT_ACTION_PATH) {
+                AT_ACTION_PATH_EP57 = rubun_epoch_for_id(ID_AT_ACTION_PATH);
+            }
             if nil_p(UM_ORIG_AT_MASKED)
                 && rb_method_boundp(sc_at, id_m, 0) != 0
                 && rb_method_boundp(sc_at, ID_AT_ENSURE_TOK, 0) != 0
@@ -3332,6 +3666,7 @@ pub unsafe fn install() {
                     rubun_gc_pin(UM_ORIG_AT_MASKED);
                     rb_define_singleton_method(m_at, c"masked".as_ptr(), rubun_at_masked as *const c_void, 0);
                     rubun_rt_protect_method(sc_at, id_m);
+                    AT_MASKED_EP57 = rubun_epoch_for_id(id_m);
                 }
             }
             if nil_p(UM_ORIG_AT_MASKED_FOR)
@@ -3344,6 +3679,7 @@ pub unsafe fn install() {
                     rubun_gc_pin(UM_ORIG_AT_MASKED_FOR);
                     rb_define_singleton_method(m_at, c"masked_for".as_ptr(), rubun_at_masked_for as *const c_void, 2);
                     rubun_rt_protect_method(sc_at, id_mf);
+                    AT_MASKED_FOR_EP57 = rubun_epoch_for_id(id_mf);
                 }
             }
         }
@@ -3496,4 +3832,49 @@ pub unsafe fn install() {
     }
 
     rubun_installing = prev;
+}
+
+#[cfg(test)]
+mod tests_w57_hmac {
+    use super::*;
+
+    #[test]
+    fn test_hmac_sha256_key32_rfc4231_and_cache() {
+        // Test key = 32 bytes (0x00..0x1f), verify against standard SHA-256 HMAC.
+        let key1: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let msg1 = b"/boards/demo/cards#post";
+        // Reference HMAC-SHA256 computed via two-pass sha256_finish_from without cache
+        let ref_hmac = |k: &[u8; 32], m: &[u8]| -> [u8; 32] {
+            let mut ipad = [0x36u8; 64];
+            let mut opad = [0x5cu8; 64];
+            for i in 0..32 {
+                ipad[i] ^= k[i];
+                opad[i] ^= k[i];
+            }
+            let mut im = Vec::with_capacity(64 + m.len());
+            im.extend_from_slice(&ipad);
+            im.extend_from_slice(m);
+            let inner = sha256_finish_from(SHA256_H0, 0, &im);
+            let mut om = [0u8; 96];
+            om[..64].copy_from_slice(&opad);
+            om[64..].copy_from_slice(&inner);
+            sha256_finish_from(SHA256_H0, 0, &om)
+        };
+        // NIST SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        let abc = sha256_finish_from(SHA256_H0, 0, b"abc");
+        let mut hex = [0u8; 64];
+        bytes_to_hex(&abc, &mut hex);
+        assert_eq!(&hex, b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        // Verify cached HMAC on short, exact-56-byte boundary, and >64-byte messages
+        assert_eq!(hmac_sha256_key32_cached(&key1, msg1), ref_hmac(&key1, msg1));
+        let msg56 = [b'a'; 56];
+        assert_eq!(hmac_sha256_key32_cached(&key1, &msg56), ref_hmac(&key1, &msg56));
+        let msg130 = [b'z'; 130];
+        assert_eq!(hmac_sha256_key32_cached(&key1, &msg130), ref_hmac(&key1, &msg130));
+        // Switch key -> cache invalidates cleanly
+        let key2 = [0xabu8; 32];
+        assert_eq!(hmac_sha256_key32_cached(&key2, msg1), ref_hmac(&key2, msg1));
+        assert_eq!(hmac_sha256_key32_cached(&key1, msg1), ref_hmac(&key1, msg1));
+    }
 }

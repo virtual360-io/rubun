@@ -268,7 +268,36 @@ impl<'a> Codegen<'a> {
             } else {
                 None
             };
-            let val = self.emit_expr(ctx, &lvw.value());
+            // Wave 57: Pre-size ONLY the method's primary view buffer (`io = String.new`),
+            // avoiding 16 KiB allocations on tiny `content_for` scratch buffers.
+            let presized_val = self.method_info(ctx).and_then(|mi| {
+                if mi.view_buf_est_cap > 0 && mi.view_buf_var.as_deref() == Some(nm.as_str()) {
+                    let c = lvw.value().as_call_node()?;
+                    if cid_str(&c.name()) == "new" && c.arguments().is_none() && c.block().is_none() {
+                        let rnode = c.receiver()?;
+                        let is_str = rnode.as_constant_read_node().map_or(false, |cr| cid_str(&cr.name()) == "String")
+                            || rnode.as_constant_path_node().map_or(false, |cp| {
+                                cp.parent().is_none() && cp.name().map_or(false, |n| cid_str(&n) == "String")
+                            });
+                        if is_str {
+                            return Some((rnode, (mi.view_buf_est_cap.saturating_mul(2)).clamp(256, 16384)));
+                        }
+                    }
+                }
+                None
+            });
+            let val = if let Some((rnode, cap)) = presized_val {
+                let recv = self.emit_expr(ctx, &rnode);
+                let id_new = self.intern_id("new");
+                let vt = self.next_tmp();
+                let _ = writeln!(
+                    ctx.out,
+                    "    let {vt}: VALUE = if {recv} == rb_cString && rb_method_basic_definition_p(rb_singleton_class(rb_cString), {id_new}) != 0 {{ rb_str_buf_new({cap} as c_long) }} else {{ rb_funcallv({recv}, {id_new}, 0, core::ptr::null()) }};"
+                );
+                vt
+            } else {
+                self.emit_expr(ctx, &lvw.value())
+            };
             let t = self.next_tmp();
             let w = self.emit_lvar_write(ctx, &nm, &t);
             let _ = writeln!(ctx.out, "    let {}: VALUE = {}; {};", t, val, w);
@@ -3174,30 +3203,6 @@ impl<'a> Codegen<'a> {
                             format!("rubun_str_dup({})", recv)
                         }
                     }
-                    "new" => {
-                        let est = self.method_info(ctx).map_or(0, |mi| mi.view_buf_est_cap);
-                        if est > 0 {
-                            let is_str_const = node.receiver().map_or(false, |r| {
-                                r.as_constant_read_node()
-                                    .map_or(false, |cr| cid_str(&cr.name()) == "String")
-                                    || r.as_constant_path_node().map_or(false, |cp| {
-                                        cp.parent().is_none()
-                                            && cp.name().map_or(false, |n| cid_str(&n) == "String")
-                                    })
-                            });
-                            if is_str_const {
-                                let cap = (est.saturating_mul(2)).clamp(256, 16384);
-                                let id_new = self.intern_id("new");
-                                let t = self.next_tmp();
-                                let _ = writeln!(
-                                    ctx.out,
-                                    "    let {t}: VALUE = if {recv} == rb_cString && rb_method_basic_definition_p(rb_singleton_class(rb_cString), {id_new}) != 0 {{ rb_str_buf_new({cap} as c_long) }} else {{ rb_funcallv({recv}, {id_new}, 0, core::ptr::null()) }};"
-                                );
-                                return Some(t);
-                            }
-                        }
-                        return None;
-                    }
                     _ => return None,
                 };
                 Some(self.bind_tmp(ctx, &expr))
@@ -3848,17 +3853,15 @@ impl<'a> Codegen<'a> {
         if bytes.is_empty() {
             return;
         }
-        if bytes.iter().all(|&b| b < 0x80) {
-            let lit = Self::rs_bytes(bytes);
-            let _ = writeln!(
-                ctx.out,
-                "        rb_str_cat({recv}, {lit}.as_ptr() as *const c_char, {} as c_long);",
-                bytes.len()
-            );
-        } else {
-            let fstr = self.intern_fstr(bytes);
-            let _ = writeln!(ctx.out, "        rb_str_buf_append({recv}, {fstr});");
-        }
+        // Wave 57: Use coderange-preserving `rubun_erb_cat_lit` (identical to ERB AOT!)
+        // so `rb_str_cat` never resets ENC_CODERANGE to UNKNOWN -> eliminates O(N^2) coderange_scan!
+        let lit = Self::rs_bytes(bytes);
+        let is_ascii = if bytes.iter().all(|&b| b < 0x80) { 1 } else { 0 };
+        let _ = writeln!(
+            ctx.out,
+            "        rubun_erb_cat_lit({recv}, {lit}.as_ptr() as *const c_char, {} as c_long, {is_ascii});",
+            bytes.len()
+        );
     }
 
     fn try_emit_fused_html_escape(
@@ -3891,6 +3894,41 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(ctx.out, "        let _esc_{t}: VALUE = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
                 }
                 let _ = writeln!(ctx.out, "        rubun_lshift({recv}, _esc_{t})");
+                ctx.out.push_str("    };\n");
+                return Some(t);
+            }
+
+            // Form W57-A2: standalone `io << ActionView::ViewHelpers.tag_attr(key, val)` / `nested_tag_attr(key, val)`
+            if let Some((vh_rnode, key_node, val_node, is_nested)) = Self::extract_vh_tag_attr_call(&args[0]) {
+                let vh_rv = self.emit_expr(ctx, &vh_rnode);
+                let mid_attr = self.intern_id(if is_nested { "nested_tag_attr" } else { "tag_attr" });
+                let t = self.next_tmp();
+                if let Some((ksn, _)) = crate::sema::unwrap_str_lit(&key_node) {
+                    let kb = ksn.unescaped();
+                    if std::str::from_utf8(kb).is_ok() {
+                        let val_v = self.emit_expr(ctx, &val_node);
+                        let helper = if is_nested { "rubun_vh_nested_tag_attr_lit_append57" } else { "rubun_vh_tag_attr_lit_append57" };
+                        let kl = Self::rs_bytes(kb);
+                        let _ = writeln!(ctx.out, "    let {t}: VALUE = if {helper}({recv}, {vh_rv}, {kl}.as_ptr(), {}, {val_v}) != 0 {{", kb.len());
+                        let _ = writeln!(ctx.out, "        {recv}");
+                        let _ = writeln!(ctx.out, "    }} else {{");
+                        let _ = writeln!(ctx.out, "        let _ta_k_{t} = rb_utf8_str_new({kl}.as_ptr() as *const c_char, {} as c_long);", kb.len());
+                        let _ = writeln!(ctx.out, "        let _ta_av_{t}: [VALUE; 2] = [_ta_k_{t}, {val_v}];");
+                        let _ = writeln!(ctx.out, "        let _ta_s_{t} = rb_funcallv({vh_rv}, {mid_attr}, 2, _ta_av_{t}.as_ptr());");
+                        let _ = writeln!(ctx.out, "        rubun_lshift({recv}, _ta_s_{t})");
+                        ctx.out.push_str("    };\n");
+                        return Some(t);
+                    }
+                }
+                let key_v = self.emit_expr(ctx, &key_node);
+                let val_v = self.emit_expr(ctx, &val_node);
+                let helper = if is_nested { "rubun_vh_nested_tag_attr_append47" } else { "rubun_vh_tag_attr_append47" };
+                let _ = writeln!(ctx.out, "    let {t}: VALUE = if {helper}({recv}, {vh_rv}, {key_v}, {val_v}) != 0 {{");
+                let _ = writeln!(ctx.out, "        {recv}");
+                let _ = writeln!(ctx.out, "    }} else {{");
+                let _ = writeln!(ctx.out, "        let _ta_av_{t}: [VALUE; 2] = [{key_v}, {val_v}];");
+                let _ = writeln!(ctx.out, "        let _ta_s_{t} = rb_funcallv({vh_rv}, {mid_attr}, 2, _ta_av_{t}.as_ptr());");
+                let _ = writeln!(ctx.out, "        rubun_lshift({recv}, _ta_s_{t})");
                 ctx.out.push_str("    };\n");
                 return Some(t);
             }
@@ -3946,6 +3984,7 @@ impl<'a> Codegen<'a> {
                         Lit(Vec<u8>),
                         VhEscape { vh_rv: String, inner_v: String, had_to_s: bool },
                         VhTagAttr { vh_rv: String, key_v: String, val_v: String, is_nested: bool },
+                        VhTagAttrLit { vh_rv: String, key_bytes: Vec<u8>, val_v: String, is_nested: bool },
                         Expr(String),
                     }
                     let mut evaled: Vec<StreamPart> = Vec::with_capacity(parts.len());
@@ -3985,6 +4024,19 @@ impl<'a> Codegen<'a> {
                                         Self::extract_vh_tag_attr_call(&body_nodes[0])
                                     {
                                         let vh_rv = self.emit_expr(ctx, &vh_rnode);
+                                        if let Some((ksn, _)) = crate::sema::unwrap_str_lit(&key_node) {
+                                            let kb = ksn.unescaped();
+                                            if std::str::from_utf8(kb).is_ok() {
+                                                let val_v = self.emit_expr(ctx, &val_node);
+                                                evaled.push(StreamPart::VhTagAttrLit {
+                                                    vh_rv,
+                                                    key_bytes: kb.to_vec(),
+                                                    val_v,
+                                                    is_nested,
+                                                });
+                                                continue;
+                                            }
+                                        }
                                         let key_v = self.emit_expr(ctx, &key_node);
                                         let val_v = self.emit_expr(ctx, &val_node);
                                         evaled.push(StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested });
@@ -4024,6 +4076,17 @@ impl<'a> Codegen<'a> {
                                 let _ = writeln!(ctx.out, "            rubun_str_append_obj({recv}, _esc);");
                                 let _ = writeln!(ctx.out, "        }}");
                             }
+                            StreamPart::VhTagAttrLit { vh_rv, key_bytes, val_v, is_nested } => {
+                                let helper = if *is_nested { "rubun_vh_nested_tag_attr_lit_append57" } else { "rubun_vh_tag_attr_lit_append57" };
+                                let mid_attr = if *is_nested { &mid_nta } else { &mid_ta };
+                                let kl = Self::rs_bytes(key_bytes);
+                                let _ = writeln!(ctx.out, "        if {helper}({recv}, {vh_rv}, {kl}.as_ptr(), {}, {val_v}) == 0 {{", key_bytes.len());
+                                let _ = writeln!(ctx.out, "            let _ta_k = rb_utf8_str_new({kl}.as_ptr() as *const c_char, {} as c_long);", key_bytes.len());
+                                let _ = writeln!(ctx.out, "            let _ta_av: [VALUE; 2] = [_ta_k, {val_v}];");
+                                let _ = writeln!(ctx.out, "            let _ta_s = rb_funcallv({vh_rv}, {mid_attr}, 2, _ta_av.as_ptr());");
+                                let _ = writeln!(ctx.out, "            rubun_str_append_obj({recv}, _ta_s);");
+                                let _ = writeln!(ctx.out, "        }}");
+                            }
                             StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested } => {
                                 let helper = if *is_nested { "rubun_vh_nested_tag_attr_append47" } else { "rubun_vh_tag_attr_append47" };
                                 let mid_attr = if *is_nested { &mid_nta } else { &mid_ta };
@@ -4053,6 +4116,17 @@ impl<'a> Codegen<'a> {
                                     let _ = writeln!(ctx.out, "            let _esc = rb_funcallv({vh_rv}, {mid_he}, 1, &{inner_v});");
                                 }
                                 let _ = writeln!(ctx.out, "            rubun_str_append_obj(_is_{t}, _esc);");
+                                let _ = writeln!(ctx.out, "        }}");
+                            }
+                            StreamPart::VhTagAttrLit { vh_rv, key_bytes, val_v, is_nested } => {
+                                let helper = if *is_nested { "rubun_vh_nested_tag_attr_lit_append57" } else { "rubun_vh_tag_attr_lit_append57" };
+                                let mid_attr = if *is_nested { &mid_nta } else { &mid_ta };
+                                let kl = Self::rs_bytes(key_bytes);
+                                let _ = writeln!(ctx.out, "        if {helper}(_is_{t}, {vh_rv}, {kl}.as_ptr(), {}, {val_v}) == 0 {{", key_bytes.len());
+                                let _ = writeln!(ctx.out, "            let _ta_k = rb_utf8_str_new({kl}.as_ptr() as *const c_char, {} as c_long);", key_bytes.len());
+                                let _ = writeln!(ctx.out, "            let _ta_av: [VALUE; 2] = [_ta_k, {val_v}];");
+                                let _ = writeln!(ctx.out, "            let _ta_s = rb_funcallv({vh_rv}, {mid_attr}, 2, _ta_av.as_ptr());");
+                                let _ = writeln!(ctx.out, "            rubun_str_append_obj(_is_{t}, _ta_s);");
                                 let _ = writeln!(ctx.out, "        }}");
                             }
                             StreamPart::VhTagAttr { vh_rv, key_v, val_v, is_nested } => {
