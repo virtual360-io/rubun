@@ -1466,7 +1466,7 @@ Dir.mktmpdir("rubun_test_") do |dir|
         ob << "ok"
         ActiveSupport::IsolatedExecutionState[:rh_key] = 42
         c = PatchCalc.new(10)
-        dual_active = !RubyVM::InstructionSequence.of(PatchCalc.instance_method(:compute)).nil?
+        dual_active = !RubyVM::InstructionSequence.of(PatchSclassSvc.method(:summarize)).nil?
         srcloc_ok = PatchCalc.instance_method(:compute).source_location == [#{pb_rb_real.inspect}, 6] &&
                     c.method(:compute).source_location == [#{pb_rb_real.inspect}, 6]
         raise "bad source_location: \#{PatchCalc.instance_method(:compute).source_location.inspect}" unless srcloc_ok

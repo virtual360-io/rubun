@@ -93,6 +93,9 @@ pub struct MethodInfo<'a> {
     pub has_byte_loop_kernel: bool,
     pub view_stream_count: usize,
     pub needs_cfunc_frame: bool,
+    pub flat_ast_nodes: usize,
+    pub flat_ivar_writes: usize,
+    pub flat_branch_arms: usize,
 }
 
 pub struct AttrInfo {
@@ -250,6 +253,7 @@ pub struct Sema<'a> {
     pub aot_method_names: HashSet<String>,
     pub yarv_method_names: HashSet<String>,
     pub pure_aot_method_names: HashSet<String>,
+    pub ts_or_date_reader_names: HashSet<String>,
     pub struct_member_names: HashSet<String>,
     pub typed_aot_methods: HashSet<(String, bool, String)>,
     pub ruby2_keywords_methods: HashSet<(String, bool, String)>,
@@ -283,6 +287,7 @@ impl<'a> Sema<'a> {
             aot_method_names: HashSet::new(),
             yarv_method_names: HashSet::new(),
             pure_aot_method_names: HashSet::new(),
+            ts_or_date_reader_names: HashSet::new(),
             struct_member_names: HashSet::new(),
             typed_aot_methods: HashSet::new(),
             ruby2_keywords_methods: HashSet::new(),
@@ -356,6 +361,70 @@ impl<'a> Sema<'a> {
     }
 
     fn filter_unprofitable_glue(&mut self) {
+        // Pass 1 (Wave 49-7a + 49-6): Promote AR guarded-unloaded column readers,
+        // timestamp readers, and date readers to zero-frame NativeKernelMethods first
+        // so `ts_or_date_reader_names` is complete before scoring serializers/controllers.
+        for idx in 0..self.methods.len() {
+            if matches!(
+                self.methods[idx].arity_kind,
+                ArityKind::YarvFallback | ArityKind::MemoIvarReader
+            ) {
+                continue;
+            }
+            if self.methods[idx].hoist_guard_count > 0 || self.methods[idx].has_native_kernel {
+                continue;
+            }
+            if let Some(spec) = guarded_ivar_reader_spec(&self.methods[idx].def_node) {
+                if !spec.2 && spec.3.is_some() {
+                    match self.methods[idx].arity_kind {
+                        ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                        ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                        ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                        _ => {}
+                    }
+                    self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                    self.methods[idx].fixed_arity = 0;
+                    self.methods[idx].guarded_ivar_reader = Some(spec);
+                    self.methods[idx].dual_entry = DualEntry::None;
+                    self.methods[idx].has_native_kernel = true;
+                    self.stats.aot_memo_ivar += 1;
+                    continue;
+                }
+            }
+            if let Some(ts_spec) = timestamp_ivar_reader_spec(&self.methods[idx].def_node) {
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                    ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                    _ => {}
+                }
+                self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                self.methods[idx].fixed_arity = 0;
+                self.methods[idx].timestamp_ivar_reader = Some(ts_spec);
+                self.methods[idx].dual_entry = DualEntry::None;
+                self.methods[idx].has_native_kernel = true;
+                self.ts_or_date_reader_names.insert(self.methods[idx].name.clone());
+                self.stats.aot_memo_ivar += 1;
+                continue;
+            }
+            if let Some(d_spec) = date_ivar_reader_spec(&self.methods[idx].def_node) {
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed -= 1,
+                    ArityKind::Vararg => self.stats.aot_vararg -= 1,
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame -= 1,
+                    _ => {}
+                }
+                self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
+                self.methods[idx].fixed_arity = 0;
+                self.methods[idx].date_ivar_reader = Some(d_spec);
+                self.methods[idx].dual_entry = DualEntry::None;
+                self.methods[idx].has_native_kernel = true;
+                self.ts_or_date_reader_names.insert(self.methods[idx].name.clone());
+                self.stats.aot_memo_ivar += 1;
+                continue;
+            }
+        }
+        // Pass 2: ROI & native-kernel promotion for remaining AOT methods.
         for idx in 0..self.methods.len() {
             if matches!(
                 self.methods[idx].arity_kind,
@@ -438,6 +507,7 @@ impl<'a> Sema<'a> {
                 continue;
             }
             if let Some(spec) = guarded_ivar_reader_spec(&self.methods[idx].def_node) {
+                let is_unloaded_guard = !spec.2 && spec.3.is_some();
                 match self.methods[idx].arity_kind {
                     ArityKind::Fixed => self.stats.aot_fixed -= 1,
                     ArityKind::Vararg => self.stats.aot_vararg -= 1,
@@ -447,9 +517,15 @@ impl<'a> Sema<'a> {
                 self.methods[idx].arity_kind = ArityKind::MemoIvarReader;
                 self.methods[idx].fixed_arity = 0;
                 self.methods[idx].guarded_ivar_reader = Some(spec);
-                self.methods[idx].dual_entry = DualEntry::Method;
-                self.stats.aot_memo_ivar += 1;
-                self.stats.aot_dual_entry += 1;
+                if is_unloaded_guard {
+                    self.methods[idx].dual_entry = DualEntry::None;
+                    self.methods[idx].has_native_kernel = true;
+                    self.stats.aot_memo_ivar += 1;
+                } else {
+                    self.methods[idx].dual_entry = DualEntry::Method;
+                    self.stats.aot_memo_ivar += 1;
+                    self.stats.aot_dual_entry += 1;
+                }
                 continue;
             }
             if let Some(ts_spec) = timestamp_ivar_reader_spec(&self.methods[idx].def_node) {
@@ -464,6 +540,7 @@ impl<'a> Sema<'a> {
                 self.methods[idx].timestamp_ivar_reader = Some(ts_spec);
                 self.methods[idx].dual_entry = DualEntry::None;
                 self.methods[idx].has_native_kernel = true;
+                self.ts_or_date_reader_names.insert(self.methods[idx].name.clone());
                 self.stats.aot_memo_ivar += 1;
                 continue;
             }
@@ -479,6 +556,7 @@ impl<'a> Sema<'a> {
                 self.methods[idx].date_ivar_reader = Some(d_spec);
                 self.methods[idx].dual_entry = DualEntry::None;
                 self.methods[idx].has_native_kernel = true;
+                self.ts_or_date_reader_names.insert(self.methods[idx].name.clone());
                 self.stats.aot_memo_ivar += 1;
                 continue;
             }
@@ -562,6 +640,7 @@ impl<'a> Sema<'a> {
         struct V<'s> {
             pure_aot: &'s HashSet<String>,
             aot_names: &'s HashSet<String>,
+            ts_or_date_readers: &'s HashSet<String>,
             typed_aot: &'s HashSet<(String, bool, String)>,
             hints: Option<&'s TypeHints>,
             owner_path: &'s str,
@@ -767,6 +846,19 @@ impl<'a> Sema<'a> {
                         } else {
                             self.ext_calls += 2;
                         }
+                    } else if matches!(nm, "iso8601" | "xmlschema")
+                        && argc <= 1
+                        && n.block().is_none()
+                        && n.receiver()
+                            .and_then(|r| r.as_call_node())
+                            .is_some_and(|inner| {
+                                inner.arguments().is_none()
+                                    && inner.block().is_none()
+                                    && !inner.is_safe_navigation()
+                                    && self.ts_or_date_readers.contains(cid_str(&inner.name()))
+                            })
+                    {
+                        self.native_ops += 5;
                     } else if n.receiver().is_some() && is_builtin_fast_name(nm) {
                         self.native_ops += 3;
                     } else if static_aot_target || self.pure_aot.contains(nm) {
@@ -794,6 +886,7 @@ impl<'a> Sema<'a> {
         let mut v = V {
             pure_aot: &self.pure_aot_method_names,
             aot_names: &self.aot_method_names,
+            ts_or_date_readers: &self.ts_or_date_reader_names,
             typed_aot: &self.typed_aot_methods,
             hints: self.type_hints,
             owner_path: &m.owner_path,
@@ -1324,6 +1417,9 @@ impl<'a> Sema<'a> {
             has_byte_loop_kernel: false,
             view_stream_count: 0,
             needs_cfunc_frame: false,
+            flat_ast_nodes: 0,
+            flat_ivar_writes: 0,
+            flat_branch_arms: 0,
         };
 
         analyze_method_body(&mut info, exotic_receiver, self.abi_cost_model);
@@ -1496,10 +1592,16 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                     return;
                 }
                 if let Some(spec) = guarded_ivar_reader_spec(&node) {
+                    let is_unloaded_guard = !spec.2 && spec.3.is_some();
                     info.arity_kind = ArityKind::MemoIvarReader;
                     info.fixed_arity = 0;
                     info.guarded_ivar_reader = Some(spec);
-                    info.dual_entry = DualEntry::Method;
+                    if is_unloaded_guard {
+                        info.dual_entry = DualEntry::None;
+                        info.has_native_kernel = true;
+                    } else {
+                        info.dual_entry = DualEntry::Method;
+                    }
                     return;
                 }
             }
@@ -1576,6 +1678,15 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             Some("abi_cost:rescue_setjmp")
         } else if info.uses_super || info.uses_yield {
             Some("abi_cost:super_or_yield")
+        } else if !info.has_inlined_loop
+            && !info.has_native_kernel
+            && info.view_stream_count < 3
+            && (info.flat_branch_arms >= 40
+                || (info.flat_ivar_writes >= 35 && info.flat_ast_nodes >= 180))
+        {
+            // Wave 49-4b: Skip huge loop-free flat dispatch / cold mass-assignment methods
+            // so generated .text stays small for CPU L1i/iTLB and YJIT compiles them lazily if hot.
+            Some("abi_cost:cold_flat_dispatch")
         } else {
             None
         };
@@ -1588,10 +1699,16 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                 return;
             }
             if let Some(spec) = guarded_ivar_reader_spec(&node) {
+                let is_unloaded_guard = !spec.2 && spec.3.is_some();
                 info.arity_kind = ArityKind::MemoIvarReader;
                 info.fixed_arity = 0;
                 info.guarded_ivar_reader = Some(spec);
-                info.dual_entry = DualEntry::Method;
+                if is_unloaded_guard {
+                    info.dual_entry = DualEntry::None;
+                    info.has_native_kernel = true;
+                } else {
+                    info.dual_entry = DualEntry::Method;
+                }
                 return;
             }
             info.arity_kind = ArityKind::YarvFallback;
@@ -1730,6 +1847,17 @@ fn scan_body<'a>(
 
     impl<'pr, 'm> Visit<'pr> for BodyScanner<'m, 'pr> {
         fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            if self.loop_depth == 0 {
+                self.info.flat_ast_nodes += 1;
+                if node.as_if_node().is_some()
+                    || node.as_unless_node().is_some()
+                    || node.as_when_node().is_some()
+                {
+                    self.info.flat_branch_arms += 1;
+                } else if node.as_instance_variable_write_node().is_some() {
+                    self.info.flat_ivar_writes += 1;
+                }
+            }
             if self.fallback.is_none() && !is_supported_node(&node) {
                 self.fallback = Some(format!("node:{}", node_type_name(&node)));
             }
@@ -2356,6 +2484,17 @@ fn scan_block_body<'a>(
 
     impl<'pr, 'm> Visit<'pr> for BlockScanner<'m, 'pr> {
         fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            if self.loop_depth == 0 {
+                self.info.flat_ast_nodes += 1;
+                if node.as_if_node().is_some()
+                    || node.as_unless_node().is_some()
+                    || node.as_when_node().is_some()
+                {
+                    self.info.flat_branch_arms += 1;
+                } else if node.as_instance_variable_write_node().is_some() {
+                    self.info.flat_ivar_writes += 1;
+                }
+            }
             if self.fallback.is_none() && !is_supported_node(&node) {
                 self.fallback = Some(format!("node:{}", node_type_name(&node)));
             }
