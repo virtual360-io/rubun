@@ -62,6 +62,7 @@ pub struct PatchEntry {
     pub name: String,
     pub ivar_name: Option<String>,
     pub is_singleton: bool,
+    pub yjit_reachable: bool,
     pub visibility: Visibility,
     pub wrapper: Option<String>,
     pub cruby_arity: i8,
@@ -162,8 +163,22 @@ impl<'a> Codegen<'a> {
         // models, views, and runtime helpers share L1i/iTLB pages and intra-part calls.
         let mut file_parts = vec![0usize; sema.files.len()];
         if split_parts > 1 && !sema.files.is_empty() {
+            let mut file_hot = vec![false; sema.files.len()];
+            for m in &sema.methods {
+                if m.arity_kind != ArityKind::YarvFallback
+                    && (m.yjit_reachable || m.has_native_kernel)
+                {
+                    if let Some(slot) = file_hot.get_mut(m.file_id) {
+                        *slot = true;
+                    }
+                }
+            }
             let mut order: Vec<usize> = (0..sema.files.len()).collect();
-            order.sort_by(|&a, &b| sema.files[a].rel_path.cmp(sema.files[b].rel_path));
+            order.sort_by(|&a, &b| {
+                file_hot[b]
+                    .cmp(&file_hot[a])
+                    .then_with(|| sema.files[a].rel_path.cmp(sema.files[b].rel_path))
+            });
             let total_w: usize = order.iter().map(|&i| sema.files[i].source.len().max(256)).sum();
             let mut acc = 0usize;
             for fid in order {
@@ -1465,6 +1480,7 @@ impl<'a> Codegen<'a> {
             let dual_entry = info.dual_entry;
             let dual_ivar = info.dual_ivar_name.clone();
             let has_native_kernel = info.has_native_kernel;
+            let yjit_reachable = info.yjit_reachable;
             let needs_cfunc_frame = info.needs_cfunc_frame;
 
             if arity_kind == ArityKind::MemoIvarReader {
@@ -1485,6 +1501,7 @@ impl<'a> Codegen<'a> {
                     name,
                     ivar_name: None,
                     is_singleton,
+                    yjit_reachable: yjit_reachable || is_native_kernel,
                     visibility,
                     wrapper: if is_native_kernel { Some(fast_fn.clone()) } else { None },
                     cruby_arity: 0,
@@ -1506,6 +1523,7 @@ impl<'a> Codegen<'a> {
                     name,
                     ivar_name: dual_ivar,
                     is_singleton,
+                    yjit_reachable: true,
                     visibility,
                     wrapper: None,
                     cruby_arity: 0,
@@ -1524,6 +1542,7 @@ impl<'a> Codegen<'a> {
                     name,
                     ivar_name: None,
                     is_singleton,
+                    yjit_reachable,
                     visibility,
                     wrapper: Some(wrapper_name),
                     cruby_arity,
@@ -1551,6 +1570,7 @@ impl<'a> Codegen<'a> {
                     name,
                     ivar_name: None,
                     is_singleton,
+                    yjit_reachable: yjit_reachable || has_native_kernel,
                     visibility,
                     wrapper: Some(wrapper_name),
                     cruby_arity,
@@ -1581,6 +1601,7 @@ impl<'a> Codegen<'a> {
                             name: a.method_name.clone(),
                             ivar_name: Some(a.ivar_name.clone()),
                             is_singleton: false,
+                            yjit_reachable: true,
                             visibility: a.visibility,
                             wrapper: None,
                             cruby_arity: 0,
@@ -2135,7 +2156,7 @@ impl<'a> Codegen<'a> {
             self.emit_unboxed_int_companion(midx, part);
         }
 
-        let fixed_sig = !uses_keywords && !has_opt && !has_rest && req_count <= 6;
+        let fixed_sig = !uses_keywords && !has_opt && !has_rest && req_count <= 15;
 
         let mut m_var_types: HashMap<String, TypeRef> = HashMap::new();
         if let Some(hints) = self.type_hints {
@@ -2289,22 +2310,11 @@ impl<'a> Codegen<'a> {
             let optional_count = optional.len() as i32;
             let _ = writeln!(mctx.out, "    let mut kw_values = [QUNDEF; {count}];");
             let _ = writeln!(mctx.out, "    let kw_ids: [ID; {count}] = [{}];", ids.join(", "));
-            if required.is_empty() {
-                let _ = writeln!(
-                    mctx.out,
-                    "    if !nil_p(kw_hash) {{ let kw_rest = rb_hash_dup(kw_hash); rb_get_kwargs(kw_rest, kw_ids.as_ptr(), 0, {optional_count}, kw_values.as_mut_ptr()); }}"
-                );
-            } else {
-                let _ = writeln!(
-                    mctx.out,
-                    "    let kw_rest = if nil_p(kw_hash) {{ QNIL }} else {{ rb_hash_dup(kw_hash) }};"
-                );
-                let _ = writeln!(
-                    mctx.out,
-                    "    rb_get_kwargs(kw_rest, kw_ids.as_ptr(), {}, {optional_count}, kw_values.as_mut_ptr());",
-                    required.len()
-                );
-            }
+            let _ = writeln!(
+                mctx.out,
+                "    rubun_extract_kwargs_no_rest(kw_hash, kw_ids.as_ptr(), {}, {optional_count}, kw_values.as_mut_ptr());",
+                required.len()
+            );
             let mut call_args = vec!["self_val".to_string()];
             for i in 0..req_count {
                 call_args.push(format!("*argv.add({})", i));

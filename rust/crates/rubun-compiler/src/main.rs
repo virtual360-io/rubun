@@ -45,6 +45,7 @@ Options:
   --bundle-name NAME                     Init_<NAME> symbol for bundle modes
   --disallow-code-generation-from-strings  Raise Rubun::EvalError on runtime eval
   --no-sealed-builtins                   Disable inline sealed built-in fast paths
+  --yjit                                 Prune YJIT-unreachable non-kernel methods for minimal .so / RSS under ruby --yjit
   --split-parts N                        Split Rust codegen into N parallel crates (default: 8)
   -j, --jobs N                           Parallel rustc jobs (default: CPU cores)
   -O LEVEL                               rustc opt-level (default: 3)
@@ -124,6 +125,7 @@ fn main() {
     let mut all_engine_views = false;
     let mut type_hints_path: Option<String> = None;
     let mut bundle_name: Option<String> = None;
+    let mut yjit_only = false;
     let mut stats = true;
     let mut verbose = false;
     let mut inputs: Vec<String> = Vec::new();
@@ -290,6 +292,7 @@ fn main() {
             }
             "--stats" => stats = true,
             "--no-stats" => stats = false,
+            "--yjit" => yjit_only = true,
             "-v" | "--verbose" => verbose = true,
             s if s.starts_with("-O") && s.len() > 2 => {
                 opt_level = s[2..].to_string();
@@ -366,6 +369,7 @@ fn main() {
         gem_files,
         excluded_roots,
         root_dir,
+        yjit_only,
         verbose,
     };
 

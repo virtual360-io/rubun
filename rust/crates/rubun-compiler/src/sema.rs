@@ -92,6 +92,8 @@ pub struct MethodInfo<'a> {
     pub has_small_str_kernel: bool,
     pub has_byte_loop_kernel: bool,
     pub view_stream_count: usize,
+    pub view_buf_est_cap: usize,
+    pub yjit_reachable: bool,
     pub needs_cfunc_frame: bool,
     pub flat_ast_nodes: usize,
     pub flat_ivar_writes: usize,
@@ -303,7 +305,15 @@ impl<'a> Sema<'a> {
         }
     }
 
-    pub fn analyze(mut self) -> Self {
+    pub fn analyze(self) -> Self {
+        self.analyze_with_yjit(&[], false)
+    }
+
+    pub fn analyze_with_yjit(
+        mut self,
+        erb_call_names: &[String],
+        prune_unreachable: bool,
+    ) -> Self {
         for f in self.files {
             let root = f.result.node();
             self.walk_top(f.id, &root, &[], &[], false, Visibility::Public, false);
@@ -318,7 +328,142 @@ impl<'a> Sema<'a> {
             }
             self.classify_dual_entry();
         }
+        self.compute_yjit_reachability(erb_call_names, prune_unreachable);
         self
+    }
+
+    /// Wave 50 (P1): Sound method-name reachability BFS rooted at `NativeKernelMethod`s
+    /// and ERB templates. Under `--yjit`, `PatchKind::Method` / `DualMethod` entries are
+    /// only callable from compiled AOT/ERB code via `rubun_mt` using static call-site names
+    /// (plus `"initialize"` for `Class#new`). Any method not reached by this BFS is dead under
+    /// `--yjit`: `patch_rt.rs` skips it at boot, hot files shard first for page locality, and
+    /// `--yjit` compile mode prunes it completely before codegen.
+    pub fn compute_yjit_reachability(&mut self, erb_call_names: &[String], prune_unreachable: bool) {
+        struct CallNameCollector<'s> {
+            names: &'s mut HashSet<String>,
+        }
+        impl<'pr, 's> Visit<'pr> for CallNameCollector<'s> {
+            fn visit_call_node(&mut self, n: &CallNode<'pr>) {
+                let nm = cid_str(&n.name());
+                if !nm.is_empty() {
+                    if !self.names.contains(nm) {
+                        self.names.insert(nm.to_string());
+                    }
+                    if nm == "new" && !self.names.contains("initialize") {
+                        self.names.insert("initialize".to_string());
+                    }
+                }
+                if let Some(ba) = n.block().and_then(|b| b.as_block_argument_node()) {
+                    if let Some(sym) = ba.expression().and_then(|e| e.as_symbol_node()) {
+                        if let Ok(s) = std::str::from_utf8(sym.unescaped()) {
+                            if !self.names.contains(s) {
+                                self.names.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+                ruby_prism::visit_call_node(self, n);
+            }
+        }
+
+        let mut name_to_methods: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, m) in self.methods.iter_mut().enumerate() {
+            m.yjit_reachable = false;
+            if m.arity_kind == ArityKind::YarvFallback {
+                continue;
+            }
+            name_to_methods.entry(m.name.clone()).or_default().push(idx);
+        }
+
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let mut called_names: HashSet<String> = HashSet::new();
+
+        for (idx, m) in self.methods.iter_mut().enumerate() {
+            if m.arity_kind == ArityKind::YarvFallback {
+                continue;
+            }
+            let is_root = m.has_native_kernel
+                || (m.arity_kind == ArityKind::MemoIvarReader
+                    && (m.timestamp_ivar_reader.is_some()
+                        || m.date_ivar_reader.is_some()
+                        || m.guarded_ivar_reader
+                            .as_ref()
+                            .map_or(false, |g| !g.2 && g.3.is_some())));
+            if is_root {
+                m.yjit_reachable = true;
+                queue.push_back(idx);
+            }
+        }
+        for nm in erb_call_names {
+            if called_names.insert(nm.clone()) {
+                if let Some(midxs) = name_to_methods.get(nm) {
+                    for &mi in midxs {
+                        if !self.methods[mi].yjit_reachable
+                            && !self.methods[mi].needs_cfunc_frame
+                        {
+                            self.methods[mi].yjit_reachable = true;
+                            queue.push_back(mi);
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Some(midx) = queue.pop_front() {
+            let mut local_names: HashSet<String> = HashSet::new();
+            let mut coll = CallNameCollector { names: &mut local_names };
+            coll.visit_def_node(&self.methods[midx].def_node);
+            for nm in local_names {
+                if called_names.insert(nm.clone()) {
+                    if let Some(midxs) = name_to_methods.get(&nm) {
+                        for &mi in midxs {
+                            if !self.methods[mi].yjit_reachable
+                                && !self.methods[mi].needs_cfunc_frame
+                            {
+                                self.methods[mi].yjit_reachable = true;
+                                queue.push_back(mi);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if prune_unreachable && self.abi_cost_model {
+            for idx in 0..self.methods.len() {
+                if self.methods[idx].arity_kind == ArityKind::YarvFallback {
+                    continue;
+                }
+                if self.methods[idx].yjit_reachable {
+                    continue;
+                }
+                if matches!(
+                    self.methods[idx].dual_entry,
+                    DualEntry::IvarReader | DualEntry::IvarWriter
+                ) {
+                    continue;
+                }
+                match self.methods[idx].arity_kind {
+                    ArityKind::Fixed => self.stats.aot_fixed = self.stats.aot_fixed.saturating_sub(1),
+                    ArityKind::Vararg => self.stats.aot_vararg = self.stats.aot_vararg.saturating_sub(1),
+                    ArityKind::CrubyFrame => self.stats.aot_cruby_frame = self.stats.aot_cruby_frame.saturating_sub(1),
+                    ArityKind::MemoIvarReader => self.stats.aot_memo_ivar = self.stats.aot_memo_ivar.saturating_sub(1),
+                    ArityKind::YarvFallback => {}
+                }
+                if self.methods[idx].dual_entry != DualEntry::None {
+                    self.stats.aot_dual_entry = self.stats.aot_dual_entry.saturating_sub(1);
+                    self.methods[idx].dual_entry = DualEntry::None;
+                }
+                self.methods[idx].arity_kind = ArityKind::YarvFallback;
+                self.methods[idx].fallback_reason = Some("yjit:unreachable".to_string());
+                self.stats.yarv_fallback += 1;
+                *self
+                    .stats
+                    .fallback_reasons
+                    .entry("yjit:unreachable".to_string())
+                    .or_insert(0) += 1;
+            }
+        }
     }
 
     fn rebuild_aot_method_names(&mut self) {
@@ -456,13 +601,16 @@ impl<'a> Sema<'a> {
                         continue;
                     }
                 }
-                if has_loop && native_ops >= 16 && native_ops >= ext_calls * 2 {
+                let kw_loop_min_ops = if self.methods[idx].uses_keywords { 45 } else { 16 };
+                if has_loop && native_ops >= kw_loop_min_ops && native_ops >= ext_calls * 2 {
                     self.methods[idx].has_native_kernel = true;
                     continue;
                 }
                 if !has_loop
                     && (self.methods[idx].has_data_new_kw
-                        || (native_ops >= 22 && native_ops * 2 >= ext_calls * 5))
+                        || (!self.methods[idx].uses_keywords
+                            && native_ops >= 22
+                            && native_ops * 2 >= ext_calls * 5))
                 {
                     self.methods[idx].has_native_kernel = true;
                     continue;
@@ -1416,6 +1564,8 @@ impl<'a> Sema<'a> {
             has_small_str_kernel: false,
             has_byte_loop_kernel: false,
             view_stream_count: 0,
+            view_buf_est_cap: 0,
+            yjit_reachable: false,
             needs_cfunc_frame: false,
             flat_ast_nodes: 0,
             flat_ivar_writes: 0,
@@ -1774,7 +1924,7 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                     .keyword_rest()
                     .and_then(|k| k.as_keyword_rest_parameter_node())
                     .is_some();
-                if kw_ok && !kw_names.is_empty() && pos_count + kw_names.len() <= 10 {
+                if kw_ok && !kw_names.is_empty() && pos_count + kw_names.len() <= 16 {
                     info.has_kwfast_entry = true;
                     info.kwfast_req_pos = req_count;
                     info.kwfast_opt_pos = opt_count;
@@ -1784,7 +1934,7 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                 }
             }
         }
-    } else if !has_opt && !has_rest && req_count <= 6 {
+    } else if !has_opt && !has_rest && req_count <= 15 {
         info.arity_kind = ArityKind::Fixed;
         info.fixed_arity = req_count;
         if req_count >= 1
@@ -2144,6 +2294,10 @@ fn scan_body<'a>(
             }
             if is_wave35_view_stream_append(n) {
                 self.info.view_stream_count += 1;
+                self.info.view_buf_est_cap = self
+                    .info
+                    .view_buf_est_cap
+                    .saturating_add(wave50_view_stream_lit_bytes(n));
                 if self.info.view_stream_count >= 3 {
                     self.info.has_native_kernel = true;
                 }
@@ -2727,6 +2881,10 @@ fn scan_block_body<'a>(
             }
             if is_wave35_view_stream_append(n) {
                 self.info.view_stream_count += 1;
+                self.info.view_buf_est_cap = self
+                    .info
+                    .view_buf_est_cap
+                    .saturating_add(wave50_view_stream_lit_bytes(n));
                 if self.info.view_stream_count >= 3 {
                     self.info.has_native_kernel = true;
                 }
@@ -3604,6 +3762,7 @@ pub enum FusedStringKernel<'a> {
     StripDowncase(Node<'a>),
     StripUpcase(Node<'a>),
     SubPrefixCharWs { recv: Node<'a>, ch: u8 },
+    SplitPipeline { recv: Node<'a>, sep: u8, flags: u32 },
     SplitSingleByte { recv: Node<'a>, sep: u8 },
     AryBlockPass { recv: Node<'a>, kind: AryBlockPassKind, chained_pipeline: bool },
 }
@@ -3613,7 +3772,8 @@ impl<'a> FusedStringKernel<'a> {
         match self {
             FusedStringKernel::FirstPresentLine { .. }
             | FusedStringKernel::StripDowncase(_)
-            | FusedStringKernel::StripUpcase(_) => true,
+            | FusedStringKernel::StripUpcase(_)
+            | FusedStringKernel::SplitPipeline { .. } => true,
             FusedStringKernel::AryBlockPass {
                 kind: AryBlockPassKind::RejectBlank | AryBlockPassKind::SelectPresent,
                 chained_pipeline: true,
@@ -3622,6 +3782,194 @@ impl<'a> FusedStringKernel<'a> {
             _ => false,
         }
     }
+}
+
+/// Wave 50 (P4): Match generic `expr[.to_s].split("<1-byte-sep>")[.map(&:strip|downcase|{...})][.reject(&:empty?|blank?)|select(&:present?)][.uniq]`.
+fn match_split_pipeline50<'a>(call: &CallNode<'a>) -> Option<FusedStringKernel<'a>> {
+    const FLAG_TO_S: u32 = 1 << 0;
+    const FLAG_STRIP: u32 = 1 << 1;
+    const FLAG_DOWNCASE: u32 = 1 << 2;
+    const FLAG_REJECT_EMPTY: u32 = 1 << 3;
+    const FLAG_REJECT_BLANK: u32 = 1 << 4;
+    const FLAG_UNIQ: u32 = 1 << 5;
+
+    let mut cur_node: Node<'a> = call.as_node();
+    let mut flags: u32 = 0;
+    let mut stages: usize = 0;
+
+    // Peel outer stages right-to-left:
+    //   1. optional `.uniq`
+    //   2. optional `.reject(&:empty?|blank?)` / `.select(&:present?)` / `.filter(&:present?)`
+    //   3. optional `.map(&:downcase)` / `.map(&:strip)` / `.map { |x| x.strip[.downcase] }` (may appear in either order)
+    if let Some(c) = cur_node.as_call_node() {
+        if !c.is_safe_navigation()
+            && cid_str(&c.name()) == "uniq"
+            && c.arguments().is_none()
+            && c.block().is_none()
+        {
+            if let Some(r) = c.receiver() {
+                flags |= FLAG_UNIQ;
+                stages += 1;
+                cur_node = r;
+            }
+        }
+    }
+    if let Some(c) = cur_node.as_call_node() {
+        if !c.is_safe_navigation() && c.arguments().is_none() {
+            let nm = cid_str(&c.name());
+            if let Some(sym) = block_arg_sym_name(&c) {
+                let matched_flag = match (nm, sym.as_str()) {
+                    ("reject", "empty?") => Some(FLAG_REJECT_EMPTY),
+                    ("reject", "blank?") => Some(FLAG_REJECT_BLANK),
+                    ("select" | "filter", "present?") => Some(FLAG_REJECT_BLANK),
+                    _ => None,
+                };
+                if let Some(f) = matched_flag {
+                    if let Some(r) = c.receiver() {
+                        flags |= f;
+                        stages += 1;
+                        cur_node = r;
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        let Some(c) = cur_node.as_call_node() else { break };
+        if c.is_safe_navigation() || !matches!(cid_str(&c.name()), "map" | "collect") || c.arguments().is_some() {
+            break;
+        }
+        let mut step_flag = 0u32;
+        if let Some(sym) = block_arg_sym_name(&c) {
+            match sym.as_str() {
+                "strip" => step_flag = FLAG_STRIP,
+                "downcase" => step_flag = FLAG_DOWNCASE,
+                _ => {}
+            }
+        } else if let Some(blk) = c.block().and_then(|b| b.as_block_node()) {
+            let p_match: Option<Option<String>> = match blk.parameters() {
+                Some(bp) if bp.as_it_parameters_node().is_some() => Some(None),
+                Some(bp) if bp.as_numbered_parameters_node().map_or(false, |np| np.maximum() == 1) => {
+                    Some(Some("_1".to_string()))
+                }
+                Some(bp) if bp.as_block_parameters_node().is_some() => {
+                    bp.as_block_parameters_node().unwrap().parameters().and_then(|p| {
+                        if p.optionals().is_empty()
+                            && p.rest().is_none()
+                            && p.posts().is_empty()
+                            && p.keywords().is_empty()
+                            && p.keyword_rest().is_none()
+                            && p.block().is_none()
+                            && p.requireds().len() == 1
+                        {
+                            p.requireds()
+                                .first()
+                                .and_then(|r| r.as_required_parameter_node())
+                                .map(|rp| Some(cid_string(rp.name())))
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some(pm) = p_match {
+                let matches_var = |n: &Node<'_>| -> bool {
+                    match &pm {
+                        None => n.as_it_local_variable_read_node().is_some(),
+                        Some(pn) => n
+                            .as_local_variable_read_node()
+                            .map_or(false, |lv| cid_str(&lv.name()) == pn.as_str()),
+                    }
+                };
+                if let Some(bc) = single_body_stmt(blk.body()).and_then(|s| s.as_call_node()) {
+                    if !bc.is_safe_navigation() && bc.arguments().is_none() && bc.block().is_none() {
+                        let bnm = cid_str(&bc.name());
+                        if let Some(br) = bc.receiver() {
+                            if bnm == "strip" && matches_var(&br) {
+                                step_flag = FLAG_STRIP;
+                            } else if bnm == "downcase" && matches_var(&br) {
+                                step_flag = FLAG_DOWNCASE;
+                            } else if bnm == "downcase" {
+                                if let Some(inner) = br.as_call_node() {
+                                    if !inner.is_safe_navigation()
+                                        && cid_str(&inner.name()) == "strip"
+                                        && inner.arguments().is_none()
+                                        && inner.block().is_none()
+                                        && inner.receiver().map_or(false, |ir| matches_var(&ir))
+                                    {
+                                        step_flag = FLAG_STRIP | FLAG_DOWNCASE;
+                                    }
+                                }
+                            } else if bnm == "strip" {
+                                if let Some(inner) = br.as_call_node() {
+                                    if !inner.is_safe_navigation()
+                                        && cid_str(&inner.name()) == "downcase"
+                                        && inner.arguments().is_none()
+                                        && inner.block().is_none()
+                                        && inner.receiver().map_or(false, |ir| matches_var(&ir))
+                                    {
+                                        step_flag = FLAG_STRIP | FLAG_DOWNCASE;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if step_flag == 0 || (flags & step_flag) != 0 {
+            break;
+        }
+        if let Some(r) = c.receiver() {
+            flags |= step_flag;
+            stages += 1;
+            cur_node = r;
+        } else {
+            break;
+        }
+    }
+
+    if stages == 0 {
+        return None;
+    }
+
+    // Inner root must be `<expr>[.to_s].split("<1-byte-non-space-ascii>")`
+    let split_call = cur_node.as_call_node()?;
+    if split_call.is_safe_navigation()
+        || cid_str(&split_call.name()) != "split"
+        || split_call.block().is_some()
+    {
+        return None;
+    }
+    let sargs = split_call.arguments()?;
+    let slist: Vec<Node<'a>> = sargs.arguments().iter().collect();
+    if slist.len() != 1 {
+        return None;
+    }
+    let sn = slist[0].as_string_node()?;
+    let sb = sn.unescaped();
+    if sb.len() != 1 || sb[0] >= 0x80 || sb[0] == b' ' {
+        return None;
+    }
+    let mut base_recv = split_call.receiver()?;
+    if let Some(tc) = base_recv.as_call_node() {
+        if !tc.is_safe_navigation()
+            && cid_str(&tc.name()) == "to_s"
+            && tc.arguments().is_none()
+            && tc.block().is_none()
+        {
+            if let Some(tr) = tc.receiver() {
+                flags |= FLAG_TO_S;
+                base_recv = tr;
+            }
+        }
+    }
+    Some(FusedStringKernel::SplitPipeline {
+        recv: base_recv,
+        sep: sb[0],
+        flags,
+    })
 }
 
 fn block_arg_sym_name(call: &CallNode<'_>) -> Option<String> {
@@ -3789,6 +4137,11 @@ pub fn match_fused_string_kernel<'a>(call: &CallNode<'a>) -> Option<FusedStringK
         }
     }
 
+    // 3b. Wave 50 (P4): Fused `str[.to_s].split(sep)[.map(strip|downcase)][.reject(blank?|empty?)|select(present?)][.uniq]`
+    if let Some(sp) = match_split_pipeline50(call) {
+        return Some(sp);
+    }
+
     // 4. <expr>.split("<1-byte-non-space-ascii>")
     if name == "split" && call.block().is_none() {
         if let Some(args) = call.arguments() {
@@ -3914,6 +4267,33 @@ pub fn is_wave23_native_kernel_call(call: &CallNode<'_>) -> bool {
         }
     }
     false
+}
+
+pub fn wave50_view_stream_lit_bytes(call: &CallNode<'_>) -> usize {
+    let Some(args) = call.arguments() else { return 0; };
+    let Some(arg) = args.arguments().first() else { return 0; };
+    if let Some(sn) = arg.as_string_node() {
+        return sn.unescaped().len();
+    }
+    if let Some(isn) = arg.as_interpolated_string_node() {
+        let mut tot = 0usize;
+        for p in isn.parts().iter() {
+            if let Some(sn) = p.as_string_node() {
+                tot += sn.unescaped().len();
+            } else {
+                tot += 24;
+            }
+        }
+        return tot;
+    }
+    if let Some(c) = arg.as_call_node() {
+        if cid_str(&c.name()) == "freeze" {
+            if let Some(sn) = c.receiver().and_then(|r| r.as_string_node()) {
+                return sn.unescaped().len();
+            }
+        }
+    }
+    24
 }
 
 pub fn is_wave35_view_stream_append(call: &CallNode<'_>) -> bool {

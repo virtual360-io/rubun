@@ -407,6 +407,27 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
     if (*g).patched != 0 || (*g).owner_path.is_null() {
         return 0;
     }
+    // Wave 50 (P1): Under --yjit dual mode, skip entire cold groups that contain
+    // no NativeKernelMethod, DualMethod/Ivar, or YJIT-reachable Method entry
+    // before touching constant lookup, singleton class, or method reflection.
+    if rubun_yjit_dual {
+        let mut any_live = false;
+        for j in 0..((*g).count as usize) {
+            let pe = &*(*g).entries.add(j);
+            if pe.kind != 0
+                || ((pe.is_singleton & 0x02) != 0
+                    && !pe.fast_fn.is_null()
+                    && pe.fast_arity != -4)
+            {
+                any_live = true;
+                break;
+            }
+        }
+        if !any_live {
+            (*g).patched = 1;
+            return 0;
+        }
+    }
     let mod_val = rubun_lookup_const_path((*g).owner_path);
     if nil_p(mod_val) {
         return 0;
@@ -415,8 +436,15 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
     let mut patched: c_int = 0;
     for j in 0..((*g).count as usize) {
         let pe = &*(*g).entries.add(j);
+        let is_sing = (pe.is_singleton & 0x01) != 0;
+        let yjit_reach = (pe.is_singleton & 0x02) != 0;
+        if rubun_yjit_dual && pe.kind == 0 {
+            if !yjit_reach || pe.fast_fn.is_null() || pe.fast_arity == -4 {
+                continue;
+            }
+        }
         let mid = ids.get(pe.mid_index as usize);
-        let target = if pe.is_singleton != 0 {
+        let target = if is_sing {
             if nil_p(smod) {
                 smod = rb_singleton_class(mod_val);
             }
@@ -432,6 +460,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
         if vis < 0 {
             continue;
         }
+        let sing_i = if is_sing { 1 } else { 0 };
         match pe.kind {
             0 => {
                 if rubun_yjit_dual {
@@ -442,7 +471,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                             pe.fast_fn,
                             pe.fast_arity as c_int,
                             pe.ov_ptr,
-                            pe.is_singleton as c_int,
+                            sing_i,
                             vis,
                         );
                     }
@@ -458,7 +487,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                         pe.fast_fn,
                         pe.fast_arity as c_int,
                         pe.ov_ptr,
-                        pe.is_singleton as c_int,
+                        sing_i,
                         vis,
                     );
                     if !nil_p(original) { remember_keyword_signature(target, mid, original); }
@@ -471,7 +500,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                 pe.fast_fn,
                 pe.fast_arity as c_int,
                 pe.ov_ptr,
-                pe.is_singleton as c_int,
+                sing_i,
                 vis,
             ),
             2 | 4 => rubun_install_dual_ivar(
@@ -480,7 +509,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                 ids.get(pe.ivar_index as usize),
                 0,
                 pe.ov_ptr,
-                pe.is_singleton as c_int,
+                sing_i,
                 vis,
             ),
             3 | 5 => rubun_install_dual_ivar(
@@ -489,7 +518,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                 ids.get(pe.ivar_index as usize),
                 1,
                 pe.ov_ptr,
-                pe.is_singleton as c_int,
+                sing_i,
                 vis,
             ),
             6 => {
@@ -507,7 +536,7 @@ unsafe fn rubun_patch_one_group(g: *mut RubunPatchGroup, ids: &RubunIdPool) -> c
                     pe.fast_fn,
                     pe.fast_arity as c_int,
                     pe.ov_ptr,
-                    pe.is_singleton as c_int,
+                    sing_i,
                     vis,
                 );
                 if !nil_p(original) { remember_keyword_signature(target, mid, original); }

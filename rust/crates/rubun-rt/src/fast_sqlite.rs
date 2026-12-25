@@ -358,6 +358,36 @@ pub(crate) unsafe fn direct_sqlite_stmt(stmt_rb: VALUE) -> Option<DirectStmt> {
     })
 }
 
+/// Like `direct_sqlite_stmt`, but also accepts statements whose `*done_ptr != 0`
+/// and does not require `ANY_DB_HAS_RB_CB == false` (safe ONLY for non-stepping
+/// in-memory `sqlite3_stmt` operations: `reset`, `clear_bindings`, `bind_*`).
+#[inline]
+pub(crate) unsafe fn direct_sqlite_stmt_any_done(stmt_rb: VALUE) -> Option<DirectStmt> {
+    if !DIRECT_SQLITE_READY.load(Ordering::Relaxed)
+        || rubun_shim_has_default_internal_enc() != 0
+    {
+        return None;
+    }
+    if rubun_shim_typeddata_type(stmt_rb) != PROBED_STMT_TYPE {
+        return None;
+    }
+    let ctx = rubun_shim_typeddata_data(stmt_rb) as *mut u8;
+    if ctx.is_null() {
+        return None;
+    }
+    let st = *(ctx as *const *mut c_void);
+    let db = *(ctx.add(std::mem::size_of::<*mut c_void>()) as *const *mut c_void);
+    if st.is_null() || db.is_null() {
+        return None;
+    }
+    let done_ptr = ctx.add(PROBED_DONE_OFFSET) as *mut c_int;
+    Some(DirectStmt {
+        api: &*DIRECT_API,
+        st,
+        done_ptr,
+    })
+}
+
 #[inline]
 pub(crate) fn direct_sqlite_ready() -> bool {
     DIRECT_SQLITE_READY.load(Ordering::Relaxed)
@@ -709,16 +739,40 @@ pub unsafe fn rubun_install_fast_sqlite() {
       ensure
         probe.close rescue nil
       end
-      # Track if ANY SQLite3::Database registers custom Ruby callbacks/hooks/timeout (only when direct Db drain is active)
+      # Track if ANY SQLite3::Database registers custom Ruby callbacks/hooks/timeout (only when direct Db drain is active).
+      # Stock `sqlite3/database.rb#busy_handler_timeout=` installs a non-raising sleep/deadline
+      # busy_handler (returning false -> SQLITE_BUSY on timeout, handled safely by DirectStmt fallback),
+      # so exempt stock busy_handler_timeout= while still guarding all custom user busy_handler blocks.
       if defined?(::Db) && !defined?(::Rubun::SqliteCallbackGuard)
         module ::Rubun::SqliteCallbackGuard
+          if ::SQLite3::Database.method_defined?(:busy_handler_timeout=)
+            _bht_loc = ::SQLite3::Database.instance_method(:busy_handler_timeout=).source_location
+            if _bht_loc && _bht_loc[0].to_s.end_with?("sqlite3/database.rb")
+              define_method(:busy_handler_timeout=) do |ms|
+                _prev = Thread.current[:__rubun_in_bht]
+                Thread.current[:__rubun_in_bht] = true
+                begin
+                  super(ms)
+                ensure
+                  Thread.current[:__rubun_in_bht] = _prev
+                end
+              end
+            end
+          end
           %i[define_function define_function_with_flags define_aggregator define_aggregator2
              collation trace busy_handler progress_handler statement_timeout=
              wal_hook update_hook commit_hook rollback_hook].each do |m|
             next unless ::SQLite3::Database.method_defined?(m)
-            define_method(m) do |*a, **kw, &b|
-              ::Rubun.__sq3_mark_rb_cb
-              kw.empty? ? super(*a, &b) : super(*a, **kw, &b)
+            if m == :busy_handler
+              define_method(m) do |*a, **kw, &b|
+                ::Rubun.__sq3_mark_rb_cb unless Thread.current[:__rubun_in_bht]
+                kw.empty? ? super(*a, &b) : super(*a, **kw, &b)
+              end
+            else
+              define_method(m) do |*a, **kw, &b|
+                ::Rubun.__sq3_mark_rb_cb
+                kw.empty? ? super(*a, &b) : super(*a, **kw, &b)
+              end
             end
           end
         end

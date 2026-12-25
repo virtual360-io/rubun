@@ -242,6 +242,7 @@ static mut fstr_orig_script_name: VALUE = QNIL;
 
 static mut rubun_utf8_idx: c_int = -1;
 static mut rubun_usascii_idx: c_int = -1;
+static mut rubun_bin_idx: c_int = -1;
 
 static mut id_ivar_html_unsafe: ID = 0;
 static mut id_ivar_raw_buffer: ID = 0;
@@ -342,6 +343,7 @@ unsafe fn rubun_erb_init_enc_indices() {
     if rubun_utf8_idx < 0 {
         rubun_utf8_idx = rb_utf8_encindex();
         rubun_usascii_idx = rb_usascii_encindex();
+        rubun_bin_idx = rb_ascii8bit_encindex();
     }
 }
 
@@ -594,6 +596,44 @@ unsafe fn rubun_emit_html_byte(out: *mut u8, c: u8) -> *mut u8 {
  *     clean 16-byte blocks with vst1q_u8, writes entities inline, sets len
  *     ONCE, and preserves exact ENC_CODERANGE so CRuby NEVER runs coderange_scan!
  */
+#[cold]
+#[inline(never)]
+unsafe fn rubun_erb_html_escape_into_bin(dst: VALUE, src: VALUE, src_enc: c_int) -> c_int {
+    let old_len = rstring_len(dst);
+    let old_cr = if old_len == 0 {
+        RUBY_ENC_CODERANGE_7BIT
+    } else {
+        let cr = rb_enc_coderange(dst);
+        if cr == RUBY_ENC_CODERANGE_UNKNOWN {
+            rb_enc_str_coderange(dst) as usize
+        } else {
+            cr
+        }
+    };
+    if old_cr != RUBY_ENC_CODERANGE_7BIT {
+        return 0;
+    }
+    let mut src_cr = rb_enc_coderange(src);
+    if src_cr == RUBY_ENC_CODERANGE_UNKNOWN {
+        src_cr = rb_enc_str_coderange(src) as usize;
+    }
+    if src_cr == RUBY_ENC_CODERANGE_BROKEN {
+        return 0;
+    }
+    let src_7bit = src_cr == RUBY_ENC_CODERANGE_7BIT;
+    if !src_7bit && src_enc != rubun_utf8_idx {
+        return 0;
+    }
+    rb_enc_associate_index(dst, if src_7bit { rubun_usascii_idx } else { rubun_utf8_idx });
+    rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+    let ok = rubun_erb_html_escape_into(dst, src);
+    if ok == 0 || src_7bit {
+        rb_enc_associate_index(dst, rubun_bin_idx);
+        rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+    }
+    ok
+}
+
 pub unsafe fn rubun_erb_html_escape_into(dst: VALUE, src: VALUE) -> c_int {
     rubun_erb_init_enc_indices();
     if dst == src || !rb_type_p(src, RUBY_T_STRING) {
@@ -601,7 +641,17 @@ pub unsafe fn rubun_erb_html_escape_into(dst: VALUE, src: VALUE) -> c_int {
     }
     let dst_enc = string_encoding_index(dst);
     let src_enc = string_encoding_index(src);
-    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
+    if !rubun_erb_enc_ok(src_enc) {
+        return 0;
+    }
+    if !rubun_erb_enc_ok(dst_enc) {
+        if dst_enc == rubun_bin_idx {
+            let len = rstring_len(src);
+            if len == 0 {
+                return 1;
+            }
+            return rubun_erb_html_escape_into_bin(dst, src, src_enc);
+        }
         return 0;
     }
 

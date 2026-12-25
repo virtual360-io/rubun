@@ -2047,6 +2047,17 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
                 jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
                 return;
             }
+            // Wave 50 (P2): Standalone ActiveSupport::JSON.time_json zero-offset UTC fast path.
+            // Eliminates per-Time rb_protect(v.as_json) + String allocation while preserving
+            // stock Rails 8.1 behavior (returns None unless standalone JSON hooks are active).
+            if let Some(use_z) = crate::fast_wave32::standalone_time_zero_offset_is_z50(v) {
+                if use_z {
+                    jbuf_push_utc_iso8601(b, sec, nsec);
+                } else {
+                    jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
+                }
+                return;
+            }
             // Non-UTC 0-offset Time (e.g. Time.new(..., "+00:00") or TZ=UTC/Europe/London):
             // fall through to per-leaf `v.as_json` when allowed instead of aborting the whole SIMD pass!
             if !b.allow_as_json {

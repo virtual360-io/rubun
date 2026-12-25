@@ -1767,6 +1767,35 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
         buf << "></span>"
         buf
       end
+
+      # Wave 50 (P4/P6b/P1): Fused SplitPipeline, Hash#slice, String.new pre-sizing + UTF-8 promo, 10-arg fixed_sig
+      def self.w50_split_tags(raw)
+        raw.to_s.split(",").map(&:strip).reject(&:blank?).uniq
+      end
+
+      def self.w50_split_down(raw)
+        raw.split(",").map { |s| s.strip.downcase }.reject(&:empty?).uniq
+      end
+
+      def self.w50_hash_slice(h)
+        h.slice(:a, :b, :c)
+      end
+
+      def self.w50_stream_presize(title, accent)
+        io = String.new
+        io << "<div class=\"#{"card"}\">"
+        io << ActionView::ViewHelpers.html_escape(title)
+        io << "<span#{ActionView::ViewHelpers.tag_attr("title", accent)}></span></div>"
+        io
+      end
+
+      def self.w50_fixed10(a, b, c, d, e, f, g, h, i, j)
+        a + b + c + d + e + f + g + h + i + j
+      end
+
+      def self.w50_call_fixed10
+        w50_fixed10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+      end
     end
   RUBY
 
@@ -3047,15 +3076,155 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
       assert_eq(nil, sh_m.capture, "W49-2b QC_MAX_ENTRY_BYTES drops oversized row capture")
       Db.release_handle(sh_m)
 
-      # Multi-integer IN (1, 2) must bypass stmt cache when MULTI_IN_LITERAL_RE is defined
-      sh_in = Db.prepare_plain("SELECT id FROM sh_items WHERE id IN (1, 2)")
-      assert_eq(Hash, sh_in.class, "W49-2b MULTI_IN_LITERAL_RE routes multi-int IN list to Ruby path")
-      Db.release_handle(sh_in)
+      # Wave 50 P3: Multi-integer IN (1, 2) / IN (1, 2, 3) bucket-padded lifting & reuse + > 512 bypass
+      sh_in2 = Db.prepare_plain("SELECT id FROM sh_items WHERE id IN (1, 2) ORDER BY id")
+      assert_eq(Db::StmtHandle, sh_in2.class, "W50-P3 IN (1, 2) lifted to cached Db::StmtHandle")
+      in2_rows = []
+      while Db.step?(sh_in2); in2_rows << Db.column_value(sh_in2, 0); end
+      assert_eq([1, 2], in2_rows, "W50-P3 IN (1, 2) exact rows")
+      Db.release_handle(sh_in2)
+
+      # 3-element IN pads to power-of-2 bucket (4 placeholders repeating last int) and reuses stmt across distinct lists
+      sh_in3a = Db.prepare_plain("SELECT id FROM sh_items WHERE id IN (1, 2, 99) ORDER BY id")
+      assert_eq(Db::StmtHandle, sh_in3a.class, "W50-P3 IN (1, 2, 99) bucket-padded to Db::StmtHandle")
+      stmt_in3a = sh_in3a.stmt
+      in3a_rows = []
+      while Db.step?(sh_in3a); in3a_rows << Db.column_value(sh_in3a, 0); end
+      assert_eq([1, 2], in3a_rows, "W50-P3 IN (1, 2, 99) exact rows")
+      Db.release_handle(sh_in3a)
+
+      sh_in3b = Db.prepare_plain("SELECT id FROM sh_items WHERE id IN (2, 88, 77) ORDER BY id")
+      assert_eq(Db::StmtHandle, sh_in3b.class, "W50-P3 IN (2, 88, 77) hits bucket-4 cached stmt")
+      assert_true(sh_in3b.stmt.equal?(stmt_in3a), "W50-P3 bucket-4 prepared statement reused across different integer lists")
+      in3b_rows = []
+      while Db.step?(sh_in3b); in3b_rows << Db.column_value(sh_in3b, 0); end
+      assert_eq([2], in3b_rows, "W50-P3 IN (2, 88, 77) exact rows")
+      Db.release_handle(sh_in3b)
+
+      # NOT IN 3-valued logic safety (padded repeat of non-NULL integer is exact)
+      sh_notin = Db.prepare_plain("SELECT id FROM sh_items WHERE id NOT IN (2, 99, 100) ORDER BY id")
+      assert_eq(Db::StmtHandle, sh_notin.class, "W50-P3 NOT IN (2, 99, 100) lifted cleanly")
+      notin_rows = []
+      while Db.step?(sh_notin); notin_rows << Db.column_value(sh_notin, 0); end
+      assert_eq([1], notin_rows, "W50-P3 NOT IN exact rows")
+      Db.release_handle(sh_notin)
+
+      # > 512 elements must still bypass stmt cache to Ruby Hash fallback
+      big_in_list = (1..520).to_a.join(", ")
+      sh_big_in = Db.prepare_plain("SELECT id FROM sh_items WHERE id IN (#{big_in_list})")
+      assert_eq(Hash, sh_big_in.class, "W50-P3 IN (> 512 ints) bypasses bucket lifting to Ruby path")
+      Db.release_handle(sh_big_in)
+
+      # Wave 50 P5: Db.finalize & Db.release_statement C hooks + qcache pre-check before cacheability
+      Db.module_eval(<<~'RUBY', "/tmp/mock_runtime/db.rb", 1)
+        def self.own_qcache = Fiber[:rh_qcache]
+        def self.qc_generation = (Fiber[:rh_qc_gen] ||= 1)
+        def self.release_statement(entry, conn = nil)
+          s = entry.stmt
+          return if s.nil?
+          if entry.cached
+            s.reset!
+            s.clear_bindings!
+          else
+            s.close unless s.closed?
+          end
+          entry.open&.delete(s)
+          entry.stmt = nil
+          entry.capture = nil
+          nil
+        end
+        def self.finalize(entry)
+          return if entry.nil?
+          if entry.stmt.nil?
+            entry.done = true
+            return
+          end
+          if (c = entry.capture)
+            qcache = own_qcache
+            if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation)
+              qcache[c[:sql]] = c
+            end
+          end
+          release_statement(entry)
+        end
+      RUBY
+      Rubun.activate_aot!
+
+      Fiber[:rh_qcache] = {}
+      Fiber[:rh_qc_gen] = 1
+      Fiber[:rh_qc_rows] = [0]
+      Fiber[:rh_qc_bytes] = [0]
+      begin
+        qc_sql = "SELECT id, body FROM sh_items WHERE id IN (1, 2) ORDER BY id"
+        h_qc1 = Db.prepare_plain(qc_sql)
+        qc_rows1 = []
+        while Db.step?(h_qc1); qc_rows1 << [Db.column_value(h_qc1, 0), Db.column_value(h_qc1, 1)]; end
+        Db.finalize(h_qc1)
+        assert_eq([[1, "short"], [2, "x" * 200]], qc_rows1, "W50-P5 initial IN query with qcache active")
+
+        # Small row query caches into Fiber[:rh_qcache] and replays on second prepare_plain
+        qc_small = "SELECT id, body FROM sh_items WHERE id = 1"
+        h_qcs1 = Db.prepare_plain(qc_small)
+        while Db.step?(h_qcs1); end
+        Db.finalize(h_qcs1)
+        assert_true(Fiber[:rh_qcache].key?(qc_small), "W50-P5 Db.finalize publishes small capture into Fiber[:rh_qcache]")
+        h_qcs2 = Db.prepare_plain(qc_small)
+        assert_true(!h_qcs2.replay.nil?, "W50-P5 prepare_plain hits qcache replay")
+        assert_true(Db.step?(h_qcs2), "W50-P5 qcache replay step? row 1")
+        assert_eq("short", Db.column_value(h_qcs2, 1), "W50-P5 qcache replay column_value")
+        assert_eq(false, Db.step?(h_qcs2), "W50-P5 qcache replay EOF")
+        Db.finalize(h_qcs2)
+      ensure
+        Fiber[:rh_qcache] = nil
+        Fiber[:rh_qc_gen] = nil
+        Fiber[:rh_qc_rows] = nil
+        Fiber[:rh_qc_bytes] = nil
+      end
     ensure
       Db.dbh = prev_dbh
       sh_conn.close
     end
   end
+
+  # Wave 50 P5: Relation#value_predicate (Relation subquery, Range, Symbol)
+  sub_rel50 = ActiveRecord::Relation.allocate
+  sub_rel50.define_singleton_method(:to_subquery_sql) { "SELECT item_id FROM links WHERE active = 1" }
+  assert_eq('"items"."id" IN (SELECT item_id FROM links WHERE active = 1)', rel47.value_predicate("id", '"items"."id"', sub_rel50), "W50-P5 value_predicate Relation subquery")
+  assert_eq("(\"items\".\"id\" >= \x011\x02 AND \"items\".\"id\" <= \x015\x02)", rel47.value_predicate("id", '"items"."id"', 1..5), "W50-P5 value_predicate inclusive Range")
+  assert_eq("(\"items\".\"id\" >= \x011\x02 AND \"items\".\"id\" < \x015\x02)", rel47.value_predicate("id", '"items"."id"', 1...5), "W50-P5 value_predicate exclusive Range")
+  assert_eq("\"items\".\"id\" >= \x0110\x02", rel47.value_predicate("id", '"items"."id"', 10..), "W50-P5 value_predicate endless Range")
+  assert_eq("\"items\".\"id\" <= \x0110\x02", rel47.value_predicate("id", '"items"."id"', ..10), "W50-P5 value_predicate beginless inclusive Range")
+  assert_eq("\"items\".\"id\" < \x0110\x02", rel47.value_predicate("id", '"items"."id"', ...10), "W50-P5 value_predicate beginless exclusive Range")
+  assert_eq("\"items\".\"name\" = \x01'open'\x02", rel47.value_predicate("name", '"items"."name"', :open), "W50-P5 value_predicate Symbol")
+
+  # Wave 50 P6a: ViewHelpers.html_escape / attr_escape UTF-8 encoding + nested Array safe_join
+  he50 = ActionView::ViewHelpers.html_escape("a < b & 'c' \"d\" — café")
+  assert_eq("a &lt; b &amp; &#39;c&#39; &quot;d&quot; — café", he50.to_s, "W50-P6a html_escape UTF-8 escaped string")
+  assert_eq(Encoding::UTF_8, he50.encoding, "W50-P6a html_escape preserves UTF-8 encoding")
+  ae50 = ActionView::ViewHelpers.attr_escape("x\"y&z<w>—")
+  assert_eq("x&quot;y&amp;z&lt;w&gt;—", ae50.to_s, "W50-P6a attr_escape UTF-8 escaped string")
+  assert_eq(Encoding::UTF_8, ae50.encoding, "W50-P6a attr_escape preserves UTF-8 encoding")
+  sj50 = ActionView::ViewHelpers.safe_join([["<b>a</b>", ::SafeString.new("<i>b</i>")], nil, [:sym, true, false]], ", ")
+  assert_eq("&lt;b&gt;a&lt;/b&gt;, <i>b</i>, , sym, true, false", sj50.to_s, "W50-P6a safe_join flattens nested Arrays + Symbol/Bool")
+
+  # Wave 50 P2: SIMD JSON non-UTC zero-offset Time fastpath
+  if defined?(ActionController::JsonRender)
+    t_zero50 = Time.new(2026, 12, 25, 1, 2, 3.456, 0)
+    assert_true(!t_zero50.utc?, "W50-P2 fixture Time is non-UTC zero-offset")
+    j50 = ActionController::JsonRender.encode({ t: t_zero50 })
+    assert_eq('{"t":"2026-12-25T01:02:03.456Z"}', j50, "W50-P2 JsonRender encodes non-UTC zero-offset Time as Z under UTC app zone")
+  end
+
+  # Wave 50 Phase B (P1/P4/P6b): SplitPipeline, Hash#slice, String.new pre-sizing + UTF-8 promo, 10-arg fixed_sig
+  assert_eq(["foo", "bar", "baz"], W35Fixture.w50_split_tags(" foo , , bar, foo , baz , "), "W50-P4 SplitPipeline strip+reject(blank?)+uniq")
+  assert_eq([], W35Fixture.w50_split_tags(nil), "W50-P4 SplitPipeline nil.to_s -> []")
+  assert_eq(["alpha", "beta", "gamma"], W35Fixture.w50_split_down(" Alpha, BETA , alpha, , Gamma "), "W50-P4 SplitPipeline block strip.downcase+reject(empty?)+uniq")
+  assert_eq({ a: 1, c: 3 }, W35Fixture.w50_hash_slice({ a: 1, d: 4, c: 3 }), "W50-P4 Hash#slice C fastpath")
+  sp50 = W35Fixture.w50_stream_presize("A & B · café", "olá \"mundo\"")
+  assert_eq('<div class="card">A &amp; B · café<span title="olá &quot;mundo&quot;"></span></div>', sp50, "W50-P6b String.new pre-sizing + UTF-8 promotion + lit folding")
+  assert_eq(Encoding::UTF_8, sp50.encoding, "W50-P6b String.new upgraded cleanly to UTF-8")
+  assert_eq(55, W35Fixture.w50_call_fixed10, "W50-P1 10-arg fixed_sig AOT call")
+  assert_eq(55, W35Fixture.w50_fixed10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), "W50-P1 10-arg fixed_sig Ruby call")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
