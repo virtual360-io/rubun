@@ -1645,7 +1645,7 @@ static mut SYM_BAD_REQUEST: VALUE = QNIL;
 static mut SYM_RAW_BODY: VALUE = QNIL;
 
 // Fast-path cookie parser for plain ASCII without '%' or '+'
-unsafe fn try_parse_cookies_fast(header: VALUE) -> Option<VALUE> {
+pub(crate) unsafe fn try_parse_cookies_fast(header: VALUE) -> Option<VALUE> {
     if nil_p(header) {
         return Some(rb_hash_new());
     }
@@ -3329,6 +3329,7 @@ unsafe extern "C" fn rubun_rh_normalize_notification_sql(self_val: VALUE, sql_v:
  * ============================================================================ */
 
 static mut UM_ORIG_REL_LIFT_BINDS: VALUE = QNIL;
+pub(crate) static mut LIFT_BINDS_ORIG_IS_RELATION_RB30: bool = false;
 static mut FSTR_BIND_I: VALUE = QNIL;
 static mut FSTR_BIND_S: VALUE = QNIL;
 
@@ -4027,6 +4028,25 @@ pub unsafe fn install() {
                     let id_lb = rb_intern(c"lift_binds".as_ptr());
                     let id_bk = rb_intern(c"bind_kind".as_ptr());
                     if rb_method_boundp(sc_rel, id_lb, 0) != 0 && rb_method_boundp(sc_rel, id_bk, 0) != 0 {
+                        // Wave 57: Record whether the pre-hook method came from stock
+                        // `active_record/relation.rb` so `fast_wave32` can safely upgrade
+                        // to its fused zero-alloc `Db.prepare_marked` path.
+                        let sym_lb = id2sym(id_lb);
+                        let id_im = rb_intern(c"instance_method".as_ptr());
+                        let um_lb = rb_funcallv(sc_rel, id_im, 1, &sym_lb);
+                        let loc = crate::patch_rt::rubun_raw_source_location(um_lb);
+                        if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+                            let path_v = rarray_aref(loc, 0);
+                            if exact_str_p(path_v) {
+                                let pb = std::slice::from_raw_parts(
+                                    rstring_ptr(path_v),
+                                    rstring_len(path_v) as usize,
+                                );
+                                if pb.ends_with(b"active_record/relation.rb") {
+                                    LIFT_BINDS_ORIG_IS_RELATION_RB30 = true;
+                                }
+                            }
+                        }
                         install_own_hook(
                             sc_rel,
                             c_rel,

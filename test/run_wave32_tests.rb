@@ -416,7 +416,7 @@ module ::ActionView
     def self.tag_attr(name, val)
       return "" if val.nil? || val == false
       return " #{name}=\"#{name}\"" if val == true
-      " #{name}=\"#{html_escape(val)}\""
+      " #{name}=\"#{attr_escape(val)}\""
     end
   end
 end
@@ -1985,6 +1985,48 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
           s.match?(/k/i),
           s.match?(/s/i)
         ]
+      end
+
+      # Wave 57: Coderange-preserving UTF-8 streaming, VhTagAttrLit static literal keys
+      # (Float/Symbol/SafeString/bool/UTF-8), view_buf_var String.new, binary receiver, Data reader a == -5
+      def self.w57_stream_utf8_and_attrs(io, x, y, sym, safe, flag_t, flag_f, title_utf8)
+        io << "<svg#{ActionView::ViewHelpers.tag_attr("x", x)}#{ActionView::ViewHelpers.tag_attr("y", y)}"
+        io << ActionView::ViewHelpers.tag_attr("data-sym", sym)
+        io << ActionView::ViewHelpers.tag_attr("data-safe", safe)
+        io << ActionView::ViewHelpers.tag_attr("disabled", flag_t)
+        io << ActionView::ViewHelpers.tag_attr("hidden", flag_f)
+        io << ActionView::ViewHelpers.tag_attr("title", title_utf8)
+        io << ActionView::ViewHelpers.nested_tag_attr("aria-label", title_utf8)
+        io << ">· Café — "
+        io << ActionView::ViewHelpers.html_escape(title_utf8)
+        io << "</svg>"
+        io
+      end
+
+      def self.w57_stream_binary_receiver
+        buf = String.new(encoding: ::Encoding::BINARY)
+        buf << "raw-ascii"
+        buf << "\xFF".b
+        buf
+      end
+
+      def self.w57_secondary_scratch_into(io, title)
+        cf_title = String.new
+        cf_title << ActionView::ViewHelpers.html_escape(title)
+        io << "<h1>"
+        io << cf_title
+        io << "</h1>"
+        io
+      end
+
+      def self.w57_data_reader_loop(points)
+        sum = 0
+        labels = []
+        points.each do |pt|
+          sum += pt.x + pt.y
+          labels << pt.label
+        end
+        [sum, labels]
       end
     end
   RUBY
@@ -4146,6 +4188,478 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   RUBY
   assert_eq(0, $?.exitstatus, "W56 subprocess v60 JsonBuilder + Relation#list_predicate exited 0 (#{w56_sub_out})")
   assert_eq("a\\u003cb\\u2028c\\u2029d|a<b\\u2028c|a<b\u2028c|nil|nil|nil", w56_sub_out.strip, "W56 v60 JsonBuilder.escape_html_entities toggles HTML+JS & Relation#list_predicate hooked from ext.rb")
+
+  # ── Wave 57: Coderange-preserving UTF-8 streaming, VhTagAttrLit static keys, Data a == -5,
+  #             stack class_names, lift_binds after fast_wave30, Db.prepare/begin_snapshot/sql_instrumenting?,
+  #             Relation#spawn zero-shape_rebuild, pure-Rust HMAC CSRF, JsonRender.body,
+  #             fast nested render_start/finish, CgiIoCookieMemo#parse_cookies ──
+
+  # W57-4: AOT UTF-8 coderange-preserving streaming & VhTagAttrLit static literal keys (Float/Symbol/SafeString/bool/UTF-8)
+  buf57 = +""
+  W35Fixture.w57_stream_utf8_and_attrs(buf57, 12.5, 40, :node_a, ::SafeString.new('A & "B"'), true, false, "Café <1> \"ok\"")
+  expected57 = '<svg x="12.5" y="40" data-sym="node_a" data-safe="A & &quot;B&quot;" disabled="disabled" title="Café &lt;1&gt; &quot;ok&quot;" aria-label="Café &lt;1&gt; &quot;ok&quot;">· Café — Café &lt;1&gt; &quot;ok&quot;</svg>'
+  assert_eq(expected57, buf57, "W57 VhTagAttrLit + coderange-preserving UTF-8 streaming exact")
+  assert_eq(Encoding::UTF_8, buf57.encoding, "W57 streamed buffer stays UTF-8")
+  assert_true(buf57.valid_encoding?, "W57 streamed buffer valid_encoding?")
+  bin57 = W35Fixture.w57_stream_binary_receiver
+  assert_eq(Encoding::BINARY, bin57.encoding, "W57 binary receiver preserves ASCII-8BIT encoding")
+  assert_eq("raw-ascii\xFF".b, bin57, "W57 binary receiver bytes exact")
+  sec57 = W35Fixture.w57_secondary_scratch_into(+"", "A & B")
+  assert_eq("<h1>A &amp; B</h1>", sec57, "W57 secondary scratch String.new inside *_into exact")
+  # Inline a == -5 Data.define reader in rubun_ic_call0
+  pts57 = [
+    W35Fixture::Point.new(x: 1, y: 2, label: "a"),
+    W35Fixture::Point.new(x: 10, y: 20, label: "b"),
+    W35Fixture::Point.new(x: 100, y: 200, label: "c")
+  ]
+  assert_eq([333, ["a", "b", "c"]], W35Fixture.w57_data_reader_loop(pts57), "W57 inline a == -5 Data.define field reader")
+
+  # W57-5: Stack-buffered class_names (small + >32 tokens + >512B overflow fallback)
+  assert_eq("", ActionView::ViewHelpers.class_names(nil, false, ""), "W57 class_names empty")
+  assert_eq("btn primary active", ActionView::ViewHelpers.class_names("btn", { "primary" => true, "off" => false }, ["btn", "active"]), "W57 class_names stack fastpath")
+  many_toks57 = (1..40).map { |i| "c#{i}" }
+  assert_eq(many_toks57.join(" "), ActionView::ViewHelpers.class_names(*many_toks57, "c1", "c40"), "W57 class_names >32 tokens overflow fallback")
+  long_tok57 = "x" * 600
+  assert_eq("#{long_tok57} tail", ActionView::ViewHelpers.class_names(long_tok57, "tail", long_tok57), "W57 class_names >512B overflow fallback")
+
+  # W57-2: Relation#spawn & #unloaded_spawn direct embedded RObject stamping (30+ ivars, GC.compact, object_id, frozen, monkey-patch)
+  w57_spawn_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle_file }, [RbConfig.ruby, "-e", <<~'RUBY'], err: [:child, :out], &:read)
+    require "openssl"
+    require "base64"
+    require "sqlite3" if (begin; require "sqlite3"; true; rescue LoadError; false; end)
+    class SafeString < String
+      def initialize(s = ""); super(s.to_s); @html_safe = true; end
+      def html_safe?; @html_safe; end
+    end
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_instrumentation.rb", 1)
+      module ActiveSupport
+        module Notifications
+          SUBSCRIBERS = []
+          class Subscriber; end
+          class Event; end
+          class LazySqlPayload < Hash; end
+          @render_listening = false
+          @process_listening = false
+          def self.listening?(name); @fb_l = true; SUBSCRIBERS.any? { |s| s.matches?(name) }; end
+          def self.sql_listening?; listening?("sql.active_record"); end
+          def self.process_listening?; @process_listening == true; end
+          def self.process_listening=(v); @process_listening = v; end
+          def self.render_start
+            @fb_rs = true
+            d = (Thread.current[:_rh_render_depth] || 0)
+            Thread.current[:_rh_render_depth] = d + 1
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+          def self.render_finish(name, ident, started)
+            @fb_rf = true
+            d = (Thread.current[:_rh_render_depth] || 1) - 1
+            Thread.current[:_rh_render_depth] = d > 0 ? d : 0
+            nil
+          end
+        end
+      end
+    SRC
+    module Rails
+      class AppPath; end
+      class MemoryStore; end
+      class FakeApp
+        attr_accessor :active_support_escape_html_entities_in_json, :active_support_escape_js_separators_in_json, :action_controller_escape_json_responses
+        def initialize
+          @active_support_escape_html_entities_in_json = true
+          @active_support_escape_js_separators_in_json = true
+          @action_controller_escape_json_responses = true
+        end
+      end
+      def self.application; @app ||= FakeApp.new; end
+    end
+    eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller/authenticity_token.rb", 1)
+      module ActionController
+        FORGERY_OFF_SLOT = [false]
+        def self.forgery_switched_off; FORGERY_OFF_SLOT[0] == true; end
+        def self.masked_authenticity_token; @fb_ac_mat = true; AuthenticityToken.masked; end
+        def self.masked_authenticity_token_for(action, method); @fb_ac_matf = true; AuthenticityToken.masked_for(action, method); end
+        module AuthenticityToken
+          TOKEN_LEN = 32
+          def self.session_token=(b64); @sess_tok = b64; end
+          def self.ensure_session_token; @sess_tok.to_s; end
+          def self.secret_bytes(raw_b64)
+            @fb_sb = (@fb_sb || 0) + 1
+            Base64.strict_decode64(raw_b64)
+          end
+          def self.action_path(action)
+            @fb_ap = (@fb_ap || 0) + 1
+            s = action.to_s
+            s = s.sub(/\Ahttps?:\/\/[^\/]+/i, "")
+            s = s.split(/[?#]/, 2).first || ""
+            s = s.chomp("/") if s.length > 1
+            s
+          end
+          def self.xor(a, b)
+            ab = a.bytes; bb = b.bytes
+            ab.each_with_index.map { |x, i| (x ^ bb[i]).chr }.join.b
+          end
+          def self.masked
+            @fb_masked = (@fb_masked || 0) + 1
+            "FALLBACK_MASKED"
+          end
+          def self.masked_for(action, method)
+            @fb_masked_for = (@fb_masked_for || 0) + 1
+            "FALLBACK_MASKED_FOR"
+          end
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "action_view/view_helpers.rb", 1)
+      module ActionView
+        module ViewHelpers
+          @broadcast_rendering = false
+          @hidden_autocomplete = true
+          def self.hidden_autocomplete_attr; @hidden_autocomplete == true ? ' autocomplete="off"' : ""; end
+          def self.form_authenticity_token; @fb_fat = true; ActionController.masked_authenticity_token; end
+          def self.form_authenticity_token_for(action, method); @fb_fatf = true; ActionController.masked_authenticity_token_for(action, method); end
+          def self.csrf_token_hidden_input
+            @fb_csrf = (@fb_csrf || 0) + 1
+            return "" if @broadcast_rendering == true || ActionController.forgery_switched_off || token_fields_omitted?
+            %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token}"#{hidden_autocomplete_attr} />)
+          end
+          def self.csrf_token_hidden_input_for(action, method)
+            @fb_csrf_for = (@fb_csrf_for || 0) + 1
+            return "" if @broadcast_rendering == true || ActionController.forgery_switched_off || token_fields_omitted?
+            m = method.to_s.downcase
+            m = "post" if m == "get"
+            %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, m)}"#{hidden_autocomplete_attr} />)
+          end
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "custom_omit.rb", 1)
+      module ActionView::ViewHelpers
+        def self.token_fields_omitted?; @omit == true; end
+        def self.omit=(v); @omit = v; end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller/json_render.rb", 1)
+      module ActionController
+        module JsonRender
+          def self.encode(obj); @fb_enc = true; "{}"; end
+          def self.body(obj, escape = Rails.application.action_controller_escape_json_responses)
+            @fb_body = (@fb_body || 0) + 1
+            "FALLBACK_BODY"
+          end
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "cgi_io.rb", 1)
+      module CgiIo
+        def self.parse_cookies(header)
+          @fb_cgi = (@fb_cgi || 0) + 1
+          out = {}
+          return out if header.nil? || header.empty?
+          header.split(";").each do |pair|
+            k, v = pair.strip.split("=", 2)
+            out[k.to_sym] = v if k && !k.empty?
+          end
+          out
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "cookie_round_trip_cruby.rb", 1)
+      module CgiIoCookieMemo
+        def parse_cookies(header)
+          @fb_memo = (@fb_memo || 0) + 1
+          return {} if header.nil? || header.empty?
+          super
+        end
+      end
+      CgiIo.singleton_class.prepend(CgiIoCookieMemo)
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
+      module ActiveRecord
+        class Base; end
+        class Relation
+          def initialize(model)
+            @model = model
+            @null = false
+            @records = nil
+            @cache_keys = nil
+            @cache_versions = nil
+            @wheres = []
+            @where_cols = []
+            @where_null = []
+            @joins = []
+            @orders = []
+            @groups = []
+            @havings = []
+            @ctes = []
+            @includes = []
+            @references = []
+            @shared_wheres = false
+            @shared_joins = false
+            @shared_orders = false
+            @shared_groups = false
+            @shared_havings = false
+            @shared_ctes = false
+            @shared_includes = false
+            @shared_references = false
+            @limit = nil
+            @offset = nil
+            @distinct = false
+            @readonly = false
+            @select_values = nil
+            @from_value = nil
+            @lock_value = nil
+            @reordering = false
+            @strict_loading = false
+            @annotate = nil
+            @extra1 = 101
+            @extra2 = "two"
+          end
+          def share_lists
+            @shared_wheres = @shared_joins = @shared_orders = @shared_groups = true
+            @shared_havings = @shared_ctes = @shared_includes = @shared_references = true
+            nil
+          end
+          def spawn; share_lists; clone; end
+          def unload_records
+            @records = @null ? [] : nil
+            @cache_keys = nil
+            @cache_versions = nil
+          end
+          def unloaded_spawn
+            f = spawn
+            f.unload_records
+            f
+          end
+          def self.lift_binds(sql)
+            @fb_lb = (@fb_lb || 0) + 1
+            [sql, sql]
+          end
+        end
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+      module ActiveRecord
+        module RelationAssociationRootCaching
+          def unload_records
+            @records = @null ? [] : nil
+            @cache_keys = nil
+            @cache_versions = nil
+            nil
+          end
+          def initialize_copy(other)
+            super
+            @__assoc_root = false
+          end
+        end
+        Relation.prepend(RelationAssociationRootCaching)
+      end
+    SRC
+    eval(<<~'SRC', TOPLEVEL_BINDING, "db.rb", 1)
+      module Db
+        class StatementError < StandardError; end
+        STMT_CACHE_CAP = 64
+        def self.dbh=(c); @dbh = c; end
+        def self.current_dbh; @dbh; end
+        def self.own_qcache; nil; end
+        def self.sql_instrumenting?
+          @fb_sqli = (@fb_sqli || 0) + 1
+          ActiveSupport::Notifications.listening?("sql.active_record")
+        end
+        def self.begin_snapshot(conn)
+          @fb_snap = (@fb_snap || 0) + 1
+          conn.instance_variable_set(:@rh_snapshot, :active) if conn.instance_variable_get(:@rh_snapshot) == :wanted
+          nil
+        end
+        def self.open_statements(conn)
+          conn.instance_variable_get(:@rh_open)
+        end
+        def self.raise_statement_error(msg, busy)
+          raise StatementError, "SQL_ERR:#{msg}:busy=#{busy}"
+        end
+        def self.prepare_plain(sql)
+          conn = current_dbh
+          cache = conn.instance_variable_get(:@rh_stmt_cache)
+          stmt = cache[sql] || (cache[sql] = conn.prepare(sql))
+          open = open_statements(conn)
+          h = { stmt: stmt, row: nil, cached: true, capture: nil, open: open, sql: sql }
+          open[stmt] = h
+          h
+        end
+        def self.prepare_marked(sql); prepare_plain(sql); end
+        def self.prepare(sql)
+          @fb_prep = (@fb_prep || 0) + 1
+          sql.include?("\x01") || sql.include?("\x03") ? prepare_marked(sql) : prepare_plain(sql)
+        end
+        def self.finalize(h); release_handle(h); end
+        def self.release_handle(h)
+          stmt = h[:stmt]
+          h[:open].delete(stmt)
+          stmt.reset!
+          stmt.clear_bindings! if stmt.respond_to?(:clear_bindings!)
+        end
+        def self.each_row(sql)
+          h = prepare(sql)
+          begin
+            stmt = h[:stmt]
+            while (r = stmt.step)
+              yield r
+            end
+          ensure
+            release_handle(h)
+          end
+        end
+      end
+    SRC
+    require "#{ENV.fetch('RUBUN_TEST_BUNDLE')}"
+    Rubun.activate_aot!
+
+    checks = []
+    # 1. Verify C hooks are active (source_location == nil) including lift_binds after fast_wave30!
+    checks << [:lift_binds_c, ActiveRecord::Relation.method(:lift_binds).source_location.nil?]
+    checks << [:db_prep_c, Db.method(:prepare).source_location.nil?]
+    checks << [:jr_body_c, ActionController::JsonRender.method(:body).source_location.nil?]
+    checks << [:cgi_memo_c, CgiIo.method(:parse_cookies).source_location.nil?]
+    checks << [:render_start_c, ActiveSupport::Notifications.method(:render_start).source_location.nil?]
+
+    # 2 & 3. Db.prepare + lift_binds + inlined begin_snapshot & sql_instrumenting? + re-entrant scratch + error parity
+    if defined?(SQLite3::Database)
+      c = SQLite3::Database.new(":memory:")
+      c.execute("CREATE TABLE t57 (id INTEGER PRIMARY KEY, name TEXT)")
+      c.execute("INSERT INTO t57 VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')")
+      c.instance_variable_set(:@rh_stmt_cache, {})
+      c.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+      c.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+      c.instance_variable_set(:@rh_stmt_bytes, 0)
+      c.instance_variable_set(:@rh_open, {}.compare_by_identity)
+      c.instance_variable_set(:@rh_snapshot, :active)
+      Db.dbh = c
+      # Outer + nested re-entrant marked query using TLS SqlScratchGuard57!
+      pairs = []
+      Db.each_row("SELECT id, name FROM t57 WHERE id >= \x011\x02 ORDER BY id") do |row|
+        inner = []
+        Db.each_row("SELECT name FROM t57 WHERE id = \x01#{row[0]}\x02 AND name = \x01'#{row[1]}'\x02") do |ir|
+          inner << ir[0]
+        end
+        pairs << [row[0], inner]
+      end
+      checks << [:db_reentrant_marked, pairs == [[1, ["alpha"]], [2, ["beta"]], [3, ["gamma"]]]]
+      checks << [:db_prep_no_fb, Db.instance_variable_get(:@fb_prep).nil?]
+      checks << [:db_snap_inlined_no_fb, Db.instance_variable_get(:@fb_snap).nil?]
+      checks << [:db_sqli_inlined_no_fb, Db.instance_variable_get(:@fb_sqli).nil?]
+      checks << [:lift_binds_no_fb, ActiveRecord::Relation.instance_variable_get(:@fb_lb).nil?]
+      # Setting @rh_snapshot = :wanted MUST delegate to Ruby Db.begin_snapshot!
+      c.instance_variable_set(:@rh_snapshot, :wanted)
+      h_snap = Db.prepare("SELECT id FROM t57 WHERE id = 1")
+      Db.release_handle(h_snap)
+      checks << [:db_snap_wanted_delegated, Db.instance_variable_get(:@fb_snap) == 1 && c.instance_variable_get(:@rh_snapshot) == :active]
+      err_ok = begin
+        Db.prepare("SELECT * FROM nonexistent_table_57")
+        false
+      rescue Db::StatementError => e
+        e.message.include?("nonexistent_table_57")
+      end
+      checks << [:db_prep_err_parity, err_ok]
+    end
+
+    # 4. Relation#spawn & #unloaded_spawn direct embedded RObject stamping
+    r0 = ActiveRecord::Relation.new(ActiveRecord::Base)
+    r0.instance_variable_set(:@__assoc_root, true)
+    r0.instance_variable_set(:@records, [:r1])
+    r0.instance_variable_set(:@cache_keys, "ck")
+    r0.instance_variable_set(:@cache_versions, "cv")
+    r0.instance_variable_get(:@wheres) << "a = 1"
+    r1 = r0.spawn
+    spawns = (1..30).map { r1.unloaded_spawn }
+    GC.compact
+    checks << [:spawn_rarc_cleared, r1.instance_variable_get(:@__assoc_root) == false]
+    checks << [:spawn_preserves_ivars, spawns.all? { |f| f.instance_variable_get(:@extra1) == 101 && f.instance_variable_get(:@extra2) == "two" && f.instance_variable_get(:@records).nil? && f.instance_variable_get(:@cache_keys).nil? && f.instance_variable_get(:@__assoc_root) == false }]
+    # object_id uniqueness after spawn
+    oid_r = r1.unloaded_spawn
+    orig_oid = oid_r.object_id
+    oid_f = oid_r.spawn
+    checks << [:spawn_oid_unique, oid_f.object_id != orig_oid && oid_f.instance_variable_get(:@extra2) == "two"]
+    # @null = true unloaded_spawn produces fresh []
+    r_null = r1.spawn
+    r_null.instance_variable_set(:@null, true)
+    r_null_f = r_null.unloaded_spawn
+    checks << [:spawn_null_empty_ary, r_null_f.instance_variable_get(:@records) == []]
+    # Frozen relation raises FrozenError on share_lists (matches stock Ruby)
+    r_frz = r1.spawn.freeze
+    frz_ok = begin; r_frz.spawn; false; rescue FrozenError; true; end
+    checks << [:spawn_frozen_raises, frz_ok]
+    # Monkey-patch initialize_copy invalidates fastpath
+    custom_ic = 0
+    ActiveRecord::Relation.define_method(:initialize_copy) { |o| custom_ic += 1; super(o) }
+    r1.spawn
+    checks << [:spawn_monkey_patch_deopt, custom_ic == 1]
+
+    # 5. Pure-Rust HMAC-SHA256 CSRF + ViewHelpers + secret rotation + OpenSSL byte-for-byte parity
+    unmask_verify = ->(tok, raw_key, expected_path, expected_method) do
+      raw = Base64.urlsafe_decode64(tok)
+      return false unless raw.bytesize == 64
+      otp = raw.byteslice(0, 32)
+      enc = raw.byteslice(32, 32)
+      unmasked = ActionController::AuthenticityToken.xor(otp, enc)
+      expected = OpenSSL::HMAC.digest("SHA256", raw_key, "#{expected_path}##{expected_method}")
+      unmasked == expected
+    end
+    key1 = (0...32).map(&:chr).join.b
+    key2 = (32...64).map(&:chr).join.b
+    ActionController::AuthenticityToken.session_token = Base64.strict_encode64(key1)
+    t_post = ActionController::AuthenticityToken.masked_for("/items/42/comments", "post")
+    t_url  = ActionController::AuthenticityToken.masked_for("https://example.org/items/42/?q=1#top", "DELETE")
+    t_rel  = ActionController::AuthenticityToken.masked_for("items/edit", "patch")
+    checks << [:csrf_hmac_post, unmask_verify.call(t_post, key1, "/items/42/comments", "post")]
+    checks << [:csrf_hmac_url, unmask_verify.call(t_url, key1, "/items/42", "delete")]
+    checks << [:csrf_hmac_rel, unmask_verify.call(t_rel, key1, "items/edit", "patch")]
+    checks << [:csrf_no_fb, ActionController::AuthenticityToken.instance_variable_get(:@fb_masked_for).nil?]
+    # Rotate key -> TLS secret_bytes & HMAC key caches must both invalidate!
+    ActionController::AuthenticityToken.session_token = Base64.strict_encode64(key2)
+    t_rot = ActionController::AuthenticityToken.masked_for("/items/42/comments", "post")
+    checks << [:csrf_key_rotate, unmask_verify.call(t_rot, key2, "/items/42/comments", "post")]
+    # ViewHelpers CSRF hidden input + GET->post + forgery_off + omit
+    inp = ActionView::ViewHelpers.csrf_token_hidden_input_for("/items/9", "GET")
+    m = /\A<input type="hidden" name="authenticity_token" value="([^"]+)" autocomplete="off" \/>\z/.match(inp)
+    checks << [:vh_csrf_get_to_post, !m.nil? && unmask_verify.call(m[1], key2, "/items/9", "post") && ActionView::ViewHelpers.instance_variable_get(:@fb_csrf_for).nil?]
+    ActionController::FORGERY_OFF_SLOT[0] = true
+    checks << [:vh_csrf_forgery_off, ActionView::ViewHelpers.csrf_token_hidden_input_for("/items/9", "post") == ""]
+    ActionController::FORGERY_OFF_SLOT[0] = false
+    ActionView::ViewHelpers.omit = true
+    checks << [:vh_csrf_omitted, ActionView::ViewHelpers.csrf_token_hidden_input_for("/items/9", "post") == ""]
+    ActionView::ViewHelpers.omit = false
+
+    # 6. ActionController::JsonRender.body
+    jb1 = ActionController::JsonRender.body({ a: 1, h: "<b>&</b>" })
+    jb2 = ActionController::JsonRender.body({ a: 1, h: "<b>&</b>" }, false)
+    checks << [:jr_body_escaped, jb1 == '{"a":1,"h":"\u003cb\u003e\u0026\u003c/b\u003e"}' && ActionController::JsonRender.instance_variable_get(:@fb_body).nil?]
+    checks << [:jr_body_raw, jb2 == '{"a":1,"h":"<b>&</b>"}']
+
+    # 7. Fast nested render_start / render_finish (-1 sentinel when depth >= 1 && !render_listening)
+    ActiveSupport::Notifications.process_listening = false
+    rs_idle = ActiveSupport::Notifications.render_start
+    ActiveSupport::Notifications.process_listening = true
+    rs0 = ActiveSupport::Notifications.render_start
+    rs1 = ActiveSupport::Notifications.render_start
+    rs2 = ActiveSupport::Notifications.render_start
+    ActiveSupport::Notifications.render_finish("render_partial", "p2", rs2)
+    ActiveSupport::Notifications.render_finish("render_partial", "p1", rs1)
+    ActiveSupport::Notifications.render_finish("render_template", "t0", rs0)
+    ActiveSupport::Notifications.process_listening = false
+    checks << [:render_nested_sentinel, rs_idle == 0.0 && rs0.is_a?(Float) && rs1 == -1 && rs2 == -1 && ActiveSupport::Notifications.instance_variable_get(:@fb_rs).nil?]
+
+    # 8. CgiIoCookieMemo#parse_cookies (empty + plain ASCII pure-C fastpath bypassing memo + URL-encoded fallback)
+    checks << [:cgi_cookie_empty, CgiIo.parse_cookies("") == {} && CgiIo.instance_variable_get(:@fb_memo).nil?]
+    checks << [:cgi_cookie_multi, CgiIo.parse_cookies("a=1; tok=x=y=z; b=2") == { a: "1", tok: "x=y=z", b: "2" } && CgiIo.instance_variable_get(:@fb_memo).nil?]
+
+    failed = checks.reject { |_, ok| ok }
+    if failed.empty?
+      puts "OK:#{checks.length}"
+    else
+      puts "FAIL:#{failed.map(&:first).join(',')}"
+    end
+  RUBY
+  assert_eq(0, $?.exitstatus, "W57 subprocess exited 0 (#{w57_spawn_sub})")
+  assert_true(w57_spawn_sub.strip.start_with?("OK:"), "W57 subprocess all runtime checks passed (got: #{w57_spawn_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

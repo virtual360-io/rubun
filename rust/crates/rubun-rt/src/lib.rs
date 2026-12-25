@@ -47,6 +47,7 @@ pub use fast_wave32::{
     rubun_sort_by_finish47, rubun_str_append_obj, rubun_str_eq_bytes,
     rubun_str_scan_anchor_miss44, rubun_str_scan_nobackref, rubun_to_h_store,
     rubun_unloaded_allows_col44, rubun_vh_html_escape_append, rubun_vh_nested_tag_attr_append47,
-    rubun_vh_tag_attr_append47,
+    rubun_vh_nested_tag_attr_lit_append57, rubun_vh_tag_attr_append47,
+    rubun_vh_tag_attr_lit_append57,
 };
 pub use patch_rt::*;

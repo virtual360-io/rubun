@@ -93,6 +93,7 @@ pub struct MethodInfo<'a> {
     pub has_byte_loop_kernel: bool,
     pub view_stream_count: usize,
     pub view_buf_est_cap: usize,
+    pub view_buf_var: Option<String>,
     pub yjit_reachable: bool,
     pub needs_cfunc_frame: bool,
     pub flat_ast_nodes: usize,
@@ -1632,6 +1633,7 @@ impl<'a> Sema<'a> {
             has_byte_loop_kernel: false,
             view_stream_count: 0,
             view_buf_est_cap: 0,
+            view_buf_var: None,
             yjit_reachable: false,
             needs_cfunc_frame: false,
             flat_ast_nodes: 0,
@@ -1825,6 +1827,39 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             info.arity_kind = ArityKind::YarvFallback;
             info.fallback_reason = Some(fb);
             return;
+        }
+        // Wave 57: Only pre-size the primary returned view buffer (`lv = String.new; ...; lv`),
+        // never secondary scratch strings like `cf_title = String.new` inside `*_into` views!
+        if info.view_buf_est_cap > 0 {
+            if let Some(stmts) = body.as_statements_node() {
+                let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
+                if nodes.len() >= 2 {
+                    if let (Some(lvw), Some(lvr)) = (
+                        nodes[0].as_local_variable_write_node(),
+                        nodes[nodes.len() - 1].as_local_variable_read_node(),
+                    ) {
+                        let nm = cid_str(&lvw.name());
+                        if nm == cid_str(&lvr.name()) {
+                            let is_str_new = lvw.value().as_call_node().map_or(false, |c| {
+                                cid_str(&c.name()) == "new"
+                                    && c.arguments().is_none()
+                                    && c.block().is_none()
+                                    && c.receiver().map_or(false, |r| {
+                                        r.as_constant_read_node()
+                                            .map_or(false, |cr| cid_str(&cr.name()) == "String")
+                                            || r.as_constant_path_node().map_or(false, |cp| {
+                                                cp.parent().is_none()
+                                                    && cp.name().map_or(false, |n| cid_str(&n) == "String")
+                                            })
+                                    })
+                            });
+                            if is_str_new {
+                                info.view_buf_var = Some(nm.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
