@@ -4211,16 +4211,13 @@ const REQ_KIND_SLUG_DASH: u8 = 4;  /* [a-z0-9-]+ */
 const REQ_KIND_NO_SLASH: u8 = 5;   /* [^/]+ */
 const REQ_KIND_REGEXP: u8 = 6;     /* fallback Regexp in dense rubun_route_plan_rx_pool */
 
-#[derive(Clone, Copy)]
-#[repr(C)]
 struct RubunRoutePlan {
     helper_obj: VALUE,
     eligible: c_int, /* 1 = fast-path eligible, -1 = ineligible */
     has_reqs: c_int, /* 1 if any segment has a constraint check */
     n_args: c_int,   /* required_parts.size */
     n_segs: c_int,   /* literal segments count (n_args + 1) */
-    segs: [*mut c_char; ROUTE_PLAN_MAX_SEGS],
-    seg_lens: [c_long; ROUTE_PLAN_MAX_SEGS],
+    segs: [Vec<u8>; ROUTE_PLAN_MAX_SEGS],
     arg_map: [c_int; ROUTE_PLAN_MAX_SEGS], /* maps segment i -> required_parts index */
     req_syms: [VALUE; ROUTE_PLAN_MAX_SEGS], /* static Symbol for segment i (e.g. :slug, :id) */
     req_kind: [u8; ROUTE_PLAN_MAX_SEGS],
@@ -4228,22 +4225,25 @@ struct RubunRoutePlan {
     static_len: c_long,
 }
 
-const EMPTY_ROUTE_PLAN: RubunRoutePlan = RubunRoutePlan {
-    helper_obj: 0,
-    eligible: 0,
-    has_reqs: 0,
-    n_args: 0,
-    n_segs: 0,
-    segs: [ptr::null_mut(); ROUTE_PLAN_MAX_SEGS],
-    seg_lens: [0; ROUTE_PLAN_MAX_SEGS],
-    arg_map: [0; ROUTE_PLAN_MAX_SEGS],
-    req_syms: [QNIL; ROUTE_PLAN_MAX_SEGS],
-    req_kind: [REQ_KIND_NONE; ROUTE_PLAN_MAX_SEGS],
-    req_rx_idx: [0; ROUTE_PLAN_MAX_SEGS],
-    static_len: 0,
-};
+impl RubunRoutePlan {
+    fn new_ineligible(helper_obj: VALUE) -> Self {
+        Self {
+            helper_obj,
+            eligible: -1,
+            has_reqs: 0,
+            n_args: 0,
+            n_segs: 0,
+            segs: std::array::from_fn(|_| Vec::new()),
+            arg_map: [0; ROUTE_PLAN_MAX_SEGS],
+            req_syms: [QNIL; ROUTE_PLAN_MAX_SEGS],
+            req_kind: [REQ_KIND_NONE; ROUTE_PLAN_MAX_SEGS],
+            req_rx_idx: [0; ROUTE_PLAN_MAX_SEGS],
+            static_len: 0,
+        }
+    }
+}
 
-static mut rubun_route_plans: [RubunRoutePlan; ROUTE_PLAN_CAP] = [EMPTY_ROUTE_PLAN; ROUTE_PLAN_CAP];
+static mut rubun_route_plans: Option<Box<[Option<std::sync::Arc<RubunRoutePlan>>]>> = None;
 static mut rubun_route_plan_helpers: VALUE = QNIL;
 static mut rubun_route_plan_rx_pool: VALUE = QNIL;
 
@@ -4398,51 +4398,42 @@ unsafe fn route_req_matches(kind: u8, rx_idx: u16, pv: VALUE) -> bool {
     }
 }
 
-unsafe fn rubun_route_plan_fail(plan: *mut RubunRoutePlan) -> *mut RubunRoutePlan {
-    for i in 0..ROUTE_PLAN_MAX_SEGS {
-        if !(*plan).segs[i].is_null() {
-            libc::free((*plan).segs[i] as *mut c_void);
-            (*plan).segs[i] = ptr::null_mut();
-        }
-    }
-    (*plan).eligible = -1;
-    (*plan).has_reqs = 0;
-    plan
-}
-
-unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
-    let slot = (((helper as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize
-        & (ROUTE_PLAN_CAP - 1);
-    let plan = ptr::addr_of_mut!(rubun_route_plans[slot]);
-    if !nil_p(rubun_route_plan_helpers)
-        && (slot as isize) < rarray_len(rubun_route_plan_helpers)
-        && *rarray_const_ptr(rubun_route_plan_helpers).add(slot) == helper
-        && (*plan).eligible != 0
-    {
-        return plan;
-    }
-    /* Free any evicted segments if slot collision */
-    if (*plan).eligible != 0 {
-        for i in 0..ROUTE_PLAN_MAX_SEGS {
-            if !(*plan).segs[i].is_null() {
-                libc::free((*plan).segs[i] as *mut c_void);
-                (*plan).segs[i] = ptr::null_mut();
-            }
-        }
-    }
+unsafe fn store_route_plan_slot(slot: usize, helper: VALUE, plan: RubunRoutePlan) -> std::sync::Arc<RubunRoutePlan> {
+    let arc = std::sync::Arc::new(plan);
     if nil_p(rubun_route_plan_helpers) {
         rubun_route_plan_helpers = rb_ary_new_capa(ROUTE_PLAN_CAP as c_long);
         rubun_pin_static(ptr::addr_of_mut!(rubun_route_plan_helpers));
     }
+    let table = rubun_route_plans.get_or_insert_with(|| vec![None; ROUTE_PLAN_CAP].into_boxed_slice());
     rb_ary_store(rubun_route_plan_helpers, slot as c_long, helper);
-    *plan = EMPTY_ROUTE_PLAN;
-    (*plan).helper_obj = helper;
-    (*plan).eligible = -1;
+    table[slot] = Some(std::sync::Arc::clone(&arc));
+    arc
+}
+
+unsafe fn rubun_route_plan_for(helper: VALUE) -> std::sync::Arc<RubunRoutePlan> {
+    let slot = (((helper as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize
+        & (ROUTE_PLAN_CAP - 1);
+    if !nil_p(rubun_route_plan_helpers)
+        && (slot as isize) < rarray_len(rubun_route_plan_helpers)
+        && *rarray_const_ptr(rubun_route_plan_helpers).add(slot) == helper
+    {
+        if let Some(table) = rubun_route_plans.as_ref() {
+            if let Some(ref arc) = table[slot] {
+                if arc.helper_obj == helper && arc.eligible != 0 {
+                    return std::sync::Arc::clone(arc);
+                }
+            }
+        }
+    }
+
+    // Build plan completely in a local struct before publishing into rubun_route_plans[slot]
+    // so concurrent Puma threads never observe half-initialized or freed segment buffers!
+    let mut plan = RubunRoutePlan::new_ineligible(helper);
 
     let route = rb_attr_get(helper, id_ivar_route);
     let opts = rb_attr_get(helper, id_ivar_options);
     if nil_p(route) {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
 
     /* Support both OptimizedUrlHelper (@required_parts/@arg_size) and base UrlHelper (route.required_parts) */
@@ -4451,15 +4442,15 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
         req_parts = rb_funcallv(route, id_required_parts, 0, ptr::null());
     }
     if !rb_type_p(req_parts, RUBY_T_ARRAY) {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
     let n_args = rarray_len(req_parts) as c_int;
     let arg_sz_v = rb_attr_get(helper, id_ivar_arg_size);
     if !nil_p(arg_sz_v) && (!fixnum_p(arg_sz_v) || fix2long(arg_sz_v) != n_args as c_long) {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
     if n_args < 0 || (n_args as usize) >= ROUTE_PLAN_MAX_SEGS {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
 
     /* Verify @segment_keys matches required_parts in exact positional order (ignoring :format) */
@@ -4473,12 +4464,12 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
                 continue;
             }
             if r_idx >= n_args as isize || *rarray_const_ptr(req_parts).offset(r_idx) != sk {
-                return plan;
+                return store_route_plan_slot(slot, helper, plan);
             }
             r_idx += 1;
         }
         if r_idx != n_args as isize {
-            return plan;
+            return store_route_plan_slot(slot, helper, plan);
         }
     }
 
@@ -4491,7 +4482,7 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             || !nil_p(rb_hash_lookup2(opts, sym_anchor, QNIL))
             || !nil_p(rb_hash_lookup2(opts, sym_format, QNIL))
         {
-            return plan;
+            return store_route_plan_slot(slot, helper, plan);
         }
     }
 
@@ -4501,7 +4492,7 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
         for k in 0..(n_args as isize) {
             let rp = *rarray_const_ptr(req_parts).offset(k);
             if rb_hash_lookup2(rdefaults, rp, QUNDEF) != QUNDEF {
-                return plan;
+                return store_route_plan_slot(slot, helper, plan);
             }
         }
     }
@@ -4511,14 +4502,14 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
     let mut has_reqs: c_int = 0;
     let rpath = rb_attr_get(route, id_ivar_path);
     if nil_p(rpath) {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
     let reqs_raw = rb_attr_get(rpath, id_ivar_requirements);
     if exact_hash_p(reqs_raw) && !rhash_empty_p(reqs_raw) {
         let n_reqs = rhash_size(reqs_raw);
         let tests = rb_funcallv(rpath, id_reqs_missing_keys_check, 0, ptr::null());
         if !exact_hash_p(tests) || rhash_size(tests) != n_reqs {
-            return plan;
+            return store_route_plan_slot(slot, helper, plan);
         }
         let mut matched_reqs: usize = 0;
         for k in 0..(n_args as isize) {
@@ -4526,13 +4517,13 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             let rx = rb_hash_lookup2(tests, rp, QUNDEF);
             if rx != QUNDEF {
                 if !rb_type_p(rx, RUBY_T_REGEXP) {
-                    return plan;
+                    return store_route_plan_slot(slot, helper, plan);
                 }
                 matched_reqs += 1;
             }
         }
         if matched_reqs != n_reqs {
-            return plan;
+            return store_route_plan_slot(slot, helper, plan);
         }
         tests_hash = tests;
         has_reqs = 1;
@@ -4540,11 +4531,11 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
 
     let pf = rb_attr_get(route, id_ivar_path_formatter);
     if nil_p(pf) {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
     let parts = rb_attr_get(pf, id_ivar_parts);
     if !rb_type_p(parts, RUBY_T_ARRAY) {
-        return plan;
+        return store_route_plan_slot(slot, helper, plan);
     }
 
     /* Flatten static strings between Parameter slots; allow trailing optional (.:format) */
@@ -4559,7 +4550,7 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
         if rb_type_p(item, RUBY_T_STRING) {
             let ilen = rstring_len(item) as usize;
             if cur_len + ilen >= cur_buf.len() {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
             ptr::copy_nonoverlapping(rstring_ptr(item), cur_buf.as_mut_ptr().add(cur_len), ilen);
             cur_len += ilen;
@@ -4568,11 +4559,11 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
             if !nil_p(rubun_journey_escape_segment)
                 && rstruct_get(item, 1) != rubun_journey_escape_segment
             {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
             let pname = rstruct_get(item, 0);
             if !static_sym_p(pname) {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
             let mut matched: c_int = -1;
             let req_len = rarray_len(req_parts);
@@ -4583,60 +4574,46 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
                 }
             }
             if matched < 0 || (seg_i as c_int) >= n_args {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
             seg_syms[seg_i] = pname;
             if has_reqs != 0 {
                 seg_rxs[seg_i] = rb_hash_lookup2(tests_hash, pname, QNIL);
             }
-            let seg_mem = libc::malloc(cur_len + 1) as *mut u8;
-            if seg_mem.is_null() {
-                return rubun_route_plan_fail(plan);
-            }
-            ptr::copy_nonoverlapping(cur_buf.as_ptr(), seg_mem, cur_len);
-            *seg_mem.add(cur_len) = 0;
-            (*plan).segs[seg_i] = seg_mem as *mut c_char;
-            (*plan).seg_lens[seg_i] = cur_len as c_long;
-            (*plan).static_len += cur_len as c_long;
-            (*plan).arg_map[seg_i] = matched;
+            plan.segs[seg_i] = cur_buf[..cur_len].to_vec();
+            plan.static_len += cur_len as c_long;
+            plan.arg_map[seg_i] = matched;
             seg_i += 1;
             cur_len = 0;
         } else if !nil_p(rubun_cJourneyFmt) && rtest(rb_obj_is_kind_of(item, rubun_cJourneyFmt)) {
             let cparts = rb_attr_get(item, id_ivar_parts);
             if !rb_type_p(cparts, RUBY_T_ARRAY) || rarray_len(cparts) != 2 {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
             let cp1 = *rarray_const_ptr(cparts).offset(1);
             if nil_p(rubun_cJourneyParam) || !rtest(rb_obj_is_kind_of(cp1, rubun_cJourneyParam)) {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
             if rstruct_get(cp1, 0) != sym_format {
-                return rubun_route_plan_fail(plan);
+                return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
             }
         } else {
-            return rubun_route_plan_fail(plan);
+            return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
         }
     }
     if (seg_i as c_int) != n_args {
-        return rubun_route_plan_fail(plan);
+        return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
     }
-    let seg_mem = libc::malloc(cur_len + 1) as *mut u8;
-    if seg_mem.is_null() {
-        return rubun_route_plan_fail(plan);
-    }
-    ptr::copy_nonoverlapping(cur_buf.as_ptr(), seg_mem, cur_len);
-    *seg_mem.add(cur_len) = 0;
-    (*plan).segs[seg_i] = seg_mem as *mut c_char;
-    (*plan).seg_lens[seg_i] = cur_len as c_long;
-    (*plan).static_len += cur_len as c_long;
-    (*plan).n_args = n_args;
-    (*plan).n_segs = (seg_i + 1) as c_int;
-    (*plan).has_reqs = has_reqs;
+    plan.segs[seg_i] = cur_buf[..cur_len].to_vec();
+    plan.static_len += cur_len as c_long;
+    plan.n_args = n_args;
+    plan.n_segs = (seg_i + 1) as c_int;
+    plan.has_reqs = has_reqs;
     for si in 0..(n_args as usize) {
-        (*plan).req_syms[si] = seg_syms[si];
+        plan.req_syms[si] = seg_syms[si];
         if has_reqs != 0 && !nil_p(seg_rxs[si]) {
             let kind = classify_route_req_rx(seg_rxs[si]);
-            (*plan).req_kind[si] = kind;
+            plan.req_kind[si] = kind;
             if kind == REQ_KIND_REGEXP {
                 if nil_p(rubun_route_plan_rx_pool) {
                     rubun_route_plan_rx_pool = rb_ary_new_capa(16);
@@ -4654,18 +4631,18 @@ unsafe fn rubun_route_plan_for(helper: VALUE) -> *mut RubunRoutePlan {
                     Some(pi) => pi,
                     None => {
                         if pool_len >= 4096 {
-                            return rubun_route_plan_fail(plan);
+                            return store_route_plan_slot(slot, helper, RubunRoutePlan::new_ineligible(helper));
                         }
                         rb_ary_push(rubun_route_plan_rx_pool, seg_rxs[si]);
                         pool_len
                     }
                 };
-                (*plan).req_rx_idx[si] = idx as u16;
+                plan.req_rx_idx[si] = idx as u16;
             }
         }
     }
-    (*plan).eligible = 1;
-    plan
+    plan.eligible = 1;
+    store_route_plan_slot(slot, helper, plan)
 }
 
 /* Wave 26: Per-(view/controller/request) cache eliminating ActionController::UrlFor#url_options
@@ -5132,7 +5109,8 @@ unsafe fn rubun_url_helper_call_impl(
         && url_strategy == rubun_rs_PATH
         && rb_type_p(args, RUBY_T_ARRAY)
     {
-        let plan = rubun_route_plan_for(self_val);
+        let plan_arc = rubun_route_plan_for(self_val);
+        let plan: *const RubunRoutePlan = std::sync::Arc::as_ptr(&plan_arc);
         let n_args = (*plan).n_args as usize;
         let args_len = rarray_len(args) as usize;
         let pos_mode = args_len == n_args;
@@ -5213,25 +5191,31 @@ unsafe fn rubun_url_helper_call_impl(
                             seen_kstrs[seen_cnt] = ks;
                             seen_cnt += 1;
 
-                            let ksym = if symbol_p(k) {
-                                k
+                            // Use non-interning rb_check_id to avoid immortal-symbol OOM DoS on attacker query keys.
+                            let ksym_opt: Option<VALUE> = if symbol_p(k) {
+                                Some(k)
                             } else {
-                                id2sym(rb_intern2(
-                                    rstring_ptr(ks) as *const c_char,
-                                    rstring_len(ks) as c_long,
-                                ))
-                            };
-                            for pi in 0..plen {
-                                if rarray_aref(rparts, pi) == ksym {
-                                    all_ok = false;
-                                    break;
+                                let mut tmp_ks = ks;
+                                let existing_id = rb_check_id(&mut tmp_ks);
+                                if existing_id != 0 {
+                                    Some(id2sym(existing_id))
+                                } else {
+                                    None
                                 }
-                            }
-                            if all_ok
-                                && exact_hash_p(rdefaults)
-                                && rb_hash_lookup2(rdefaults, ksym, QUNDEF) != QUNDEF
-                            {
-                                all_ok = false;
+                            };
+                            if let Some(ksym) = ksym_opt {
+                                for pi in 0..plen {
+                                    if rarray_aref(rparts, pi) == ksym {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                if all_ok
+                                    && exact_hash_p(rdefaults)
+                                    && rb_hash_lookup2(rdefaults, ksym, QUNDEF) != QUNDEF
+                                {
+                                    all_ok = false;
+                                }
                             }
                             if all_ok && !nil_p(col.vals[ci]) {
                                 q_kstrs[q_cnt] = ks;
@@ -5413,11 +5397,12 @@ unsafe fn rubun_url_helper_call_impl(
                     if ok {
                         let out = rubun_erb_utf8_buf_new(est);
                         for i in 0..n_args {
-                            if (*plan).seg_lens[i] > 0 {
+                            let seg = &(*plan).segs[i];
+                            if !seg.is_empty() {
                                 rubun_erb_cat_lit(
                                     out,
-                                    (*plan).segs[i] as *const c_char,
-                                    (*plan).seg_lens[i],
+                                    seg.as_ptr() as *const c_char,
+                                    seg.len() as c_long,
                                     1,
                                 );
                             }
@@ -5432,11 +5417,12 @@ unsafe fn rubun_url_helper_call_impl(
                                 );
                             }
                         }
-                        if (*plan).seg_lens[n_args] > 0 {
+                        let tail_seg = &(*plan).segs[n_args];
+                        if !tail_seg.is_empty() {
                             rubun_erb_cat_lit(
                                 out,
-                                (*plan).segs[n_args] as *const c_char,
-                                (*plan).seg_lens[n_args],
+                                tail_seg.as_ptr() as *const c_char,
+                                tail_seg.len() as c_long,
                                 1,
                             );
                         }

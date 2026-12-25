@@ -108,9 +108,15 @@ fn main() {
     let sq_res = sq_cmd.output();
     match sq_res {
         Ok(o) if o.status.success() => {}
-        _ => {
-            // Non-fatal fallback: empty embedded blob disables SQLite extension gracefully
-            let _ = fs::write(&sqlite_ext_out, b"");
+        Ok(o) => {
+            panic!(
+                "csrc/rubun_sqlite_ext.c compile failed (CC={}):\n{}",
+                cc_bin,
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        Err(e) => {
+            panic!("failed to invoke C compiler ({}) for csrc/rubun_sqlite_ext.c: {}", cc_bin, e);
         }
     }
 

@@ -4086,8 +4086,27 @@ impl<'a> Codegen<'a> {
                 return Some(t);
             }
 
+            // Determine whether `recv` is an unaliased, strictly append-only local view buffer
+            // (or `__rubun_dst_io` inside an `_into` companion whose outer caller owns a fresh
+            // buffer) in a rescue-free method. Only then can incremental streaming never leave a
+            // caller-observable buffer partially mutated on mid-stream exception or freeze (M6).
+            let recv_is_owned_view_buf = !ctx.in_rescue_cb
+                && (recv == "__rubun_dst_io"
+                    || node
+                        .receiver()
+                        .and_then(|r| r.as_local_variable_read_node())
+                        .is_some_and(|lvr| {
+                            let lname = cid_str(&lvr.name());
+                            ctx.stream_dst_io.as_deref() == Some(lname)
+                                || self.method_info(ctx).is_some_and(|mi| {
+                                    !mi.has_rescue
+                                        && mi.view_buf_append_only
+                                        && mi.view_buf_var.as_deref() == Some(lname)
+                                })
+                        }));
+
             // Form W58-INTO: `outer_io << Target.m(...)` -> direct zero-copy `_into` / `_kwfast_into`!
-            if !ctx.in_rescue_cb && self.method_info(ctx).map_or(false, |mi| !mi.has_rescue) {
+            if recv_is_owned_view_buf && self.method_info(ctx).map_or(false, |mi| !mi.has_rescue) {
                 if let Some(call_node) = args[0].as_call_node() {
                     if let Some(t) = self.try_emit_into_stream_call(ctx, recv, &call_node) {
                         return Some(t);
@@ -4174,8 +4193,18 @@ impl<'a> Codegen<'a> {
                                         Self::extract_vh_html_escape_call(&body_nodes[0])
                                     {
                                         let vh_rv = self.emit_expr(ctx, &vh_rnode);
-                                        let inner_v = self.emit_expr(ctx, &inner_node);
-                                        evaled.push(StreamPart::VhEscape { vh_rv, inner_v, had_to_s });
+                                        let raw_inner = self.emit_expr(ctx, &inner_node);
+                                        let (inner_v, eff_tos) = if had_to_s {
+                                            let vc = self.next_tmp();
+                                            let _ = writeln!(
+                                                ctx.out,
+                                                "    let {vc}: VALUE = if exact_str_p({raw_inner}) || fixnum_p({raw_inner}) || nil_p({raw_inner}) || symbol_p({raw_inner}) || {raw_inner} == QTRUE || {raw_inner} == QFALSE {{ {raw_inner} }} else {{ rb_obj_as_string({raw_inner}) }};"
+                                            );
+                                            (vc, false)
+                                        } else {
+                                            (raw_inner, false)
+                                        };
+                                        evaled.push(StreamPart::VhEscape { vh_rv, inner_v, had_to_s: eff_tos });
                                         continue;
                                     }
                                     if let Some((vh_rnode, key_node, val_node, is_nested)) =
@@ -4214,11 +4243,25 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     let t = self.next_tmp();
+                    let has_vh_parts = evaled.iter().any(|sp| {
+                        matches!(
+                            sp,
+                            StreamPart::VhEscape { .. }
+                                | StreamPart::VhTagAttr { .. }
+                                | StreamPart::VhTagAttrLit { .. }
+                        )
+                    });
                     // Wave 58-4b + 58-4e: Single-body `_dst` view streaming with compact one-call helpers!
-                    let _ = writeln!(
-                        ctx.out,
-                        "    let _sf_{t}: bool = rubun_str_lshift_fast_p58({recv}) != 0;"
-                    );
+                    // For external/non-owned buffers containing helper calls that might raise or freeze
+                    // mid-stream, build into a fresh String first so `recv` stays untouched on exception (M6).
+                    if recv_is_owned_view_buf || !has_vh_parts {
+                        let _ = writeln!(
+                            ctx.out,
+                            "    let _sf_{t}: bool = rubun_str_lshift_fast_p58({recv}) != 0;"
+                        );
+                    } else {
+                        let _ = writeln!(ctx.out, "    let _sf_{t}: bool = false;");
+                    }
                     let _ = writeln!(
                         ctx.out,
                         "    let _dst_{t}: VALUE = if _sf_{t} {{ {recv} }} else {{ rb_utf8_str_new(c\"\".as_ptr(), 0) }};"
@@ -4453,7 +4496,8 @@ impl<'a> Codegen<'a> {
         let t = self.next_tmp();
         let mid = self.intern_id(name);
 
-        let guard = if (self.patch_mode() && self_call) || typed_recv_devirt {
+        // Always validate receiver class + mixin epoch + method entry in patch mode (prevents extend/prepend/stub_const bypass).
+        let guard = if self.patch_mode() || typed_recv_devirt {
             let cache = self.next_tmp();
             let _ = writeln!(ctx.out, "    static mut {cache}: RubunDirectCache = RubunDirectCache::new();");
             format!("{target_ov} == 0 && rubun_direct_matches(core::ptr::addr_of_mut!({cache}), {recv}, {mid}, {target_cname} as *mut c_void)")
@@ -4659,7 +4703,8 @@ impl<'a> Codegen<'a> {
             };
             let kw_count = target.kwfast_kw_names.len();
             let target_part = self.file_part(target.file_id);
-            let needs_direct_guard = self.patch_mode() && self_call;
+            // Always validate receiver class + mixin epoch + method entry in patch mode (prevents extend/prepend/stub_const bypass).
+            let needs_direct_guard = self.patch_mode();
             if target_part != ctx.part {
                 self.part_needed_externs
                     .insert(format!("pub static mut {}: u8;", target_ov));
@@ -4803,7 +4848,8 @@ impl<'a> Codegen<'a> {
         let into_name = format!("{}_into", target_cname);
         let target_fixed_arity = target.fixed_arity;
         let target_part = self.file_part(target.file_id);
-        let needs_direct_guard = self.patch_mode() && self_call;
+        // Always validate receiver class + mixin epoch + method entry in patch mode (prevents extend/prepend/stub_const bypass).
+        let needs_direct_guard = self.patch_mode();
         if target_part != ctx.part {
             self.part_needed_externs
                 .insert(format!("pub static mut {}: u8;", target_ov));
@@ -4989,7 +5035,8 @@ impl<'a> Codegen<'a> {
         let nokw_arity = target.fixed_arity;
         let kw_count = target.kwfast_kw_names.len();
         let target_part = self.file_part(target.file_id);
-        let needs_direct_guard = (self.patch_mode() && self_call) || typed_recv_devirt;
+        // Always validate receiver class + mixin epoch + method entry in patch mode (prevents extend/prepend/stub_const bypass).
+        let needs_direct_guard = self.patch_mode() || typed_recv_devirt;
 
         if target_part != ctx.part {
             self.part_needed_externs
@@ -6850,15 +6897,9 @@ impl<'a> Codegen<'a> {
         if !pack_vars.is_empty() {
             pack_vars.sort();
             pack_vars.dedup();
-            let nm_chk = cid_str(&node.name());
-            let is_k_fcall = node.receiver().is_none()
-                || node
-                    .receiver()
-                    .and_then(|r| r.as_constant_read_node())
-                    .map_or(false, |cr| cid_str(&cr.name()) == "Kernel");
-            let is_escaping = is_k_fcall
-                && node.arguments().is_none()
-                && matches!(nm_chk, "lambda" | "proc");
+            // Wave 59 hardening: sema guarantees outer_inlined_locals are read-only inside
+            // non-inlined blocks, so packing a fresh GC-rooted snapshot env with NO post-call
+            // writeback is completely safe across Thread.new, Proc.new, exceptions, and siblings.
             let saved_env = ctx.env_var.clone();
             let saved_depth = ctx.env_depth;
             let saved_map = ctx.captured_map.clone();
@@ -6889,12 +6930,6 @@ impl<'a> Codegen<'a> {
                 ctx.env_var = saved_env;
                 ctx.env_depth = saved_depth;
                 ctx.captured_map = saved_map;
-                if !is_escaping {
-                    for (i, lv) in pack_vars.iter().enumerate() {
-                        let w = self.emit_lvar_write(ctx, lv, &format!("rubun_env_get({lenv}, {})", i + 1));
-                        let _ = writeln!(ctx.out, "    {};", w);
-                    }
-                }
                 return res;
             } else {
                 let parent_expr = saved_env.as_deref().unwrap_or("QNIL");
@@ -6924,12 +6959,6 @@ impl<'a> Codegen<'a> {
                 ctx.env_var = saved_env;
                 ctx.env_depth = saved_depth;
                 ctx.captured_map = saved_map;
-                if !is_escaping {
-                    for (i, lv) in pack_vars.iter().enumerate() {
-                        let w = self.emit_lvar_write(ctx, lv, &format!("rubun_env_get({lenv}, {})", i + 2));
-                        let _ = writeln!(ctx.out, "    {};", w);
-                    }
-                }
                 return res;
             }
         }
@@ -7686,9 +7715,10 @@ impl<'a> Codegen<'a> {
             let req_len = bparams.as_ref().map_or(0, |p| p.requireds().len());
             bctx.out.push_str("    let _bargv: *const VALUE = argv;\n");
             bctx.out.push_str("    let mut _bargc: c_int = argc;\n");
-            bctx.out.push_str("    let _bkwrest: VALUE = if rb_keyword_given_p() != 0 && _bargc > 0 && exact_hash_p(*_bargv.add((_bargc - 1) as usize)) {\n");
+            bctx.out.push_str("    let _bkwrest: VALUE = if rb_keyword_given_p() != 0 && _bargc > 0 && rb_type_p(*_bargv.add((_bargc - 1) as usize), RUBY_T_HASH) {\n");
             bctx.out.push_str("        _bargc -= 1;\n");
-            bctx.out.push_str("        rb_hash_dup(*_bargv.add(_bargc as usize))\n");
+            bctx.out.push_str("        let _raw_kw: VALUE = *_bargv.add(_bargc as usize);\n");
+            bctx.out.push_str("        rubun_kwrest_dup59(_raw_kw)\n");
             bctx.out.push_str("    } else {\n");
             bctx.out.push_str("        rb_hash_new()\n");
             bctx.out.push_str("    };\n");

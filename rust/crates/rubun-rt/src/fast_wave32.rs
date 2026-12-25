@@ -36,6 +36,7 @@
 
 use crate::core_rt::*;
 use std::cell::RefCell;
+use std::sync::Arc;
 use crate::erb_rt::rubun_erb_html_escape_into;
 use crate::fast_rails::{fast_skipped, stock_method};
 use crate::fast_wave12::{
@@ -1209,6 +1210,15 @@ unsafe extern "C" fn hash_imm32_cb(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
     ST_CONTINUE
 }
 
+#[inline]
+unsafe fn safe_string_is_html_safe59(v: VALUE) -> bool {
+    if nil_p(C_SAFE_STRING) || special_const_p(v) || rbasic_class(v) != C_SAFE_STRING {
+        return false;
+    }
+    let iv = if IV_HTML_SAFE53 != 0 { IV_HTML_SAFE53 } else { IV_HTML_SAFE45 };
+    iv != 0 && rtest(rb_attr_get(v, iv))
+}
+
 unsafe fn ms_val_deeply_immutable(v: VALUE, depth: u8) -> bool {
     if depth > 32 {
         return false;
@@ -1219,10 +1229,15 @@ unsafe fn ms_val_deeply_immutable(v: VALUE, depth: u8) -> bool {
     if special_const_p(v) {
         return false;
     }
+    // Reject any heap object carrying instance variables (frozen String/Array/Hash/Data/Struct/Time
+    // can still hold unfrozen mutable state in ivars -> cross-request leak if shared via ImmutableBox).
+    if rb_ivar_count(v) != 0 {
+        return false;
+    }
     let cls = rbasic_class(v);
     // Date is 100% immutable in Ruby stdlib (zero mutator methods).
-    // Verify no ivars (rbasic_class == C_DATE32 already proves no singleton class).
-    if !nil_p(C_DATE32) && cls == C_DATE32 && rb_ivar_count(v) == 0 {
+    // Verify no ivars (checked above; rbasic_class == C_DATE32 already proves no singleton class).
+    if !nil_p(C_DATE32) && cls == C_DATE32 {
         return true;
     }
     if rb_type_p(v, RUBY_T_FLOAT) || rb_type_p(v, RUBY_T_BIGNUM) {
@@ -1279,18 +1294,25 @@ unsafe fn is_ruby_data_cls45(cls: VALUE) -> bool {
         return false;
     }
     let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
-    let map = DATA_KIND_CACHE45.get_or_insert_with(HashMap::new);
     if DATA_KIND_EPOCH45 != ep {
-        map.clear();
+        if let Some(m) = DATA_KIND_CACHE45.as_mut() {
+            m.clear();
+        }
         DATA_KIND_EPOCH45 = ep;
     }
-    if let Some(&ok) = map.get(&cls) {
-        return ok;
+    if let Some(map) = DATA_KIND_CACHE45.as_ref() {
+        if let Some(&ok) = map.get(&cls) {
+            return ok;
+        }
     }
     let ok = rb_class_inherited_p(cls, C_RUBY_DATA32) == QTRUE;
-    if rubun_is_permanent_class(cls) && map.len() < 512 {
-        rubun_gc_pin_class(cls);
-        map.insert(cls, ok);
+    let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ep_after == ep && rubun_is_permanent_class(cls) {
+        let map = DATA_KIND_CACHE45.get_or_insert_with(HashMap::new);
+        if map.len() < 512 {
+            rubun_gc_pin_class(cls);
+            map.insert(cls, ok);
+        }
     }
     ok
 }
@@ -1309,6 +1331,42 @@ unsafe fn ms_deep_clone<const CHECK_PLAIN: bool>(v: VALUE, depth: u8) -> Option<
         return None;
     }
     let cls = rbasic_class(v);
+    let icnt = rb_ivar_count(v);
+    if !nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING {
+        let iv = if IV_HTML_SAFE53 != 0 { IV_HTML_SAFE53 } else { IV_HTML_SAFE45 };
+        if icnt > 1 || (icnt == 1 && (iv == 0 || !rtest(rb_ivar_defined(v, iv)))) {
+            return None;
+        }
+        let is_safe = safe_string_is_html_safe59(v);
+        let s = rb_str_dup(v);
+        let copy = rb_funcallv(C_SAFE_STRING, ID_NEW32, 1, &s);
+        if !is_safe && iv != 0 {
+            rb_ivar_set(copy, iv, QFALSE);
+        }
+        if obj_frozen(v) {
+            rb_obj_freeze(copy);
+        }
+        return Some(copy);
+    }
+    if cls == rb_cTime {
+        if icnt != 0 && obj_frozen(v) {
+            return None;
+        }
+        if icnt != 0 {
+            let has_zone = IV_RH_ZONE != 0 && rtest(rb_ivar_defined(v, IV_RH_ZONE));
+            let has_tzn = IV_RH_TIME_ZONE_NAME != 0 && rtest(rb_ivar_defined(v, IV_RH_TIME_ZONE_NAME));
+            if icnt != (has_zone as usize) + (has_tzn as usize) {
+                return None;
+            }
+        }
+        return Some(ms_dup_time_fast(v));
+    }
+    // Reject any other heap object carrying instance variables (frozen or unfrozen String,
+    // Array, Hash, Date, Data, Struct, Float, Bignum) so ivars are never dropped or shared
+    // without deep cloning (falls back to Ruby Marshal).
+    if icnt != 0 {
+        return None;
+    }
     if rb_type_p(v, RUBY_T_FLOAT) || rb_type_p(v, RUBY_T_BIGNUM) {
         return Some(v);
     }
@@ -1317,13 +1375,6 @@ unsafe fn ms_deep_clone<const CHECK_PLAIN: bool>(v: VALUE, depth: u8) -> Option<
     }
     if cls == rb_cString {
         return Some(if obj_frozen(v) { v } else { rb_str_dup(v) });
-    }
-    if !nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING {
-        let s = rb_str_dup(v);
-        return Some(rb_funcallv(C_SAFE_STRING, ID_NEW32, 1, &s));
-    }
-    if cls == rb_cTime {
-        return Some(ms_dup_time_fast(v));
     }
     if cls == rb_cArray {
         let n = rarray_len(v) as usize;
@@ -1441,16 +1492,19 @@ unsafe fn data_direct_alloc_ok(cls: VALUE, n: usize) -> bool {
         .wrapping_add(rubun_epoch_for_id(ID_NEW32))
         .wrapping_add(rubun_epoch_for_id(ID_INITIALIZE36))
         .wrapping_add(rubun_epoch_for_id(ID_MEMBERS36));
-    let map = DATA_ALLOC_CACHE37.get_or_insert_with(HashMap::new);
     if DATA_ALLOC_EPOCH37 != ep {
-        map.clear();
+        if let Some(m) = DATA_ALLOC_CACHE37.as_mut() {
+            m.clear();
+        }
         DATA_ALLOC_EPOCH37 = ep;
     }
-    if let Some(&ok) = map.get(&(cls, n)) {
-        return ok;
-    }
-    if map.len() >= 256 {
-        return false;
+    if let Some(map) = DATA_ALLOC_CACHE37.as_ref() {
+        if let Some(&ok) = map.get(&(cls, n)) {
+            return ok;
+        }
+        if map.len() >= 256 {
+            return false;
+        }
     }
     let ok = (|| -> bool {
         if nil_p(C_RUBY_DATA32) || special_const_p(cls) || !rb_type_p(cls, RUBY_T_CLASS) {
@@ -1482,7 +1536,24 @@ unsafe fn data_direct_alloc_ok(cls: VALUE, n: usize) -> bool {
         let sz_v = rb_struct_size(probe);
         fixnum_p(sz_v) && fix2long(sz_v) as usize == n
     })();
-    map.insert((cls, n), ok);
+    let ep_after = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_NEW32))
+        .wrapping_add(rubun_epoch_for_id(ID_INITIALIZE36))
+        .wrapping_add(rubun_epoch_for_id(ID_MEMBERS36));
+    if ep_after == ep && rubun_is_permanent_class(cls) {
+        if DATA_ALLOC_EPOCH37 != ep_after {
+            if let Some(m) = DATA_ALLOC_CACHE37.as_mut() {
+                m.clear();
+            }
+            DATA_ALLOC_EPOCH37 = ep_after;
+        }
+        let map = DATA_ALLOC_CACHE37.get_or_insert_with(HashMap::new);
+        if map.len() < 256 {
+            rubun_gc_pin_class(cls);
+            map.insert((cls, n), ok);
+        }
+    }
     ok
 }
 
@@ -1702,19 +1773,24 @@ unsafe extern "C" fn rubun_ms_read(argc: c_int, argv: *const VALUE, self_val: VA
         };
         if opts_ok && exact_str_p(key_v) {
             let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
-            if exact_ary_p(shards) {
+            let mutexes = rb_ivar_get(self_val, IV_MS_MUTEXES32);
+            if exact_ary_p(shards) && exact_ary_p(mutexes) {
                 let scnt = rarray_len(shards) as usize;
-                if scnt > 0 {
+                if scnt > 0 && scnt == rarray_len(mutexes) as usize {
                     let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
                     if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
                         let shard = rarray_aref(shards, s as isize);
-                        if exact_hash_p(shard) {
+                        let mutex = rarray_aref(mutexes, s as isize);
+                        if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                             let entry = rb_hash_lookup2(shard, key_v, QNIL);
                             if nil_p(entry) {
+                                rb_mutex_unlock(mutex);
                                 return QNIL;
                             }
                             if exact_ary_p(entry) && rarray_len(entry) >= 2 {
                                 let exp = rarray_aref(entry, 1);
+                                let raw_enc = rarray_aref(entry, 0);
+                                rb_mutex_unlock(mutex);
                                 let expired = if nil_p(exp) {
                                     false
                                 } else if rb_float_type_p(exp) {
@@ -1728,13 +1804,14 @@ unsafe extern "C" fn rubun_ms_read(argc: c_int, argv: *const VALUE, self_val: VA
                                     let av = [long2fix(s as i64), key_v];
                                     rb_funcallv(self_val, ID_LIVE_ENCODED32, 2, av.as_ptr())
                                 } else {
-                                    rarray_aref(entry, 0)
+                                    raw_enc
                                 };
                                 if nil_p(encoded) {
                                     return QNIL;
                                 }
                                 return ms_decode_fast(self_val, encoded);
                             }
+                            rb_mutex_unlock(mutex);
                         }
                     }
                 }
@@ -1969,16 +2046,17 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
                 let icnt = rb_ivar_count(val_v);
                 let plain_ss = icnt == 0 || (icnt == 1 && rtest(rb_ivar_defined(val_v, IV_HTML_SAFE53)));
                 if plain_ss {
+                    let is_safe = safe_string_is_html_safe59(val_v);
                     if byte_cap {
                         let s = rb_str_new(rstring_ptr(val_v) as *const c_char, rstring_len(val_v) as c_long);
                         rb_enc_copy(s, val_v);
                         let copy = rb_funcallv(C_SAFE_STRING, ID_NEW32, 1, &s);
-                        if icnt == 1 && !rtest(rb_attr_get(val_v, IV_HTML_SAFE53)) {
+                        if !is_safe {
                             rb_ivar_set(copy, IV_HTML_SAFE53, QFALSE);
                         }
                         rb_obj_freeze(copy);
                         Some(copy)
-                    } else if icnt == 0 || rtest(rb_attr_get(val_v, IV_HTML_SAFE53)) {
+                    } else if is_safe {
                         let s = rb_utf8_str_new(rstring_ptr(val_v) as *const c_char, rstring_len(val_v) as c_long);
                         rb_obj_freeze(s);
                         let pair = [SYM_RUBUN_SAFESTR_TAG49, s];
@@ -2258,9 +2336,10 @@ unsafe extern "C" fn rubun_ms_read_multi(argc: c_int, argv: *const VALUE, self_v
         return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
     }
     let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
-    if exact_ary_p(shards) {
+    let mutexes = rb_ivar_get(self_val, IV_MS_MUTEXES32);
+    if exact_ary_p(shards) && exact_ary_p(mutexes) {
         let scnt = rarray_len(shards) as usize;
-        if scnt > 0 {
+        if scnt > 0 && scnt == rarray_len(mutexes) as usize {
             let now = ms_now_secs();
             let out = rb_hash_new_capa(argc as c_long);
             for i in 0..(argc as usize) {
@@ -2282,23 +2361,28 @@ unsafe extern "C" fn rubun_ms_read_multi(argc: c_int, argv: *const VALUE, self_v
                     return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
                 };
                 let shard = rarray_aref(shards, sidx as isize);
-                if !exact_hash_p(shard) {
+                let mutex = rarray_aref(mutexes, sidx as isize);
+                if !exact_hash_p(shard) || rb_mutex_trylock(mutex) != QTRUE {
                     return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
                 }
                 let entry = rb_hash_lookup2(shard, k, QNIL);
                 if nil_p(entry) {
+                    rb_mutex_unlock(mutex);
                     continue;
                 }
                 if !exact_ary_p(entry) || rarray_len(entry) < 2 {
+                    rb_mutex_unlock(mutex);
                     return call_orig_um_kw(UM_ORIG_MS_READ_MULTI, self_val, argc, argv);
                 }
                 let exp = rarray_aref(entry, 1);
+                let raw_enc = rarray_aref(entry, 0);
+                rb_mutex_unlock(mutex);
                 let expired = !nil_p(exp) && rb_float_type_p(exp) && now >= rfloat_value(exp);
                 let encoded = if expired {
                     let av = [long2fix(sidx as i64), k];
                     rb_funcallv(self_val, ID_LIVE_ENCODED32, 2, av.as_ptr())
                 } else {
-                    rarray_aref(entry, 0)
+                    raw_enc
                 };
                 if !nil_p(encoded) {
                     rb_hash_aset(out, name, ms_decode_fast(self_val, encoded));
@@ -2337,14 +2421,18 @@ unsafe extern "C" fn rubun_ms_fetch46(argc: c_int, argv: *const VALUE, self_val:
         };
         if opts_ok && exact_str_p(key_v) {
             let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
-            if exact_ary_p(shards) {
+            let mutexes = rb_ivar_get(self_val, IV_MS_MUTEXES32);
+            if exact_ary_p(shards) && exact_ary_p(mutexes) {
                 let scnt = rarray_len(shards) as usize;
-                if scnt > 0 {
+                if scnt > 0 && scnt == rarray_len(mutexes) as usize {
                     let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
                     if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
                         let shard = rarray_aref(shards, s as isize);
-                        if exact_hash_p(shard) {
+                        let mutex = rarray_aref(mutexes, s as isize);
+                        if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                             let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                            let mut hit_enc = QNIL;
+                            let mut bad_exp = false;
                             if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
                                 let exp = rarray_aref(entry, 1);
                                 let expired_opt = if nil_p(exp) {
@@ -2356,16 +2444,22 @@ unsafe extern "C" fn rubun_ms_fetch46(argc: c_int, argv: *const VALUE, self_val:
                                 } else {
                                     None
                                 };
-                                if let Some(expired) = expired_opt {
-                                    if !expired {
-                                        let encoded = rarray_aref(entry, 0);
-                                        if !nil_p(encoded) {
-                                            return ms_decode_fast(self_val, encoded);
-                                        }
+                                match expired_opt {
+                                    Some(false) => {
+                                        hit_enc = rarray_aref(entry, 0);
                                     }
-                                } else {
-                                    return call_orig_um_kw(UM_ORIG_MS_FETCH46, self_val, argc, argv);
+                                    Some(true) => {}
+                                    None => {
+                                        bad_exp = true;
+                                    }
                                 }
+                            }
+                            rb_mutex_unlock(mutex);
+                            if bad_exp {
+                                return call_orig_um_kw(UM_ORIG_MS_FETCH46, self_val, argc, argv);
+                            }
+                            if !nil_p(hit_enc) {
+                                return ms_decode_fast(self_val, hit_enc);
                             }
                             // In coordinated `#3209` mode, delegate cache MISS to Ruby so
                             // `yield(key, WriteOptions)` and `write_options` mutations work identically!
@@ -2393,14 +2487,17 @@ unsafe extern "C" fn rubun_ms_fetch46(argc: c_int, argv: *const VALUE, self_val:
 unsafe extern "C" fn rubun_ms_fetch_str46(self_val: VALUE, key_v: VALUE, ttl_v: VALUE) -> VALUE {
     if exact_str_p(key_v) && rb_block_given_p() != 0 {
         let shards = rb_ivar_get(self_val, IV_MS_SHARDS32);
-        if exact_ary_p(shards) {
+        let mutexes = rb_ivar_get(self_val, IV_MS_MUTEXES32);
+        if exact_ary_p(shards) && exact_ary_p(mutexes) {
             let scnt = rarray_len(shards) as usize;
-            if scnt > 0 {
+            if scnt > 0 && scnt == rarray_len(mutexes) as usize {
                 let kb = std::slice::from_raw_parts(rstring_ptr(key_v), rstring_len(key_v) as usize);
                 if let Some(s) = ms_shard_index_for56(self_val, key_v, kb, scnt) {
                     let shard = rarray_aref(shards, s as isize);
-                    if exact_hash_p(shard) {
+                    let mutex = rarray_aref(mutexes, s as isize);
+                    if exact_hash_p(shard) && rb_mutex_trylock(mutex) == QTRUE {
                         let entry = rb_hash_lookup2(shard, key_v, QNIL);
+                        let mut hit_enc = QNIL;
                         if !nil_p(entry) && exact_ary_p(entry) && rarray_len(entry) >= 2 {
                             let exp = rarray_aref(entry, 1);
                             let expired_opt = if nil_p(exp) {
@@ -2413,11 +2510,12 @@ unsafe extern "C" fn rubun_ms_fetch_str46(self_val: VALUE, key_v: VALUE, ttl_v: 
                                 None
                             };
                             if let Some(false) = expired_opt {
-                                let encoded = rarray_aref(entry, 0);
-                                if !nil_p(encoded) {
-                                    return ms_decode_fast(self_val, encoded);
-                                }
+                                hit_enc = rarray_aref(entry, 0);
                             }
+                        }
+                        rb_mutex_unlock(mutex);
+                        if !nil_p(hit_enc) {
+                            return ms_decode_fast(self_val, hit_enc);
                         }
                         if MS_HAS_COORDINATED58 {
                             let av = [key_v, ttl_v];
@@ -2773,7 +2871,10 @@ unsafe extern "C" fn rubun_vh_html_escape(self_val: VALUE, s: VALUE) -> VALUE {
     if !special_const_p(s) {
         let cls = rbasic_class(s);
         if cls == C_SAFE_STRING {
-            return s;
+            if safe_string_is_html_safe59(s) {
+                return s;
+            }
+            return call_orig_um1(UM_ORIG_VH_HTML_ESCAPE, self_val, s);
         }
         if cls == rb_cString {
             let len = rstring_len(s) as usize;
@@ -2833,6 +2934,9 @@ unsafe extern "C" fn rubun_vh_attr_escape41(self_val: VALUE, s: VALUE) -> VALUE 
     if !special_const_p(s) {
         let cls = rbasic_class(s);
         if cls == C_SAFE_STRING {
+            if !safe_string_is_html_safe59(s) {
+                return call_orig_um1(UM_ORIG_VH_ATTR_ESCAPE41, self_val, s);
+            }
             let len = rstring_len(s) as usize;
             if len == 0 {
                 return s;
@@ -3022,7 +3126,7 @@ unsafe fn push_primitive_escaped42(out: &mut Vec<u8>, v: VALUE) -> bool {
         let cls = rbasic_class(v);
         if cls == C_SAFE_STRING {
             let b = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
-            push_attr_escaped42(out, b, true);
+            push_attr_escaped42(out, b, safe_string_is_html_safe59(v));
             return true;
         }
         if cls == rb_cString {
@@ -3420,7 +3524,10 @@ unsafe extern "C" fn rubun_vh_tag_attr(self_val: VALUE, key_v: VALUE, val_v: VAL
     };
     if exact_str_p(key_s) {
         let kb = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
-        if !kb.is_empty() && !is_boolean_attr42(kb) {
+        if xml_name_safe42(kb)
+            && !(symbol_p(key_v) && kb.contains(&b'_'))
+            && !is_boolean_attr42(kb)
+        {
             if fixnum_p(val_v) {
                 let mut nbuf = [0u8; 24];
                 let nb = fmt_i64_stack(fix2long(val_v), &mut nbuf);
@@ -3544,10 +3651,13 @@ pub unsafe extern "C" fn rubun_vh_html_escape_append(
             return rubun_erb_html_escape_into(io, val);
         }
         if !nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING {
-            if crate::erb_rt::rubun_erb_cat_str_raw(io, val) == 0 {
-                rb_str_buf_append(io, val);
+            if safe_string_is_html_safe59(val) {
+                if crate::erb_rt::rubun_erb_cat_str_raw(io, val) == 0 {
+                    rb_str_buf_append(io, val);
+                }
+                return 1;
             }
-            return 1;
+            return rubun_erb_html_escape_into(io, val);
         }
     }
     0
@@ -4502,36 +4612,38 @@ struct ScanCacheEntry {
     linear: Option<CompiledLinearRegex>,
 }
 
-static mut SCAN_CACHE36: Option<HashMap<VALUE, ScanCacheEntry>> = None;
+static mut SCAN_CACHE36: Option<HashMap<VALUE, Arc<ScanCacheEntry>>> = None;
 
 #[inline]
-unsafe fn get_scan_cache_entry(pat_v: VALUE) -> Option<&'static ScanCacheEntry> {
+unsafe fn get_scan_cache_entry(pat_v: VALUE) -> Option<Arc<ScanCacheEntry>> {
     if ID_RE_SOURCE32 == 0 {
         ID_RE_SOURCE32 = rb_intern(c"source".as_ptr());
         ID_RE_OPTIONS32 = rb_intern(c"options".as_ptr());
     }
-    let map = SCAN_CACHE36.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&pat_v) {
+    if let Some(map) = SCAN_CACHE36.as_ref() {
+        if let Some(hit) = map.get(&pat_v) {
+            return Some(Arc::clone(hit));
+        }
         if map.len() >= 128 {
             return None;
         }
-        if ID_RE_SOURCE32 == 0 {
-            ID_RE_SOURCE32 = rb_intern(c"source".as_ptr());
-            ID_RE_OPTIONS32 = rb_intern(c"options".as_ptr());
-        }
-        let src = rb_funcallv(pat_v, ID_RE_SOURCE32, 0, ptr::null());
-        let opts = rb_funcallv(pat_v, ID_RE_OPTIONS32, 0, ptr::null());
-        let (anchor, linear) = if exact_str_p(src) && fixnum_p(opts) {
-            let sb = std::slice::from_raw_parts(rstring_ptr(src), rstring_len(src) as usize);
-            let op = fix2long(opts);
-            (extract_sound_regex_anchor(sb, op), compile_linear_regex(sb, op))
-        } else {
-            (None, None)
-        };
-        rubun_gc_pin(pat_v);
-        map.insert(pat_v, ScanCacheEntry { anchor, linear });
     }
-    map.get(&pat_v)
+    let src = rb_funcallv(pat_v, ID_RE_SOURCE32, 0, ptr::null());
+    let opts = rb_funcallv(pat_v, ID_RE_OPTIONS32, 0, ptr::null());
+    let (anchor, linear) = if exact_str_p(src) && fixnum_p(opts) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(src), rstring_len(src) as usize);
+        let op = fix2long(opts);
+        (extract_sound_regex_anchor(sb, op), compile_linear_regex(sb, op))
+    } else {
+        (None, None)
+    };
+    let entry = Arc::new(ScanCacheEntry { anchor, linear });
+    let map = SCAN_CACHE36.get_or_insert_with(HashMap::new);
+    if map.len() < 128 && !map.contains_key(&pat_v) {
+        rubun_gc_pin(pat_v);
+        map.insert(pat_v, Arc::clone(&entry));
+    }
+    Some(entry)
 }
 
 #[inline]
@@ -4902,22 +5014,16 @@ impl RubunDataKwCache {
 static mut ID_MEMBERS36: ID = 0;
 static mut ID_INITIALIZE36: ID = 0;
 
-unsafe fn populate_data_kw_cache(
-    cache: *mut RubunDataKwCache,
+unsafe fn probe_data_kw_perm59(
     klass: VALUE,
     key_ids: *const ID,
     n: usize,
-    ep: u64,
-) -> bool {
-    (*cache).klass = klass;
-    (*cache).epoch = ep;
-    (*cache).is_data = 0;
-    (*cache).n = n as u8;
+) -> Option<[u8; 24]> {
     if n == 0 || n > 24 || special_const_p(klass) || nil_p(C_RUBY_DATA32) || !rb_type_p(klass, RUBY_T_CLASS) {
-        return false;
+        return None;
     }
     if rb_class_inherited_p(klass, C_RUBY_DATA32) != QTRUE {
-        return false;
+        return None;
     }
     // Ensure Data.new and Data#initialize are unoverridden stock Data implementations!
     // Note: Ruby 3.2-4.0 `Data.define` installs C `new` directly on the subclass's singleton class
@@ -4929,51 +5035,49 @@ unsafe fn populate_data_kw_cache(
     if (new_owner != scls && new_owner != rb_singleton_class(C_RUBY_DATA32))
         || !nil_p(rb_funcallv(um_new, ID_SRCLOC32, 0, ptr::null()))
     {
-        return false;
+        return None;
     }
     let sym_init = id2sym(ID_INITIALIZE36);
     let um_init = rb_funcallv(klass, ID_INST_METHOD32, 1, &sym_init);
     if rb_funcallv(um_init, ID_OWNER32, 0, ptr::null()) != C_RUBY_DATA32
         || !nil_p(rb_funcallv(um_init, ID_SRCLOC32, 0, ptr::null()))
     {
-        return false;
+        return None;
     }
     let members = rb_funcallv(klass, ID_MEMBERS36, 0, ptr::null());
     if !exact_ary_p(members) || rarray_len(members) as usize != n {
-        return false;
+        return None;
     }
     let probe = rb_obj_alloc(klass);
     if special_const_p(probe) || !rb_type_p(probe, RUBY_T_STRUCT) || obj_frozen(probe) {
-        return false;
+        return None;
     }
     let sz_v = rb_struct_size(probe);
     if !fixnum_p(sz_v) || fix2long(sz_v) as usize != n {
-        return false;
+        return None;
     }
     let mut perm = [0u8; 24];
     for pos in 0..n {
         let msym = rarray_aref(members, pos as isize);
         if !symbol_p(msym) {
-            return false;
+            return None;
         }
         let mid = rb_sym2id(msym);
         let mut found: Option<usize> = None;
         for k in 0..n {
             if *key_ids.add(k) == mid {
                 if found.is_some() {
-                    return false; // duplicate key
+                    return None; // duplicate key
                 }
                 found = Some(k);
             }
         }
         let Some(kidx) = found else {
-            return false;
+            return None;
         };
         perm[pos] = kidx as u8;
     }
-    (*cache).perm = perm;
-    (*cache).is_data = 1;
-    true
+    Some(perm)
 }
 
 #[no_mangle]
@@ -5002,15 +5106,37 @@ pub unsafe extern "C" fn rubun_data_new_kw(
         .wrapping_add(rubun_epoch_for_id(ID_NEW32))
         .wrapping_add(rubun_epoch_for_id(ID_INITIALIZE36))
         .wrapping_add(rubun_epoch_for_id(ID_MEMBERS36));
-    let hit = if (*cache).klass == klass && (*cache).epoch == ep && (*cache).n as usize == n {
-        (*cache).is_data != 0
+    let perm_opt = if (*cache).klass == klass && (*cache).epoch == ep && (*cache).n as usize == n {
+        if (*cache).is_data != 0 {
+            Some((*cache).perm)
+        } else {
+            None
+        }
     } else {
-        populate_data_kw_cache(cache, klass, key_ids, n, ep)
+        let probed = probe_data_kw_perm59(klass, key_ids, n);
+        let ep_after = rubun_const_epoch
+            .wrapping_add(rubun_mixin_epoch)
+            .wrapping_add(rubun_epoch_for_id(ID_NEW32))
+            .wrapping_add(rubun_epoch_for_id(ID_INITIALIZE36))
+            .wrapping_add(rubun_epoch_for_id(ID_MEMBERS36));
+        if ep_after == ep && rubun_is_permanent_class(klass) {
+            rubun_gc_pin_class(klass);
+            if let Some(p) = probed {
+                (*cache).perm = p;
+                (*cache).is_data = 1;
+            } else {
+                (*cache).is_data = 0;
+            }
+            (*cache).n = n as u8;
+            (*cache).epoch = ep_after;
+            (*cache).klass = klass;
+        }
+        probed
     };
-    if hit {
+    if let Some(perm) = perm_opt {
         let mut pos_vals = [QNIL; 24];
         for pos in 0..n {
-            pos_vals[pos] = *vals.add((*cache).perm[pos] as usize);
+            pos_vals[pos] = *vals.add(perm[pos] as usize);
         }
         return rubun_shim_data_new(klass, n as c_long, pos_vals.as_ptr());
     }
@@ -5530,8 +5656,12 @@ unsafe fn vh_token_fields_omitted_fast57(self_val: VALUE) -> bool {
     rtest(rb_funcallv(self_val, ID_TOKEN_FIELDS_OMITTED, 0, ptr::null()))
 }
 
+static mut IV_BROADCAST_RENDERING59: ID = 0;
+
 unsafe extern "C" fn rubun_vh_csrf_input_for(self_val: VALUE, action_v: VALUE, method_v: VALUE) -> VALUE {
-    if rb_thread_local_aref(rb_thread_current(), ID_TH_VBR) == QTRUE {
+    if rb_thread_local_aref(rb_thread_current(), ID_TH_VBR) == QTRUE
+        || (IV_BROADCAST_RENDERING59 != 0 && rtest(rb_attr_get(self_val, IV_BROADCAST_RENDERING59)))
+    {
         return FSTR_EMPTY32;
     }
     if vh_forgery_off_fast57() {
@@ -5586,7 +5716,9 @@ unsafe extern "C" fn rubun_vh_csrf_input_for(self_val: VALUE, action_v: VALUE, m
 }
 
 unsafe extern "C" fn rubun_vh_csrf_input(self_val: VALUE) -> VALUE {
-    if rb_thread_local_aref(rb_thread_current(), ID_TH_VBR) == QTRUE {
+    if rb_thread_local_aref(rb_thread_current(), ID_TH_VBR) == QTRUE
+        || (IV_BROADCAST_RENDERING59 != 0 && rtest(rb_attr_get(self_val, IV_BROADCAST_RENDERING59)))
+    {
         return FSTR_EMPTY32;
     }
     if vh_forgery_off_fast57() {
@@ -5704,21 +5836,25 @@ static mut ID_IGNORED_COLS39: ID = 0;
 #[inline]
 unsafe fn table_has_ignored_columns39(tbl: &[u8]) -> bool {
     let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
-    let cache = IGNORED_COLS_CACHE39.get_or_insert_with(HashMap::new);
     if IGNORED_COLS_CACHE_EPOCH39 != ep {
-        cache.clear();
+        if let Some(c) = IGNORED_COLS_CACHE39.as_mut() {
+            c.clear();
+        }
         IGNORED_COLS_CACHE_EPOCH39 = ep;
     }
-    if let Some(&v) = cache.get(tbl) {
-        return v;
+    if let Some(cache) = IGNORED_COLS_CACHE39.as_ref() {
+        if let Some(&v) = cache.get(tbl) {
+            return v;
+        }
     }
+    let key = tbl.to_vec();
     let mut res = false;
     if !nil_p(M_ACTIVE_RECORD32) {
         let id_base = rb_intern(c"Base".as_ptr());
         if const_ready(M_ACTIVE_RECORD32, id_base) {
             let c_base = rb_const_get_at(M_ACTIVE_RECORD32, id_base);
             if rb_respond_to(c_base, ID_MODELS_FOR_TBL39) != 0 {
-                let t_str = rb_utf8_str_new(tbl.as_ptr() as *const c_char, tbl.len() as c_long);
+                let t_str = rb_utf8_str_new(key.as_ptr() as *const c_char, key.len() as c_long);
                 let models = rb_funcallv(c_base, ID_MODELS_FOR_TBL39, 1, &t_str);
                 if exact_ary_p(models) {
                     let n = rarray_len(models);
@@ -5741,8 +5877,18 @@ unsafe fn table_has_ignored_columns39(tbl: &[u8]) -> bool {
             }
         }
     }
-    if cache.len() < 512 {
-        cache.insert(tbl.to_vec(), res);
+    let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ep_after == ep {
+        if IGNORED_COLS_CACHE_EPOCH39 != ep_after {
+            if let Some(c) = IGNORED_COLS_CACHE39.as_mut() {
+                c.clear();
+            }
+            IGNORED_COLS_CACHE_EPOCH39 = ep_after;
+        }
+        let cache = IGNORED_COLS_CACHE39.get_or_insert_with(HashMap::new);
+        if cache.len() < 512 {
+            cache.insert(key, res);
+        }
     }
     res
 }
@@ -8285,7 +8431,13 @@ fn sql_token_end44(b: &[u8], j: usize) -> usize {
         }
         return n;
     }
-    // Single-quoted string or double-quoted identifier (doubled quotes stay inside)
+    if ch == b'[' {
+        return match memchr_from(b, j + 1, b']') {
+            Some(cl) => cl + 1,
+            None => n,
+        };
+    }
+    // Single-quoted string, double-quoted identifier, or backtick-quoted identifier (doubled quotes stay inside)
     let mut k = j + 1;
     while k < n {
         let Some(at) = memchr_from(b, k, ch) else {
@@ -8325,7 +8477,7 @@ fn lift_binds_scan_rust57_into(b: &[u8], sc: &mut SqlLiftScratch57) -> Option<bo
         let mut j = i;
         while j < n {
             let c = b[j];
-            if c == b'\'' || c == b'"' || c == 0x01 {
+            if c == b'\'' || c == b'"' || c == b'`' || c == b'[' || c == 0x01 {
                 break;
             }
             if c == b'-' && j + 1 < n && b[j + 1] == b'-' {
@@ -8377,7 +8529,12 @@ fn lift_binds_rust57_into(b: &[u8], sc: &mut SqlLiftScratch57) -> Option<bool> {
             return Some(false);
         }
     };
-    if bytes_contains_exact(b, b"--") || bytes_contains_exact(b, b"/*") {
+    if bytes_contains_exact(b, b"--")
+        || bytes_contains_exact(b, b"/*")
+        || b.contains(&b'"')
+        || b.contains(&b'`')
+        || b.contains(&b'[')
+    {
         return lift_binds_scan_rust57_into(b, sc);
     }
     let n = b.len();
@@ -9246,7 +9403,7 @@ struct RawRowModelPlan {
 }
 
 static mut RAW_ROW_PLAN_EPOCH: u64 = 0;
-static mut RAW_ROW_PLANS: Option<HashMap<VALUE, Option<RawRowModelPlan>>> = None;
+static mut RAW_ROW_PLANS: Option<HashMap<VALUE, Option<Arc<RawRowModelPlan>>>> = None;
 static mut ID_HYDRATE_FROM_ROW38: ID = 0;
 static mut ID_FROM_STMT38: ID = 0;
 
@@ -9284,9 +9441,9 @@ static mut ID_DATE_CIVIL32: ID = 0;
 static mut ID_DB_ROW_VALUE32: ID = 0;
 
 static mut FULL_PLAN_EPOCH: u64 = 0;
-static mut FULL_MODEL_PLANS: Option<HashMap<VALUE, Option<FullModelPlan>>> = None;
+static mut FULL_MODEL_PLANS: Option<HashMap<VALUE, Option<Arc<FullModelPlan>>>> = None;
 static mut SEL_PLAN_EPOCH: u64 = 0;
-static mut SEL_PLANS: Option<HashMap<(VALUE, VALUE), Option<SelectedPlanCacheEntry>>> = None;
+static mut SEL_PLANS: Option<HashMap<(VALUE, VALUE), Option<Arc<SelectedPlanCacheEntry>>>> = None;
 
 static mut UM_ORIG_HYDRATE_ALL_INST: VALUE = QNIL;
 static mut UM_ORIG_FROM_STMT_INST46: VALUE = QNIL;
@@ -9460,7 +9617,7 @@ unsafe fn full_model_plan_epoch() -> u64 {
         .wrapping_add(rubun_epoch_for_id(ID_CLONE37))
 }
 
-unsafe fn get_full_model_plan(model_cls: VALUE) -> Option<&'static FullModelPlan> {
+unsafe fn get_full_model_plan(model_cls: VALUE) -> Option<Arc<FullModelPlan>> {
     let ep = full_model_plan_epoch();
     if FULL_PLAN_EPOCH != ep {
         FULL_PLAN_EPOCH = ep;
@@ -9468,12 +9625,27 @@ unsafe fn get_full_model_plan(model_cls: VALUE) -> Option<&'static FullModelPlan
             m.clear();
         }
     }
-    let map = FULL_MODEL_PLANS.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&model_cls) {
-        let built = build_full_model_plan(model_cls);
-        map.insert(model_cls, built);
+    if let Some(map) = FULL_MODEL_PLANS.as_ref() {
+        if let Some(entry) = map.get(&model_cls) {
+            return entry.as_ref().map(Arc::clone);
+        }
     }
-    map.get(&model_cls).and_then(|o| o.as_ref())
+    let built = build_full_model_plan(model_cls).map(Arc::new);
+    let ep_after = full_model_plan_epoch();
+    if ep_after == ep && rubun_is_permanent_class(model_cls) {
+        if FULL_PLAN_EPOCH != ep_after {
+            FULL_PLAN_EPOCH = ep_after;
+            if let Some(ref mut m) = FULL_MODEL_PLANS {
+                m.clear();
+            }
+        }
+        let map = FULL_MODEL_PLANS.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(model_cls);
+            map.insert(model_cls, built.as_ref().map(Arc::clone));
+        }
+    }
+    built
 }
 
 fn sql_matches_full_model_prefix(sql: &[u8], cols_sql: &[u8]) -> bool {
@@ -10195,7 +10367,7 @@ unsafe extern "C" fn rubun_from_stmt_inst46(self_val: VALUE, stmt_v: VALUE) -> V
                     let listening = !rtest(rb_thread_local_aref(th, ID_TH_INST_BATCHED))
                         && notif_has_subscriber(FSTR_INST_EVENT);
                     let start = if listening { crate::fast_wave30::monotonic_secs() } else { 0.0 };
-                    let rec = hydrate_single_full_row46(self_val, plan, raw, true);
+                    let rec = hydrate_single_full_row46(self_val, &plan, raw, true);
                     if listening && !nil_p(M_AS_NOTIF32) {
                         let finish = crate::fast_wave30::monotonic_secs();
                         let payload = rb_hash_new_capa(2);
@@ -10216,7 +10388,7 @@ unsafe extern "C" fn rubun_rh_snapshot_from_row46(self_val: VALUE, raw_v: VALUE)
     if exact_ary_p(raw_v) {
         if let Some(plan) = get_full_model_plan(self_val) {
             if rarray_len(raw_v) as usize == plan.ncols {
-                let rec = hydrate_single_full_row46(self_val, plan, raw_v, false);
+                let rec = hydrate_single_full_row46(self_val, &plan, raw_v, false);
                 return rb_funcallv(rec, ID_ATTRS_SNAPSHOT46, 0, ptr::null());
             }
         }
@@ -10227,18 +10399,7 @@ unsafe extern "C" fn rubun_rh_snapshot_from_row46(self_val: VALUE, raw_v: VALUE)
 struct HydrateAllEnsureCtx {
     model_cls: VALUE,
     stmt: VALUE,
-    ncols: usize,
-    ops: *const HydrateOp,
-    nops: usize,
-    cow_dirty: bool,
-    has_dup_col_idx: bool,
-    proto: VALUE,
-    proto_sid: u32,
-    slot_raw_row: i32,
-    stamp_enabled: bool,
-    stamp_root_sid: u32,
-    stamp_template: *const VALUE,
-    stamp_len: usize,
+    plan: Arc<FullModelPlan>,
     results: VALUE,
     bounced: bool,
 }
@@ -10309,32 +10470,28 @@ unsafe fn read_direct_hydrate_col(ds: DirectStmt, idx: c_int, kind: HydrateKind)
     (raw_v, val)
 }
 
-/// Wave 43-2 + Wave 44-0b: Rebuild a stale FullModelPlan in-place mid-query when a class
-/// promotes VWA size pool. Builds the replacement BEFORE mutating `FULL_MODEL_PLANS` so
-/// `ctx.ops`/`ctx.stamp_template` can never dangle if rebuild fails!
+/// Wave 43-2 + Wave 44-0b + Wave 59: Rebuild a stale FullModelPlan in-place mid-query when a class
+/// promotes VWA size pool. Holds `Arc<FullModelPlan>` so concurrent threads draining the old plan
+/// can never experience Heap UAF when the map entry is replaced or cleared.
 unsafe fn try_rearm_full_ctx43(ctx: &mut HydrateAllEnsureCtx) -> bool {
+    let ep = full_model_plan_epoch();
     let Some(new_plan) = build_full_model_plan(ctx.model_cls) else {
         return false;
     };
-    if new_plan.ops.len() != ctx.nops {
+    if new_plan.ops.len() != ctx.plan.ops.len() {
         return false;
     }
-    let map = FULL_MODEL_PLANS.get_or_insert_with(HashMap::new);
-    map.insert(ctx.model_cls, Some(new_plan));
-    if let Some(Some(plan)) = map.get(&ctx.model_cls) {
-        ctx.ops = plan.ops.as_ptr();
-        ctx.cow_dirty = plan.cow_dirty;
-        ctx.has_dup_col_idx = plan.has_dup_col_idx;
-        ctx.proto = plan.proto;
-        ctx.proto_sid = plan.proto_sid;
-        ctx.slot_raw_row = plan.slot_raw_row;
-        ctx.stamp_enabled = plan.stamp_enabled;
-        ctx.stamp_root_sid = plan.stamp_root_sid;
-        ctx.stamp_template = plan.stamp_template.as_ptr();
-        ctx.stamp_len = plan.stamp_template.len();
-        return plan.stamp_enabled;
+    let new_arc = Arc::new(new_plan);
+    let enabled = new_arc.stamp_enabled;
+    if full_model_plan_epoch() == ep && rubun_is_permanent_class(ctx.model_cls) {
+        let map = FULL_MODEL_PLANS.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 || map.contains_key(&ctx.model_cls) {
+            rubun_gc_pin_class(ctx.model_cls);
+            map.insert(ctx.model_cls, Some(Arc::clone(&new_arc)));
+        }
     }
-    false
+    ctx.plan = new_arc;
+    enabled
 }
 
 unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
@@ -10348,94 +10505,94 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
             let pos_v = db_handle_get49(ctx.stmt, SYM_DB_POS, IV_DB_POS);
             if exact_ary_p(rows_v) && fixnum_p(pos_v) && fix2long(pos_v) == 0 && rtest(rb_hash_lookup2(hit, SYM_DB_EOF, QNIL)) {
                 let n = rarray_len(rows_v);
-                let mut try_stamp = ctx.stamp_enabled;
+                let mut try_stamp = ctx.plan.stamp_enabled;
                 let mut rearmed_once = false;
                 for ri in 0..n {
                     let raw = rarray_aref(rows_v, ri);
-                    if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.ncols {
+                    if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.plan.ncols {
                         ctx.bounced = true;
                         return QNIL;
                     }
                     let rptr = rarray_const_ptr(raw);
-                    let rec = if !nil_p(ctx.proto) {
+                    let rec = if !nil_p(ctx.plan.proto) {
                         let r = if try_stamp {
                             let obj = rb_obj_alloc(ctx.model_cls);
                             if rubun_shim_stamp_embedded_shape(
                                 obj,
-                                ctx.stamp_root_sid,
-                                ctx.proto_sid,
-                                ctx.stamp_len as c_long,
-                                ctx.stamp_template,
+                                ctx.plan.stamp_root_sid,
+                                ctx.plan.proto_sid,
+                                ctx.plan.stamp_template.len() as c_long,
+                                ctx.plan.stamp_template.as_ptr(),
                             ) != 0 {
                                 obj
                             } else if !rearmed_once
                                 && !special_const_p(obj)
                                 && rb_type_p(obj, RUBY_T_OBJECT)
                                 && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
-                                && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                                && rubun_obj_shape_id(obj) != ctx.plan.stamp_root_sid
                             {
                                 rearmed_once = true;
                                 if try_rearm_full_ctx43(ctx)
                                     && rubun_shim_stamp_embedded_shape(
                                         obj,
-                                        ctx.stamp_root_sid,
-                                        ctx.proto_sid,
-                                        ctx.stamp_len as c_long,
-                                        ctx.stamp_template,
+                                        ctx.plan.stamp_root_sid,
+                                        ctx.plan.proto_sid,
+                                        ctx.plan.stamp_template.len() as c_long,
+                                        ctx.plan.stamp_template.as_ptr(),
                                     ) != 0
                                 {
                                     obj
                                 } else {
                                     try_stamp = false;
-                                    rb_obj_clone(ctx.proto)
+                                    rb_obj_clone(ctx.plan.proto)
                                 }
                             } else {
                                 try_stamp = false;
-                                rb_obj_clone(ctx.proto)
+                                rb_obj_clone(ctx.plan.proto)
                             }
                         } else {
-                            let c = rb_obj_clone(ctx.proto);
-                            if !rearmed_once && rubun_obj_shape_id(c) != ctx.proto_sid {
+                            let c = rb_obj_clone(ctx.plan.proto);
+                            if !rearmed_once && rubun_obj_shape_id(c) != ctx.plan.proto_sid {
                                 rearmed_once = true;
                                 try_stamp = try_rearm_full_ctx43(ctx);
                             }
                             c
                         };
-                        let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
-                        if rubun_obj_shape_id(r) == ctx.proto_sid {
+                        let plan = &ctx.plan;
+                        if rubun_obj_shape_id(r) == plan.proto_sid {
                             let fields = robject_fields(r);
-                            for op in ops {
+                            for op in &plan.ops {
                                 let rv = *rptr.add(op.idx as usize);
                                 let val = coerce_hydrate_val(op.kind, rv);
                                 if !nil_p(val) {
                                     rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
                                 }
                             }
-                            if !ctx.cow_dirty {
-                                rubun_shim_obj_write(r, fields.offset(ctx.slot_raw_row as isize), raw);
+                            if !plan.cow_dirty {
+                                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
                             }
                             r
                         } else {
                             let r2 = rb_obj_alloc(ctx.model_cls);
                             rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                             rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                            for op in ops {
+                            for op in &plan.ops {
                                 let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                                 rb_ivar_set(r2, op.ivar, val);
                             }
-                            rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
+                            rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
                             r2
                         }
                     } else {
-                        let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
+                        let plan = &ctx.plan;
                         let r2 = rb_obj_alloc(ctx.model_cls);
                         rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                         rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                        for op in ops {
+                        for op in &plan.ops {
                             let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                             rb_ivar_set(r2, op.ivar, val);
                         }
-                        rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
+                        rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
                         r2
                     };
                     rb_ary_push(ctx.results, rec);
@@ -10452,7 +10609,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
         let t0_ns = if rtest(spent_v) && fixnum_p(spent_v) { monotonic_nanos() } else { 0 };
         let t0_f = if rtest(spent_v) && !fixnum_p(spent_v) { crate::fast_wave30::monotonic_secs() } else { 0.0 };
         let mut row_count: usize = 0;
-        let mut try_stamp = ctx.stamp_enabled;
+        let mut try_stamp = ctx.plan.stamp_enabled;
         let mut rearmed_once = false;
         loop {
             let rc = ds.step();
@@ -10465,61 +10622,61 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 ctx.bounced = true;
                 return QNIL;
             }
-            if row_count == 0 && ds.column_count() as usize != ctx.ncols {
+            if row_count == 0 && ds.column_count() as usize != ctx.plan.ncols {
                 let _ = ds.reset_and_clear_done();
                 ctx.bounced = true;
                 return QNIL;
             }
             // Wave 56: Zero-raw-Array direct SQLite -> RObject slot hydration for CoW lazy-dirty models
             // when query-cache capture is inactive and each column index appears once.
-            if ctx.cow_dirty && !ctx.has_dup_col_idx && nil_p(cap) && !nil_p(ctx.proto) {
+            if ctx.plan.cow_dirty && !ctx.plan.has_dup_col_idx && nil_p(cap) && !nil_p(ctx.plan.proto) {
                 let r = if try_stamp {
                     let obj = rb_obj_alloc(ctx.model_cls);
                     if rubun_shim_stamp_embedded_shape(
                         obj,
-                        ctx.stamp_root_sid,
-                        ctx.proto_sid,
-                        ctx.stamp_len as c_long,
-                        ctx.stamp_template,
+                        ctx.plan.stamp_root_sid,
+                        ctx.plan.proto_sid,
+                        ctx.plan.stamp_template.len() as c_long,
+                        ctx.plan.stamp_template.as_ptr(),
                     ) != 0 {
                         obj
                     } else if !rearmed_once
                         && !special_const_p(obj)
                         && rb_type_p(obj, RUBY_T_OBJECT)
                         && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
-                        && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                        && rubun_obj_shape_id(obj) != ctx.plan.stamp_root_sid
                     {
                         rearmed_once = true;
                         if try_rearm_full_ctx43(ctx)
                             && rubun_shim_stamp_embedded_shape(
                                 obj,
-                                ctx.stamp_root_sid,
-                                ctx.proto_sid,
-                                ctx.stamp_len as c_long,
-                                ctx.stamp_template,
+                                ctx.plan.stamp_root_sid,
+                                ctx.plan.proto_sid,
+                                ctx.plan.stamp_template.len() as c_long,
+                                ctx.plan.stamp_template.as_ptr(),
                             ) != 0
                         {
                             obj
                         } else {
                             try_stamp = false;
-                            rb_obj_clone(ctx.proto)
+                            rb_obj_clone(ctx.plan.proto)
                         }
                     } else {
                         try_stamp = false;
-                        rb_obj_clone(ctx.proto)
+                        rb_obj_clone(ctx.plan.proto)
                     }
                 } else {
-                    let c = rb_obj_clone(ctx.proto);
-                    if !rearmed_once && rubun_obj_shape_id(c) != ctx.proto_sid {
+                    let c = rb_obj_clone(ctx.plan.proto);
+                    if !rearmed_once && rubun_obj_shape_id(c) != ctx.plan.proto_sid {
                         rearmed_once = true;
                         try_stamp = try_rearm_full_ctx43(ctx);
                     }
                     c
                 };
-                let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
-                let rec = if rubun_obj_shape_id(r) == ctx.proto_sid {
+                let plan = &ctx.plan;
+                let rec = if rubun_obj_shape_id(r) == plan.proto_sid {
                     let fields = robject_fields(r);
-                    for op in ops {
+                    for op in &plan.ops {
                         let rv = ds.column_value_rb(op.idx as c_int);
                         let val = coerce_hydrate_val(op.kind, rv);
                         if !nil_p(val) {
@@ -10532,7 +10689,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     let r2 = rb_obj_alloc(ctx.model_cls);
                     rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                     rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                    for op in ops {
+                    for op in &plan.ops {
                         let rv = ds.column_value_rb(op.idx as c_int);
                         let val = coerce_hydrate_val(op.kind, rv);
                         rb_ivar_set(r2, op.ivar, val);
@@ -10547,87 +10704,87 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 }
                 continue;
             }
-            let raw = ds.read_row_frozen_rb(ctx.ncols);
+            let raw = ds.read_row_frozen_rb(ctx.plan.ncols);
             let rptr = rarray_const_ptr(raw);
-            let rec = if !nil_p(ctx.proto) {
+            let rec = if !nil_p(ctx.plan.proto) {
                 let r = if try_stamp {
                     let obj = rb_obj_alloc(ctx.model_cls);
                     if rubun_shim_stamp_embedded_shape(
                         obj,
-                        ctx.stamp_root_sid,
-                        ctx.proto_sid,
-                        ctx.stamp_len as c_long,
-                        ctx.stamp_template,
+                        ctx.plan.stamp_root_sid,
+                        ctx.plan.proto_sid,
+                        ctx.plan.stamp_template.len() as c_long,
+                        ctx.plan.stamp_template.as_ptr(),
                     ) != 0 {
                         obj
                     } else if !rearmed_once
                         && !special_const_p(obj)
                         && rb_type_p(obj, RUBY_T_OBJECT)
                         && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
-                        && rubun_obj_shape_id(obj) != ctx.stamp_root_sid
+                        && rubun_obj_shape_id(obj) != ctx.plan.stamp_root_sid
                     {
                         rearmed_once = true;
                         if try_rearm_full_ctx43(ctx)
                             && rubun_shim_stamp_embedded_shape(
                                 obj,
-                                ctx.stamp_root_sid,
-                                ctx.proto_sid,
-                                ctx.stamp_len as c_long,
-                                ctx.stamp_template,
+                                ctx.plan.stamp_root_sid,
+                                ctx.plan.proto_sid,
+                                ctx.plan.stamp_template.len() as c_long,
+                                ctx.plan.stamp_template.as_ptr(),
                             ) != 0
                         {
                             obj
                         } else {
                             try_stamp = false;
-                            rb_obj_clone(ctx.proto)
+                            rb_obj_clone(ctx.plan.proto)
                         }
                     } else {
                         try_stamp = false;
-                        rb_obj_clone(ctx.proto)
+                        rb_obj_clone(ctx.plan.proto)
                     }
                 } else {
-                    let c = rb_obj_clone(ctx.proto);
-                    if !rearmed_once && rubun_obj_shape_id(c) != ctx.proto_sid {
+                    let c = rb_obj_clone(ctx.plan.proto);
+                    if !rearmed_once && rubun_obj_shape_id(c) != ctx.plan.proto_sid {
                         rearmed_once = true;
                         try_stamp = try_rearm_full_ctx43(ctx);
                     }
                     c
                 };
-                let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
-                if rubun_obj_shape_id(r) == ctx.proto_sid {
+                let plan = &ctx.plan;
+                if rubun_obj_shape_id(r) == plan.proto_sid {
                     let fields = robject_fields(r);
-                    for op in ops {
+                    for op in &plan.ops {
                         let rv = *rptr.add(op.idx as usize);
                         let val = coerce_hydrate_val(op.kind, rv);
                         if !nil_p(val) {
                             rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
                         }
                     }
-                    if !ctx.cow_dirty {
-                        rubun_shim_obj_write(r, fields.offset(ctx.slot_raw_row as isize), raw);
+                    if !plan.cow_dirty {
+                        rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
                     }
                     r
                 } else {
                     let r2 = rb_obj_alloc(ctx.model_cls);
                     rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                     rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                    for op in ops {
+                    for op in &plan.ops {
                         let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                         rb_ivar_set(r2, op.ivar, val);
                     }
-                    rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
+                    rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
                     r2
                 }
             } else {
-                let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
+                let plan = &ctx.plan;
                 let r2 = rb_obj_alloc(ctx.model_cls);
                 rb_ivar_set(r2, IV_PERSISTED, QTRUE);
                 rb_ivar_set(r2, IV_DESTROYED, QFALSE);
-                for op in ops {
+                for op in &plan.ops {
                     let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                     rb_ivar_set(r2, op.ivar, val);
                 }
-                rb_ivar_set(r2, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
+                rb_ivar_set(r2, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
                 r2
             };
             rb_ary_push(ctx.results, rec);
@@ -10641,11 +10798,10 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
         }
     }
 
-    let ops = std::slice::from_raw_parts(ctx.ops, ctx.nops);
-
+    let plan = Arc::clone(&ctx.plan);
     while rubun_db_step_p(M_DB32, ctx.stmt) == QTRUE {
         let raw = db_handle_get49(ctx.stmt, SYM_DB_ROW, IV_DB_ROW);
-        if !exact_ary_p(raw) || rarray_len(raw) as usize != ctx.ncols {
+        if !exact_ary_p(raw) || rarray_len(raw) as usize != plan.ncols {
             ctx.bounced = true;
             return QNIL;
         }
@@ -10653,12 +10809,12 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
         rb_ivar_set(rec, IV_PERSISTED, QTRUE);
         rb_ivar_set(rec, IV_DESTROYED, QFALSE);
         let rptr = rarray_const_ptr(raw);
-        for op in ops {
+        for op in &plan.ops {
             let v = *rptr.add(op.idx as usize);
             let val = coerce_hydrate_val(op.kind, v);
             rb_ivar_set(rec, op.ivar, val);
         }
-        rb_ivar_set(rec, IV_RH_RAW_ROW, if ctx.cow_dirty { QTRUE } else { raw });
+        rb_ivar_set(rec, IV_RH_RAW_ROW, if plan.cow_dirty { QTRUE } else { raw });
         rb_ary_push(ctx.results, rec);
     }
     ctx.results
@@ -10708,18 +10864,7 @@ unsafe extern "C" fn rubun_hydrate_all_inst(self_val: VALUE, sql_v: VALUE) -> VA
                     let mut hctx = HydrateAllEnsureCtx {
                         model_cls: self_val,
                         stmt,
-                        ncols: plan.ncols,
-                        ops: plan.ops.as_ptr(),
-                        nops: plan.ops.len(),
-                        cow_dirty: plan.cow_dirty,
-                        has_dup_col_idx: plan.has_dup_col_idx,
-                        proto: plan.proto,
-                        proto_sid: plan.proto_sid,
-                        slot_raw_row: plan.slot_raw_row,
-                        stamp_enabled: plan.stamp_enabled,
-                        stamp_root_sid: plan.stamp_root_sid,
-                        stamp_template: plan.stamp_template.as_ptr(),
-                        stamp_len: plan.stamp_template.len(),
+                        plan,
                         results,
                         bounced: false,
                     };
@@ -10811,48 +10956,70 @@ struct RawRowDrainCtx {
     bounced: bool,
 }
 
-unsafe fn get_raw_row_model_plan(model_cls: VALUE) -> Option<&'static RawRowModelPlan> {
+unsafe fn get_raw_row_model_plan(model_cls: VALUE) -> Option<Arc<RawRowModelPlan>> {
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_HYDRATE_FROM_ROW38))
         .wrapping_add(rubun_epoch_for_id(ID_FROM_STMT38))
         .wrapping_add(rubun_epoch_for_id(ID_COLUMNS_SQL32));
-    let map = RAW_ROW_PLANS.get_or_insert_with(HashMap::new);
     if RAW_ROW_PLAN_EPOCH != ep {
-        map.clear();
+        if let Some(m) = RAW_ROW_PLANS.as_mut() {
+            m.clear();
+        }
         RAW_ROW_PLAN_EPOCH = ep;
     }
-    if !map.contains_key(&model_cls) {
-        let built = (|| -> Option<RawRowModelPlan> {
-            if rb_method_boundp(model_cls, ID_HYDRATE_FROM_ROW38, 0) == 0
-                || rb_respond_to(model_cls, ID_COLUMNS_SQL32) == 0
-                || rb_respond_to(model_cls, ID_FROM_STMT38) == 0
-            {
-                return None;
-            }
-            let csql_v = rb_funcallv(model_cls, ID_COLUMNS_SQL32, 0, ptr::null());
-            if !exact_str_p(csql_v) || rstring_len(csql_v) <= 0 {
-                return None;
-            }
-            let csql_b = std::slice::from_raw_parts(rstring_ptr(csql_v), rstring_len(csql_v) as usize);
-            let nm = rb_funcallv(model_cls, ID_NAME32, 0, ptr::null());
-            let qname_str = if exact_str_p(nm) {
-                let nmb = std::slice::from_raw_parts(rstring_ptr(nm), rstring_len(nm) as usize);
-                let mut s = Vec::with_capacity(nmb.len() + 5);
-                s.extend_from_slice(nmb);
-                s.extend_from_slice(b" Load");
-                pin_fstr(&s)
-            } else {
-                pin_fstr(b"SQL")
-            };
-            Some(RawRowModelPlan {
-                qname_str,
-                cols_sql_prefix: csql_b.to_vec(),
-            })
-        })();
-        map.insert(model_cls, built);
+    if let Some(map) = RAW_ROW_PLANS.as_ref() {
+        if let Some(entry) = map.get(&model_cls) {
+            return entry.as_ref().map(Arc::clone);
+        }
     }
-    map.get(&model_cls).and_then(|o| o.as_ref())
+    let built = (|| -> Option<RawRowModelPlan> {
+        if rb_method_boundp(model_cls, ID_HYDRATE_FROM_ROW38, 0) == 0
+            || rb_respond_to(model_cls, ID_COLUMNS_SQL32) == 0
+            || rb_respond_to(model_cls, ID_FROM_STMT38) == 0
+        {
+            return None;
+        }
+        let csql_v = rb_funcallv(model_cls, ID_COLUMNS_SQL32, 0, ptr::null());
+        if !exact_str_p(csql_v) || rstring_len(csql_v) <= 0 {
+            return None;
+        }
+        let csql_b = std::slice::from_raw_parts(rstring_ptr(csql_v), rstring_len(csql_v) as usize).to_vec();
+        let nm = rb_funcallv(model_cls, ID_NAME32, 0, ptr::null());
+        let qname_str = if exact_str_p(nm) {
+            let nmb = std::slice::from_raw_parts(rstring_ptr(nm), rstring_len(nm) as usize);
+            let mut s = Vec::with_capacity(nmb.len() + 5);
+            s.extend_from_slice(nmb);
+            s.extend_from_slice(b" Load");
+            pin_fstr(&s)
+        } else {
+            pin_fstr(b"SQL")
+        };
+        Some(RawRowModelPlan {
+            qname_str,
+            cols_sql_prefix: csql_b,
+        })
+    })()
+    .map(Arc::new);
+    let ep_after = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_HYDRATE_FROM_ROW38))
+        .wrapping_add(rubun_epoch_for_id(ID_FROM_STMT38))
+        .wrapping_add(rubun_epoch_for_id(ID_COLUMNS_SQL32));
+    if ep_after == ep && rubun_is_permanent_class(model_cls) {
+        if RAW_ROW_PLAN_EPOCH != ep_after {
+            if let Some(m) = RAW_ROW_PLANS.as_mut() {
+                m.clear();
+            }
+            RAW_ROW_PLAN_EPOCH = ep_after;
+        }
+        let map = RAW_ROW_PLANS.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(model_cls);
+            map.insert(model_cls, built.as_ref().map(Arc::clone));
+        }
+    }
+    built
 }
 
 unsafe extern "C" fn raw_row_drain_body_cb(arg: VALUE) -> VALUE {
@@ -10922,14 +11089,34 @@ unsafe extern "C" fn raw_row_drain_body_cb(arg: VALUE) -> VALUE {
     QNIL
 }
 
-unsafe fn get_selected_plan(model_cls: VALUE, plan_v: VALUE) -> Option<&'static SelectedPlanCacheEntry> {
-    let ep = rubun_const_epoch
+#[inline]
+unsafe fn sel_plan_epoch59() -> u64 {
+    rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_RH_LAZY_DIRTY_P))
         .wrapping_add(rubun_epoch_for_id(ID_RH_AFTER_INIT_P))
         .wrapping_add(rubun_epoch_for_id(ID_INIT_COPY36))
         .wrapping_add(rubun_epoch_for_id(ID_INIT_CLONE37))
-        .wrapping_add(rubun_epoch_for_id(ID_CLONE37));
+        .wrapping_add(rubun_epoch_for_id(ID_CLONE37))
+}
+
+unsafe fn pin_selected_plan_values59(model_cls: VALUE, plan_v: VALUE, sp: &SelectedPlanCacheEntry) {
+    rubun_gc_pin_class(model_cls);
+    if !special_const_p(plan_v) {
+        rubun_gc_pin(plan_v);
+    }
+    if !special_const_p(sp.plans_hash) {
+        rubun_gc_pin(sp.plans_hash);
+    }
+    for &(_, name_v, _) in &sp.alias_ops {
+        if !special_const_p(name_v) {
+            rubun_gc_pin(name_v);
+        }
+    }
+}
+
+unsafe fn get_selected_plan(model_cls: VALUE, plan_v: VALUE) -> Option<Arc<SelectedPlanCacheEntry>> {
+    let ep = sel_plan_epoch59();
     if SEL_PLAN_EPOCH != ep {
         SEL_PLAN_EPOCH = ep;
         if let Some(ref mut m) = SEL_PLANS {
@@ -10937,35 +11124,56 @@ unsafe fn get_selected_plan(model_cls: VALUE, plan_v: VALUE) -> Option<&'static 
         }
     }
     let cur_plans_hash = rb_ivar_get(model_cls, IV_RH_SELECTED_PLANS32);
-    let map = SEL_PLANS.get_or_insert_with(HashMap::new);
     let key = (model_cls, plan_v);
-    let need_rebuild = match map.get(&key) {
-        Some(Some(e)) => e.plans_hash != cur_plans_hash,
-        Some(None) => false,
-        None => true,
-    };
-    if need_rebuild {
-        let built = build_selected_plan(model_cls, plan_v, cur_plans_hash);
+    if let Some(map) = SEL_PLANS.as_ref() {
+        match map.get(&key) {
+            Some(Some(e)) if e.plans_hash == cur_plans_hash => return Some(Arc::clone(e)),
+            Some(None) => return None,
+            _ => {}
+        }
+    }
+    let built = build_selected_plan(model_cls, plan_v, cur_plans_hash).map(Arc::new);
+    if sel_plan_epoch59() == ep && rubun_is_permanent_class(model_cls) {
+        if SEL_PLAN_EPOCH != ep {
+            SEL_PLAN_EPOCH = ep;
+            if let Some(ref mut m) = SEL_PLANS {
+                m.clear();
+            }
+        }
+        let map = SEL_PLANS.get_or_insert_with(HashMap::new);
         if map.len() >= 1024 {
             map.clear();
         }
-        map.insert(key, built);
+        if let Some(ref sp) = built {
+            pin_selected_plan_values59(model_cls, plan_v, sp);
+        } else if !special_const_p(plan_v) {
+            rubun_gc_pin_class(model_cls);
+            rubun_gc_pin(plan_v);
+        }
+        map.insert(key, built.as_ref().map(Arc::clone));
     }
-    map.get(&key).and_then(|o| o.as_ref())
+    built
 }
 
-/// Wave 44-0b: Safe mid-query rebuild of a stale SelectedPlanCacheEntry (builds before replacing
-/// so an active `&SelectedPlanCacheEntry` reference can never dangle on rebuild failure).
+/// Wave 44-0b + Wave 59: Safe mid-query rebuild of a stale SelectedPlanCacheEntry (holds Arc
+/// so concurrent threads draining the old entry never observe Heap UAF).
 unsafe fn rearm_selected_plan44(
     model_cls: VALUE,
     plan_v: VALUE,
-) -> Option<&'static SelectedPlanCacheEntry> {
+) -> Option<Arc<SelectedPlanCacheEntry>> {
+    let ep = sel_plan_epoch59();
     let cur_plans_hash = rb_ivar_get(model_cls, IV_RH_SELECTED_PLANS32);
-    let built = build_selected_plan(model_cls, plan_v, cur_plans_hash)?;
-    let map = SEL_PLANS.get_or_insert_with(HashMap::new);
-    let key = (model_cls, plan_v);
-    map.insert(key, Some(built));
-    map.get(&key).and_then(|o| o.as_ref())
+    let built = Arc::new(build_selected_plan(model_cls, plan_v, cur_plans_hash)?);
+    if sel_plan_epoch59() == ep && rubun_is_permanent_class(model_cls) {
+        let map = SEL_PLANS.get_or_insert_with(HashMap::new);
+        let key = (model_cls, plan_v);
+        pin_selected_plan_values59(model_cls, plan_v, &built);
+        if map.len() >= 1024 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, Some(Arc::clone(&built)));
+    }
+    Some(built)
 }
 
 unsafe fn build_selected_plan(
@@ -11524,7 +11732,7 @@ unsafe extern "C" fn rubun_rh_hyd_sel_inst(
             let unloaded = rarray_aref(plan_v, 2);
             let mut try_stamp = sp.stamp_enabled;
             let mut rearm_needed = false;
-            let res = hydrate_selected_row_native(self_val, sp, unloaded, raw_v, cols_v, rtest(track_dirty_v), &mut try_stamp, &mut rearm_needed);
+            let res = hydrate_selected_row_native(self_val, &sp, unloaded, raw_v, cols_v, rtest(track_dirty_v), &mut try_stamp, &mut rearm_needed);
             if rearm_needed {
                 let _ = rearm_selected_plan44(self_val, plan_v);
             }
@@ -11568,7 +11776,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                         for ri in 0..n {
                             let raw = rarray_aref(rows_v, ri);
                             let mut rearm_needed = false;
-                            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
                             if rearm_needed && !rearmed_once {
                                 rearmed_once = true;
                                 if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
@@ -11642,24 +11850,26 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
         };
         let mut sp_opt = get_selected_plan(ctx.model_cls, plan_v);
         let unloaded = rarray_aref(plan_v, 2);
-        let mut try_stamp = sp_opt.map(|s| s.stamp_enabled).unwrap_or(false);
+        let mut try_stamp = sp_opt.as_ref().map(|s| s.stamp_enabled).unwrap_or(false);
         let mut rearmed_once = false;
         let use_direct_cow0 = nil_p(cap)
-            && sp_opt.map_or(false, |s| {
+            && sp_opt.as_deref().map_or(false, |s| {
                 s.cow_dirty && !s.has_dup_col_idx && !nil_p(s.proto) && s.proto_unloaded == unloaded
             });
         if use_direct_cow0 {
-            let sp = sp_opt.unwrap();
             let mut rearm_needed = false;
-            rb_ary_push(
-                ctx.results,
-                hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
-            );
+            {
+                let sp = sp_opt.as_deref().unwrap();
+                rb_ary_push(
+                    ctx.results,
+                    hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
+                );
+            }
             if rearm_needed && !rearmed_once {
                 rearmed_once = true;
                 if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
-                    sp_opt = Some(sp2);
                     try_stamp = sp2.stamp_enabled;
+                    sp_opt = Some(sp2);
                 }
             }
         } else {
@@ -11667,14 +11877,17 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             if !nil_p(cap) {
                 db_qc_append_row49(ctx.stmt, &mut cap, cap_rows, raw0);
             }
-            if let Some(sp) = sp_opt {
+            if sp_opt.is_some() {
                 let mut rearm_needed = false;
-                rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
+                {
+                    let sp = sp_opt.as_deref().unwrap();
+                    rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
+                }
                 if rearm_needed && !rearmed_once {
                     rearmed_once = true;
                     if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
-                        sp_opt = Some(sp2);
                         try_stamp = sp2.stamp_enabled;
+                        sp_opt = Some(sp2);
                     }
                 }
             } else {
@@ -11694,40 +11907,47 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 return QNIL;
             }
             if nil_p(cap) {
-                if let Some(sp) = sp_opt {
-                    if sp.cow_dirty && !sp.has_dup_col_idx && !nil_p(sp.proto) && sp.proto_unloaded == unloaded {
-                        let mut rearm_needed = false;
+                let can_direct_cow = sp_opt.as_deref().map_or(false, |sp| {
+                    sp.cow_dirty && !sp.has_dup_col_idx && !nil_p(sp.proto) && sp.proto_unloaded == unloaded
+                });
+                if can_direct_cow {
+                    let mut rearm_needed = false;
+                    {
+                        let sp = sp_opt.as_deref().unwrap();
                         rb_ary_push(
                             ctx.results,
                             hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
                         );
-                        if rearm_needed && !rearmed_once {
-                            rearmed_once = true;
-                            if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
-                                sp_opt = Some(sp2);
-                                try_stamp = sp2.stamp_enabled;
-                            }
-                        }
-                        row_count += 1;
-                        if (row_count & 255) == 0 {
-                            rb_thread_check_ints();
-                        }
-                        continue;
                     }
+                    if rearm_needed && !rearmed_once {
+                        rearmed_once = true;
+                        if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
+                            try_stamp = sp2.stamp_enabled;
+                            sp_opt = Some(sp2);
+                        }
+                    }
+                    row_count += 1;
+                    if (row_count & 255) == 0 {
+                        rb_thread_check_ints();
+                    }
+                    continue;
                 }
             }
             let raw = ds.read_row_frozen_rb(ncols);
             if !nil_p(cap) {
                 db_qc_append_row49(ctx.stmt, &mut cap, cap_rows, raw);
             }
-            if let Some(sp) = sp_opt {
+            if sp_opt.is_some() {
                 let mut rearm_needed = false;
-                rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                {
+                    let sp = sp_opt.as_deref().unwrap();
+                    rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                }
                 if rearm_needed && !rearmed_once {
                     rearmed_once = true;
                     if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
-                        sp_opt = Some(sp2);
                         try_stamp = sp2.stamp_enabled;
+                        sp_opt = Some(sp2);
                     }
                 }
             } else {
@@ -11763,7 +11983,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
         let mut rearm_needed = false;
         rb_ary_push(
             ctx.results,
-            hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed),
+            hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed),
         );
         if rearm_needed && !rearmed_once {
             rearmed_once = true;
@@ -11777,7 +11997,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             let mut rearm_needed2 = false;
             rb_ary_push(
                 ctx.results,
-                hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed2),
+                hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed2),
             );
             if rearm_needed2 && !rearmed_once {
                 rearmed_once = true;
@@ -12119,10 +12339,11 @@ unsafe fn model_col_needs_decode(model: VALUE, col_sym: VALUE) -> bool {
             m.clear();
         }
     }
-    let map = DECODE_NEEDS_CACHE.get_or_insert_with(HashMap::new);
     let key = (model, col_sym);
-    if let Some(&v) = map.get(&key) {
-        return v;
+    if let Some(map) = DECODE_NEEDS_CACHE.as_ref() {
+        if let Some(&v) = map.get(&key) {
+            return v;
+        }
     }
     let pa = ProbeArg { model, col: col_sym };
     let mut state: c_int = 0;
@@ -12131,8 +12352,22 @@ unsafe fn model_col_needs_decode(model: VALUE, col_sym: VALUE) -> bool {
         rb_set_errinfo(QNIL);
     }
     let needs = state != 0 || res != FSTR_PROBE_SENTINEL;
-    if map.len() < 4096 {
-        map.insert(key, needs);
+    let ep_after = rubun_const_epoch.wrapping_add(rubun_epoch_for_id(ID_DECODE_PLUCKED));
+    if ep_after == ep && rubun_is_permanent_class(model) && symbol_p(col_sym) {
+        if DECODE_PROBE_EPOCH != ep_after {
+            DECODE_PROBE_EPOCH = ep_after;
+            if let Some(ref mut m) = DECODE_NEEDS_CACHE {
+                m.clear();
+            }
+        }
+        let map = DECODE_NEEDS_CACHE.get_or_insert_with(HashMap::new);
+        if map.len() < 4096 {
+            rubun_gc_pin_class(model);
+            if !special_const_p(col_sym) {
+                rubun_gc_pin(col_sym);
+            }
+            map.insert(key, needs);
+        }
     }
     needs
 }
@@ -12559,7 +12794,7 @@ unsafe extern "C" fn rubun_rel_pluck(argc: c_int, argv: *const VALUE, self_val: 
     for (idx, &col) in cols_vec.iter().enumerate() {
         let mut fast_done = false;
         if symbol_p(col) {
-            if let Some(sc) = rel_sc {
+            if let Some(sc) = rel_sc.as_deref() {
                 if sc.has_gen_schema && !sc.quoted_table.is_empty() {
                     let cs = rb_sym2str(col);
                     let cb = std::slice::from_raw_parts(rstring_ptr(cs), rstring_len(cs) as usize);
@@ -13263,15 +13498,19 @@ unsafe fn tz_lookup_fast42(self_val: VALUE, name_v: VALUE, orig_um: VALUE) -> VA
         }
     }
     let name_bytes = std::slice::from_raw_parts(rstring_ptr(name_v), len);
-    let map = TZ_LOOKUP_CACHE42.get_or_insert_with(HashMap::new);
-    if let Some(&hit) = map.get(name_bytes) {
-        return hit;
+    if let Some(map) = TZ_LOOKUP_CACHE42.as_ref() {
+        if let Some(&hit) = map.get(name_bytes) {
+            return hit;
+        }
     }
     let key = name_bytes.to_vec();
     let res = call_orig_um1(orig_um, self_val, name_v);
-    if !nil_p(res) && map.len() < 256 {
-        rubun_gc_pin(res);
-        map.insert(key, res);
+    if !nil_p(res) && TZ_LOOKUP_EPOCH42 == ep {
+        let map = TZ_LOOKUP_CACHE42.get_or_insert_with(HashMap::new);
+        if map.len() < 256 {
+            rubun_gc_pin(res);
+            map.insert(key, res);
+        }
     }
     res
 }
@@ -13400,9 +13639,10 @@ unsafe fn is_simple_id_model42(cls: VALUE) -> bool {
             m.clear();
         }
     }
-    let map = SIMPLE_ID_MODELS42.get_or_insert_with(HashMap::new);
-    if let Some(&v) = map.get(&cls) {
-        return v;
+    if let Some(map) = SIMPLE_ID_MODELS42.as_ref() {
+        if let Some(&v) = map.get(&cls) {
+            return v;
+        }
     }
     let mut ok = false;
     if rb_respond_to(cls, ID_RH_HYDRATE_SPECS) != 0 && rb_respond_to(cls, ID_PRIMARY_KEY42) != 0 {
@@ -13414,7 +13654,20 @@ unsafe fn is_simple_id_model42(cls: VALUE) -> bool {
             }
         }
     }
-    map.insert(cls, ok);
+    let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ep_after == ep && rubun_is_permanent_class(cls) {
+        if SIMPLE_ID_EPOCH42 != ep_after {
+            SIMPLE_ID_EPOCH42 = ep_after;
+            if let Some(ref mut m) = SIMPLE_ID_MODELS42 {
+                m.clear();
+            }
+        }
+        let map = SIMPLE_ID_MODELS42.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(cls);
+            map.insert(cls, ok);
+        }
+    }
     ok
 }
 
@@ -13498,7 +13751,7 @@ static mut ID_SCHEMA_COL_TYPES43: ID = 0;
 static mut SYM_T_INTEGER43: VALUE = QNIL;
 static mut SYM_T_FLOAT43: VALUE = QNIL;
 static mut SCALAR_DIRTY_EPOCH43: u64 = 0;
-static mut SCALAR_DIRTY_PLANS43: Option<HashMap<VALUE, Option<Vec<ScalarDirtyCol43>>>> = None;
+static mut SCALAR_DIRTY_PLANS43: Option<HashMap<VALUE, Option<Arc<Vec<ScalarDirtyCol43>>>>> = None;
 
 struct ScalarDirtyCol43 {
     col_str: VALUE,
@@ -13641,7 +13894,7 @@ unsafe fn build_scalar_dirty_plan43(model_cls: VALUE) -> Option<Vec<ScalarDirtyC
     Some(out)
 }
 
-unsafe fn get_scalar_dirty_plan43(model_cls: VALUE) -> Option<&'static [ScalarDirtyCol43]> {
+unsafe fn get_scalar_dirty_plan43(model_cls: VALUE) -> Option<Arc<Vec<ScalarDirtyCol43>>> {
     let ep = full_model_plan_epoch().wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COL_TYPES43));
     if SCALAR_DIRTY_EPOCH43 != ep {
         SCALAR_DIRTY_EPOCH43 = ep;
@@ -13649,12 +13902,27 @@ unsafe fn get_scalar_dirty_plan43(model_cls: VALUE) -> Option<&'static [ScalarDi
             m.clear();
         }
     }
-    let map = SCALAR_DIRTY_PLANS43.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&model_cls) {
-        let built = build_scalar_dirty_plan43(model_cls);
-        map.insert(model_cls, built);
+    if let Some(map) = SCALAR_DIRTY_PLANS43.as_ref() {
+        if let Some(entry) = map.get(&model_cls) {
+            return entry.as_ref().map(Arc::clone);
+        }
     }
-    map.get(&model_cls).and_then(|o| o.as_deref())
+    let built = build_scalar_dirty_plan43(model_cls).map(Arc::new);
+    let ep_after = full_model_plan_epoch().wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COL_TYPES43));
+    if ep_after == ep && rubun_is_permanent_class(model_cls) {
+        if SCALAR_DIRTY_EPOCH43 != ep_after {
+            SCALAR_DIRTY_EPOCH43 = ep_after;
+            if let Some(ref mut m) = SCALAR_DIRTY_PLANS43 {
+                m.clear();
+            }
+        }
+        let map = SCALAR_DIRTY_PLANS43.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(model_cls);
+            map.insert(model_cls, built.as_ref().map(Arc::clone));
+        }
+    }
+    built
 }
 
 #[inline]
@@ -13687,7 +13955,7 @@ unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VAL
     let cls = rb_obj_class(self_val);
     let cols = get_scalar_dirty_plan43(cls)?;
     let mut found: Option<&ScalarDirtyCol43> = None;
-    for c in cols {
+    for c in cols.iter() {
         let clen = rstring_len(c.col_str) as usize;
         if clen != nlen {
             continue;
@@ -13904,13 +14172,24 @@ unsafe fn cls_uses_ar_missing_attr44(cls: VALUE) -> bool {
     } else {
         false
     };
-    let map = AR_MISSING_ATTR_CLS_MAP44.get_or_insert_with(HashMap::new);
-    if map.len() >= 512 {
-        map.clear();
+    let ep_after = rubun_epoch_for_id(ID_MISSING_ATTR44).wrapping_add(rubun_mixin_epoch);
+    if ep_after == ep && rubun_is_permanent_class(cls) {
+        if AR_MISSING_ATTR_CLS_EPOCH44 != ep_after {
+            AR_MISSING_ATTR_CLS_EPOCH44 = ep_after;
+            AR_MISSING_ATTR_LAST_CLS44 = QUNDEF;
+            if let Some(ref mut map) = AR_MISSING_ATTR_CLS_MAP44 {
+                map.clear();
+            }
+        }
+        let map = AR_MISSING_ATTR_CLS_MAP44.get_or_insert_with(HashMap::new);
+        if map.len() >= 512 {
+            map.clear();
+        }
+        rubun_gc_pin_class(cls);
+        map.insert(cls, ok);
+        AR_MISSING_ATTR_LAST_CLS44 = cls;
+        AR_MISSING_ATTR_LAST_OK44 = ok;
     }
-    map.insert(cls, ok);
-    AR_MISSING_ATTR_LAST_CLS44 = cls;
-    AR_MISSING_ATTR_LAST_OK44 = ok;
     ok
 }
 
@@ -16340,11 +16619,14 @@ unsafe fn rubun_ar_ts_call_iso8601_impl(
             }
         }
         if !found {
-            let map = TS_ISO_CACHE49.get_or_insert_with(HashMap::new);
-            let slot = if let Some(&hit) = map.get(&(cls, mid)) {
-                if hit.mid_epoch == mid_ep {
-                    found = true;
-                    hit.slot
+            let slot = if let Some(map) = TS_ISO_CACHE49.as_ref() {
+                if let Some(&hit) = map.get(&(cls, mid)) {
+                    if hit.mid_epoch == mid_ep {
+                        found = true;
+                        hit.slot
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -16425,15 +16707,24 @@ unsafe fn rubun_ar_ts_call_iso8601_impl(
                         is_date: false,
                     })
                 })();
-                if map.len() < 1024 && rubun_is_permanent_class(cls) {
-                    rubun_gc_pin_class(cls);
-                    map.insert((cls, mid), TsIsoEntry55 { mid_epoch: mid_ep, slot: computed });
+                let cur_global_ep = rubun_const_epoch
+                    .wrapping_add(rubun_mixin_epoch)
+                    .wrapping_add(rubun_epoch_for_id(ID_ISO8601_49));
+                let cur_mid_ep = rubun_epoch_for_id(mid);
+                if cur_global_ep == global_ep && cur_mid_ep == mid_ep && rubun_is_permanent_class(cls) {
+                    let map = TS_ISO_CACHE49.get_or_insert_with(HashMap::new);
+                    if map.len() < 1024 {
+                        rubun_gc_pin_class(cls);
+                        map.insert((cls, mid), TsIsoEntry55 { mid_epoch: mid_ep, slot: computed });
+                    }
                 }
                 computed
             };
-            let idx = TS_ISO_RING_NEXT55 & 3;
-            TS_ISO_RING_NEXT55 = idx + 1;
-            TS_ISO_RING55[idx] = TsIsoRing55 { cls, mid, mid_epoch: mid_ep, slot: resolved };
+            if TS_ISO_GLOBAL_EPOCH55 == global_ep && rubun_is_permanent_class(cls) {
+                let idx = TS_ISO_RING_NEXT55 & 3;
+                TS_ISO_RING_NEXT55 = idx + 1;
+                TS_ISO_RING55[idx] = TsIsoRing55 { cls, mid, mid_epoch: mid_ep, slot: resolved };
+            }
             slot_opt = resolved;
         }
         if let Some(slot) = slot_opt {
@@ -16729,34 +17020,40 @@ struct ModelColSet45 {
 }
 
 static mut MODEL_COLS_EPOCH45: u64 = u64::MAX;
-static mut MODEL_COLS_CACHE45: Option<HashMap<VALUE, ModelColSet45>> = None;
-static mut MODEL_COLS_LAST_CLS53: VALUE = QNIL;
-static mut MODEL_COLS_LAST_PTR53: *const ModelColSet45 = ptr::null();
+static mut MODEL_COLS_CACHE45: Option<HashMap<VALUE, Arc<ModelColSet45>>> = None;
+static mut MODEL_COLS_LAST53: Option<(VALUE, Arc<ModelColSet45>)> = None;
 
-unsafe fn get_model_col_set45(cls: VALUE) -> Option<&'static ModelColSet45> {
+unsafe fn get_model_col_set45(cls: VALUE) -> Option<Arc<ModelColSet45>> {
     if special_const_p(cls) || !rb_type_p(cls, RUBY_T_CLASS) {
         return None;
     }
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COLUMNS));
-    if MODEL_COLS_EPOCH45 == ep && MODEL_COLS_LAST_CLS53 == cls && !MODEL_COLS_LAST_PTR53.is_null() {
-        return Some(&*MODEL_COLS_LAST_PTR53);
-    }
-    let map = MODEL_COLS_CACHE45.get_or_insert_with(HashMap::new);
-    if MODEL_COLS_EPOCH45 != ep {
-        map.clear();
-        MODEL_COLS_LAST_CLS53 = QNIL;
-        MODEL_COLS_LAST_PTR53 = ptr::null();
+    if MODEL_COLS_EPOCH45 == ep {
+        if let Some((last_cls, ref last_arc)) = MODEL_COLS_LAST53 {
+            if last_cls == cls {
+                return Some(Arc::clone(last_arc));
+            }
+        }
+    } else {
+        if let Some(m) = MODEL_COLS_CACHE45.as_mut() {
+            m.clear();
+        }
+        MODEL_COLS_LAST53 = None;
         MODEL_COLS_EPOCH45 = ep;
     }
-    if map.contains_key(&cls) {
-        let existing = map.get(&cls)?;
-        MODEL_COLS_LAST_CLS53 = cls;
-        MODEL_COLS_LAST_PTR53 = existing as *const ModelColSet45;
-        return Some(existing);
+    if let Some(map) = MODEL_COLS_CACHE45.as_ref() {
+        if let Some(existing) = map.get(&cls) {
+            let arc = Arc::clone(existing);
+            MODEL_COLS_LAST53 = Some((cls, Arc::clone(&arc)));
+            return Some(arc);
+        }
+        if map.len() >= 256 {
+            return None;
+        }
     }
-    if map.len() >= 256 || !rubun_is_permanent_class(cls) || rb_respond_to(cls, ID_SCHEMA_COLUMNS) == 0 {
+    if !rubun_is_permanent_class(cls) || rb_respond_to(cls, ID_SCHEMA_COLUMNS) == 0 {
         return None;
     }
     let sc = rb_funcallv(cls, ID_SCHEMA_COLUMNS, 0, ptr::null());
@@ -16796,12 +17093,26 @@ unsafe fn get_model_col_set45(cls: VALUE) -> Option<&'static ModelColSet45> {
             }
         }
     }
-    rubun_gc_pin_class(cls);
-    map.insert(cls, ModelColSet45 { cols, api_names, col_syms, api_syms });
-    let inserted = map.get(&cls)?;
-    MODEL_COLS_LAST_CLS53 = cls;
-    MODEL_COLS_LAST_PTR53 = inserted as *const ModelColSet45;
-    Some(inserted)
+    let arc = Arc::new(ModelColSet45 { cols, api_names, col_syms, api_syms });
+    let ep_after = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COLUMNS));
+    if ep_after == ep {
+        if MODEL_COLS_EPOCH45 != ep_after {
+            if let Some(m) = MODEL_COLS_CACHE45.as_mut() {
+                m.clear();
+            }
+            MODEL_COLS_LAST53 = None;
+            MODEL_COLS_EPOCH45 = ep_after;
+        }
+        let map = MODEL_COLS_CACHE45.get_or_insert_with(HashMap::new);
+        if map.len() < 256 {
+            rubun_gc_pin_class(cls);
+            map.insert(cls, Arc::clone(&arc));
+            MODEL_COLS_LAST53 = Some((cls, Arc::clone(&arc)));
+        }
+    }
+    Some(arc)
 }
 
 struct ResolveBtAcc45 {
@@ -16938,13 +17249,15 @@ unsafe fn dsa_class_flags51(cls: VALUE) -> (bool, bool) {
         DSA_RT_ALIAS_EPOCH51 = ae;
         DSA_RT_RTM_EPOCH51 = re;
     }
-    let map = DSA_RT_CACHE51.get_or_insert_with(HashMap::new);
-    if let Some(&flags) = map.get(&cls) {
-        return flags;
+    if let Some(map) = DSA_RT_CACHE51.as_ref() {
+        if let Some(&flags) = map.get(&cls) {
+            return flags;
+        }
     }
     let perm_cls = rubun_is_permanent_class(cls);
     let has_alias_reader = rb_method_boundp(rb_class_of(cls), ID_RH_SEL_ALIAS_READER51, 0) != 0;
     let mut stock_rtm = false;
+    let mut override_fb = false;
     if !nil_p(M_DSA51) {
         let id_im = rb_intern(c"instance_method".as_ptr());
         let id_owner = rb_intern(c"owner".as_ptr());
@@ -16965,19 +17278,20 @@ unsafe fn dsa_class_flags51(cls: VALUE) -> (bool, bool) {
                 stock_rtm = owner == M_DSA51 || owner == rb_mKernel;
             }
         } else {
-            // Subclass overrode `respond_to?`; force fallback to `call_orig_um_kw`
-            let flags = (false, false);
-            if perm_cls && map.len() < 1024 {
-                rubun_gc_pin_class(cls);
-                map.insert(cls, flags);
-            }
-            return flags;
+            override_fb = true;
         }
     }
-    let flags = (has_alias_reader, stock_rtm);
-    if perm_cls && map.len() < 1024 {
-        rubun_gc_pin_class(cls);
-        map.insert(cls, flags);
+    let flags = if override_fb { (false, false) } else { (has_alias_reader, stock_rtm) };
+    if perm_cls
+        && rubun_const_epoch.wrapping_add(1) == ce
+        && rubun_epoch_for_id(ID_RH_SEL_ALIAS_READER51) == ae
+        && rubun_epoch_for_id(ID_RESPOND_TO_MISSING51) == re
+    {
+        let map = DSA_RT_CACHE51.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(cls);
+            map.insert(cls, flags);
+        }
     }
     flags
 }
@@ -17002,14 +17316,22 @@ unsafe extern "C" fn rubun_ar_dsa_respond_to51(argc: c_int, argv: *const VALUE, 
             }
             if has_alias_reader {
                 let is_alias_reader = if sym_id != 0 {
-                    let amap = DSA_ALIAS_READER_CACHE51.get_or_insert_with(HashMap::new);
-                    if let Some(&cached) = amap.get(&(cls, sym_id)) {
+                    let cached_opt = DSA_ALIAS_READER_CACHE51
+                        .as_ref()
+                        .and_then(|m| m.get(&(cls, sym_id)).copied());
+                    if let Some(cached) = cached_opt {
                         cached
                     } else {
+                        let ae_before = rubun_epoch_for_id(ID_RH_SEL_ALIAS_READER51);
                         let res = rtest(rb_funcallv(cls, ID_RH_SEL_ALIAS_READER51, 1, &ks_str));
-                        if rubun_is_permanent_class(cls) && amap.len() < 4096 {
-                            rubun_gc_pin_class(cls);
-                            amap.insert((cls, sym_id), res);
+                        if rubun_is_permanent_class(cls)
+                            && rubun_epoch_for_id(ID_RH_SEL_ALIAS_READER51) == ae_before
+                        {
+                            let amap = DSA_ALIAS_READER_CACHE51.get_or_insert_with(HashMap::new);
+                            if amap.len() < 4096 {
+                                rubun_gc_pin_class(cls);
+                                amap.insert((cls, sym_id), res);
+                            }
                         }
                         res
                     }
@@ -17995,7 +18317,7 @@ struct DomIdClsInfo46 {
 }
 
 static mut DOM_ID_CACHE_EPOCH46: u64 = u64::MAX;
-static mut DOM_ID_CLS_CACHE46: Option<HashMap<VALUE, DomIdClsInfo46>> = None;
+static mut DOM_ID_CLS_CACHE46: Option<HashMap<VALUE, Arc<DomIdClsInfo46>>> = None;
 
 unsafe extern "C" fn rubun_vh_nested_attr46(self_val: VALUE, key_v: VALUE, val_v: VALUE) -> VALUE {
     if nil_p(val_v) {
@@ -18009,13 +18331,24 @@ unsafe extern "C" fn rubun_vh_nested_attr46(self_val: VALUE, key_v: VALUE, val_v
         return call_orig_um2(UM_ORIG_VH_NESTED_ATTR46, self_val, key_v, val_v);
     };
     let kb = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+    if !xml_name_safe42(kb) {
+        return call_orig_um2(UM_ORIG_VH_NESTED_ATTR46, self_val, key_v, val_v);
+    }
     let mut num_buf = [0u8; 24];
     let tmp_str: VALUE;
-    let val_bytes_opt: Option<&[u8]> = if exact_str_p(val_v)
-        || (!nil_p(C_SAFE_STRING) && !special_const_p(val_v) && rbasic_class(val_v) == C_SAFE_STRING)
-    {
+    let mut is_html_safe = false;
+    let val_bytes_opt: Option<&[u8]> = if exact_str_p(val_v) {
         let enc = string_encoding_index(val_v);
         if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            Some(std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize))
+        } else {
+            None
+        }
+    } else if !nil_p(C_SAFE_STRING) && !special_const_p(val_v) && rbasic_class(val_v) == C_SAFE_STRING {
+        let enc = string_encoding_index(val_v);
+        if enc == rb_utf8_encindex() || enc == rb_usascii_encindex() {
+            is_html_safe = safe_string_is_html_safe59(val_v)
+                && rb_method_basic_definition_p(C_SAFE_STRING, rubun_id_to_s) == 0;
             Some(std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize))
         } else {
             None
@@ -18044,16 +18377,7 @@ unsafe extern "C" fn rubun_vh_nested_attr46(self_val: VALUE, key_v: VALUE, val_v
         out.push(b' ');
         out.extend_from_slice(kb);
         out.extend_from_slice(b"=\"");
-        for &b in vb {
-            match b {
-                b'&' => out.extend_from_slice(b"&amp;"),
-                b'<' => out.extend_from_slice(b"&lt;"),
-                b'>' => out.extend_from_slice(b"&gt;"),
-                b'"' => out.extend_from_slice(b"&quot;"),
-                b'\'' => out.extend_from_slice(b"&#39;"),
-                _ => out.push(b),
-            }
-        }
+        push_attr_escaped42(&mut out, vb, is_html_safe);
         out.push(b'"');
         return rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
     }
@@ -18208,7 +18532,7 @@ unsafe extern "C" fn rubun_vh_safe_join46(argc: c_int, argv: *const VALUE, self_
 }
 
 #[inline]
-unsafe fn dom_id_cls_lookup46(cls: VALUE) -> Option<&'static DomIdClsInfo46> {
+unsafe fn dom_id_cls_lookup46(cls: VALUE) -> Option<Arc<DomIdClsInfo46>> {
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_DOM_PREFIX46))
@@ -18216,95 +18540,119 @@ unsafe fn dom_id_cls_lookup46(cls: VALUE) -> Option<&'static DomIdClsInfo46> {
         .wrapping_add(rubun_epoch_for_id(ID_TO_KEY46))
         .wrapping_add(rubun_epoch_for_id(ID_PERSISTED_P46))
         .wrapping_add(rubun_epoch_for_id(ID_ID46));
-    let map = DOM_ID_CLS_CACHE46.get_or_insert_with(HashMap::new);
     if DOM_ID_CACHE_EPOCH46 != ep {
-        map.clear();
+        if let Some(m) = DOM_ID_CLS_CACHE46.as_mut() {
+            m.clear();
+        }
         DOM_ID_CACHE_EPOCH46 = ep;
     }
-    if !map.contains_key(&cls) {
+    if let Some(map) = DOM_ID_CLS_CACHE46.as_ref() {
+        if let Some(hit) = map.get(&cls) {
+            return Some(Arc::clone(hit));
+        }
         if map.len() >= 512 {
             return None;
         }
-        let is_ar_sub = !nil_p(C_AR_BASE44) && rb_class_inherited_p(cls, C_AR_BASE44) == QTRUE;
-        let persisted_ok = if is_ar_sub && rb_method_boundp(cls, ID_PERSISTED_P46, 0) != 0 {
-            let sym_p = id2sym(ID_PERSISTED_P46);
-            let um_p = rb_funcallv(cls, ID_INST_METHOD32, 1, &sym_p);
-            let own_p = rb_funcallv(um_p, ID_OWNER32, 0, ptr::null());
-            if own_p == C_AR_BASE44 {
-                let loc_p = crate::patch_rt::rubun_raw_source_location(um_p);
-                nil_p(loc_p) || stock_method(C_AR_BASE44, ID_PERSISTED_P46, b"active_record/base.rb")
-            } else {
-                false
-            }
+    }
+    let is_ar_sub = !nil_p(C_AR_BASE44) && rb_class_inherited_p(cls, C_AR_BASE44) == QTRUE;
+    let persisted_ok = if is_ar_sub && rb_method_boundp(cls, ID_PERSISTED_P46, 0) != 0 {
+        let sym_p = id2sym(ID_PERSISTED_P46);
+        let um_p = rb_funcallv(cls, ID_INST_METHOD32, 1, &sym_p);
+        let own_p = rb_funcallv(um_p, ID_OWNER32, 0, ptr::null());
+        if own_p == C_AR_BASE44 {
+            let loc_p = crate::patch_rt::rubun_raw_source_location(um_p);
+            nil_p(loc_p) || stock_method(C_AR_BASE44, ID_PERSISTED_P46, b"active_record/base.rb")
         } else {
             false
-        };
-        let has_dp = rb_method_boundp(cls, ID_DOM_PREFIX46, 0) != 0;
-        let has_drk = rb_method_boundp(cls, ID_DOM_REC_KEY46, 0) != 0;
-        // Support both stock models without `dom_prefix`/`dom_record_key` AND generated
-        // models defining constant `dom_prefix` + `@id.to_s` `dom_record_key`.
-        let mut pb_opt: Option<Vec<u8>> = None;
-        let mut key_ok = false;
-        if is_ar_sub && persisted_ok && has_dp && has_drk {
-            struct DomProbe49 { obj: VALUE, mid: ID }
-            unsafe extern "C" fn dom_probe_cb(arg: VALUE) -> VALUE {
-                let p = &*(arg as *const DomProbe49);
-                rb_funcallv(p.obj, p.mid, 0, ptr::null())
-            }
-            let probe = rb_obj_alloc(cls);
-            rb_ivar_set(probe, IV_PERSISTED, QTRUE);
-            rb_ivar_set(probe, IV_ID46, long2fix(777));
-            let mut st1: c_int = 0;
-            let mut st2: c_int = 0;
-            let mut st3: c_int = 0;
-            let mut st4: c_int = 0;
-            let dp1 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_PREFIX46 } as *const DomProbe49 as VALUE, &mut st1);
-            let rk1 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_REC_KEY46 } as *const DomProbe49 as VALUE, &mut st2);
-            if st1 == 0 && st2 == 0 && exact_str_p(dp1) && rstring_len(dp1) > 0 && exact_str_p(rk1) && rstring_len(rk1) == 3 {
-                let rk1_b = std::slice::from_raw_parts(rstring_ptr(rk1), 3);
-                if rk1_b == b"777" {
-                    let dp1_b = std::slice::from_raw_parts(rstring_ptr(dp1), rstring_len(dp1) as usize).to_vec();
-                    rb_ivar_set(probe, IV_ID46, long2fix(888));
-                    let dp2 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_PREFIX46 } as *const DomProbe49 as VALUE, &mut st3);
-                    let rk2 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_REC_KEY46 } as *const DomProbe49 as VALUE, &mut st4);
-                    if st3 == 0 && st4 == 0 && exact_str_p(dp2) && exact_str_p(rk2) && rstring_len(rk2) == 3 {
-                        let dp2_b = std::slice::from_raw_parts(rstring_ptr(dp2), rstring_len(dp2) as usize);
-                        let rk2_b = std::slice::from_raw_parts(rstring_ptr(rk2), 3);
-                        if dp2_b == dp1_b.as_slice() && rk2_b == b"888" {
-                            pb_opt = Some(dp1_b);
-                            key_ok = true;
-                        }
+        }
+    } else {
+        false
+    };
+    let has_dp = rb_method_boundp(cls, ID_DOM_PREFIX46, 0) != 0;
+    let has_drk = rb_method_boundp(cls, ID_DOM_REC_KEY46, 0) != 0;
+    // Support both stock models without `dom_prefix`/`dom_record_key` AND generated
+    // models defining constant `dom_prefix` + `@id.to_s` `dom_record_key`.
+    let mut pb_opt: Option<Vec<u8>> = None;
+    let mut key_ok = false;
+    if is_ar_sub && persisted_ok && has_dp && has_drk {
+        struct DomProbe49 { obj: VALUE, mid: ID }
+        unsafe extern "C" fn dom_probe_cb(arg: VALUE) -> VALUE {
+            let p = &*(arg as *const DomProbe49);
+            rb_funcallv(p.obj, p.mid, 0, ptr::null())
+        }
+        let probe = rb_obj_alloc(cls);
+        rb_ivar_set(probe, IV_PERSISTED, QTRUE);
+        rb_ivar_set(probe, IV_ID46, long2fix(777));
+        let mut st1: c_int = 0;
+        let mut st2: c_int = 0;
+        let mut st3: c_int = 0;
+        let mut st4: c_int = 0;
+        let dp1 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_PREFIX46 } as *const DomProbe49 as VALUE, &mut st1);
+        let rk1 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_REC_KEY46 } as *const DomProbe49 as VALUE, &mut st2);
+        if st1 == 0 && st2 == 0 && exact_str_p(dp1) && rstring_len(dp1) > 0 && exact_str_p(rk1) && rstring_len(rk1) == 3 {
+            let rk1_b = std::slice::from_raw_parts(rstring_ptr(rk1), 3);
+            if rk1_b == b"777" {
+                let dp1_b = std::slice::from_raw_parts(rstring_ptr(dp1), rstring_len(dp1) as usize).to_vec();
+                rb_ivar_set(probe, IV_ID46, long2fix(888));
+                let dp2 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_PREFIX46 } as *const DomProbe49 as VALUE, &mut st3);
+                let rk2 = rb_protect(dom_probe_cb, &DomProbe49 { obj: probe, mid: ID_DOM_REC_KEY46 } as *const DomProbe49 as VALUE, &mut st4);
+                if st3 == 0 && st4 == 0 && exact_str_p(dp2) && exact_str_p(rk2) && rstring_len(rk2) == 3 {
+                    let dp2_b = std::slice::from_raw_parts(rstring_ptr(dp2), rstring_len(dp2) as usize);
+                    let rk2_b = std::slice::from_raw_parts(rstring_ptr(rk2), 3);
+                    if dp2_b == dp1_b.as_slice() && rk2_b == b"888" {
+                        pb_opt = Some(dp1_b);
+                        key_ok = true;
                     }
                 }
             }
-            if st1 != 0 || st2 != 0 || st3 != 0 || st4 != 0 {
-                rb_set_errinfo(QNIL);
-            }
-        } else if is_ar_sub && persisted_ok && !has_dp && !has_drk {
-            let pref_v = rb_funcallv(M_VIEW_HELPERS32, ID_RH_DOM_PREFIX46, 1, &cls);
-            if exact_str_p(pref_v) {
-                let pb = std::slice::from_raw_parts(rstring_ptr(pref_v), rstring_len(pref_v) as usize).to_vec();
-                let to_key_ok = if rb_method_boundp(cls, ID_TO_KEY46, 0) != 0 {
-                    let sym_k = id2sym(ID_TO_KEY46);
-                    let um_k = rb_funcallv(cls, ID_INST_METHOD32, 1, &sym_k);
-                    let own_k = rb_funcallv(um_k, ID_OWNER32, 0, ptr::null());
-                    own_k == C_AR_BASE44
-                        && (nil_p(crate::patch_rt::rubun_raw_source_location(um_k))
-                            || stock_method(C_AR_BASE44, ID_TO_KEY46, b"active_record/base.rb")
-                            || stock_method(C_AR_BASE44, ID_TO_KEY46, b"active_record_bang.rb"))
-                } else {
-                    false
-                };
-                if to_key_ok && rb_method_boundp(cls, ID_ID46, 0) != 0 {
-                    pb_opt = Some(pb);
-                    key_ok = true;
-                }
+        }
+        if st1 != 0 || st2 != 0 || st3 != 0 || st4 != 0 {
+            rb_set_errinfo(QNIL);
+        }
+    } else if is_ar_sub && persisted_ok && !has_dp && !has_drk {
+        let pref_v = rb_funcallv(M_VIEW_HELPERS32, ID_RH_DOM_PREFIX46, 1, &cls);
+        if exact_str_p(pref_v) {
+            let pb = std::slice::from_raw_parts(rstring_ptr(pref_v), rstring_len(pref_v) as usize).to_vec();
+            let to_key_ok = if rb_method_boundp(cls, ID_TO_KEY46, 0) != 0 {
+                let sym_k = id2sym(ID_TO_KEY46);
+                let um_k = rb_funcallv(cls, ID_INST_METHOD32, 1, &sym_k);
+                let own_k = rb_funcallv(um_k, ID_OWNER32, 0, ptr::null());
+                own_k == C_AR_BASE44
+                    && (nil_p(crate::patch_rt::rubun_raw_source_location(um_k))
+                        || stock_method(C_AR_BASE44, ID_TO_KEY46, b"active_record/base.rb")
+                        || stock_method(C_AR_BASE44, ID_TO_KEY46, b"active_record_bang.rb"))
+            } else {
+                false
+            };
+            if to_key_ok && rb_method_boundp(cls, ID_ID46, 0) != 0 {
+                pb_opt = Some(pb);
+                key_ok = true;
             }
         }
-        let stock_ar = key_ok && pb_opt.is_some();
-        map.insert(cls, DomIdClsInfo46 { prefix: pb_opt.unwrap_or_default(), stock_ar });
     }
-    map.get(&cls)
+    let stock_ar = key_ok && pb_opt.is_some();
+    let entry = Arc::new(DomIdClsInfo46 { prefix: pb_opt.unwrap_or_default(), stock_ar });
+    let ep_after = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_DOM_PREFIX46))
+        .wrapping_add(rubun_epoch_for_id(ID_DOM_REC_KEY46))
+        .wrapping_add(rubun_epoch_for_id(ID_TO_KEY46))
+        .wrapping_add(rubun_epoch_for_id(ID_PERSISTED_P46))
+        .wrapping_add(rubun_epoch_for_id(ID_ID46));
+    if ep_after == ep && rubun_is_permanent_class(cls) {
+        if DOM_ID_CACHE_EPOCH46 != ep_after {
+            if let Some(m) = DOM_ID_CLS_CACHE46.as_mut() {
+                m.clear();
+            }
+            DOM_ID_CACHE_EPOCH46 = ep_after;
+        }
+        let map = DOM_ID_CLS_CACHE46.get_or_insert_with(HashMap::new);
+        if map.len() < 512 {
+            rubun_gc_pin_class(cls);
+            map.insert(cls, Arc::clone(&entry));
+        }
+    }
+    Some(entry)
 }
 
 #[inline]
@@ -18828,6 +19176,7 @@ pub unsafe fn install() {
         IV_MS_SHARD_BYTES53 = rb_intern(c"@shard_bytes".as_ptr());
         ID_ARITY53 = rb_intern(c"arity".as_ptr());
         IV_HTML_SAFE53 = rb_intern(c"@html_safe".as_ptr());
+        IV_HTML_SAFE45 = IV_HTML_SAFE53;
         ID_INST_METHOD32 = rb_intern(c"instance_method".as_ptr());
         ID_OWNER32 = rb_intern(c"owner".as_ptr());
         ID_SRCLOC32 = rb_intern(c"source_location".as_ptr());
@@ -18867,6 +19216,7 @@ pub unsafe fn install() {
         FSTR_SQL_NULL = pin_fstr(b"NULL");
 
         ID_TH_VBR = rb_intern(c"view_broadcast_rendering".as_ptr());
+        IV_BROADCAST_RENDERING59 = rb_intern(c"@broadcast_rendering".as_ptr());
         ID_FORGERY_OFF = rb_intern(c"forgery_switched_off".as_ptr());
         ID_TOKEN_FIELDS_OMITTED = rb_intern(c"token_fields_omitted?".as_ptr());
         ID_FORM_AUTH_TOKEN = rb_intern(c"form_authenticity_token".as_ptr());
@@ -20855,10 +21205,9 @@ struct ArefPlan47 {
 }
 
 static mut ORIG_MODEL_AREF47: Option<HashMap<VALUE, VALUE>> = None;
-static mut AREF_PLANS47: Option<HashMap<VALUE, Option<ArefPlan47>>> = None;
+static mut AREF_PLANS47: Option<HashMap<VALUE, Option<Arc<ArefPlan47>>>> = None;
 static mut AREF_PLAN_EPOCH47: u64 = u64::MAX;
-static mut AREF_LAST_CLS47: VALUE = QUNDEF;
-static mut AREF_LAST_PLAN47: *const ArefPlan47 = ptr::null();
+static mut AREF_LAST47: Option<(VALUE, Option<Arc<ArefPlan47>>)> = None;
 static mut PROBING_AREF47: bool = false;
 
 impl ArefPlan47 {
@@ -21080,42 +21429,57 @@ unsafe fn build_aref_plan47(cls: VALUE, orig_um: VALUE) -> Option<ArefPlan47> {
 }
 
 #[inline]
-unsafe fn get_aref_plan47(cls: VALUE) -> Option<&'static ArefPlan47> {
+unsafe fn get_aref_plan47(cls: VALUE) -> Option<Arc<ArefPlan47>> {
     let ep = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_AREF47))
         .wrapping_add(rubun_epoch_for_id(ID_MISSING_ATTR44));
     if AREF_PLAN_EPOCH47 == ep {
-        if AREF_LAST_CLS47 == cls {
-            return if AREF_LAST_PLAN47.is_null() { None } else { Some(&*AREF_LAST_PLAN47) };
+        if let Some((last_cls, ref last_opt)) = AREF_LAST47 {
+            if last_cls == cls {
+                return last_opt.as_ref().map(Arc::clone);
+            }
         }
     } else {
         AREF_PLAN_EPOCH47 = ep;
-        AREF_LAST_CLS47 = QUNDEF;
-        AREF_LAST_PLAN47 = ptr::null();
+        AREF_LAST47 = None;
         if let Some(ref mut m) = AREF_PLANS47 {
             m.clear();
         }
     }
-    let map = AREF_PLANS47.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&cls) {
-        let orig_um = ORIG_MODEL_AREF47.as_ref().and_then(|m| m.get(&cls).copied());
-        let built = match orig_um {
-            Some(um) => build_aref_plan47(cls, um),
-            None => None,
-        };
+    if let Some(map) = AREF_PLANS47.as_ref() {
+        if let Some(entry) = map.get(&cls) {
+            let res = entry.as_ref().map(Arc::clone);
+            AREF_LAST47 = Some((cls, res.as_ref().map(Arc::clone)));
+            return res;
+        }
+    }
+    let orig_um = ORIG_MODEL_AREF47.as_ref().and_then(|m| m.get(&cls).copied());
+    let built = match orig_um {
+        Some(um) => build_aref_plan47(cls, um).map(Arc::new),
+        None => None,
+    };
+    let ep_after = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_AREF47))
+        .wrapping_add(rubun_epoch_for_id(ID_MISSING_ATTR44));
+    if ep_after == ep && rubun_is_permanent_class(cls) {
+        if AREF_PLAN_EPOCH47 != ep_after {
+            AREF_PLAN_EPOCH47 = ep_after;
+            AREF_LAST47 = None;
+            if let Some(ref mut m) = AREF_PLANS47 {
+                m.clear();
+            }
+        }
+        let map = AREF_PLANS47.get_or_insert_with(HashMap::new);
         if map.len() >= 512 {
             map.clear();
         }
-        map.insert(cls, built);
+        rubun_gc_pin_class(cls);
+        map.insert(cls, built.as_ref().map(Arc::clone));
+        AREF_LAST47 = Some((cls, built.as_ref().map(Arc::clone)));
     }
-    let res = map.get(&cls).and_then(|o| o.as_ref());
-    AREF_LAST_CLS47 = cls;
-    AREF_LAST_PLAN47 = match res {
-        Some(p) => p as *const ArefPlan47,
-        None => ptr::null(),
-    };
-    res
+    built
 }
 
 #[inline(always)]
@@ -21216,7 +21580,7 @@ unsafe fn aref_eval_with_plan47(self_val: VALUE, plan: &ArefPlan47, name_v: VALU
 unsafe extern "C" fn rubun_ar_model_aref47(self_val: VALUE, name_v: VALUE) -> VALUE {
     let cls = rb_obj_class(self_val);
     if let Some(plan) = get_aref_plan47(cls) {
-        return aref_eval_with_plan47(self_val, plan, name_v, true);
+        return aref_eval_with_plan47(self_val, &plan, name_v, true);
     }
     if let Some(orig) = ORIG_MODEL_AREF47.as_ref().and_then(|m| m.get(&cls).copied()) {
         return call_orig_um1(orig, self_val, name_v);
@@ -21256,7 +21620,7 @@ unsafe extern "C" fn rubun_ar_read_attribute47(self_val: VALUE, name_v: VALUE) -
                     }
                 }
             }
-            return aref_eval_with_plan47(self_val, plan, name_v, false);
+            return aref_eval_with_plan47(self_val, &plan, name_v, false);
         }
     }
     call_orig_um1(UM_ORIG_AR_READ_ATTR47, self_val, name_v)
@@ -21316,10 +21680,9 @@ impl RelationModelSchema47 {
     }
 }
 
-static mut REL_SCHEMAS47: Option<HashMap<VALUE, Option<RelationModelSchema47>>> = None;
+static mut REL_SCHEMAS47: Option<HashMap<VALUE, Option<Arc<RelationModelSchema47>>>> = None;
 static mut REL_SCHEMA_EPOCH47: u64 = u64::MAX;
-static mut REL_SCHEMA_LAST_CLS47: VALUE = QUNDEF;
-static mut REL_SCHEMA_LAST_PTR47: *const RelationModelSchema47 = ptr::null();
+static mut REL_SCHEMA_LAST47: Option<(VALUE, Option<Arc<RelationModelSchema47>>)> = None;
 
 unsafe extern "C" fn rel_schema_types_cb47(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
     let sc = &mut *(arg as *mut RelationModelSchema47);
@@ -21469,35 +21832,47 @@ unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47
 }
 
 #[inline]
-unsafe fn get_rel_model_schema47(model: VALUE) -> Option<&'static RelationModelSchema47> {
+unsafe fn get_rel_model_schema47(model: VALUE) -> Option<Arc<RelationModelSchema47>> {
     let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
     if REL_SCHEMA_EPOCH47 == ep {
-        if REL_SCHEMA_LAST_CLS47 == model {
-            return if REL_SCHEMA_LAST_PTR47.is_null() { None } else { Some(&*REL_SCHEMA_LAST_PTR47) };
+        if let Some((last_cls, ref last_opt)) = REL_SCHEMA_LAST47 {
+            if last_cls == model {
+                return last_opt.as_ref().map(Arc::clone);
+            }
         }
     } else {
         REL_SCHEMA_EPOCH47 = ep;
-        REL_SCHEMA_LAST_CLS47 = QUNDEF;
-        REL_SCHEMA_LAST_PTR47 = ptr::null();
+        REL_SCHEMA_LAST47 = None;
         if let Some(ref mut m) = REL_SCHEMAS47 {
             m.clear();
         }
     }
-    let map = REL_SCHEMAS47.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&model) {
-        let built = build_rel_model_schema47(model);
+    if let Some(map) = REL_SCHEMAS47.as_ref() {
+        if let Some(entry) = map.get(&model) {
+            let res = entry.as_ref().map(Arc::clone);
+            REL_SCHEMA_LAST47 = Some((model, res.as_ref().map(Arc::clone)));
+            return res;
+        }
+    }
+    let built = build_rel_model_schema47(model).map(Arc::new);
+    let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ep_after == ep && rubun_is_permanent_class(model) {
+        if REL_SCHEMA_EPOCH47 != ep_after {
+            REL_SCHEMA_EPOCH47 = ep_after;
+            REL_SCHEMA_LAST47 = None;
+            if let Some(ref mut m) = REL_SCHEMAS47 {
+                m.clear();
+            }
+        }
+        let map = REL_SCHEMAS47.get_or_insert_with(HashMap::new);
         if map.len() >= 512 {
             map.clear();
         }
-        map.insert(model, built);
+        rubun_gc_pin_class(model);
+        map.insert(model, built.as_ref().map(Arc::clone));
+        REL_SCHEMA_LAST47 = Some((model, built.as_ref().map(Arc::clone)));
     }
-    let res = map.get(&model).and_then(|o| o.as_ref());
-    REL_SCHEMA_LAST_CLS47 = model;
-    REL_SCHEMA_LAST_PTR47 = match res {
-        Some(p) => p as *const RelationModelSchema47,
-        None => ptr::null(),
-    };
-    res
+    built
 }
 
 unsafe extern "C" fn rubun_rel_coded_col47(self_val: VALUE, col: VALUE) -> VALUE {
@@ -21642,7 +22017,7 @@ unsafe extern "C" fn rubun_rel_list_pred47(self_val: VALUE, col: VALUE, qcol: VA
                                     break;
                                 }
                                 let eb = std::slice::from_raw_parts(rstring_ptr(el), rstring_len(el) as usize);
-                                if eb.contains(&0) {
+                                if eb.contains(&0) || eb.contains(&1) || eb.contains(&2) {
                                     ok = false;
                                     break;
                                 }
@@ -22016,6 +22391,9 @@ unsafe fn tag_attr_append_bytes57(io: VALUE, kb: &[u8], val_v: VALUE) -> c_int {
     if kb.is_empty() {
         return 1;
     }
+    if !xml_name_safe42(kb) {
+        return 0;
+    }
     if is_boolean_attr42(kb) {
         if val_v == QFALSE {
             return 1;
@@ -22045,7 +22423,7 @@ unsafe fn tag_attr_append_bytes57(io: VALUE, kb: &[u8], val_v: VALUE) -> c_int {
     } else if !nil_p(C_SAFE_STRING) && !special_const_p(val_v) && rbasic_class(val_v) == C_SAFE_STRING {
         let enc = string_encoding_index(val_v);
         if enc == UTF8_ENC_IDX57 || enc == USASCII_ENC_IDX57 {
-            is_html_safe = rtest(rb_ivar_get(val_v, IV_HTML_SAFE45));
+            is_html_safe = safe_string_is_html_safe59(val_v);
             std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize)
         } else {
             return 0;
@@ -22163,6 +22541,9 @@ unsafe fn nested_tag_attr_append_bytes57(io: VALUE, kb: &[u8], val_v: VALUE) -> 
     if nil_p(val_v) {
         return 1;
     }
+    if !xml_name_safe42(kb) {
+        return 0;
+    }
     let mut nbuf = [0u8; 24];
     if fixnum_p(val_v) {
         let nb = fmt_i64_stack(fix2long(val_v), &mut nbuf);
@@ -22182,7 +22563,8 @@ unsafe fn nested_tag_attr_append_bytes57(io: VALUE, kb: &[u8], val_v: VALUE) -> 
     } else if !nil_p(C_SAFE_STRING) && !special_const_p(val_v) && rbasic_class(val_v) == C_SAFE_STRING {
         let enc = string_encoding_index(val_v);
         if enc == UTF8_ENC_IDX57 || enc == USASCII_ENC_IDX57 {
-            is_html_safe = rtest(rb_ivar_get(val_v, IV_HTML_SAFE45));
+            is_html_safe = safe_string_is_html_safe59(val_v)
+                && rb_method_basic_definition_p(C_SAFE_STRING, rubun_id_to_s) == 0;
             std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize)
         } else {
             return 0;
@@ -22639,8 +23021,8 @@ unsafe fn escape_sql_bind_into_buf48(v: VALUE, out: &mut Vec<u8>, depth: u8) -> 
     }
     if is_utf8_or_ascii_str48(v) {
         let sb = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
-        if sb.contains(&0) {
-            // Let adapter handle NUL bytes if any
+        if sb.contains(&0) || sb.contains(&1) || sb.contains(&2) {
+            // Let adapter handle NUL or bind-marker control bytes safely
             if nil_p(C_AR_BASE44) {
                 return false;
             }
@@ -22711,20 +23093,14 @@ unsafe fn sanitize_sql_named_impl48(sql: VALUE, values: VALUE, raise_missing: bo
     let mut i = 0usize;
     while i < n {
         let ch = sb[i];
-        if ch == b'\'' || ch == b'"' {
-            let quote = ch;
-            i += 1;
-            while i < n {
-                let c = sb[i];
-                i += 1;
-                if c == quote {
-                    if i < n && sb[i] == quote {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
+        if ch == b'\''
+            || ch == b'"'
+            || ch == b'`'
+            || ch == b'['
+            || (ch == b'-' && i + 1 < n && sb[i + 1] == b'-')
+            || (ch == b'/' && i + 1 < n && sb[i + 1] == b'*')
+        {
+            i = sql_token_end44(sb, i);
         } else if ch == b':' {
             if i + 1 < n && sb[i + 1] == b':' {
                 i += 2;
@@ -22739,10 +23115,15 @@ unsafe fn sanitize_sql_named_impl48(sql: VALUE, values: VALUE, raise_missing: bo
                 }
                 let klen = j - start;
                 let kptr = sb.as_ptr().add(start) as *const c_char;
-                let ksym = id2sym(rb_intern2(kptr, klen as c_long));
-                let mut bound = rb_hash_lookup2(values, ksym, QUNDEF);
+                let kstr = rb_utf8_str_new(kptr, klen as c_long);
+                let mut tmp_k = kstr;
+                let existing_id = rb_check_id(&mut tmp_k);
+                let mut bound = if existing_id != 0 {
+                    rb_hash_lookup2(values, id2sym(existing_id), QUNDEF)
+                } else {
+                    QUNDEF
+                };
                 if bound == QUNDEF {
-                    let kstr = rb_utf8_str_new(kptr, klen as c_long);
                     bound = rb_hash_lookup2(values, kstr, QUNDEF);
                 }
                 if bound == QUNDEF {
@@ -22777,47 +23158,53 @@ unsafe fn sanitize_sql_positional_impl48(sql: VALUE, stmt_ary: VALUE) -> Option<
     }
     let sb = std::slice::from_raw_parts(rstring_ptr(sql), rstring_len(sql) as usize);
     let n = sb.len();
+    let stmt_len = rarray_len(stmt_ary);
     if n == 0 {
-        return Some(rb_utf8_str_new(ptr::null(), 0));
+        return if stmt_len <= 1 {
+            Some(rb_utf8_str_new(ptr::null(), 0))
+        } else {
+            None
+        };
     }
     if !sb.contains(&b'?') {
-        return Some(rb_utf8_str_new(sb.as_ptr() as *const c_char, n as c_long));
+        return if stmt_len <= 1 {
+            Some(rb_utf8_str_new(sb.as_ptr() as *const c_char, n as c_long))
+        } else {
+            None
+        };
     }
-    let stmt_len = rarray_len(stmt_ary);
     let mut out: Vec<u8> = Vec::with_capacity(n + 64);
     let mut copied = 0usize;
     let mut bind: isize = 1;
     let mut i = 0usize;
     while i < n {
         let ch = sb[i];
-        if ch == b'\'' || ch == b'"' {
-            let quote = ch;
-            i += 1;
-            while i < n {
-                let c = sb[i];
-                i += 1;
-                if c == quote {
-                    if i < n && sb[i] == quote {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
+        if ch == b'\''
+            || ch == b'"'
+            || ch == b'`'
+            || ch == b'['
+            || (ch == b'-' && i + 1 < n && sb[i + 1] == b'-')
+            || (ch == b'/' && i + 1 < n && sb[i + 1] == b'*')
+        {
+            i = sql_token_end44(sb, i);
         } else if ch == b'?' {
+            if bind >= stmt_len {
+                return None;
+            }
             out.extend_from_slice(&sb[copied..i]);
-            if bind < stmt_len {
-                let val = rarray_aref(stmt_ary, bind);
-                bind += 1;
-                if !escape_sql_bind_into_buf48(val, &mut out, 0) {
-                    return None;
-                }
+            let val = rarray_aref(stmt_ary, bind);
+            bind += 1;
+            if !escape_sql_bind_into_buf48(val, &mut out, 0) {
+                return None;
             }
             copied = i + 1;
             i += 1;
         } else {
             i += 1;
         }
+    }
+    if bind != stmt_len {
+        return None;
     }
     if copied < n {
         out.extend_from_slice(&sb[copied..n]);
@@ -23203,7 +23590,7 @@ unsafe extern "C" fn rubun_rel_value_pred48(self_val: VALUE, col: VALUE, qcol: V
                 let cb = std::slice::from_raw_parts(rstring_ptr(col), rstring_len(col) as usize);
                 let qb = std::slice::from_raw_parts(rstring_ptr(qcol), rstring_len(qcol) as usize);
                 if let Some(own) = sc.strip_own_prefix(cb) {
-                    if let Some(res) = rel_value_pred_fast50(self_val, sc, own, col, qcol, qb, val) {
+                    if let Some(res) = rel_value_pred_fast50(self_val, &sc, own, col, qcol, qb, val) {
                         return res;
                     }
                 }
@@ -23243,10 +23630,10 @@ fn is_plain_sql_ident50(b: &[u8]) -> bool {
 
 unsafe extern "C" fn where_collect50_cb(key: VALUE, val: VALUE, arg: VALUE) -> c_int {
     let ctx = &mut *(arg as *mut WhereCollect50);
-    let (key_sym, col_str) = if symbol_p(key) {
-        (key, rb_sym2str(key))
+    let col_str = if symbol_p(key) {
+        rb_sym2str(key)
     } else if exact_str_p(key) {
-        (id2sym(rb_intern2(rstring_ptr(key) as *const c_char, rstring_len(key) as c_long)), key)
+        key
     } else {
         ctx.ok = false;
         return ST_STOP;
@@ -23256,6 +23643,12 @@ unsafe extern "C" fn where_collect50_cb(key: VALUE, val: VALUE, arg: VALUE) -> c
         ctx.ok = false;
         return ST_STOP;
     }
+    // Safe to intern now that `cb` is verified to be a real schema column name.
+    let key_sym = if symbol_p(key) {
+        key
+    } else {
+        rb_str_intern(key)
+    };
     if exact_hash_p(val) {
         ctx.ok = false;
         return ST_STOP;
@@ -23338,7 +23731,7 @@ unsafe extern "C" fn rubun_rel_where_args50(self_val: VALUE, cond: VALUE, args: 
                     let clauses_ary = rb_ary_new_capa(n as c_long);
                     let mut ctx = WhereCollect50 {
                         self_val,
-                        sc,
+                        sc: &sc,
                         qtable,
                         clauses_ary,
                         entries: Vec::with_capacity(n),
@@ -23432,7 +23825,7 @@ unsafe fn push_sql_bound_scalar51(v: VALUE, out: &mut Vec<u8>) -> bool {
     }
     if is_utf8_or_ascii_str48(v) {
         let vb = std::slice::from_raw_parts(rstring_ptr(v), rstring_len(v) as usize);
-        if vb.contains(&0) {
+        if vb.contains(&0) || vb.contains(&1) || vb.contains(&2) {
             return false;
         }
         out.push(b'\'');
@@ -23474,41 +23867,57 @@ unsafe fn subst_positional_binds51(sql: VALUE, args: VALUE) -> Option<VALUE> {
         return None;
     }
     let sb = std::slice::from_raw_parts(rstring_ptr(sql), rstring_len(sql) as usize);
-    if !sb.contains(&b'?') {
-        return Some(sql);
-    }
     let args_len = rarray_len(args);
-    let mut out: Vec<u8> = Vec::with_capacity(sb.len() + 64);
+    if !sb.contains(&b'?') {
+        return if args_len == 0 { Some(sql) } else { None };
+    }
+    let n = sb.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + 64);
     let mut start = 0usize;
     let mut bind_idx: isize = 0;
-    for (i, &b) in sb.iter().enumerate() {
-        if b == b'?' {
+    let mut i = 0usize;
+    while i < n {
+        let ch = sb[i];
+        if ch == b'\''
+            || ch == b'"'
+            || ch == b'`'
+            || ch == b'['
+            || (ch == b'-' && i + 1 < n && sb[i + 1] == b'-')
+            || (ch == b'/' && i + 1 < n && sb[i + 1] == b'*')
+        {
+            i = sql_token_end44(sb, i);
+        } else if ch == b'?' {
+            if bind_idx >= args_len {
+                return None;
+            }
             out.extend_from_slice(&sb[start..i]);
-            if bind_idx < args_len {
-                let v = rarray_aref(args, bind_idx);
-                if exact_ary_p(v) {
-                    let alen = rarray_len(v);
-                    if alen == 0 {
-                        out.extend_from_slice(b"NULL");
-                    } else {
-                        for k in 0..alen {
-                            if k > 0 {
-                                out.push(b',');
-                            }
-                            if !push_sql_bound_scalar51(rarray_aref(v, k), &mut out) {
-                                return None;
-                            }
+            let v = rarray_aref(args, bind_idx);
+            if exact_ary_p(v) {
+                let alen = rarray_len(v);
+                if alen == 0 {
+                    out.extend_from_slice(b"NULL");
+                } else {
+                    for k in 0..alen {
+                        if k > 0 {
+                            out.push(b',');
+                        }
+                        if !push_sql_bound_scalar51(rarray_aref(v, k), &mut out) {
+                            return None;
                         }
                     }
-                } else if !push_sql_bound_scalar51(v, &mut out) {
-                    return None;
                 }
-            } else {
-                out.push(b'?');
+            } else if !push_sql_bound_scalar51(v, &mut out) {
+                return None;
             }
             bind_idx += 1;
             start = i + 1;
+            i += 1;
+        } else {
+            i += 1;
         }
+    }
+    if bind_idx != args_len {
+        return None;
     }
     out.extend_from_slice(&sb[start..]);
     Some(rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long))
@@ -23608,7 +24017,7 @@ unsafe extern "C" fn rubun_rel_add_condition51(
                         let clauses_ary = rb_ary_new_capa(n as c_long);
                         let mut ctx = WhereCollect50 {
                             self_val,
-                            sc,
+                            sc: &sc,
                             qtable,
                             clauses_ary,
                             entries: Vec::with_capacity(n),
@@ -23691,16 +24100,17 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
             m.clear();
         }
     }
-    let map = ASSOC_SLOTS48.get_or_insert_with(HashMap::new);
-    if let Some(&slot) = map.get(&(owner_cls, name_id)) {
-        return slot;
+    if let Some(map) = ASSOC_SLOTS48.as_ref() {
+        if let Some(&slot) = map.get(&(owner_cls, name_id)) {
+            return slot;
+        }
     }
     let ns = rb_sym2str(id2sym(name_id));
-    let nb = std::slice::from_raw_parts(rstring_ptr(ns), rstring_len(ns) as usize);
+    let nb = std::slice::from_raw_parts(rstring_ptr(ns), rstring_len(ns) as usize).to_vec();
 
     let (loaded_iv, cache_iv, reader_bytes): (ID, ID, Vec<u8>) = if nb.starts_with(b"rich_text_") {
         let mut pred = Vec::with_capacity(nb.len() + 9);
-        pred.extend_from_slice(nb);
+        pred.extend_from_slice(&nb);
         pred.extend_from_slice(b"_loaded?\0");
         let pred_sym = id2sym(rb_intern(pred.as_ptr() as *const c_char));
         if rtest(rb_funcallv(owner_cls, ID_METHOD_DEFINED_P48, 1, &pred_sym)) {
@@ -23716,41 +24126,41 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
             (
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
-                nb.to_vec(),
+                nb.clone(),
             )
         } else {
             let mut l = Vec::with_capacity(nb.len() + 9);
             l.push(b'@');
-            l.extend_from_slice(nb);
+            l.extend_from_slice(&nb);
             l.extend_from_slice(b"_loaded\0");
             let mut c = Vec::with_capacity(nb.len() + 8);
             c.push(b'@');
-            c.extend_from_slice(nb);
+            c.extend_from_slice(&nb);
             c.extend_from_slice(b"_cache\0");
             (
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
-                nb.to_vec(),
+                nb.clone(),
             )
         }
     } else {
         let mut pred = Vec::with_capacity(nb.len() + 19);
         pred.extend_from_slice(b"rich_text_");
-        pred.extend_from_slice(nb);
+        pred.extend_from_slice(&nb);
         pred.extend_from_slice(b"_loaded?\0");
         let pred_sym = id2sym(rb_intern(pred.as_ptr() as *const c_char));
         if rtest(rb_funcallv(owner_cls, ID_METHOD_DEFINED_P48, 1, &pred_sym)) {
             let mut l = Vec::with_capacity(nb.len() + 21);
             l.extend_from_slice(b"@__rich_text_");
-            l.extend_from_slice(nb);
+            l.extend_from_slice(&nb);
             l.extend_from_slice(b"_loaded\0");
             let mut c = Vec::with_capacity(nb.len() + 14);
             c.extend_from_slice(b"@__rich_text_");
-            c.extend_from_slice(nb);
+            c.extend_from_slice(&nb);
             c.push(0);
             let mut r = Vec::with_capacity(nb.len() + 10);
             r.extend_from_slice(b"rich_text_");
-            r.extend_from_slice(nb);
+            r.extend_from_slice(&nb);
             (
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
@@ -23759,22 +24169,22 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
         } else {
             let mut l = Vec::with_capacity(nb.len() + 9);
             l.push(b'@');
-            l.extend_from_slice(nb);
+            l.extend_from_slice(&nb);
             l.extend_from_slice(b"_loaded\0");
             let mut c = Vec::with_capacity(nb.len() + 8);
             c.push(b'@');
-            c.extend_from_slice(nb);
+            c.extend_from_slice(&nb);
             c.extend_from_slice(b"_cache\0");
             (
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
-                nb.to_vec(),
+                nb.clone(),
             )
         }
     };
 
     let reader_str = pin_fstr(&reader_bytes);
-    let name_str = pin_fstr(nb);
+    let name_str = pin_fstr(&nb);
     let slot = AssocSlot48 {
         loaded_iv,
         cache_iv,
@@ -23783,8 +24193,19 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
         reader_str,
         name_str,
     };
-    if map.len() < 1024 {
-        map.insert((owner_cls, name_id), slot);
+    let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ep_after == ep && rubun_is_permanent_class(owner_cls) {
+        if ASSOC_SLOTS_EPOCH48 != ep_after {
+            ASSOC_SLOTS_EPOCH48 = ep_after;
+            if let Some(ref mut m) = ASSOC_SLOTS48 {
+                m.clear();
+            }
+        }
+        let map = ASSOC_SLOTS48.get_or_insert_with(HashMap::new);
+        if map.len() < 1024 {
+            rubun_gc_pin_class(owner_cls);
+            map.insert((owner_cls, name_id), slot);
+        }
     }
     slot
 }

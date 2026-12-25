@@ -394,9 +394,48 @@ fn puma_status_phrase(status: i64) -> Option<&'static [u8]> {
 }
 
 thread_local! {
-    static TL_PUMA_HDR_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1024));
+    static TL_PUMA_HDR_BUF: RefCell<Option<Vec<u8>>> = RefCell::new(Some(Vec::with_capacity(1024)));
     static TL_PUMA_DATE_CACHE: Cell<(i64, [u8; 37])> = const { Cell::new((-1, [0u8; 37])) };
     static TL_STR_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256));
+}
+
+struct PumaHdrBufGuard {
+    buf: Option<Vec<u8>>,
+}
+
+impl PumaHdrBufGuard {
+    #[inline]
+    fn take() -> Self {
+        let mut v = TL_PUMA_HDR_BUF
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut opt| opt.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Vec::with_capacity(1024));
+        v.clear();
+        Self { buf: Some(v) }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut Vec<u8> {
+        self.buf.as_mut().unwrap()
+    }
+}
+
+impl Drop for PumaHdrBufGuard {
+    fn drop(&mut self) {
+        if let Some(mut v) = self.buf.take() {
+            if v.capacity() <= 65536 {
+                v.clear();
+                let _ = TL_PUMA_HDR_BUF.try_with(|cell| {
+                    if let Ok(mut opt) = cell.try_borrow_mut() {
+                        if opt.is_none() {
+                            *opt = Some(v);
+                        }
+                    }
+                });
+            }
+        }
+    }
 }
 
 const HTTP_DAYS: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
@@ -547,6 +586,16 @@ unsafe extern "C" fn puma_str_headers_cb(k: VALUE, vs: VALUE, arg: VALUE) -> c_i
         ctx.bail = true;
         return 1;
     } else if lower == b"transfer-encoding" {
+        if exact_str_p(vs) {
+            let vb = std::slice::from_raw_parts(rstring_ptr(vs), rstring_len(vs) as usize);
+            if illegal_header_value_bytes(vb) {
+                if vb.contains(&b'\n') {
+                    ctx.bail = true;
+                    return 1;
+                }
+                return 0;
+            }
+        }
         ctx.allow_chunked = false;
         ctx.has_content_length = true;
         ctx.content_length = QNIL;
@@ -700,9 +749,9 @@ unsafe extern "C" fn rubun_puma_str_headers(
     let mut hijack_val = QNIL;
     let mut out_str = QNIL;
 
-    TL_PUMA_HDR_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        buf.clear();
+    let mut hdr_guard = PumaHdrBufGuard::take();
+    {
+        let buf = hdr_guard.get_mut();
 
         if status == 200 {
             buf.extend_from_slice(if http_11 {
@@ -741,7 +790,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
         }
 
         let mut ctx = PumaHeadersCtx {
-            buf: &mut buf,
+            buf,
             allow_chunked,
             has_content_length: false,
             content_length: QNIL,
@@ -758,33 +807,34 @@ unsafe extern "C" fn rubun_puma_str_headers(
         );
         if ctx.bail {
             bailed = true;
-            return;
-        }
-        allow_chunked = ctx.allow_chunked;
-        has_cl = ctx.has_content_length;
-        cl_val = ctx.content_length;
-        has_te = ctx.has_transfer_encoding;
-        te_val = ctx.transfer_encoding;
-        hijack_val = ctx.response_hijack;
+        } else {
+            allow_chunked = ctx.allow_chunked;
+            has_cl = ctx.has_content_length;
+            cl_val = ctx.content_length;
+            has_te = ctx.has_transfer_encoding;
+            te_val = ctx.transfer_encoding;
+            hijack_val = ctx.response_hijack;
 
-        if is_v82 {
-            if date_header_on && !ctx.has_date && status >= 200 {
-                let d = cached_http_date_header_bytes();
-                ctx.buf.extend_from_slice(&d);
+            if is_v82 {
+                if date_header_on && !ctx.has_date && status >= 200 {
+                    let d = cached_http_date_header_bytes();
+                    ctx.buf.extend_from_slice(&d);
+                }
+                if http_11 && !keep_alive {
+                    ctx.buf.extend_from_slice(b"connection: close\r\n");
+                }
+            } else if http_11 {
+                if !keep_alive {
+                    ctx.buf.extend_from_slice(b"connection: close\r\n");
+                }
+            } else if keep_alive {
+                ctx.buf.extend_from_slice(b"connection: keep-alive\r\n");
             }
-            if http_11 && !keep_alive {
-                ctx.buf.extend_from_slice(b"connection: close\r\n");
-            }
-        } else if http_11 {
-            if !keep_alive {
-                ctx.buf.extend_from_slice(b"connection: close\r\n");
-            }
-        } else if keep_alive {
-            ctx.buf.extend_from_slice(b"connection: keep-alive\r\n");
-        }
 
-        out_str = rb_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long);
-    });
+            out_str = rb_str_new(ctx.buf.as_ptr() as *const c_char, ctx.buf.len() as c_long);
+        }
+    }
+    drop(hdr_guard);
 
     if bailed {
         return call_orig_um_kw(UM_ORIG_PUMA_STR_HEADERS, self_val, argc, argv);
@@ -1652,15 +1702,26 @@ pub(crate) unsafe fn try_parse_cookies_fast(header: VALUE) -> Option<VALUE> {
     if !exact_str_p(header) {
         return None;
     }
-    let hb = std::slice::from_raw_parts(rstring_ptr(header), rstring_len(header) as usize);
-    if hb.is_empty() {
+    let hlen = rstring_len(header) as usize;
+    if hlen == 0 {
         return Some(rb_hash_new());
     }
+    let hb = std::slice::from_raw_parts(rstring_ptr(header), hlen);
     if !is_ascii_str(header, hb) || hb.contains(&b'%') || hb.contains(&b'+') {
         return None;
     }
+    // Copy header bytes before Ruby allocations (GC.compact safety + zero dangling slices).
+    let mut stack_hdr = [0u8; 2048];
+    let heap_hdr: Vec<u8>;
+    let hbytes: &[u8] = if hlen <= stack_hdr.len() {
+        stack_hdr[..hlen].copy_from_slice(hb);
+        &stack_hdr[..hlen]
+    } else {
+        heap_hdr = hb.to_vec();
+        heap_hdr.as_slice()
+    };
     let out = rb_hash_new();
-    for pair in hb.split(|&b| b == b';') {
+    for pair in hbytes.split(|&b| b == b';') {
         let p = ascii_trim(pair);
         let Some(eq) = p.iter().position(|&b| b == b'=') else {
             continue;
@@ -1670,10 +1731,13 @@ pub(crate) unsafe fn try_parse_cookies_fast(header: VALUE) -> Option<VALUE> {
             continue;
         }
         let val = ascii_trim(&p[eq + 1..]);
-        let sym = id2sym(rb_intern2(name.as_ptr() as *const c_char, name.len() as c_long));
+        // Dynamic GC-collectible symbol via rb_str_intern (prevents unauthenticated immortal-symbol OOM DoS).
+        let nstr = rb_utf8_str_new(name.as_ptr() as *const c_char, name.len() as c_long);
+        let sym = rb_str_intern(nstr);
         let vstr = rb_utf8_str_new(val.as_ptr() as *const c_char, val.len() as c_long);
         rb_hash_aset(out, sym, vstr);
     }
+    std::hint::black_box(header);
     Some(out)
 }
 
@@ -1682,10 +1746,11 @@ unsafe fn try_parse_form_into_fast(input: VALUE, into: VALUE) -> bool {
     if !exact_str_p(input) || !exact_hash_p(into) {
         return false;
     }
-    let ib = std::slice::from_raw_parts(rstring_ptr(input), rstring_len(input) as usize);
-    if ib.is_empty() {
+    let ilen = rstring_len(input) as usize;
+    if ilen == 0 {
         return true;
     }
+    let ib = std::slice::from_raw_parts(rstring_ptr(input), ilen);
     if !is_ascii_str(input, ib)
         || ib.contains(&b'[')
         || ib.contains(&b'%')
@@ -1693,7 +1758,17 @@ unsafe fn try_parse_form_into_fast(input: VALUE, into: VALUE) -> bool {
     {
         return false;
     }
-    for pair in ib.split(|&b| b == b'&') {
+    // Copy bytes before Ruby allocations (GC.compact safety).
+    let mut stack_buf = [0u8; 2048];
+    let heap_buf: Vec<u8>;
+    let ibytes: &[u8] = if ilen <= stack_buf.len() {
+        stack_buf[..ilen].copy_from_slice(ib);
+        &stack_buf[..ilen]
+    } else {
+        heap_buf = ib.to_vec();
+        heap_buf.as_slice()
+    };
+    for pair in ibytes.split(|&b| b == b'&') {
         if pair.is_empty() {
             continue;
         }
@@ -1705,6 +1780,7 @@ unsafe fn try_parse_form_into_fast(input: VALUE, into: VALUE) -> bool {
         let vstr = rb_utf8_str_new(rv.as_ptr() as *const c_char, rv.len() as c_long);
         rb_hash_aset(into, kstr, vstr);
     }
+    std::hint::black_box(input);
     true
 }
 
@@ -2155,9 +2231,18 @@ pub(crate) fn is_plain_select_sql(b: &[u8]) -> bool {
     false
 }
 
+#[inline(always)]
+unsafe fn call_orig_db_step(self_val: VALUE, handle: VALUE) -> VALUE {
+    if !nil_p(UM_ORIG_DB_STEP) {
+        call_orig_um1(UM_ORIG_DB_STEP, self_val, handle)
+    } else {
+        rb_funcallv(self_val, rb_intern(c"step?".as_ptr()), 1, &handle)
+    }
+}
+
 pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) -> VALUE {
     if !db_handle_is_valid49(handle) {
-        return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+        return call_orig_db_step(self_val, handle);
     }
     let hit = db_handle_get49(handle, SYM_DB_REPLAY, IV_DB_REPLAY);
     if rtest(hit) {
@@ -2176,11 +2261,11 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
                 }
             }
         }
-        return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+        return call_orig_db_step(self_val, handle);
     }
 
     if rtest(db_handle_get49(handle, SYM_DB_STALE, IV_DB_STALE)) {
-        return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+        return call_orig_db_step(self_val, handle);
     }
 
     let stepped = db_handle_get49(handle, SYM_DB_STEPPED, IV_DB_STEPPED);
@@ -2192,16 +2277,16 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
                 // SELECT ... is guaranteed non-write (write_sql? is false -> note_prepared_write is a no-op)
                 db_handle_set49(handle, SYM_DB_STEPPED, IV_DB_STEPPED, QTRUE);
             } else {
-                return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+                return call_orig_db_step(self_val, handle);
             }
         } else {
-            return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+            return call_orig_db_step(self_val, handle);
         }
     }
 
     let stmt = db_handle_get49(handle, SYM_DB_STMT, IV_DB_STMT);
     if nil_p(stmt) {
-        return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+        return call_orig_db_step(self_val, handle);
     }
 
     // Wave 34: Direct C libsqlite3 step fastpath (bails cleanly to Ruby on BUSY/LOCKED/ERROR)
@@ -2304,7 +2389,7 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
             }
             r
         } else {
-            return call_orig_um1(UM_ORIG_DB_STEP, self_val, handle);
+            return call_orig_db_step(self_val, handle);
         }
     } else {
         let r = rb_protect(db_call_stmt_step_cb, stmt, &mut state);

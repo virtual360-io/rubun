@@ -27,11 +27,25 @@
 
 use crate::ruby_ffi::*;
 use libc::{c_char, c_int, c_void};
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+thread_local! {
+    static IN_DIRECT_STEP59: Cell<u32> = const { Cell::new(0) };
+}
+static mut ID_TH_SQ3_BHT_EXC59: ID = 0;
+
+unsafe extern "C" fn rubun_sq3_direct_step_active59(_self: VALUE) -> VALUE {
+    if IN_DIRECT_STEP59.with(|c| c.get()) > 0 {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
 
 /* ============================================================================
  * Wave 34: Portable Direct C libsqlite3 Statement Drain API
@@ -131,7 +145,26 @@ pub(crate) struct DirectStmt {
 impl DirectStmt {
     #[inline(always)]
     pub(crate) unsafe fn step(&self) -> c_int {
-        (self.api.step.unwrap_unchecked())(self.st)
+        let prev = IN_DIRECT_STEP59.with(|c| {
+            let p = c.get();
+            c.set(p.wrapping_add(1));
+            p
+        });
+        let rc = (self.api.step.unwrap_unchecked())(self.st);
+        IN_DIRECT_STEP59.with(|c| c.set(prev));
+        if rc != SQLITE_ROW && rc != SQLITE_DONE {
+            let id_exc = ID_TH_SQ3_BHT_EXC59;
+            if id_exc != 0 {
+                let th = rb_thread_current();
+                let exc = rb_thread_local_aref(th, id_exc);
+                if !nil_p(exc) {
+                    rb_thread_local_aset(th, id_exc, QNIL);
+                    let _ = self.reset_and_clear_done();
+                    rb_exc_raise(exc);
+                }
+            }
+        }
+        rc
     }
     #[inline(always)]
     pub(crate) unsafe fn column_count(&self) -> c_int {
@@ -644,7 +677,7 @@ fn materialize_sqlite_ext() -> Option<&'static str> {
             if SQLITE_EXT_BYTES.is_empty() {
                 return None;
             }
-            // Compute fast FNV-1a 64-bit hash of extension bytes so path is content-addressed
+            // Compute FNV-1a 64-bit hash of extension bytes for filename
             let mut h: u64 = 0xcbf29ce484222325;
             for &b in SQLITE_EXT_BYTES {
                 h ^= b as u64;
@@ -652,24 +685,124 @@ fn materialize_sqlite_ext() -> Option<&'static str> {
             }
             let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
             let tmp = std::env::temp_dir();
-            let final_path: PathBuf = tmp.join(format!("rubun_sqlite_ext_{:016x}.{}", h, ext));
-            if !final_path.is_file() {
-                let stage_path = tmp.join(format!(
-                    "rubun_sqlite_ext_{:016x}_{}.tmp",
-                    h,
-                    std::process::id()
-                ));
-                if fs::write(&stage_path, SQLITE_EXT_BYTES).is_err() {
-                    return None;
+
+            #[cfg(unix)]
+            let dir: PathBuf = {
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+                let euid = unsafe { libc::geteuid() };
+                let candidate = tmp.join(format!("rubun_ext_u{}", euid));
+                let _ = fs::DirBuilder::new().mode(0o700).create(&candidate);
+                let trusted = match fs::symlink_metadata(&candidate) {
+                    Ok(m) => m.is_dir() && m.uid() == euid && (m.mode() & 0o077) == 0,
+                    Err(_) => false,
+                };
+                if trusted {
+                    candidate
+                } else {
+                    // Untrusted/pre-created dir in /tmp: create an exclusive per-PID 0700 private dir.
+                    let mut picked: Option<PathBuf> = None;
+                    let pid = std::process::id();
+                    for attempt in 0u32..32 {
+                        let uniq = tmp.join(format!("rubun_ext_{}_{}_{:08x}", euid, pid, h as u32 ^ attempt));
+                        if fs::DirBuilder::new().mode(0o700).create(&uniq).is_ok() {
+                            if let Ok(m) = fs::symlink_metadata(&uniq) {
+                                if m.is_dir() && m.uid() == euid && (m.mode() & 0o077) == 0 {
+                                    picked = Some(uniq);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    picked?
                 }
+            };
+            #[cfg(not(unix))]
+            let dir: PathBuf = tmp;
+
+            let final_path: PathBuf = dir.join(format!("rubun_sqlite_ext_{:016x}.{}", h, ext));
+
+            // Verify existing file strictly: no symlink, owned by euid, not group/world-writable, exact byte match!
+            let existing_valid = {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o755));
+                    use std::io::Read;
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                    match fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&final_path)
+                    {
+                        Ok(mut f) => match f.metadata() {
+                            Ok(m) if m.is_file()
+                                && m.uid() == unsafe { libc::geteuid() }
+                                && (m.mode() & 0o022) == 0
+                                && m.len() == SQLITE_EXT_BYTES.len() as u64 =>
+                            {
+                                let mut buf = Vec::with_capacity(SQLITE_EXT_BYTES.len());
+                                f.read_to_end(&mut buf).is_ok() && buf.as_slice() == SQLITE_EXT_BYTES
+                            }
+                            _ => false,
+                        },
+                        Err(_) => false,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::read(&final_path).map(|b| b.as_slice() == SQLITE_EXT_BYTES).unwrap_or(false)
+                }
+            };
+
+            if !existing_valid {
+                let stage_path = dir.join(format!(
+                    "rubun_sqlite_ext_{:016x}_{}_{}.tmp",
+                    h,
+                    std::process::id(),
+                    unsafe { libc::pthread_self() as usize }
+                ));
+                let write_ok = {
+                    #[cfg(unix)]
+                    {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let _ = fs::remove_file(&stage_path);
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o700)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&stage_path)
+                        {
+                            Ok(mut f) => f.write_all(SQLITE_EXT_BYTES).is_ok(),
+                            Err(_) => false,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::write(&stage_path, SQLITE_EXT_BYTES).is_ok()
+                    }
+                };
+                if !write_ok {
+                    let _ = fs::remove_file(&stage_path);
+                    return None;
                 }
                 if fs::rename(&stage_path, &final_path).is_err() {
                     let _ = fs::remove_file(&stage_path);
-                    if !final_path.is_file() {
+                    return None;
+                }
+                // Re-verify final_path after rename before returning for dlopen
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let ok = match fs::symlink_metadata(&final_path) {
+                        Ok(m) => {
+                            m.is_file()
+                                && m.uid() == unsafe { libc::geteuid() }
+                                && (m.mode() & 0o022) == 0
+                                && m.len() == SQLITE_EXT_BYTES.len() as u64
+                        }
+                        Err(_) => false,
+                    };
+                    if !ok {
                         return None;
                     }
                 }
@@ -713,6 +846,8 @@ pub unsafe fn rubun_install_fast_sqlite() {
     }
     INSTALLED = true;
 
+    ID_TH_SQ3_BHT_EXC59 = rb_intern(c"__rubun_sq3_bht_exc".as_ptr());
+
     let m_rubun = rb_define_module(c"Rubun".as_ptr());
     rb_define_singleton_method(
         m_rubun,
@@ -730,6 +865,12 @@ pub unsafe fn rubun_install_fast_sqlite() {
         m_rubun,
         c"__sq3_mark_rb_cb".as_ptr(),
         rubun_sq3_mark_rb_cb as *const c_void,
+        0,
+    );
+    rb_define_singleton_method(
+        m_rubun,
+        c"__sq3_direct_step_active?".as_ptr(),
+        rubun_sq3_direct_step_active59 as *const c_void,
         0,
     );
     install_sqlite_conn_pool(m_rubun);
@@ -774,10 +915,31 @@ pub unsafe fn rubun_install_fast_sqlite() {
             _bht_loc = ::SQLite3::Database.instance_method(:busy_handler_timeout=).source_location
             if _bht_loc && _bht_loc[0].to_s.end_with?("sqlite3/database.rb")
               define_method(:busy_handler_timeout=) do |ms|
+                timeout_seconds = ms.fdiv(1000)
                 _prev = Thread.current[:__rubun_in_bht]
                 Thread.current[:__rubun_in_bht] = true
                 begin
-                  super(ms)
+                  busy_handler do |count|
+                    begin
+                      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                      if count.zero?
+                        @timeout_deadline = now + timeout_seconds
+                        true
+                      elsif now > @timeout_deadline
+                        false
+                      else
+                        sleep(0.001)
+                        true
+                      end
+                    rescue ::Exception => e
+                      if ::Rubun.__sq3_direct_step_active?
+                        Thread.current[:__rubun_sq3_bht_exc] = e
+                        false
+                      else
+                        raise e
+                      end
+                    end
+                  end
                 ensure
                   Thread.current[:__rubun_in_bht] = _prev
                 end
