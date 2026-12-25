@@ -409,6 +409,20 @@ impl<'a> Sema<'a> {
             }
         }
 
+        // When compiling a standalone/library bundle without `--yjit` pruning
+        // that has no local NativeKernel or ERB call roots (e.g. small smoke
+        // tests or helper libraries loaded alongside another bundle), keep
+        // compiled methods reachable in `rubun_mt` rather than returning 0
+        // patched methods under `ruby --yjit`.
+        if !prune_unreachable && queue.is_empty() {
+            for m in self.methods.iter_mut() {
+                if m.arity_kind != ArityKind::YarvFallback {
+                    m.yjit_reachable = true;
+                }
+            }
+            return;
+        }
+
         while let Some(midx) = queue.pop_front() {
             let mut local_names: HashSet<String> = HashSet::new();
             let mut coll = CallNameCollector { names: &mut local_names };
