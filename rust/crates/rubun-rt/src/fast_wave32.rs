@@ -14062,11 +14062,12 @@ static mut ID_ISO8601_49: ID = 0;
 /// Dynamically verifies `(obj.class, mid)` once per epoch against `ActiveRecord::Base` + `_rh_hydrate_specs`
 /// + stock `Time#iso8601` / `Date#iso8601` + C-hooked reader; falls back cleanly to standard Ruby dispatch
 /// for any non-AR object, overridden reader, or non-UTC timezone.
-#[no_mangle]
-pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_49(
+#[inline]
+unsafe fn rubun_ar_ts_call_iso8601_impl(
     obj: VALUE,
     mid: ID,
     prec: c_int,
+    safe_nav: bool,
 ) -> VALUE {
     if ID_ISO8601_49 == 0 {
         ID_ISO8601_49 = rb_intern(c"iso8601".as_ptr());
@@ -14164,7 +14165,8 @@ pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_49(
                         is_date: false,
                     })
                 })();
-                if map.len() < 1024 {
+                if map.len() < 1024 && rubun_is_permanent_class(cls) {
+                    rubun_gc_pin_class(cls);
                     map.insert((cls, mid), computed);
                 }
                 computed
@@ -14182,6 +14184,9 @@ pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_49(
                         rb_funcallv(obj, ID_MISSING_ATTR44, 1, &slot.col_sym);
                     }
                     let raw = rb_ivar_get(obj, slot.raw_iv);
+                    if safe_nav && nil_p(raw) {
+                        return QNIL;
+                    }
                     if exact_str_p(raw) && rstring_len(raw) >= 10 {
                         let rlen = rstring_len(raw) as usize;
                         let b = std::slice::from_raw_parts(rstring_ptr(raw), rlen);
@@ -14196,7 +14201,15 @@ pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_49(
                 }
             } else {
                 let raw = rb_ivar_get(obj, slot.raw_iv);
-                if !nil_p(raw) || rtest(rb_ivar_get(obj, slot.cache_iv)) {
+                let cached = rb_ivar_get(obj, slot.cache_iv);
+                if safe_nav && nil_p(raw) && nil_p(cached) {
+                    let unloaded = rb_ivar_get(obj, IV_UNLOADED_COLS);
+                    if rtest(unloaded) && rubun_unloaded_allows_col44(obj, unloaded, slot.col_sym) == 0 {
+                        rb_funcallv(obj, ID_MISSING_ATTR44, 1, &slot.col_sym);
+                    }
+                    return QNIL;
+                }
+                if !nil_p(raw) || rtest(cached) {
                     let res = rubun_ar_ts_iso8601_49(obj, slot.col_sym, slot.cache_iv, slot.raw_iv, prec);
                     if !nil_p(res) {
                         return res;
@@ -14206,12 +14219,33 @@ pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_49(
         }
     }
     let v = rb_funcallv(obj, mid, 0, ptr::null());
+    if safe_nav && !rtest(v) {
+        return v;
+    }
     if prec > 0 {
         let pv = long2fix(prec as i64);
         rb_funcallv(v, ID_ISO8601_49, 1, &pv)
     } else {
         rb_funcallv(v, ID_ISO8601_49, 0, ptr::null())
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_49(
+    obj: VALUE,
+    mid: ID,
+    prec: c_int,
+) -> VALUE {
+    rubun_ar_ts_call_iso8601_impl(obj, mid, prec, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_safe52(
+    obj: VALUE,
+    mid: ID,
+    prec: c_int,
+) -> VALUE {
+    rubun_ar_ts_call_iso8601_impl(obj, mid, prec, true)
 }
 
 /// Wave 45-8: Exported single-call C kernel for standalone timestamp attribute readers:
@@ -14293,6 +14327,9 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
         cached
     } else {
         let raw = rb_ivar_get(self_val, raw_iv);
+        if nil_p(raw) {
+            return QNIL;
+        }
         let parsed = rb_funcallv(M_ACTIVE_SUPPORT, ID_PARSE_DB_TIME45, 1, &raw);
         rb_ivar_set(self_val, cache_iv, parsed);
         parsed
@@ -14895,6 +14932,205 @@ unsafe extern "C" fn rubun_str_html_safe45(self_val: VALUE) -> VALUE {
         return rb_funcallv(C_SAFE_STRING, ID_NEW32, 1, &self_val);
     }
     call_orig_um0(UM_ORIG_STR_HTML_SAFE45, self_val)
+}
+
+// ── W52-4 & W52-5: SafeString#initialize, ActionController::Current, Relation#split_join_clauses ──
+
+static mut UM_ORIG_SS_INIT52: VALUE = QNIL;
+static mut UM_ORIG_AC_CURR_REQ52: VALUE = QNIL;
+static mut UM_ORIG_AC_CURR_REQ_SET52: VALUE = QNIL;
+static mut UM_ORIG_AC_CURR_CTRL52: VALUE = QNIL;
+static mut UM_ORIG_AC_CURR_CTRL_SET52: VALUE = QNIL;
+static mut ID_TH_AC_CURR_REQ52: ID = 0;
+static mut ID_TH_AC_CURR_CTRL52: ID = 0;
+static mut ID_TH_AC_BCAST_VS52: ID = 0;
+static mut UM_ORIG_REL_SPLIT_JOINS52: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_ss_init52(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if !special_const_p(self_val) && rbasic_class(self_val) == C_SAFE_STRING {
+        if argc == 0 {
+            rb_ivar_set(self_val, IV_HTML_SAFE45, QTRUE);
+            return self_val;
+        }
+        if argc == 1 {
+            let arg = *argv;
+            if !special_const_p(arg) && rb_type_p(arg, RUBY_T_STRING) {
+                rb_str_replace(self_val, arg);
+                rb_ivar_set(self_val, IV_HTML_SAFE45, QTRUE);
+                return self_val;
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_SS_INIT52, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_ac_curr_req52(_self_val: VALUE) -> VALUE {
+    rb_thread_local_aref(rb_thread_current(), ID_TH_AC_CURR_REQ52)
+}
+
+unsafe extern "C" fn rubun_ac_curr_req_set52(_self_val: VALUE, val: VALUE) -> VALUE {
+    rb_thread_local_aset(rb_thread_current(), ID_TH_AC_CURR_REQ52, val);
+    val
+}
+
+unsafe extern "C" fn rubun_ac_curr_ctrl52(_self_val: VALUE) -> VALUE {
+    rb_thread_local_aref(rb_thread_current(), ID_TH_AC_CURR_CTRL52)
+}
+
+unsafe extern "C" fn rubun_ac_curr_ctrl_set52(_self_val: VALUE, val: VALUE) -> VALUE {
+    let th = rb_thread_current();
+    rb_thread_local_aset(th, ID_TH_AC_CURR_CTRL52, val);
+    rb_thread_local_aset(th, ID_TH_AC_BCAST_VS52, QNIL);
+    val
+}
+
+#[inline]
+fn strip_ruby_ascii_ws52(b: &[u8]) -> &[u8] {
+    let mut s = 0usize;
+    let mut e = b.len();
+    while s < e && matches!(b[s], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        s += 1;
+    }
+    while e > s && matches!(b[e - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | 0x00) {
+        e -= 1;
+    }
+    &b[s..e]
+}
+
+#[inline]
+fn match_join_kw52(b: &[u8], pos: usize) -> Option<usize> {
+    if pos >= b.len() || b[pos] != b' ' {
+        return None;
+    }
+    let rest = &b[pos + 1..];
+    for kw in [
+        b"INNER JOIN ".as_slice(),
+        b"LEFT OUTER JOIN ".as_slice(),
+        b"LEFT JOIN ".as_slice(),
+        b"RIGHT OUTER JOIN ".as_slice(),
+        b"CROSS JOIN ".as_slice(),
+    ] {
+        if rest.starts_with(kw) {
+            return Some(1 + kw.len());
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_subslice52(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+unsafe fn push_join_piece52(out: VALUE, raw: &[u8]) {
+    let piece = strip_ruby_ascii_ws52(raw);
+    if piece.is_empty() {
+        return;
+    }
+    if find_subslice52(raw, b"--").is_some() {
+        let mut buf = Vec::with_capacity(piece.len() + 1);
+        buf.extend_from_slice(piece);
+        buf.push(b'\n');
+        rb_ary_push(out, rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long));
+    } else {
+        rb_ary_push(out, rb_utf8_str_new(piece.as_ptr() as *const c_char, piece.len() as c_long));
+    }
+}
+
+unsafe extern "C" fn rubun_rel_split_joins52(self_val: VALUE, frag: VALUE) -> VALUE {
+    if is_utf8_or_ascii_str48(frag) {
+        // Copy bytes before any Ruby allocation for GC.compact safety.
+        let owned: Vec<u8> = std::slice::from_raw_parts(rstring_ptr(frag), rstring_len(frag) as usize).to_vec();
+        let b = owned.as_slice();
+        let n = b.len();
+        let first_join = find_subslice52(b, b" JOIN ");
+        let single_fast = match first_join {
+            None => true,
+            Some(fj) => {
+                find_subslice52(&b[fj + 6..], b" JOIN ").is_none()
+                    && (fj == 0
+                        || (fj <= 24 && {
+                            let head = strip_ruby_ascii_ws52(&b[..fj]);
+                            matches!(
+                                head,
+                                b"INNER" | b"LEFT OUTER" | b"LEFT" | b"RIGHT OUTER" | b"CROSS"
+                            )
+                        }))
+            }
+        };
+        if single_fast {
+            let out = rb_ary_new_capa(1);
+            push_join_piece52(out, b);
+            return out;
+        }
+        let out = rb_ary_new_capa(4);
+        let mut start = 0usize;
+        let mut paren_depth: usize = 0;
+        let mut pos = 0usize;
+        while pos < n {
+            let c = b[pos];
+            if c == b'-' && pos + 1 < n && b[pos + 1] == b'-' {
+                pos += 2;
+                while pos < n && b[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if c == b'/' && pos + 1 < n && b[pos + 1] == b'*' {
+                pos += 2;
+                while pos + 1 < n && !(b[pos] == b'*' && b[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = if pos + 1 < n { pos + 2 } else { n };
+                continue;
+            }
+            if c == b'\'' || c == b'"' {
+                let q = c;
+                pos += 1;
+                while pos < n {
+                    if b[pos] == q {
+                        pos += 1;
+                        if pos < n && b[pos] == q {
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            if c == b'(' {
+                paren_depth += 1;
+                pos += 1;
+                continue;
+            }
+            if c == b')' {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                }
+                pos += 1;
+                continue;
+            }
+            if c == b' ' {
+                if let Some(kw_len) = match_join_kw52(b, pos) {
+                    if paren_depth == 0 && pos > start {
+                        push_join_piece52(out, &b[start..pos]);
+                        start = pos + 1;
+                    }
+                    pos += kw_len;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        if start < n {
+            push_join_piece52(out, &b[start..n]);
+        }
+        return out;
+    }
+    call_orig_um1(UM_ORIG_REL_SPLIT_JOINS52, self_val, frag)
 }
 
 #[inline]
@@ -17463,6 +17699,12 @@ pub unsafe fn install() {
             if stock_method(C_AR_RELATION41, rb_intern(c"resolve_belongs_to_conditions".as_ptr()), b"active_record_relation_ext.rb") {
                 install_own_hook(C_AR_RELATION41, C_AR_RELATION41, false, false, b"resolve_belongs_to_conditions\0", rubun_rel_resolve_bt45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_RESOLVE_BT45));
             }
+            if !fast_skipped("w52_split_joins")
+                && (stock_method(C_AR_RELATION41, rb_intern(c"split_join_clauses".as_ptr()), b"active_record_relation_ext.rb")
+                    || stock_method(C_AR_RELATION41, rb_intern(c"split_join_clauses".as_ptr()), b"active_record/relation.rb"))
+            {
+                install_own_hook(C_AR_RELATION41, C_AR_RELATION41, false, false, b"split_join_clauses\0", rubun_rel_split_joins52 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_SPLIT_JOINS52));
+            }
         }
         let id_dsa = rb_intern(c"DynamicSelectedAliases".as_ptr());
         if const_ready(M_ACTIVE_RECORD32, id_dsa) {
@@ -17501,6 +17743,11 @@ pub unsafe fn install() {
     // W45-5: SafeString & ActionView::ViewHelpers tag/HTML helpers
     if !fast_skipped("w45_html") {
         if !nil_p(C_SAFE_STRING) {
+            if !fast_skipped("w52_ss_init")
+                && stock_method(C_SAFE_STRING, rb_intern(c"initialize".as_ptr()), b"active_support_core_ext.rb")
+            {
+                install_own_hook(C_SAFE_STRING, C_SAFE_STRING, false, false, b"initialize\0", rubun_ss_init52 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_SS_INIT52));
+            }
             if stock_method(C_SAFE_STRING, rb_intern(c"<<".as_ptr()), b"active_support_core_ext.rb") {
                 install_own_hook(C_SAFE_STRING, C_SAFE_STRING, false, false, b"<<\0", rubun_ss_lshift45 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_SS_LSHIFT45));
             }
@@ -17509,6 +17756,35 @@ pub unsafe fn install() {
             }
             if stock_method(rb_cString, rb_intern(c"html_safe".as_ptr()), b"active_support_core_ext.rb") {
                 install_own_hook(rb_cString, rb_cString, false, false, b"html_safe\0", rubun_str_html_safe45 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_STR_HTML_SAFE45));
+            }
+        }
+        // W52-4a: ActionController::Current thread-local accessors (`thread_state.rb`)
+        if !fast_skipped("w52_ac_curr") {
+            let id_ac52 = rb_intern(c"ActionController".as_ptr());
+            if const_ready(rb_cObject, id_ac52) {
+                let m_ac52 = rb_const_get_at(rb_cObject, id_ac52);
+                let id_curr52 = rb_intern(c"Current".as_ptr());
+                if const_ready(m_ac52, id_curr52) {
+                    let m_curr52 = rb_const_get_at(m_ac52, id_curr52);
+                    if rb_type_p(m_curr52, RUBY_T_MODULE) {
+                        let sc_curr52 = rb_singleton_class(m_curr52);
+                        ID_TH_AC_CURR_REQ52 = rb_intern(c"ac_current_request".as_ptr());
+                        ID_TH_AC_CURR_CTRL52 = rb_intern(c"ac_current_controller".as_ptr());
+                        ID_TH_AC_BCAST_VS52 = rb_intern(c"ac_broadcast_view_state".as_ptr());
+                        if stock_method(sc_curr52, rb_intern(c"request".as_ptr()), b"thread_state.rb") {
+                            install_own_hook(sc_curr52, m_curr52, true, false, b"request\0", rubun_ac_curr_req52 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_CURR_REQ52));
+                        }
+                        if stock_method(sc_curr52, rb_intern(c"request=".as_ptr()), b"thread_state.rb") {
+                            install_own_hook(sc_curr52, m_curr52, true, false, b"request=\0", rubun_ac_curr_req_set52 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_CURR_REQ_SET52));
+                        }
+                        if stock_method(sc_curr52, rb_intern(c"controller".as_ptr()), b"thread_state.rb") {
+                            install_own_hook(sc_curr52, m_curr52, true, false, b"controller\0", rubun_ac_curr_ctrl52 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_CURR_CTRL52));
+                        }
+                        if stock_method(sc_curr52, rb_intern(c"controller=".as_ptr()), b"thread_state.rb") {
+                            install_own_hook(sc_curr52, m_curr52, true, false, b"controller=\0", rubun_ac_curr_ctrl_set52 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_CURR_CTRL_SET52));
+                        }
+                    }
+                }
             }
         }
         if !nil_p(M_VIEW_HELPERS32) {

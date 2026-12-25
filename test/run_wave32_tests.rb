@@ -1847,6 +1847,80 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
           Array(v)
         end
       end
+
+      # Wave 52: v59-style @__unloaded_columns.include? guarded/ts/date MemoIvarReader,
+      # lowered safe-nav &.iso8601, and O(1) string-literal case jump-table
+      class W52Model < ::ActiveRecord::Base
+        def self.schema_column_types
+          { id: :integer, body: :string, created_at: :datetime, due_on: :date }
+        end
+
+        def initialize(id, body, created_at_raw, due_on_raw, unloaded: nil)
+          @id = id
+          @body = body
+          @created_at_raw = created_at_raw
+          @due_on_raw = due_on_raw
+          @__unloaded_columns = unloaded
+        end
+
+        def body
+          _missing_attribute(:body) if @__unloaded_columns && @__unloaded_columns.include?(:body)
+          @body
+        end
+
+        def created_at
+          _missing_attribute(:created_at) if @__unloaded_columns && @__unloaded_columns.include?(:created_at)
+          if @created_at_raw.nil?
+            nil
+          else
+            ActiveSupport.present_db(@__t_created_at ||= ActiveSupport.parse_db_time(@created_at_raw))
+          end
+        end
+
+        def due_on
+          _missing_attribute(:due_on) if @__unloaded_columns && @__unloaded_columns.include?(:due_on)
+          ActiveSupport.parse_db_date(@due_on_raw)
+        end
+      end
+
+      def self.w52_safe_iso_batch(recs)
+        recs.map do |rec|
+          {
+            t: (__sn52_b1 = rec.created_at) && __sn52_b1.iso8601,
+            d: (__sn52_b2 = rec.due_on) && __sn52_b2.iso8601,
+            d2: rec.due_on&.iso8601,
+          }
+        end
+      end
+
+      def self.w52_safe_iso_ts(rec)
+        (__sn52_1 = rec.created_at) && __sn52_1.iso8601
+      end
+
+      def self.w52_safe_iso_date(rec)
+        (__sn52_2 = rec.due_on) && __sn52_2.iso8601
+      end
+
+      def self.w52_direct_safe_iso_date(rec)
+        rec.due_on&.iso8601
+      end
+
+      def self.w52_case_str(k)
+        case k
+        when "id"
+          1
+        when "body"
+          2
+        when "created_at", "updated_at"
+          3
+        when "due_on"
+          4
+        when "slug"
+          5
+        else
+          -1
+        end
+      end
     end
   RUBY
 
@@ -3438,6 +3512,90 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
     assert_true($?.success?, "W51 --yjit MemoIvarReader prune fixture compiles: #{stats_out}")
     assert_true(stats_out.include?("yjit:unreachable"), "W51 --yjit prunes dead initialize/helper not called by non-memo roots: #{stats_out}")
   end
+
+  # ── Wave 52: v59 MemoIvarReader patterns, lowered safe-nav &.iso8601, O(1) String case, Current/SafeString/split_join_clauses ──
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture::W52Model.instance_method(:body)), "W52 guarded_ivar_reader with .include? promoted to NativeKernelMethod")
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture::W52Model.instance_method(:created_at)), "W52 timestamp_ivar_reader with nil-guard + .include? promoted to NativeKernelMethod")
+  assert_eq(nil, RubyVM::InstructionSequence.of(W35Fixture::W52Model.instance_method(:due_on)), "W52 date_ivar_reader with .include? promoted to NativeKernelMethod")
+  m52 = W35Fixture::W52Model.new(1, "hello", "2026-12-25 04:05:06.789000", "2026-12-31")
+  assert_eq("hello", m52.body, "W52 guarded body reader")
+  assert_eq([{ t: "2026-12-25T04:05:06Z", d: "2026-12-31", d2: "2026-12-31" }], W35Fixture.w52_safe_iso_batch([m52]), "W52 safe-nav iso8601 batch fastpath")
+  assert_eq(nil, m52.instance_variable_get(:@__t_created_at), "W52 safe-nav ts.iso8601 avoided Time allocation")
+  assert_eq("2026-12-25T04:05:06Z", W35Fixture.w52_safe_iso_ts(m52), "W52 lowered safe-nav ts.iso8601 fastpath")
+  assert_eq("2026-12-31", W35Fixture.w52_safe_iso_date(m52), "W52 lowered safe-nav date.iso8601 fastpath")
+  assert_eq("2026-12-31", W35Fixture.w52_direct_safe_iso_date(m52), "W52 direct &.iso8601 fastpath")
+  m52_nil = W35Fixture::W52Model.new(2, "hi", nil, nil)
+  assert_eq(nil, m52_nil.created_at, "W52 timestamp reader nil raw -> nil")
+  assert_eq(nil, m52_nil.due_on, "W52 date reader nil raw -> nil")
+  assert_eq([{ t: nil, d: nil, d2: nil }], W35Fixture.w52_safe_iso_batch([m52_nil]), "W52 safe-nav iso8601 batch nil -> nil")
+  assert_eq(nil, W35Fixture.w52_safe_iso_ts(m52_nil), "W52 lowered safe-nav ts.iso8601 nil -> nil")
+  assert_eq(nil, W35Fixture.w52_safe_iso_date(m52_nil), "W52 lowered safe-nav date.iso8601 nil -> nil")
+  assert_eq(nil, W35Fixture.w52_direct_safe_iso_date(m52_nil), "W52 direct &.iso8601 nil -> nil")
+  m52_unl = W35Fixture::W52Model.new(3, "x", "2026-12-25 04:05:06", "2026-12-31", unloaded: { body: true, created_at: true, due_on: true }.freeze)
+  assert_raises(ActiveModel::MissingAttributeError, "W52 guarded body raises on unloaded Hash") { m52_unl.body }
+  assert_raises(ActiveModel::MissingAttributeError, "W52 safe-nav ts raises on unloaded Hash") { W35Fixture.w52_safe_iso_batch([m52_unl]) }
+  assert_raises(ActiveModel::MissingAttributeError, "W52 safe-nav date raises on unloaded Hash") { W35Fixture.w52_safe_iso_date(m52_unl) }
+
+  # W52 O(1) String-literal case jump-table (incl. non-String / BINARY fallback)
+  assert_eq(1, W35Fixture.w52_case_str("id"), "W52 case jump-table arm 0")
+  assert_eq(2, W35Fixture.w52_case_str("body"), "W52 case jump-table arm 1")
+  assert_eq(3, W35Fixture.w52_case_str("created_at"), "W52 case jump-table multi-lit arm a")
+  assert_eq(3, W35Fixture.w52_case_str("updated_at"), "W52 case jump-table multi-lit arm b")
+  assert_eq(5, W35Fixture.w52_case_str("slug".b), "W52 case jump-table ASCII-8BIT fallback parity")
+  assert_eq(-1, W35Fixture.w52_case_str("other"), "W52 case jump-table else arm")
+  assert_eq(-1, W35Fixture.w52_case_str(:id), "W52 case jump-table non-String else arm")
+
+  # W52 Runtime: SafeString#initialize, ActionController::Current, Relation#split_join_clauses
+  ss52_empty = ::SafeString.new
+  assert_eq("", ss52_empty.to_s, "W52 SafeString.new empty")
+  assert_eq(true, ss52_empty.html_safe?, "W52 SafeString.new html_safe?")
+  ss52_val = ::SafeString.new("<b>ok</b>")
+  assert_eq("<b>ok</b>", ss52_val.to_s, "W52 SafeString.new(str)")
+  assert_eq(true, ss52_val.html_safe?, "W52 SafeString.new(str) html_safe?")
+
+  eval(<<~'RUBY', TOPLEVEL_BINDING, "thread_state.rb", 1)
+    module ::ActionController
+      module Current
+        def self.request; @__fb_curr = true; Thread.current[:ac_current_request]; end
+        def self.request=(v); @__fb_curr = true; Thread.current[:ac_current_request] = v; end
+        def self.controller; @__fb_curr = true; Thread.current[:ac_current_controller]; end
+        def self.controller=(v); @__fb_curr = true; Thread.current[:ac_current_controller] = v; Thread.current[:ac_broadcast_view_state] = nil; end
+      end
+    end
+  RUBY
+  eval(<<~'RUBY', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+    module ::ActiveRecord
+      class Relation
+        def split_join_clauses(frag)
+          @__fb_split_joins = true
+          [frag.strip]
+        end
+      end
+    end
+  RUBY
+  Rubun.activate_aot!
+  ActionController::Current.instance_variable_set(:@__fb_curr, nil)
+  Thread.current[:ac_broadcast_view_state] = :old_bcast
+  ActionController::Current.request = :req52
+  ActionController::Current.controller = :ctrl52
+  assert_eq(:req52, ActionController::Current.request, "W52 ActionController::Current.request")
+  assert_eq(:ctrl52, ActionController::Current.controller, "W52 ActionController::Current.controller")
+  assert_eq(nil, Thread.current[:ac_broadcast_view_state], "W52 Current.controller= clears ac_broadcast_view_state")
+  assert_eq(nil, ActionController::Current.instance_variable_get(:@__fb_curr), "W52 ActionController::Current bypassed Ruby")
+  ActionController::Current.request = nil
+  ActionController::Current.controller = nil
+
+  rel52 = ActiveRecord::Relation.allocate
+  assert_eq(["INNER JOIN boards ON boards.id = cards.board_id"],
+    rel52.split_join_clauses("  INNER JOIN boards ON boards.id = cards.board_id  "), "W52 split_join_clauses single join fastpath")
+  assert_eq(["INNER JOIN a ON a.id = x.a_id", "LEFT OUTER JOIN b ON b.id = a.b_id"],
+    rel52.split_join_clauses("INNER JOIN a ON a.id = x.a_id LEFT OUTER JOIN b ON b.id = a.b_id"), "W52 split_join_clauses multi join")
+  assert_eq(["INNER JOIN (SELECT * FROM t1 INNER JOIN t2 ON t1.id = t2.id) s ON s.id = x.id", "LEFT JOIN c ON c.id = x.c_id"],
+    rel52.split_join_clauses("INNER JOIN (SELECT * FROM t1 INNER JOIN t2 ON t1.id = t2.id) s ON s.id = x.id LEFT JOIN c ON c.id = x.c_id"),
+    "W52 split_join_clauses respects parens")
+  assert_eq(["INNER JOIN a ON a.id = x.a_id -- note\n"],
+    rel52.split_join_clauses("INNER JOIN a ON a.id = x.a_id -- note"), "W52 split_join_clauses appends newline on SQL comment")
+  assert_eq(nil, rel52.instance_variable_get(:@__fb_split_joins), "W52 split_join_clauses bypassed Ruby")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
