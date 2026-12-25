@@ -72,7 +72,9 @@ pub static mut rubun_id_to_i: ID = 0;
 pub static mut rubun_id_to_f: ID = 0;
 pub static mut rubun_id_to_sym: ID = 0;
 pub static mut rubun_id_to_a: ID = 0;
+pub static mut rubun_id_to_ary: ID = 0;
 pub static mut rubun_id_to_h: ID = 0;
+pub static mut rubun_id_kernel_array: ID = 0;
 pub static mut rubun_id_length: ID = 0;
 pub static mut rubun_id_size: ID = 0;
 pub static mut rubun_id_bytesize: ID = 0;
@@ -3102,7 +3104,9 @@ unsafe fn rubun_init_common(disallow_eval: c_int, sealed_builtins: c_int) {
     rubun_id_to_f = rb_intern(c"to_f".as_ptr());
     rubun_id_to_sym = rb_intern(c"to_sym".as_ptr());
     rubun_id_to_a = rb_intern(c"to_a".as_ptr());
+    rubun_id_to_ary = rb_intern(c"to_ary".as_ptr());
     rubun_id_to_h = rb_intern(c"to_h".as_ptr());
+    rubun_id_kernel_array = rb_intern(c"Array".as_ptr());
     rubun_id_length = rb_intern(c"length".as_ptr());
     rubun_id_size = rb_intern(c"size".as_ptr());
     rubun_id_bytesize = rb_intern(c"bytesize".as_ptr());
@@ -5832,4 +5836,221 @@ pub unsafe fn rubun_hash_slice50(recv: VALUE, keys: *const VALUE, n: c_int) -> V
         return out;
     }
     QUNDEF
+}
+
+// ── Wave 51: Fast Kernel#Array(x) and Data/Struct/Hash/Nil#to_h ─────────────
+
+static mut KA51_EPOCH: u64 = u64::MAX;
+static mut KA51_NIL_OK: bool = false;
+static mut KA51_ARY_OK: bool = false;
+static mut KA51_STR_OK: bool = false;
+static mut KA51_INT_OK: bool = false;
+static mut KA51_SYM_OK: bool = false;
+static mut KA51_TRUE_OK: bool = false;
+static mut KA51_FALSE_OK: bool = false;
+static mut KA51_CLS_EPOCH: u64 = u64::MAX;
+static mut KA51_CLS_CACHE: Option<std::collections::HashMap<VALUE, bool>> = None;
+
+unsafe extern "C" fn rubun_ka_owner_probe51(cls: VALUE) -> VALUE {
+    let id_im51 = rb_intern(c"instance_method".as_ptr());
+    let id_own51 = rb_intern(c"owner".as_ptr());
+    let sym = id2sym(rubun_id_kernel_array);
+    let um = rb_funcallv(cls, id_im51, 1, &sym);
+    if !nil_p(um) && rb_funcallv(um, id_own51, 0, ptr::null()) == rb_mKernel {
+        QTRUE
+    } else {
+        QFALSE
+    }
+}
+
+#[inline]
+unsafe fn ka51_self_uses_stock_kernel_array(self_val: VALUE) -> bool {
+    let cls = rb_class_of(self_val);
+    if rb_method_basic_definition_p(cls, rubun_id_kernel_array) != 0 {
+        return true;
+    }
+    let ep = rubun_const_epoch
+        .wrapping_add(1)
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_kernel_array));
+    if KA51_CLS_EPOCH != ep {
+        if let Some(m) = KA51_CLS_CACHE.as_mut() {
+            m.clear();
+        }
+        KA51_CLS_EPOCH = ep;
+    }
+    let cacheable = rubun_is_permanent_class(cls)
+        || ((rb_type_p(self_val, RUBY_T_CLASS) || rb_type_p(self_val, RUBY_T_MODULE))
+            && rubun_is_permanent_class(self_val));
+    if !cacheable {
+        return false;
+    }
+    let map = KA51_CLS_CACHE.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(&ok) = map.get(&cls) {
+        return ok;
+    }
+    let mut state: c_int = 0;
+    let res = rb_protect(rubun_ka_owner_probe51, cls, &mut state);
+    let ok = if state != 0 {
+        rb_set_errinfo(QNIL);
+        false
+    } else {
+        res == QTRUE
+    };
+    if map.len() < 1024 {
+        rubun_gc_pin_class(cls);
+        map.insert(cls, ok);
+    }
+    ok
+}
+
+#[inline]
+unsafe fn ka51_refresh_target_flags() {
+    let ep = rubun_const_epoch
+        .wrapping_add(1)
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_to_ary))
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_to_a));
+    if KA51_EPOCH == ep {
+        return;
+    }
+    KA51_NIL_OK = rb_method_basic_definition_p(rb_cNilClass, rubun_id_to_a) != 0
+        && rb_method_boundp(rb_cNilClass, rubun_id_to_ary, 0) == 0;
+    KA51_ARY_OK = rb_method_basic_definition_p(rb_cArray, rubun_id_to_ary) != 0;
+    KA51_STR_OK = rb_method_boundp(rb_cString, rubun_id_to_ary, 0) == 0
+        && rb_method_boundp(rb_cString, rubun_id_to_a, 0) == 0;
+    KA51_INT_OK = rb_method_boundp(rb_cInteger, rubun_id_to_ary, 0) == 0
+        && rb_method_boundp(rb_cInteger, rubun_id_to_a, 0) == 0;
+    KA51_SYM_OK = rb_method_boundp(rb_cSymbol, rubun_id_to_ary, 0) == 0
+        && rb_method_boundp(rb_cSymbol, rubun_id_to_a, 0) == 0;
+    KA51_TRUE_OK = rb_method_boundp(rb_cTrueClass, rubun_id_to_ary, 0) == 0
+        && rb_method_boundp(rb_cTrueClass, rubun_id_to_a, 0) == 0;
+    KA51_FALSE_OK = rb_method_boundp(rb_cFalseClass, rubun_id_to_ary, 0) == 0
+        && rb_method_boundp(rb_cFalseClass, rubun_id_to_a, 0) == 0;
+    KA51_EPOCH = ep;
+}
+
+/// Wave 51: Fast receiverless `Kernel#Array(v)` intrinsic.
+#[inline]
+pub unsafe fn rubun_kernel_array51(self_val: VALUE, v: VALUE) -> VALUE {
+    if ka51_self_uses_stock_kernel_array(self_val) {
+        ka51_refresh_target_flags();
+        if nil_p(v) && KA51_NIL_OK {
+            return rb_ary_new();
+        }
+        if exact_ary_p(v) && KA51_ARY_OK {
+            return v;
+        }
+        if (exact_str_p(v) && KA51_STR_OK)
+            || (fixnum_p(v) && KA51_INT_OK)
+            || (symbol_p(v) && KA51_SYM_OK)
+            || (v == QTRUE && KA51_TRUE_OK)
+            || (v == QFALSE && KA51_FALSE_OK)
+        {
+            return rb_ary_new_from_values(1, &v);
+        }
+    }
+    rb_funcallv(self_val, rubun_id_kernel_array, 1, &v)
+}
+
+static mut TO_H_STRUCT_EPOCH51: u64 = u64::MAX;
+static mut TO_H_STRUCT_CACHE51: Option<std::collections::HashMap<VALUE, Option<VALUE>>> = None;
+
+unsafe extern "C" fn rubun_to_h_struct_probe51(rk: VALUE) -> VALUE {
+    let id_im51 = rb_intern(c"instance_method".as_ptr());
+    let id_own51 = rb_intern(c"owner".as_ptr());
+    let id_members51 = rb_intern(c"members".as_ptr());
+    let sym = id2sym(rubun_id_to_h);
+    let um = rb_funcallv(rk, id_im51, 1, &sym);
+    if nil_p(um) {
+        return QFALSE;
+    }
+    let owner = rb_funcallv(um, id_own51, 0, ptr::null());
+    let stock_owner = owner == rb_cStruct || (!nil_p(rubun_cData_wp) && owner == rubun_cData_wp);
+    if !stock_owner {
+        return QFALSE;
+    }
+    let members = rb_funcallv(rk, id_members51, 0, ptr::null());
+    if !exact_ary_p(members) {
+        return QFALSE;
+    }
+    let n = rarray_len(members);
+    if n < 0 || n >= 32767 {
+        return QFALSE;
+    }
+    for i in 0..n {
+        if !symbol_p(rarray_aref(members, i)) {
+            return QFALSE;
+        }
+    }
+    members
+}
+
+#[inline(never)]
+unsafe fn rubun_data_struct_to_h51(recv: VALUE) -> VALUE {
+    let rk = rbasic_class(recv);
+    if rk != rb_obj_class(recv) || rk == rb_cStruct || rk == rubun_cData_wp || !rubun_is_permanent_class(rk) {
+        return rb_funcallv(recv, rubun_id_to_h, 0, ptr::null());
+    }
+    let ep = rubun_const_epoch
+        .wrapping_add(1)
+        .wrapping_mul(31)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_to_h));
+    if TO_H_STRUCT_EPOCH51 != ep {
+        if let Some(m) = TO_H_STRUCT_CACHE51.as_mut() {
+            m.clear();
+        }
+        TO_H_STRUCT_EPOCH51 = ep;
+    }
+    let map = TO_H_STRUCT_CACHE51.get_or_insert_with(std::collections::HashMap::new);
+    let members_opt = if let Some(&entry) = map.get(&rk) {
+        entry
+    } else {
+        let mut state: c_int = 0;
+        let out = rb_protect(rubun_to_h_struct_probe51, rk, &mut state);
+        let entry = if state != 0 {
+            rb_set_errinfo(QNIL);
+            None
+        } else if exact_ary_p(out) {
+            rubun_gc_pin(out);
+            Some(out)
+        } else {
+            None
+        };
+        if map.len() < 1024 {
+            rubun_gc_pin_class(rk);
+            map.insert(rk, entry);
+        }
+        entry
+    };
+    if let Some(members) = members_opt {
+        let n = rarray_len(members);
+        if rstruct_len(recv) == n {
+            let h = rb_hash_new_capa(n as c_long);
+            for i in 0..n {
+                rb_hash_aset(h, rarray_aref(members, i), rstruct_get(recv, i));
+            }
+            return h;
+        }
+    }
+    rb_funcallv(recv, rubun_id_to_h, 0, ptr::null())
+}
+
+/// Wave 51: Fast 0-arg, 0-block `.to_h` for Hash, NilClass, empty Array, Data, and Struct.
+#[inline]
+pub unsafe fn rubun_to_h0(recv: VALUE) -> VALUE {
+    if exact_hash_p(recv) && rb_method_basic_definition_p(rb_cHash, rubun_id_to_h) != 0 {
+        return recv;
+    }
+    if nil_p(recv) && rb_method_basic_definition_p(rb_cNilClass, rubun_id_to_h) != 0 {
+        return rb_hash_new();
+    }
+    if exact_ary_p(recv) && rarray_len(recv) == 0 && rb_method_basic_definition_p(rb_cArray, rubun_id_to_h) != 0 {
+        return rb_hash_new();
+    }
+    if !special_const_p(recv) && rb_type_p(recv, RUBY_T_STRUCT) {
+        return rubun_data_struct_to_h51(recv);
+    }
+    rb_funcallv(recv, rubun_id_to_h, 0, ptr::null())
 }

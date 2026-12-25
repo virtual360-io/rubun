@@ -339,26 +339,45 @@ impl<'a> Sema<'a> {
     /// `--yjit`: `patch_rt.rs` skips it at boot, hot files shard first for page locality, and
     /// `--yjit` compile mode prunes it completely before codegen.
     pub fn compute_yjit_reachability(&mut self, erb_call_names: &[String], prune_unreachable: bool) {
-        struct CallNameCollector<'s> {
-            names: &'s mut HashSet<String>,
+        // (name, forbid_singleton, fixed_argc)
+        type CallSiteKey = (String, bool, Option<usize>);
+        struct CallSiteCollector<'s> {
+            caller_is_singleton: bool,
+            sites: &'s mut HashSet<CallSiteKey>,
         }
-        impl<'pr, 's> Visit<'pr> for CallNameCollector<'s> {
+        impl<'pr, 's> Visit<'pr> for CallSiteCollector<'s> {
             fn visit_call_node(&mut self, n: &CallNode<'pr>) {
                 let nm = cid_str(&n.name());
                 if !nm.is_empty() {
-                    if !self.names.contains(nm) {
-                        self.names.insert(nm.to_string());
-                    }
-                    if nm == "new" && !self.names.contains("initialize") {
-                        self.names.insert("initialize".to_string());
+                    let is_self_recv = n.receiver().is_none()
+                        || n.receiver().map_or(false, |r| r.as_self_node().is_some());
+                    let forbid_singleton = !self.caller_is_singleton && is_self_recv;
+                    let fixed_argc = match n.arguments() {
+                        None => Some(0usize),
+                        Some(a) => {
+                            let mut cnt = 0usize;
+                            let mut exact = true;
+                            for arg in a.arguments().iter() {
+                                if arg.as_splat_node().is_some()
+                                    || arg.as_keyword_hash_node().is_some()
+                                {
+                                    exact = false;
+                                    break;
+                                }
+                                cnt += 1;
+                            }
+                            if exact { Some(cnt) } else { None }
+                        }
+                    };
+                    self.sites.insert((nm.to_string(), forbid_singleton, fixed_argc));
+                    if nm == "new" {
+                        self.sites.insert(("initialize".to_string(), true, fixed_argc));
                     }
                 }
                 if let Some(ba) = n.block().and_then(|b| b.as_block_argument_node()) {
                     if let Some(sym) = ba.expression().and_then(|e| e.as_symbol_node()) {
                         if let Ok(s) = std::str::from_utf8(sym.unescaped()) {
-                            if !self.names.contains(s) {
-                                self.names.insert(s.to_string());
-                            }
+                            self.sites.insert((s.to_string(), false, None));
                         }
                     }
                 }
@@ -376,33 +395,43 @@ impl<'a> Sema<'a> {
         }
 
         let mut queue: VecDeque<usize> = VecDeque::new();
-        let mut called_names: HashSet<String> = HashSet::new();
+        let mut seen_sites: HashSet<CallSiteKey> = HashSet::new();
+        let mut has_any_root = false;
 
         for (idx, m) in self.methods.iter_mut().enumerate() {
             if m.arity_kind == ArityKind::YarvFallback {
                 continue;
             }
-            let is_root = m.has_native_kernel
-                || (m.arity_kind == ArityKind::MemoIvarReader
-                    && (m.timestamp_ivar_reader.is_some()
-                        || m.date_ivar_reader.is_some()
-                        || m.guarded_ivar_reader
-                            .as_ref()
-                            .map_or(false, |g| !g.2 && g.3.is_some())));
-            if is_root {
+            let is_memo_root = m.arity_kind == ArityKind::MemoIvarReader
+                && (m.has_native_kernel
+                    || m.timestamp_ivar_reader.is_some()
+                    || m.date_ivar_reader.is_some()
+                    || m.guarded_ivar_reader
+                        .as_ref()
+                        .map_or(false, |g| !g.2 && g.3.is_some()));
+            if is_memo_root {
+                // Wave 51: MemoIvarReader emits standalone C and never compiles/calls its
+                // `def_node` AST via `rubun_mt`, so keep it reachable without traversing its AST.
                 m.yjit_reachable = true;
+                has_any_root = true;
+            } else if m.has_native_kernel {
+                m.yjit_reachable = true;
+                has_any_root = true;
                 queue.push_back(idx);
             }
         }
         for nm in erb_call_names {
-            if called_names.insert(nm.clone()) {
+            let key = (nm.clone(), false, None);
+            if seen_sites.insert(key) {
                 if let Some(midxs) = name_to_methods.get(nm) {
                     for &mi in midxs {
                         if !self.methods[mi].yjit_reachable
                             && !self.methods[mi].needs_cfunc_frame
                         {
                             self.methods[mi].yjit_reachable = true;
-                            queue.push_back(mi);
+                            if self.methods[mi].arity_kind != ArityKind::MemoIvarReader {
+                                queue.push_back(mi);
+                            }
                         }
                     }
                 }
@@ -414,7 +443,7 @@ impl<'a> Sema<'a> {
         // tests or helper libraries loaded alongside another bundle), keep
         // compiled methods reachable in `rubun_mt` rather than returning 0
         // patched methods under `ruby --yjit`.
-        if !prune_unreachable && queue.is_empty() {
+        if !prune_unreachable && !has_any_root && erb_call_names.is_empty() {
             for m in self.methods.iter_mut() {
                 if m.arity_kind != ArityKind::YarvFallback {
                     m.yjit_reachable = true;
@@ -424,17 +453,34 @@ impl<'a> Sema<'a> {
         }
 
         while let Some(midx) = queue.pop_front() {
-            let mut local_names: HashSet<String> = HashSet::new();
-            let mut coll = CallNameCollector { names: &mut local_names };
+            let mut local_sites: HashSet<CallSiteKey> = HashSet::new();
+            let mut coll = CallSiteCollector {
+                caller_is_singleton: self.methods[midx].is_singleton,
+                sites: &mut local_sites,
+            };
             coll.visit_def_node(&self.methods[midx].def_node);
-            for nm in local_names {
-                if called_names.insert(nm.clone()) {
-                    if let Some(midxs) = name_to_methods.get(&nm) {
+            for key in local_sites {
+                if seen_sites.insert(key.clone()) {
+                    let (ref nm, forbid_singleton, fixed_argc) = key;
+                    if let Some(midxs) = name_to_methods.get(nm) {
                         for &mi in midxs {
-                            if !self.methods[mi].yjit_reachable
-                                && !self.methods[mi].needs_cfunc_frame
-                            {
-                                self.methods[mi].yjit_reachable = true;
+                            let cand = &self.methods[mi];
+                            if cand.yjit_reachable || cand.needs_cfunc_frame {
+                                continue;
+                            }
+                            if forbid_singleton && cand.is_singleton {
+                                continue;
+                            }
+                            if let Some(argc) = fixed_argc {
+                                if cand.arity_kind == ArityKind::Fixed
+                                    && !cand.uses_keywords
+                                    && cand.fixed_arity != argc
+                                {
+                                    continue;
+                                }
+                            }
+                            self.methods[mi].yjit_reachable = true;
+                            if self.methods[mi].arity_kind != ArityKind::MemoIvarReader {
                                 queue.push_back(mi);
                             }
                         }
