@@ -1417,7 +1417,7 @@ pub unsafe fn rubun_sym_block_pass_fallback(recv: VALUE, mid: ID, sym_id: ID) ->
 
 /* Fast IC Callers 0..4 + vararg */
 
-#[inline(never)]
+#[inline]
 pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
     let rk = fast_class_of(recv);
     let ep = rubun_ic_epoch(rk, id);
@@ -1430,6 +1430,14 @@ pub unsafe fn rubun_ic_call0(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+    }
+    rubun_ic_call0_miss(ic, recv, id, rk, ep)
+}
+
+#[inline(never)]
+unsafe fn rubun_ic_call0_miss(ic: *mut RubunIC, recv: VALUE, id: ID, rk: VALUE, ep: u64) -> VALUE {
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
         if a == -5 {
             if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
                 return rstruct_get(recv, (*ic).ivar_id as isize);
@@ -1529,7 +1537,7 @@ pub unsafe fn rubun_ic_call0_slow(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALU
     rb_funcallv(recv, id, 0, ptr::null())
 }
 
-#[inline(never)]
+#[inline]
 pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VALUE {
     let rk = fast_class_of(recv);
     let ep = rubun_ic_epoch(rk, id);
@@ -1542,6 +1550,14 @@ pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VA
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+    }
+    rubun_ic_call0_public_miss(ic, recv, id, rk, ep)
+}
+
+#[inline(never)]
+unsafe fn rubun_ic_call0_public_miss(ic: *mut RubunIC, recv: VALUE, id: ID, rk: VALUE, ep: u64) -> VALUE {
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
         if a == -5 {
             if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
                 return rstruct_get(recv, (*ic).ivar_id as isize);
@@ -1626,7 +1642,7 @@ pub unsafe fn rubun_ic_call0_public_slow(ic: *mut RubunIC, recv: VALUE, id: ID) 
     rb_funcallv_public(recv, id, 0, ptr::null())
 }
 
-#[inline(never)]
+#[inline]
 pub unsafe fn rubun_ic_call1(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE) -> VALUE {
     let rk = fast_class_of(recv);
     let ep = rubun_ic_epoch(rk, id);
@@ -1639,6 +1655,14 @@ pub unsafe fn rubun_ic_call1(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE) -
         if a == -3 {
             return rubun_ivar_set_ic(&mut (*ic).ivc, recv, (*ic).ivar_id, a0);
         }
+    }
+    rubun_ic_call1_miss(ic, recv, id, a0, rk, ep)
+}
+
+#[inline(never)]
+unsafe fn rubun_ic_call1_miss(ic: *mut RubunIC, recv: VALUE, id: ID, a0: VALUE, rk: VALUE, ep: u64) -> VALUE {
+    if (*ic).klass == rk && (*ic).epoch == ep {
+        let a = (*ic).fast_arity;
         if a == -4 {
             return rb_funcallv(recv, id, 1, &a0);
         }
