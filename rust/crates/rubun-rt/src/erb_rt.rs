@@ -458,7 +458,30 @@ pub unsafe fn rubun_erb_cat_lit(dst: VALUE, lit: *const c_char, len: c_long, asc
     }
     rubun_erb_init_enc_indices();
     let dst_enc = string_encoding_index(dst);
+    let is_ascii = ascii_only != 0;
     if !rubun_erb_enc_ok(dst_enc) {
+        if dst_enc == rubun_bin_idx {
+            let old_len = rstring_len(dst);
+            let old_cr = rb_enc_coderange(dst);
+            if is_ascii {
+                rb_str_cat(dst, lit, len);
+                if old_len == 0 || old_cr == RUBY_ENC_CODERANGE_7BIT {
+                    rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+                } else if old_cr == RUBY_ENC_CODERANGE_VALID {
+                    rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_VALID);
+                }
+                return;
+            }
+            if old_len == 0
+                || old_cr == RUBY_ENC_CODERANGE_7BIT
+                || rb_enc_str_coderange(dst) as usize == RUBY_ENC_CODERANGE_7BIT
+            {
+                rb_str_cat(dst, lit, len);
+                rb_enc_associate_index(dst, rubun_utf8_idx);
+                rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_VALID);
+                return;
+            }
+        }
         let s = rb_utf8_str_new(lit, len);
         rb_str_concat(dst, s);
         return;
@@ -467,7 +490,6 @@ pub unsafe fn rubun_erb_cat_lit(dst: VALUE, lit: *const c_char, len: c_long, asc
     let old_cr = rb_enc_coderange(dst);
     // CRuby checks mutability, grows the buffer, and publishes its length in one call.
     rb_str_cat(dst, lit, len);
-    let is_ascii = ascii_only != 0;
     let new_cr = rubun_merge_coderange(
         dst,
         dst_enc,
@@ -529,12 +551,49 @@ pub unsafe fn rubun_erb_cat_str_raw(dst: VALUE, src: VALUE) -> c_int {
     }
     let dst_enc = string_encoding_index(dst);
     let src_enc = string_encoding_index(src);
-    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
-        return 0;
-    }
     let old_len = rstring_len(dst);
     let old_cr = rb_enc_coderange(dst);
     let src_cr = rb_enc_coderange(src);
+    if !rubun_erb_enc_ok(dst_enc) || !rubun_erb_enc_ok(src_enc) {
+        if dst_enc == rubun_bin_idx && rubun_erb_enc_ok(src_enc) {
+            if src_cr == RUBY_ENC_CODERANGE_7BIT {
+                rubun_erb_ensure_cap(dst, old_len, slen);
+                let sp = rstring_ptr(src);
+                ptr::copy_nonoverlapping(sp, rstring_ptr_mut(dst).offset(old_len), slen as usize);
+                rb_str_set_len(dst, (old_len + slen) as c_long);
+                if old_len == 0 || old_cr == RUBY_ENC_CODERANGE_7BIT {
+                    rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+                } else if old_cr == RUBY_ENC_CODERANGE_VALID {
+                    rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_VALID);
+                }
+                return 1;
+            }
+            if src_cr == RUBY_ENC_CODERANGE_VALID
+                && src_enc == rubun_utf8_idx
+                && (old_len == 0
+                    || old_cr == RUBY_ENC_CODERANGE_7BIT
+                    || rb_enc_str_coderange(dst) as usize == RUBY_ENC_CODERANGE_7BIT)
+            {
+                rubun_erb_ensure_cap(dst, old_len, slen);
+                let sp = rstring_ptr(src);
+                ptr::copy_nonoverlapping(sp, rstring_ptr_mut(dst).offset(old_len), slen as usize);
+                rb_str_set_len(dst, (old_len + slen) as c_long);
+                rb_enc_associate_index(dst, rubun_utf8_idx);
+                rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_VALID);
+                return 1;
+            }
+        } else if dst_enc == rubun_bin_idx && src_enc == rubun_bin_idx {
+            rubun_erb_ensure_cap(dst, old_len, slen);
+            let sp = rstring_ptr(src);
+            ptr::copy_nonoverlapping(sp, rstring_ptr_mut(dst).offset(old_len), slen as usize);
+            rb_str_set_len(dst, (old_len + slen) as c_long);
+            if src_cr == RUBY_ENC_CODERANGE_7BIT && (old_len == 0 || old_cr == RUBY_ENC_CODERANGE_7BIT) {
+                rb_enc_coderange_set(dst, RUBY_ENC_CODERANGE_7BIT);
+            }
+            return 1;
+        }
+        return 0;
+    }
     rubun_erb_ensure_cap(dst, old_len, slen);
     /* Re-read src ptr AFTER modify_expand in case dst/src shared a COW buffer */
     let sp = rstring_ptr(src);

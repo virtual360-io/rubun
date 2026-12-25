@@ -104,6 +104,8 @@ pub struct Ctx {
     pub in_lambda: bool,
     pub in_c_block: bool,
     pub in_rescue_cb: bool,
+    pub in_cold_fallback: bool,
+    pub stream_dst_io: Option<String>,
     pub prev_exc_var: Option<String>,
     pub no_block_variant: bool,
     pub in_erb: bool,
@@ -151,6 +153,7 @@ pub struct Codegen<'a> {
     pub main_externs: BTreeSet<String>,
     pub active_parts: Vec<String>,
     pub patch_entries: Vec<PatchEntry>,
+    pub const_path_pool: HashMap<(usize, Vec<String>, bool, String), (String, String)>,
 }
 
 impl<'a> Codegen<'a> {
@@ -229,6 +232,7 @@ impl<'a> Codegen<'a> {
             main_externs: BTreeSet::new(),
             active_parts: Vec::new(),
             patch_entries: Vec::new(),
+            const_path_pool: HashMap::new(),
         }
     }
 
@@ -590,6 +594,8 @@ impl<'a> Codegen<'a> {
             in_lambda: false,
             in_c_block: false,
             in_rescue_cb: false,
+            in_cold_fallback: false,
+            stream_dst_io: None,
             prev_exc_var: None,
             no_block_variant: false,
             in_erb: false,
@@ -690,6 +696,8 @@ impl<'a> Codegen<'a> {
             in_lambda: false,
             in_c_block: false,
             in_rescue_cb: false,
+            in_cold_fallback: false,
+            stream_dst_io: None,
             prev_exc_var: None,
             no_block_variant: false,
             in_erb: true,
@@ -1628,6 +1636,46 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
+        } else if let Some(cw) = node.as_constant_write_node() {
+            let mut cls_nest = nesting.to_vec();
+            cls_nest.push(cid_string(cw.name()));
+            self.maybe_patch_walk_struct_or_data_block(file_id, &cw.value(), &cls_nest, ctx);
+        } else if let Some(cpw) = node.as_constant_path_write_node() {
+            if let Some(cp) = resolve_const_path_str(nesting, &cpw.target().as_node()) {
+                let cls_nest: Vec<String> = cp.split("::").map(|s| s.to_string()).collect();
+                self.maybe_patch_walk_struct_or_data_block(file_id, &cpw.value(), &cls_nest, ctx);
+            }
+        }
+    }
+
+    fn maybe_patch_walk_struct_or_data_block(
+        &mut self,
+        file_id: usize,
+        rhs: &Node<'a>,
+        cls_nest: &[String],
+        ctx: &mut Ctx,
+    ) {
+        let Some(c) = rhs.as_call_node() else {
+            return;
+        };
+        let nm = cid_str(&c.name());
+        let Some(recv) = c.receiver() else {
+            return;
+        };
+        let Some(cp) = resolve_const_path_str(&[], &recv) else {
+            return;
+        };
+        if !((cp == "Data" && nm == "define") || (cp == "Struct" && nm == "new")) {
+            return;
+        }
+        let Some(blk) = c.block().and_then(|b| b.as_block_node()) else {
+            return;
+        };
+        if blk.parameters().is_some() {
+            return;
+        }
+        if let Some(body) = blk.body() {
+            self.emit_patch_walk(file_id, &body, cls_nest, false, Visibility::Public, ctx);
         }
     }
 
@@ -2107,6 +2155,9 @@ impl<'a> Codegen<'a> {
         let unboxed_int_fn = info.unboxed_int_fn;
         let has_nokw_fast_entry = info.has_nokw_fast_entry;
         let has_kwfast_entry = info.has_kwfast_entry;
+        let has_into_companion = info.has_into_companion;
+        let view_buf_var = info.view_buf_var.clone();
+        let view_buf_est_cap = info.view_buf_est_cap;
         let kwfast_req_pos = info.kwfast_req_pos;
         let kwfast_opt_pos = info.kwfast_opt_pos;
         let kwfast_kw_names = info.kwfast_kw_names.clone();
@@ -2201,6 +2252,8 @@ impl<'a> Codegen<'a> {
             in_lambda: false,
             in_c_block: false,
             in_rescue_cb: false,
+            in_cold_fallback: false,
+            stream_dst_io: None,
             prev_exc_var: None,
             no_block_variant: false,
             in_erb: false,
@@ -2270,7 +2323,68 @@ impl<'a> Codegen<'a> {
             && !has_rescue
             && !unboxed_int_fn;
 
-        if forward_vararg_to_kwfast {
+        // Wave 58-2: When a Fixed positional method has an `_into` auto-streaming companion,
+        // emit the body ONCE in `<c_name>_into(self_val, __rubun_dst_io, ...)` and make
+        // `<c_name>` a tiny 3-line wrapper so callers doing `io << m(...)` stream zero-copy!
+        let emit_fixed_into_companion = has_into_companion
+            && fixed_sig
+            && !uses_keywords
+            && !has_rescue
+            && !unboxed_int_fn
+            && !forward_vararg_to_kwfast;
+        if emit_fixed_into_companion {
+            let into_name = format!("{}_into", c_name);
+            let buf_cap = view_buf_est_cap.saturating_mul(2).clamp(256, 16384);
+            let id_new = self.intern_id("new");
+            let mut into_sig = vec!["self_val: VALUE".to_string(), "__rubun_dst_io: VALUE".to_string()];
+            let mut call_args = vec!["self_val".to_string(), "_dst_io".to_string()];
+            for i in 0..req_count {
+                into_sig.push(format!("p_{}: VALUE", i));
+                call_args.push(format!("p_{}", i));
+            }
+            let into_hdr = format!(
+                "\n#[no_mangle]\npub unsafe extern \"C\" fn {}({}) -> VALUE {{\n",
+                into_name,
+                into_sig.join(", ")
+            );
+            mctx.stream_dst_io = view_buf_var.clone();
+            if may_clobber_backref {
+                mctx.out.push_str("    let _rubun_backref_guard = RubunBackrefGuard::save();\n");
+            }
+            for lv in &non_captured_locals {
+                let _ = writeln!(mctx.out, "    let mut {}: VALUE = QNIL;", Self::rs_ident(lv));
+            }
+            if !captured_map.is_empty() {
+                let _ = writeln!(
+                    mctx.out,
+                    "    let rubun_env: VALUE = rubun_env_new({}, self_val);",
+                    captured_map.len() + 1
+                );
+            }
+            if let Some(ref p) = params {
+                for (i, r) in p.requireds().iter().enumerate() {
+                    if let Some(rp) = r.as_required_parameter_node() {
+                        let w = self.emit_lvar_write(&mctx, cid_str(&rp.name()), &format!("p_{}", i));
+                        let _ = writeln!(mctx.out, "    {};", w);
+                    }
+                }
+            }
+            let res = match node.body() {
+                Some(b) => self.emit_expr(&mut mctx, &b),
+                None => "QNIL".to_string(),
+            };
+            let _ = writeln!(mctx.out, "    {}\n}}", res);
+            self.part_defs[part].push_str(&into_hdr);
+            self.part_defs[part].push_str(&mctx.out);
+            let mut wrap = String::new();
+            let _ = writeln!(
+                wrap,
+                "    let _dst_io: VALUE = if rb_method_basic_definition_p(rb_singleton_class(rb_cString), {id_new}) != 0 {{ rb_str_buf_new({buf_cap} as c_long) }} else {{ rb_funcallv(rb_cString, {id_new}, 0, core::ptr::null()) }};"
+            );
+            let _ = writeln!(wrap, "    {}({})\n}}", into_name, call_args.join(", "));
+            self.part_defs[part].push_str(&header);
+            self.part_defs[part].push_str(&wrap);
+        } else if forward_vararg_to_kwfast {
             let p = params.as_ref().unwrap();
             let kwfast_name = format!("{}_kwfast", c_name);
             let opt_count = p.optionals().len();
@@ -2450,14 +2564,22 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(mctx.out, "    {}\n}}", res);
         }
 
-        self.part_defs[part].push_str(&header);
-        self.part_defs[part].push_str(&mctx.out);
+        if !emit_fixed_into_companion {
+            self.part_defs[part].push_str(&header);
+            self.part_defs[part].push_str(&mctx.out);
+        }
 
-        // Wave 48-2: Emit zero-Hash static `_kwfast` companion for devirtualized keyword calls.
+        // Wave 48-2 + Wave 58-2: Emit zero-Hash static `_kwfast` companion (and `_kwfast_into`
+        // auto-streaming body when eligible, with `_kwfast` forwarding to `_kwfast_into`!).
         if has_kwfast_entry {
             let kwfast_name = format!("{}_kwfast", c_name);
+            let kwfast_into_name = format!("{}_kwfast_into", c_name);
+            let emit_kw_into = has_into_companion && !kwfast_has_kwrest;
             let total_pos = kwfast_req_pos + kwfast_opt_pos;
             let mut sig_parts = vec!["self_val: VALUE".to_string()];
+            if emit_kw_into {
+                sig_parts.push("__rubun_dst_io: VALUE".to_string());
+            }
             for i in 0..total_pos {
                 sig_parts.push(format!("p_{}: VALUE", i));
             }
@@ -2466,7 +2588,7 @@ impl<'a> Codegen<'a> {
             }
             let kwf_hdr = format!(
                 "\n#[no_mangle]\npub unsafe extern \"C\" fn {}({}) -> VALUE {{\n",
-                kwfast_name,
+                if emit_kw_into { &kwfast_into_name } else { &kwfast_name },
                 sig_parts.join(", ")
             );
             let mut kctx = Ctx {
@@ -2493,6 +2615,8 @@ impl<'a> Codegen<'a> {
                 in_lambda: false,
                 in_c_block: false,
                 in_rescue_cb: false,
+                in_cold_fallback: false,
+                stream_dst_io: if emit_kw_into { view_buf_var.clone() } else { None },
                 prev_exc_var: None,
                 no_block_variant: false,
                 in_erb: false,
@@ -2580,6 +2704,28 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(kctx.out, "    {}\n}}", kres);
             self.part_defs[part].push_str(&kwf_hdr);
             self.part_defs[part].push_str(&kctx.out);
+            if emit_kw_into {
+                let buf_cap = view_buf_est_cap.saturating_mul(2).clamp(256, 16384);
+                let id_new = self.intern_id("new");
+                let mut w_sig = vec!["self_val: VALUE".to_string()];
+                let mut w_call = vec!["self_val".to_string(), "_dst_io".to_string()];
+                for i in 0..total_pos {
+                    w_sig.push(format!("p_{}: VALUE", i));
+                    w_call.push(format!("p_{}", i));
+                }
+                for i in 0..kwfast_kw_names.len() {
+                    w_sig.push(format!("k_{}: VALUE", i));
+                    w_call.push(format!("k_{}", i));
+                }
+                let _ = writeln!(
+                    self.part_defs[part],
+                    "\n#[no_mangle]\npub unsafe extern \"C\" fn {}({}) -> VALUE {{\n    let _dst_io: VALUE = if rb_method_basic_definition_p(rb_singleton_class(rb_cString), {id_new}) != 0 {{ rb_str_buf_new({buf_cap} as c_long) }} else {{ rb_funcallv(rb_cString, {id_new}, 0, core::ptr::null()) }};\n    {}({})\n}}",
+                    kwfast_name,
+                    w_sig.join(", "),
+                    kwfast_into_name,
+                    w_call.join(", ")
+                );
+            }
         }
 
         if has_nokw_fast_entry {
@@ -2637,6 +2783,8 @@ impl<'a> Codegen<'a> {
                 in_lambda: false,
                 in_c_block: false,
                 in_rescue_cb: false,
+                in_cold_fallback: false,
+                stream_dst_io: None,
                 prev_exc_var: None,
                 no_block_variant: false,
                 in_erb: false,
@@ -2783,6 +2931,8 @@ impl<'a> Codegen<'a> {
             in_lambda: false,
             in_c_block: false,
             in_rescue_cb: false,
+            in_cold_fallback: false,
+            stream_dst_io: None,
             prev_exc_var: None,
             no_block_variant: true,
             in_erb: false,

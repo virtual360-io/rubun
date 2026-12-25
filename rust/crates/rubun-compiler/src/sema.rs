@@ -94,11 +94,13 @@ pub struct MethodInfo<'a> {
     pub view_stream_count: usize,
     pub view_buf_est_cap: usize,
     pub view_buf_var: Option<String>,
+    pub has_into_companion: bool,
     pub yjit_reachable: bool,
     pub needs_cfunc_frame: bool,
     pub flat_ast_nodes: usize,
     pub flat_ivar_writes: usize,
     pub flat_branch_arms: usize,
+    pub total_branch_arms: usize,
 }
 
 pub struct AttrInfo {
@@ -668,6 +670,7 @@ impl<'a> Sema<'a> {
                     continue;
                 }
                 if !has_loop
+                    && !(self.methods[idx].flat_ivar_writes >= 25 && self.methods[idx].view_stream_count < 3)
                     && (self.methods[idx].has_data_new_kw
                         || (!self.methods[idx].uses_keywords
                             && native_ops >= 22
@@ -1443,10 +1446,77 @@ impl<'a> Sema<'a> {
             }
         } else if let Some(cw) = node.as_constant_write_node() {
             self.maybe_collect_struct_members(&cw.value());
+            let mut cls_nest = nesting.to_vec();
+            cls_nest.push(cid_string(cw.name()));
+            self.maybe_walk_struct_or_data_block(
+                file_id,
+                &cw.value(),
+                &cls_nest,
+                lexical_nesting,
+                conditional,
+            );
         } else if let Some(cpw) = node.as_constant_path_write_node() {
             self.maybe_collect_struct_members(&cpw.value());
+            if let Some(cp) = resolve_const_path_str(nesting, &cpw.target().as_node()) {
+                let cls_nest: Vec<String> = cp.split("::").map(|s| s.to_string()).collect();
+                self.maybe_walk_struct_or_data_block(
+                    file_id,
+                    &cpw.value(),
+                    &cls_nest,
+                    lexical_nesting,
+                    conditional,
+                );
+            }
         } else if let Some(dn) = node.as_def_node() {
             self.register_method(file_id, dn, nesting, lexical_nesting, in_sclass, vis, conditional);
+        }
+    }
+
+    /// Wave 58-1: Walk `Foo = Data.define(...) do ... end` and `Foo = Struct.new(...) do ... end`
+    /// block bodies so value-object instance/class methods compile to AOT. Inside a block passed
+    /// to `Data.define`/`Struct.new`, Ruby's `Module.nesting` stays the enclosing `lexical_nesting`.
+    fn maybe_walk_struct_or_data_block(
+        &mut self,
+        file_id: usize,
+        rhs: &Node<'a>,
+        cls_nest: &[String],
+        lexical_nesting: &[String],
+        conditional: bool,
+    ) {
+        // Only patch-bundle modes walk `Data.define(...) do ... end` / `Struct.new(...) do ... end`
+        // via `emit_patch_walk`; standalone/bundle modes evaluate the block dynamically at runtime.
+        if !self.abi_cost_model {
+            return;
+        }
+        let Some(c) = rhs.as_call_node() else {
+            return;
+        };
+        let nm = cid_str(&c.name());
+        let Some(recv) = c.receiver() else {
+            return;
+        };
+        let Some(cp) = resolve_const_path_str(&[], &recv) else {
+            return;
+        };
+        if !((cp == "Data" && nm == "define") || (cp == "Struct" && nm == "new")) {
+            return;
+        }
+        let Some(blk) = c.block().and_then(|b| b.as_block_node()) else {
+            return;
+        };
+        if blk.parameters().is_some() {
+            return;
+        }
+        if let Some(body) = blk.body() {
+            self.walk_top(
+                file_id,
+                &body,
+                cls_nest,
+                lexical_nesting,
+                false,
+                Visibility::Public,
+                conditional,
+            );
         }
     }
 
@@ -1634,11 +1704,13 @@ impl<'a> Sema<'a> {
             view_stream_count: 0,
             view_buf_est_cap: 0,
             view_buf_var: None,
+            has_into_companion: false,
             yjit_reachable: false,
             needs_cfunc_frame: false,
             flat_ast_nodes: 0,
             flat_ivar_writes: 0,
             flat_branch_arms: 0,
+            total_branch_arms: 0,
         };
 
         analyze_method_body(&mut info, exotic_receiver, self.abi_cost_model);
@@ -1834,13 +1906,16 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             if let Some(stmts) = body.as_statements_node() {
                 let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
                 if nodes.len() >= 2 {
-                    if let (Some(lvw), Some(lvr)) = (
-                        nodes[0].as_local_variable_write_node(),
-                        nodes[nodes.len() - 1].as_local_variable_read_node(),
-                    ) {
-                        let nm = cid_str(&lvw.name());
-                        if nm == cid_str(&lvr.name()) {
-                            let is_str_new = lvw.value().as_call_node().map_or(false, |c| {
+                    if let Some(lvr) = nodes[nodes.len() - 1].as_local_variable_read_node() {
+                        let nm = cid_str(&lvr.name());
+                        let is_str_new_for = |n: &Node<'_>| -> bool {
+                            let Some(lvw) = n.as_local_variable_write_node() else {
+                                return false;
+                            };
+                            if cid_str(&lvw.name()) != nm {
+                                return false;
+                            }
+                            lvw.value().as_call_node().map_or(false, |c| {
                                 cid_str(&c.name()) == "new"
                                     && c.arguments().is_none()
                                     && c.block().is_none()
@@ -1852,10 +1927,10 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
                                                     && cp.name().map_or(false, |n| cid_str(&n) == "String")
                                             })
                                     })
-                            });
-                            if is_str_new {
-                                info.view_buf_var = Some(nm.to_string());
-                            }
+                            })
+                        };
+                        if nodes[..nodes.len() - 1].iter().any(is_str_new_for) {
+                            info.view_buf_var = Some(nm.to_string());
                         }
                     }
                 }
@@ -1930,14 +2005,19 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             Some("abi_cost:rescue_setjmp")
         } else if info.uses_super || info.uses_yield {
             Some("abi_cost:super_or_yield")
-        } else if !info.has_inlined_loop
-            && !info.has_native_kernel
-            && info.view_stream_count < 3
-            && (info.flat_branch_arms >= 40
-                || (info.flat_ivar_writes >= 35 && info.flat_ast_nodes >= 180))
+        } else if info.view_stream_count < 3
+            && !info.has_data_new_kw
+            && !info.has_fused_to_h
+            && (info.total_branch_arms >= 60
+                || (!info.has_inlined_loop
+                    && !info.has_native_kernel
+                    && (info.flat_branch_arms >= 40
+                        || (info.flat_ivar_writes >= 35 && info.flat_ast_nodes >= 180)
+                        || (info.uses_keywords && info.flat_ast_nodes >= 250))))
         {
-            // Wave 49-4b: Skip huge loop-free flat dispatch / cold mass-assignment methods
-            // so generated .text stays small for CPU L1i/iTLB and YJIT compiles them lazily if hot.
+            // Wave 49-4b + Wave 58-4d: Skip huge flat dispatch / cold mass-assignment / giant
+            // switch methods so generated .text stays compact for CPU L1i/iTLB while YJIT
+            // compiles any hot ones lazily.
             Some("abi_cost:cold_flat_dispatch")
         } else {
             None
@@ -2050,6 +2130,189 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
     } else {
         info.arity_kind = ArityKind::Vararg;
     }
+
+    // Wave 58-2: Generic `*_into` auto-streaming companion synthesis.
+    // Any buffer-returning AOT method (`buf = String.new; buf << ...; buf`) whose buffer is
+    // strictly append-only gets a zero-copy `*_into(dst_io, ...)` companion entry so callers
+    // doing `outer_io << Target.m(...)` stream straight into `outer_io` with zero extra copies.
+    if let Some(ref buf_var) = info.view_buf_var {
+        if info.view_stream_count >= 3
+            && !info.has_rescue
+            && !info.uses_super
+            && !info.uses_yield
+            && !info.has_block_param
+            && !info.needs_cfunc_frame
+            && !info.ambiguous
+            && !info.conditional
+            && !info.owner_path.is_empty()
+            && !info.unboxed_int_fn
+            && ((info.arity_kind == ArityKind::Fixed && !info.uses_keywords)
+                || (info.has_kwfast_entry && !info.kwfast_has_kwrest))
+        {
+            if let Some(body) = node.body() {
+                if is_append_only_view_buf(&body, buf_var) {
+                    info.has_into_companion = true;
+                }
+            }
+        }
+    }
+}
+
+/// Checks that `buf_var` in a `[guards...]; buf = String.new; ...; buf` method body is strictly
+/// append-only:
+/// - Statements before `buf = String.new` never touch `buf_var`, and any `return` before
+///   `buf = String.new` only returns `""` (provably zero writes to `dst_io`!).
+/// - Statements after `buf = String.new` only use `buf_var` as receiver of `<<`/`concat`,
+///   arg 0 of `*_into(...)`, or `return buf_var`, and the final expression is `buf_var`.
+fn is_append_only_view_buf(body: &Node<'_>, buf_var: &str) -> bool {
+    let Some(stmts) = body.as_statements_node() else {
+        return false;
+    };
+    let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
+    if nodes.len() < 2 {
+        return false;
+    }
+    let Some(init_idx) = nodes[..nodes.len() - 1].iter().position(|n| {
+        n.as_local_variable_write_node().map_or(false, |lvw| {
+            cid_str(&lvw.name()) == buf_var
+                && lvw.value().as_call_node().map_or(false, |c| {
+                    cid_str(&c.name()) == "new"
+                        && c.arguments().is_none()
+                        && c.block().is_none()
+                        && c.receiver().map_or(false, |r| {
+                            r.as_constant_read_node()
+                                .map_or(false, |cr| cid_str(&cr.name()) == "String")
+                                || r.as_constant_path_node().map_or(false, |cp| {
+                                    cp.parent().is_none()
+                                        && cp.name().map_or(false, |nm| cid_str(&nm) == "String")
+                                })
+                        })
+                })
+        })
+    }) else {
+        return false;
+    };
+    struct BufUseChecker<'b> {
+        buf_var: &'b str,
+        before_init: bool,
+        ok: bool,
+    }
+    impl<'b, 'pr> Visit<'pr> for BufUseChecker<'b> {
+        fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if cid_str(&n.name()) == self.buf_var {
+                self.ok = false;
+            }
+        }
+        fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.buf_var {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_write_node(self, n);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.buf_var {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, n);
+        }
+        fn visit_local_variable_or_write_node(&mut self, n: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.buf_var {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, n);
+        }
+        fn visit_local_variable_and_write_node(&mut self, n: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            if cid_str(&n.name()) == self.buf_var {
+                self.ok = false;
+                return;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, n);
+        }
+        fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            if cid_str(&n.name()) == self.buf_var {
+                self.ok = false;
+            }
+        }
+        fn visit_return_node(&mut self, n: &ruby_prism::ReturnNode<'pr>) {
+            if !self.ok {
+                return;
+            }
+            let Some(args) = n.arguments() else {
+                self.ok = false;
+                return;
+            };
+            let list: Vec<Node<'pr>> = args.arguments().iter().collect();
+            if list.len() != 1 {
+                self.ok = false;
+                return;
+            }
+            if !self.before_init {
+                if let Some(lvr) = list[0].as_local_variable_read_node() {
+                    if cid_str(&lvr.name()) == self.buf_var {
+                        return;
+                    }
+                }
+            } else if let Some((sn, _)) = unwrap_str_lit(&list[0]) {
+                if sn.unescaped().is_empty() {
+                    return;
+                }
+            }
+            self.ok = false;
+        }
+        fn visit_call_node(&mut self, n: &CallNode<'pr>) {
+            if !self.ok {
+                return;
+            }
+            if !self.before_init {
+                let cname = cid_str(&n.name());
+                if matches!(cname, "<<" | "concat") && n.block().is_none() && !n.is_safe_navigation() {
+                    if let Some(recv) = n.receiver().and_then(|r| r.as_local_variable_read_node()) {
+                        if cid_str(&recv.name()) == self.buf_var {
+                            if let Some(args) = n.arguments() {
+                                self.visit(&args.as_node());
+                            }
+                            return;
+                        }
+                    }
+                }
+                if cname.ends_with("_into") && n.block().is_none() && !n.is_safe_navigation() {
+                    if let Some(args) = n.arguments() {
+                        let arg_list: Vec<Node<'pr>> = args.arguments().iter().collect();
+                        if let Some(first_lv) = arg_list.first().and_then(|a| a.as_local_variable_read_node()) {
+                            if cid_str(&first_lv.name()) == self.buf_var {
+                                if let Some(r) = n.receiver() {
+                                    self.visit(&r);
+                                }
+                                for a in &arg_list[1..] {
+                                    self.visit(a);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ruby_prism::visit_call_node(self, n);
+        }
+    }
+    let mut checker = BufUseChecker { buf_var, before_init: true, ok: true };
+    for stmt in &nodes[..init_idx] {
+        checker.visit(stmt);
+        if !checker.ok {
+            return false;
+        }
+    }
+    checker.before_init = false;
+    for stmt in &nodes[init_idx + 1..nodes.len() - 1] {
+        checker.visit(stmt);
+        if !checker.ok {
+            return false;
+        }
+    }
+    checker.ok
 }
 
 // Ruby supplies a CFUNC's source line from its caller. A callback inspecting
@@ -2099,12 +2362,15 @@ fn scan_body<'a>(
 
     impl<'pr, 'm> Visit<'pr> for BodyScanner<'m, 'pr> {
         fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            let is_branch = node.as_if_node().is_some()
+                || node.as_unless_node().is_some()
+                || node.as_when_node().is_some();
+            if is_branch {
+                self.info.total_branch_arms += 1;
+            }
             if self.loop_depth == 0 {
                 self.info.flat_ast_nodes += 1;
-                if node.as_if_node().is_some()
-                    || node.as_unless_node().is_some()
-                    || node.as_when_node().is_some()
-                {
+                if is_branch {
                     self.info.flat_branch_arms += 1;
                 } else if node.as_instance_variable_write_node().is_some() {
                     self.info.flat_ivar_writes += 1;
@@ -2234,10 +2500,10 @@ fn scan_body<'a>(
             ruby_prism::visit_return_node(self, n);
         }
         fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), false);
         }
         fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_write_node(self, n);
             }
@@ -2246,25 +2512,25 @@ fn scan_body<'a>(
             &mut self,
             n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
         ) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_operator_write_node(self, n);
             }
         }
         fn visit_local_variable_or_write_node(&mut self, n: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_or_write_node(self, n);
             }
         }
         fn visit_local_variable_and_write_node(&mut self, n: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_and_write_node(self, n);
             }
         }
         fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
         }
         fn visit_defined_node(&mut self, n: &ruby_prism::DefinedNode<'pr>) {
             if self.fallback.is_some() {
@@ -2351,6 +2617,7 @@ fn scan_body<'a>(
                         return;
                     }
                 }
+                let empty_inl = HashSet::new();
                 self.fallback = scan_block(
                     self.info,
                     &blk,
@@ -2358,7 +2625,9 @@ fn scan_body<'a>(
                     self.loop_depth + 1,
                     self.in_non_inlined_block,
                     false,
+                    false,
                     self.outer_c_block_locals,
+                    &empty_inl,
                     self.same_fn_block_locals,
                 );
                 return;
@@ -2506,12 +2775,24 @@ fn scan_body<'a>(
                         return;
                     }
                 }
-                let (next_c_outer, next_same_fn) = if inlined {
-                    (self.outer_c_block_locals.clone(), self.same_fn_block_locals.clone())
+                let is_proc_call = matches!(cid_str(&n.name()), "proc" | "lambda")
+                    && n.arguments().is_none()
+                    && match n.receiver() {
+                        None => true,
+                        Some(r) => r
+                            .as_constant_read_node()
+                            .map_or(false, |cr| cid_str(&cr.name()) == "Kernel"),
+                    };
+                let (next_c_outer, next_inl_outer, next_same_fn) = if inlined {
+                    (
+                        self.outer_c_block_locals.clone(),
+                        HashSet::new(),
+                        self.same_fn_block_locals.clone(),
+                    )
                 } else {
-                    let mut c_out = self.outer_c_block_locals.clone();
-                    c_out.extend(self.same_fn_block_locals.iter().cloned());
-                    (c_out, HashSet::new())
+                    let mut inl_out = HashSet::new();
+                    inl_out.extend(self.same_fn_block_locals.iter().cloned());
+                    (self.outer_c_block_locals.clone(), inl_out, HashSet::new())
                 };
                 self.fallback = scan_block(
                     self.info,
@@ -2520,7 +2801,9 @@ fn scan_body<'a>(
                     self.loop_depth + if inlined { 1 } else { 0 },
                     self.in_non_inlined_block || !inlined,
                     is_lam_call,
+                    is_lam_call || is_proc_call,
                     &next_c_outer,
+                    &next_inl_outer,
                     &next_same_fn,
                 );
                 return;
@@ -2535,14 +2818,14 @@ fn scan_body<'a>(
             if self.loop_depth > 0 {
                 self.info.non_inlined_blocks_in_loop += 1;
             }
-            let mut c_out = self.outer_c_block_locals.clone();
-            c_out.extend(self.same_fn_block_locals.iter().cloned());
+            let inl_out = self.same_fn_block_locals.clone();
             self.fallback = scan_lambda(
                 self.info,
                 n,
                 self.block_depth + 1,
                 self.loop_depth,
-                &c_out,
+                self.outer_c_block_locals,
+                &inl_out,
             );
         }
         fn visit_multi_target_node(&mut self, n: &ruby_prism::MultiTargetNode<'pr>) {
@@ -2568,7 +2851,7 @@ fn scan_body<'a>(
     }
 
     impl<'m, 'a> BodyScanner<'m, 'a> {
-        fn check_lvar(&mut self, name: &str) {
+        fn check_lvar(&mut self, name: &str, _is_write: bool) {
             if self.fallback.is_some() {
                 return;
             }
@@ -2608,12 +2891,17 @@ fn validate_block_params(bp: Option<Node<'_>>) -> Option<String> {
     let Some(bp) = bp else { return None };
     if let Some(bparams) = bp.as_block_parameters_node() {
         if let Some(p) = bparams.parameters() {
-            if !p.posts().is_empty()
-                || !p.keywords().is_empty()
-                || p.keyword_rest().is_some()
-                || p.block().is_some()
-            {
+            if !p.posts().is_empty() || !p.keywords().is_empty() || p.block().is_some() {
                 return Some("complex_block_params".to_string());
+            }
+            // Wave 58-3: Allow `**kwrest` (e.g. `->(filter, **extra)`) when no `*rest`/optionals/named kws.
+            if let Some(kwr) = p.keyword_rest() {
+                if kwr.as_keyword_rest_parameter_node().is_none()
+                    || p.rest().is_some()
+                    || !p.optionals().is_empty()
+                {
+                    return Some("complex_block_params".to_string());
+                }
             }
             if p.requireds()
                 .iter()
@@ -2630,6 +2918,7 @@ fn validate_block_params(bp: Option<Node<'_>>) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_block<'a>(
     info: &mut MethodInfo<'a>,
     bnode: &BlockNode<'a>,
@@ -2637,7 +2926,9 @@ fn scan_block<'a>(
     loop_depth: usize,
     non_inlined: bool,
     is_lambda: bool,
+    in_escaping_closure: bool,
     outer_c_block_locals: &HashSet<String>,
+    outer_inlined_locals: &HashSet<String>,
     same_fn_block_locals: &HashSet<String>,
 ) -> Option<String> {
     if let Some(fb) = validate_block_params(bnode.parameters()) {
@@ -2653,7 +2944,9 @@ fn scan_block<'a>(
             loop_depth,
             non_inlined,
             is_lambda,
+            in_escaping_closure,
             outer_c_block_locals,
+            outer_inlined_locals,
             same_fn_block_locals,
             &own_locals,
         ),
@@ -2667,6 +2960,7 @@ fn scan_lambda<'a>(
     block_depth: usize,
     loop_depth: usize,
     outer_c_block_locals: &HashSet<String>,
+    outer_inlined_locals: &HashSet<String>,
 ) -> Option<String> {
     if let Some(fb) = validate_block_params(lnode.parameters()) {
         return Some(fb);
@@ -2682,7 +2976,9 @@ fn scan_lambda<'a>(
             loop_depth,
             true,
             true,
+            true,
             outer_c_block_locals,
+            outer_inlined_locals,
             &empty,
             &own_locals,
         ),
@@ -2690,6 +2986,7 @@ fn scan_lambda<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_block_body<'a>(
     info: &mut MethodInfo<'a>,
     node: &Node<'a>,
@@ -2697,7 +2994,9 @@ fn scan_block_body<'a>(
     loop_depth: usize,
     non_inlined: bool,
     is_lambda: bool,
+    in_escaping_closure: bool,
     outer_c_block_locals: &HashSet<String>,
+    outer_inlined_locals: &HashSet<String>,
     same_fn_block_locals: &HashSet<String>,
     cur_block_locals: &HashSet<String>,
 ) -> Option<String> {
@@ -2707,15 +3006,20 @@ fn scan_block_body<'a>(
         loop_depth: usize,
         non_inlined: bool,
         is_lambda: bool,
+        in_escaping_closure: bool,
         outer_c_block_locals: &'m HashSet<String>,
+        outer_inlined_locals: &'m HashSet<String>,
         same_fn_block_locals: &'m HashSet<String>,
         cur_block_locals: &'m HashSet<String>,
         fallback: Option<String>,
     }
 
     impl<'m, 'a> BlockScanner<'m, 'a> {
-        fn check_lvar(&mut self, name: &str) {
+        fn check_lvar(&mut self, name: &str, is_write: bool) {
             if self.fallback.is_some() {
+                return;
+            }
+            if self.cur_block_locals.contains(name) {
                 return;
             }
             if self.outer_c_block_locals.contains(name) {
@@ -2724,11 +3028,19 @@ fn scan_block_body<'a>(
             }
             if self.same_fn_block_locals.contains(name) {
                 // Both outer and current blocks live in the same Rust fn frame;
-                // emit_inlined_fallback packs ctx.block_locals lazily if the cold else runs.
+                // emit_inlined_fallback / emit_general_block_call packs ctx.block_locals lazily.
                 return;
             }
-            if !self.cur_block_locals.contains(name) && self.info.all_locals.iter().any(|l| l == name)
-            {
+            if self.outer_inlined_locals.contains(name) {
+                // Wave 58-3: Synchronous non-inlined blocks inside an inlined loop pack outer
+                // inlined locals into a child env with writeback; escaping lambdas/procs safely
+                // capture read-only per-iteration snapshots.
+                if is_write && self.in_escaping_closure {
+                    self.fallback = Some("nested_block_capture".to_string());
+                }
+                return;
+            }
+            if self.info.all_locals.iter().any(|l| l == name) {
                 if self.non_inlined {
                     self.info.captured_locals.insert(name.to_string());
                 } else {
@@ -2740,12 +3052,15 @@ fn scan_block_body<'a>(
 
     impl<'pr, 'm> Visit<'pr> for BlockScanner<'m, 'pr> {
         fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            let is_branch = node.as_if_node().is_some()
+                || node.as_unless_node().is_some()
+                || node.as_when_node().is_some();
+            if is_branch {
+                self.info.total_branch_arms += 1;
+            }
             if self.loop_depth == 0 {
                 self.info.flat_ast_nodes += 1;
-                if node.as_if_node().is_some()
-                    || node.as_unless_node().is_some()
-                    || node.as_when_node().is_some()
-                {
+                if is_branch {
                     self.info.flat_branch_arms += 1;
                 } else if node.as_instance_variable_write_node().is_some() {
                     self.info.flat_ivar_writes += 1;
@@ -2846,10 +3161,10 @@ fn scan_block_body<'a>(
             ruby_prism::visit_defined_node(self, n);
         }
         fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), false);
         }
         fn visit_local_variable_write_node(&mut self, n: &ruby_prism::LocalVariableWriteNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_write_node(self, n);
             }
@@ -2858,25 +3173,25 @@ fn scan_block_body<'a>(
             &mut self,
             n: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
         ) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_operator_write_node(self, n);
             }
         }
         fn visit_local_variable_or_write_node(&mut self, n: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_or_write_node(self, n);
             }
         }
         fn visit_local_variable_and_write_node(&mut self, n: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
             if self.fallback.is_none() {
                 ruby_prism::visit_local_variable_and_write_node(self, n);
             }
         }
         fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
-            self.check_lvar(cid_str(&n.name()));
+            self.check_lvar(cid_str(&n.name()), true);
         }
         fn visit_regular_expression_node(&mut self, n: &ruby_prism::RegularExpressionNode<'pr>) {
             self.info.may_clobber_backref = true;
@@ -2945,7 +3260,9 @@ fn scan_block_body<'a>(
                     self.loop_depth + 1,
                     self.non_inlined,
                     false,
+                    self.in_escaping_closure,
                     self.outer_c_block_locals,
+                    self.outer_inlined_locals,
                     &same_fn,
                 );
                 return;
@@ -3065,15 +3382,34 @@ fn scan_block_body<'a>(
                         return;
                     }
                 }
-                let (next_c_outer, next_same_fn) = if inlined {
+                let is_proc_call = matches!(cid_str(&n.name()), "proc" | "lambda")
+                    && n.arguments().is_none()
+                    && match n.receiver() {
+                        None => true,
+                        Some(r) => r
+                            .as_constant_read_node()
+                            .map_or(false, |cr| cid_str(&cr.name()) == "Kernel"),
+                    };
+                let (next_c_outer, next_inl_outer, next_same_fn) = if inlined {
                     let mut same = self.same_fn_block_locals.clone();
                     same.extend(self.cur_block_locals.iter().cloned());
-                    (self.outer_c_block_locals.clone(), same)
+                    (
+                        self.outer_c_block_locals.clone(),
+                        self.outer_inlined_locals.clone(),
+                        same,
+                    )
+                } else if !self.non_inlined {
+                    // Transitioning from inlined loop(s) in method fn -> non-inlined C callback:
+                    // pack outer inlined locals into a child env instead of rejecting!
+                    let mut inl_out = self.outer_inlined_locals.clone();
+                    inl_out.extend(self.same_fn_block_locals.iter().cloned());
+                    inl_out.extend(self.cur_block_locals.iter().cloned());
+                    (self.outer_c_block_locals.clone(), inl_out, HashSet::new())
                 } else {
                     let mut c_out = self.outer_c_block_locals.clone();
                     c_out.extend(self.same_fn_block_locals.iter().cloned());
                     c_out.extend(self.cur_block_locals.iter().cloned());
-                    (c_out, HashSet::new())
+                    (c_out, self.outer_inlined_locals.clone(), HashSet::new())
                 };
                 self.fallback = scan_block(
                     self.info,
@@ -3082,7 +3418,9 @@ fn scan_block_body<'a>(
                     self.loop_depth + if inlined { 1 } else { 0 },
                     self.non_inlined || !inlined,
                     is_lam_call,
+                    self.in_escaping_closure || is_lam_call || is_proc_call,
                     &next_c_outer,
+                    &next_inl_outer,
                     &next_same_fn,
                 );
                 return;
@@ -3125,10 +3463,25 @@ fn scan_block_body<'a>(
             if self.loop_depth > 0 {
                 self.info.non_inlined_blocks_in_loop += 1;
             }
-            let mut c_out = self.outer_c_block_locals.clone();
-            c_out.extend(self.same_fn_block_locals.iter().cloned());
-            c_out.extend(self.cur_block_locals.iter().cloned());
-            self.fallback = scan_lambda(self.info, n, self.block_depth + 1, self.loop_depth, &c_out);
+            let (c_out, inl_out) = if !self.non_inlined {
+                let mut inl = self.outer_inlined_locals.clone();
+                inl.extend(self.same_fn_block_locals.iter().cloned());
+                inl.extend(self.cur_block_locals.iter().cloned());
+                (self.outer_c_block_locals.clone(), inl)
+            } else {
+                let mut c = self.outer_c_block_locals.clone();
+                c.extend(self.same_fn_block_locals.iter().cloned());
+                c.extend(self.cur_block_locals.iter().cloned());
+                (c, self.outer_inlined_locals.clone())
+            };
+            self.fallback = scan_lambda(
+                self.info,
+                n,
+                self.block_depth + 1,
+                self.loop_depth,
+                &c_out,
+                &inl_out,
+            );
         }
         fn visit_multi_target_node(&mut self, n: &ruby_prism::MultiTargetNode<'pr>) {
             if self.fallback.is_some() {
@@ -3158,7 +3511,9 @@ fn scan_block_body<'a>(
         loop_depth,
         non_inlined,
         is_lambda,
+        in_escaping_closure,
         outer_c_block_locals,
+        outer_inlined_locals,
         same_fn_block_locals,
         cur_block_locals,
         fallback: None,

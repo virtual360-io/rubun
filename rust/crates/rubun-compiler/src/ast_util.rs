@@ -466,6 +466,11 @@ pub fn extract_block_own_locals(
                         }
                     }
                 }
+                if let Some(kwr) = ps.keyword_rest().and_then(|k| k.as_keyword_rest_parameter_node()) {
+                    if let Some(nm) = kwr.name() {
+                        s.insert(cid_string(nm));
+                    }
+                }
             }
             for bl in bparams.locals().iter() {
                 if let Some(blv) = bl.as_block_local_variable_node() {
@@ -520,6 +525,11 @@ pub fn extract_lambda_own_locals(
                         if let Some(nm) = rp.name() {
                             s.insert(cid_string(nm));
                         }
+                    }
+                }
+                if let Some(kwr) = ps.keyword_rest().and_then(|k| k.as_keyword_rest_parameter_node()) {
+                    if let Some(nm) = kwr.name() {
+                        s.insert(cid_string(nm));
                     }
                 }
             }
