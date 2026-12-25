@@ -4660,6 +4660,526 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   RUBY
   assert_eq(0, $?.exitstatus, "W57 subprocess exited 0 (#{w57_spawn_sub})")
   assert_true(w57_spawn_sub.strip.start_with?("OK:"), "W57 subprocess all runtime checks passed (got: #{w57_spawn_sub.strip})")
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Wave 58: Data.define/Struct.new AOT, Generic *_into Auto-Streaming,
+  #          Nested Block Capture + **kwrest Lambdas, Compact View Streaming,
+  #          and Coordinated 4-tuple MemoryStore + DAG Sizing + Relation Bitmask
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  # W58-1..4: AOT Compiler verification (patch-bundle + standalone mode!)
+  w58_src = File.join(tmp, "w58_compiler_fixture.rb")
+  w58_bundle = File.join(tmp, "w58_compiler_fixture.#{RbConfig::CONFIG["DLEXT"]}")
+  File.write(w58_src, <<~'RUBY')
+    # frozen_string_literal: true
+
+    module W58Geom
+      FACTOR = 10
+
+      Point = Data.define(:x, :y) do
+        def weighted_sum
+          total = 0
+          [x, y].each { |v| total += v * FACTOR }
+          total
+        end
+
+        def self.origin_sum(n)
+          acc = 0
+          i = 0
+          while i < n
+            acc += i
+            i += 1
+          end
+          acc
+        end
+      end
+
+      Rect = Struct.new(:w, :h) do
+        def scaled_area(k)
+          out = 0
+          i = 0
+          while i < k
+            out += w * h
+            i += 1
+          end
+          out
+        end
+      end
+    end
+
+    module W58Views
+      def self.fixed_leaf(label)
+        buf = String.new
+        buf << "<span class=\"leaf\">"
+        buf << label.to_s
+        buf << "</span>"
+        buf
+      end
+
+      def self.kw_leaf(title, count: 0, active: false)
+        return "" if title.nil?
+        buf = String.new
+        buf << "<li"
+        buf << " class=\"on\"" if active
+        buf << ">"
+        buf << title.to_s
+        buf << ":#{count}</li>"
+        buf
+      end
+
+      def self.nested_list(items)
+        io = String.new
+        io << "<ul>"
+        items.each_with_index do |it, idx|
+          io << W58Views.kw_leaf(it, count: idx + 1, active: idx.even?)
+          io << W58Views.fixed_leaf("ok")
+        end
+        io << "</ul>"
+        io
+      end
+
+      def self.stream_into(io, items)
+        io << "<p>"
+        items.each { |it| io << W58Views.kw_leaf(it, count: 2, active: true) }
+        io << "</p>"
+        io
+      end
+
+      def self.append_lits_and_esc(io, mod, raw, key, val)
+        io << "<div"
+        io << mod.tag_attr("data-k", val)
+        io << mod.nested_tag_attr(key, val)
+        io << ">#{mod.html_escape(raw.to_s)} — #{mod.tag_attr("id", "x1")}</div>"
+        io << "★"
+        io
+      end
+    end
+
+    module W58Closures
+      def self.wrap
+        yield
+      end
+
+      def self.sync_nested_capture(items)
+        io = String.new
+        io << "<ul>"
+        out = []
+        items.each do |x|
+          acc = 1
+          wrap do
+            acc += x * 3
+          end
+          io << "<li>#{acc}</li>"
+          out << acc
+        end
+        io << "</ul>"
+        [out, io]
+      end
+
+      def self.escaping_kwrest_lambdas(items)
+        io = String.new
+        io << "<div>"
+        fns = []
+        items.each do |prefix|
+          tag = "#{prefix}:"
+          io << "<span>#{prefix}</span>"
+          fns << ->(filter, **extra) do
+            parts = ["#{tag}#{filter}"]
+            extra.each { |k, v| parts << "#{k}=#{v}" }
+            parts.join("|")
+          end
+        end
+        io << "</div>"
+        [fns, io]
+      end
+
+      def self.nested_cold_fallback(outer, inner)
+        total = 0
+        outer.each do |x|
+          inner.each do |y|
+            total += x * y
+          end
+        end
+        total
+      end
+    end
+  RUBY
+  w58_build_out = `#{COMPILER} compile --patch-bundle -j 2 --split-parts 2 -o #{w58_bundle} #{w58_src} 2>&1`
+  assert_eq(0, $?.exitstatus, "W58 patch-bundle compiled cleanly: #{w58_build_out}")
+
+  # Verify Standalone mode ALSO compiles files containing Data.define(...) do ... end without rustc errors
+  w58_sa_src = File.join(tmp, "w58_standalone_data.rb")
+  w58_sa_bin = File.join(tmp, "w58_standalone_data")
+  File.write(w58_sa_src, <<~'RUBY')
+    Pair = Data.define(:a, :b) do
+      def unused_in_sa; a + b; end
+    end
+    p = Pair.new(a: 3, b: 4)
+    puts p.a + p.b
+  RUBY
+  w58_sa_build = `#{COMPILER} compile -j 2 --split-parts 1 -o #{w58_sa_bin} #{w58_sa_src} 2>&1`
+  assert_eq(0, $?.exitstatus, "W58 standalone Data.define compiled cleanly: #{w58_sa_build}")
+  assert_eq("7", `#{w58_sa_bin}`.strip, "W58 standalone Data.define ran cleanly")
+
+  # Verify W58-1..4 in fresh subprocess loading w58_bundle
+  w58_aot_sub = IO.popen({ "W58_SRC" => w58_src, "W58_BUNDLE" => w58_bundle }, [RbConfig.ruby, "-e", <<~'RUBY'], err: [:child, :out], &:read)
+    require ENV["W58_SRC"]
+    require ENV["W58_BUNDLE"]
+    Rubun.activate_aot!
+
+    checks = []
+    # W58-1: Data.define & Struct.new block methods are AOT patched with lexical constant lookup
+    checks << [:w58_data_aot, RubyVM::InstructionSequence.of(W58Geom::Point.instance_method(:weighted_sum)).nil?]
+    checks << [:w58_data_singleton_aot, RubyVM::InstructionSequence.of(W58Geom::Point.method(:origin_sum)).nil?]
+    checks << [:w58_struct_aot, RubyVM::InstructionSequence.of(W58Geom::Rect.instance_method(:scaled_area)).nil?]
+    checks << [:w58_data_val, W58Geom::Point.new(x: 2, y: 5).weighted_sum == 70]
+    checks << [:w58_data_singleton_val, W58Geom::Point.origin_sum(5) == 10]
+    checks << [:w58_struct_val, W58Geom::Rect.new(3, 4).scaled_area(5) == 60]
+
+    # W58-2: Generic *_into & *_kwfast_into auto-streaming, early return "", zero intermediate String allocs
+    expected_html = '<ul><li class="on">a:1</li><span class="leaf">ok</span><li>b:2</li><span class="leaf">ok</span><span class="leaf">ok</span></ul>'
+    got_html = W58Views.nested_list(["a", "b", nil])
+    checks << [:w58_into_parity, got_html == expected_html]
+    # Zero intermediate String allocations when streaming 50 items into pre-sized buffer!
+    items50 = (0...50).map { |i| "item#{i}".freeze }.freeze
+    buf_pre = String.new(capacity: 16_384)
+    W58Views.stream_into(buf_pre, items50) # warmup
+    buf_pre.clear
+    GC.disable
+    a0 = GC.stat(:total_allocated_objects)
+    W58Views.stream_into(buf_pre, items50)
+    a1 = GC.stat(:total_allocated_objects)
+    GC.enable
+    # Without *_into this allocates >= 50 intermediate Strings; with *_into it allocates 0 (or <= 2 for Fixnum#to_s if any).
+    checks << [:w58_into_zero_alloc, (a1 - a0) <= 5]
+    # Custom << receiver fallback (not an exact String)
+    class CustomBuf58
+      attr_reader :chunks, :frozen_flags
+      def initialize; @chunks = []; @frozen_flags = []; end
+      def <<(s); @chunks << s; @frozen_flags << s.frozen?; self; end
+    end
+    cb = CustomBuf58.new
+    W58Views.stream_into(cb, ["x"])
+    checks << [:w58_into_custom_recv, cb.chunks == ["<p>", "<li class=\"on\">x:2</li>", "</p>"] && cb.frozen_flags == [true, false, true]]
+    # Monkey-patch deopt invalidates *_into fastpath cleanly
+    W58Views.define_singleton_method(:kw_leaf) { |t, count: 0, active: false| "[PATCHED:#{t}:#{count}:#{active}]" }
+    checks << [:w58_into_monkey_patch_deopt, W58Views.nested_list(["z"]) == '<ul>[PATCHED:z:1:true]<span class="leaf">ok</span></ul>']
+
+    # W58-3: nested_block_capture inside inlined loops + **kwrest escaping lambdas
+    checks << [:w58_sync_nested_aot, RubyVM::InstructionSequence.of(W58Closures.method(:sync_nested_capture)).nil?]
+    sync_out, sync_html = W58Closures.sync_nested_capture([1, 2, 4])
+    checks << [:w58_sync_nested_val, sync_out == [4, 7, 13] && sync_html == "<ul><li>4</li><li>7</li><li>13</li></ul>"]
+    checks << [:w58_kwrest_aot, RubyVM::InstructionSequence.of(W58Closures.method(:escaping_kwrest_lambdas)).nil?]
+    fns, fns_html = W58Closures.escaping_kwrest_lambdas(["alpha", "beta"])
+    checks << [:w58_kwrest_0kw, fns[0].call("open") == "alpha:open" && fns_html == "<div><span>alpha</span><span>beta</span></div>"]
+    checks << [:w58_kwrest_2kw, fns[1].call("closed", page: 2, sort: "asc") == "beta:closed|page=2|sort=asc"]
+    arity_err = begin; fns[0].call; false; rescue ArgumentError; true; end
+    checks << [:w58_kwrest_arity, arity_err]
+
+    # W58-4: Cold fallback nested loop (CustomEach outer -> rubun_h_* with inner .each NOT re-inlined)
+    class CustomEach58
+      def initialize(a); @a = a; end
+      def each(&b); @a.each(&b); end
+    end
+    checks << [:w58_cold_nested_val, W58Closures.nested_cold_fallback(CustomEach58.new([2, 3]), [10, 20]) == 150]
+    # W58-4e: Compact view append helpers (both fallback ViewHelpers and UTF-8 literal)
+    fake_vh = Module.new do
+      def self.html_escape(s); s.to_s.gsub("<", "&lt;").gsub(">", "&gt;"); end
+      def self.tag_attr(k, v); " #{k}=\"#{v}\""; end
+      def self.nested_tag_attr(k, v); " data-#{k}=\"#{v}\""; end
+    end
+    out_v = String.new
+    W58Views.append_lits_and_esc(out_v, fake_vh, "<b>hi</b>", "role", "btn")
+    checks << [:w58_compact_view_fallback, out_v == '<div data-k="btn" data-role="btn">&lt;b&gt;hi&lt;/b&gt; —  id="x1"</div>★']
+    frz_err = begin; W58Views.append_lits_and_esc("".freeze, fake_vh, "a", "k", "v"); false; rescue FrozenError; true; end
+    checks << [:w58_lshift_lit_frozen_err, frz_err]
+
+    failed = checks.reject { |_, ok| ok }
+    puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+  RUBY
+  assert_eq(0, $?.exitstatus, "W58 AOT compiler subprocess exited 0 (#{w58_aot_sub})")
+  assert_true(w58_aot_sub.strip.start_with?("OK:"), "W58 AOT compiler checks passed (got: #{w58_aot_sub.strip})")
+
+  # W58-5: Coordinated 4-tuple Rails::MemoryStore (94c25edd7) + DAG-deduped byte sizing + Relation @shared_mask guard
+  w58_rt_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle_file }, [RbConfig.ruby, "-e", <<~'RUBY'], err: [:child, :out], &:read)
+    module ActiveSupport
+      module Cache
+        def self.expanded_key(k); k.is_a?(Array) ? k.map(&:to_s).join("/") : k.to_s; end
+      end
+    end
+    eval(<<~'SRC', TOPLEVEL_BINDING, "rails_cache.rb", 1)
+    module Rails
+      class AppPath; end
+      class MemoryStore
+        SHARD_COUNT = 32
+        MAX_ENTRIES_PER_SHARD = 1024
+        DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+        class ImmutableBox
+          attr_reader :value, :bytes
+          def initialize(value, bytes = 64); @value = value; @bytes = bytes; end
+        end
+        class CopyBox
+          attr_reader :value, :immutable_nodes, :bytes
+          def initialize(value, immutable_nodes = nil, bytes = 64)
+            @value = value; @immutable_nodes = immutable_nodes; @bytes = bytes
+          end
+        end
+        class WriteOptions
+          attr_reader :options
+          def initialize(opts); @options = opts ? opts.dup : {}; end
+          def expires_in; @options[:expires_in]; end
+          def expires_in=(v); @options[:expires_in] = v; end
+        end
+        attr_reader :shards, :shard_bytes, :oversized_active, :coordinated_calls, :fetch_miss_calls
+        def initialize(options = nil)
+          raw = options.is_a?(Hash) ? options[:size] : nil
+          @max_bytes = raw && raw > 0 ? raw : DEFAULT_MAX_BYTES
+          @max_bytes_per_shard = [@max_bytes / SHARD_COUNT, 1].max
+          @shards = Array.new(SHARD_COUNT) { {} }
+          @mutexes = Array.new(SHARD_COUNT) { Mutex.new }
+          @shard_bytes = Array.new(SHARD_COUNT, 0)
+          @oversized_mutex = Mutex.new
+          @oversized_active = false
+          @coordinated_calls = 0
+          @fetch_miss_calls = 0
+        end
+        def monotonic_now; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+        def shard_of(k); k.hash & (SHARD_COUNT - 1); end
+        def entry_key(key, opts)
+          name = key.is_a?(String) ? key.to_s : ActiveSupport::Cache.expanded_key(key)
+          ns = opts ? opts[:namespace] : nil
+          ns.nil? ? name : "#{ns}:#{name}"
+        end
+        def entry_version(key, opts)
+          opts && !opts[:version].nil? ? opts[:version].to_s : nil
+        end
+        def expired?(entry); !entry[1].nil? && monotonic_now >= entry[1]; end
+        def encode(v)
+          return ImmutableBox.new(v, 8) if v.nil? || v == true || v == false || v.is_a?(Integer) || v.is_a?(Symbol)
+          return v.dup.freeze if v.instance_of?(String)
+          [Marshal.dump(v)]
+        end
+        def decode(enc)
+          return enc.value if enc.is_a?(ImmutableBox)
+          return enc.value.dup if enc.is_a?(CopyBox)
+          return Marshal.load(enc[0]) if enc.is_a?(Array)
+          enc.dup
+        end
+        def estimate_entry_bytes(k, enc)
+          base = 64 + k.bytesize
+          return base + 40 + enc.bytesize if enc.is_a?(String)
+          return base + enc.bytes if enc.is_a?(ImmutableBox) || enc.is_a?(CopyBox)
+          base + 40 + enc[0].bytesize
+        end
+        def live_encoded_after_expiry_recheck(s, k, version = nil)
+          @mutexes[s].synchronize do
+            e = @shards[s][k]
+            if e && expired?(e)
+              @shards[s].delete(k)
+              @shard_bytes[s] = [@shard_bytes[s] - e[3].to_i, 0].max
+              nil
+            elsif e && !(version && e[2] && version != e[2])
+              e[0]
+            end
+          end
+        end
+        def live_encoded(k, version)
+          s = shard_of(k); e = @shards[s][k]
+          return nil if e.nil?
+          return nil if version && e[2] && version != e[2]
+          expired?(e) ? live_encoded_after_expiry_recheck(s, k, version) : e[0]
+        end
+        def store_in_shard(shard, key, encoded, expires_at, version = nil, entry_bytes = nil)
+          b = @shards[shard]
+          entry_bytes ||= estimate_entry_bytes(key, encoded)
+          if (old = b.delete(key)); @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max; end
+          return false if entry_bytes > @max_bytes_per_shard
+          while @shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !b.empty?
+            _ek, ev = b.shift
+            @shard_bytes[shard] = [@shard_bytes[shard] - ev[3].to_i, 0].max
+          end
+          b[key] = [encoded, expires_at, version, entry_bytes]
+          @shard_bytes[shard] += entry_bytes
+          true
+        end
+        private :store_in_shard
+        def store_coordinated_in_shard(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+          @coordinated_calls += 1
+          return false if entry_bytes > @max_bytes
+          @oversized_mutex.synchronize do
+            @oversized_active = true
+            @mutexes[shard].synchronize do
+              b = @shards[shard]
+              if unless_exist && (cur = b[key]) && !expired?(cur)
+                return false
+              end
+              if (old = b.delete(key)); @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max; end
+              b[key] = [encoded, expires_at, version, entry_bytes]
+              @shard_bytes[shard] += entry_bytes
+            end
+            @oversized_active = @shard_bytes.any? { |sb| sb > @max_bytes_per_shard }
+            true
+          end
+        end
+        private :store_coordinated_in_shard
+        def read(key, opts = nil)
+          enc = live_encoded(entry_key(key, opts), entry_version(key, opts))
+          enc.nil? ? nil : decode(enc)
+        end
+        def write(key, value, opts = nil)
+          exp = nil
+          if opts
+            exp = opts[:expires_in] ? monotonic_now + opts[:expires_in].to_f : opts[:expires_at]&.to_f
+          end
+          enc = encode(value)
+          k = entry_key(key, opts); ver = entry_version(key, opts); s = shard_of(k)
+          eb = estimate_entry_bytes(k, enc)
+          ue = !opts.nil? && !!opts[:unless_exist]
+          return store_coordinated_in_shard(s, k, enc, exp, ver, eb, ue) if @oversized_active || eb > @max_bytes_per_shard
+          @mutexes[s].synchronize do
+            if ue && (e = @shards[s][k]) && !expired?(e); return false; end
+            store_in_shard(s, k, enc, exp, ver, eb)
+          end
+        end
+        def fetch(key, opts = nil, &block)
+          @fetch_miss_calls += 1
+          unless opts && opts[:force]
+            enc = live_encoded(entry_key(key, opts), entry_version(key, opts))
+            return decode(enc) unless enc.nil?
+          end
+          wo = WriteOptions.new(opts)
+          val = block.arity == 2 ? block.call(key, wo) : block.call(key)
+          write(key, val, wo.options) unless val.nil? && opts && opts[:skip_nil]
+          val
+        end
+        def fetch_str(key, ttl, &block)
+          fetch(key, ttl.to_i > 0 ? { expires_in: ttl.to_i } : {}, &block)
+        end
+        def read_multi(*names)
+          opts = names.last.instance_of?(Hash) ? names.pop : nil
+          out = {}
+          names.each do |n|
+            enc = live_encoded(entry_key(n, opts), entry_version(n, opts))
+            out[n] = decode(enc) unless enc.nil?
+          end
+          out
+        end
+        def increment_str(key, amount, ttl)
+          k = key.to_s; s = shard_of(k)
+          @mutexes[s].synchronize do
+            e = @shards[s][k]
+            if e && !expired?(e)
+              n = decode(e[0]).to_i + amount
+              box = ImmutableBox.new(n, 8)
+              store_in_shard(s, k, box, e[1], e[2], estimate_entry_bytes(k, box))
+              n
+            else
+              box = ImmutableBox.new(amount, 8)
+              exp = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
+              store_in_shard(s, k, box, exp, nil, estimate_entry_bytes(k, box))
+              amount
+            end
+          end
+        end
+      end
+    end
+    SRC
+
+    eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/relation.rb", 1)
+    module ActiveRecord
+      class Relation
+        attr_reader :ruby_share_calls, :ruby_own_wheres_calls, :shared_mask
+        def initialize
+          @wheres = ["a = 1"]
+          @orders = ["id ASC"]
+          @shared_mask = 0
+          @ruby_share_calls = 0
+          @ruby_own_wheres_calls = 0
+        end
+        def share_lists
+          @ruby_share_calls += 1
+          @shared_mask = 0xff
+          nil
+        end
+        def own_wheres
+          @ruby_own_wheres_calls += 1
+          if (@shared_mask & 1) != 0
+            @wheres = @wheres.dup
+            @shared_mask &= ~1
+          end
+          @wheres
+        end
+      end
+    end
+    SRC
+
+    require ENV["RUBUN_TEST_BUNDLE"]
+    Rubun.activate_aot!
+
+    checks = []
+    # 1. Coordinated 4-tuple MemoryStore parity
+    ms = Rails::MemoryStore.new(size: 32 * 32 * 1024) # 32 KiB per shard, 1 MiB total
+    w_ret = ms.write("k1", "hello", expires_in: 60)
+    checks << [:ms_write_returns_bool, w_ret == true]
+    s1 = ms.shard_of("k1")
+    e1 = ms.shards[s1]["k1"]
+    checks << [:ms_entry_is_4tuple, e1.is_a?(Array) && e1.length == 4 && e1[2].nil? && e1[3].is_a?(Integer) && e1[3] > 64]
+    checks << [:ms_shard_bytes_updated, ms.shard_bytes[s1] == e1[3]]
+    checks << [:ms_read_hit, ms.read("k1") == "hello"]
+    # namespace & version isolation
+    ms.write("k1", "ns_val", namespace: "app")
+    ms.write("kver", "v1_val", version: "1")
+    checks << [:ms_namespace_ok, ms.read("k1", namespace: "app") == "ns_val" && ms.read("k1") == "hello"]
+    checks << [:ms_version_ok, ms.read("kver", version: "1") == "v1_val" && ms.read("kver", version: "2").nil?]
+    # unless_exist
+    checks << [:ms_unless_exist_false, ms.write("k1", "other", unless_exist: true) == false && ms.read("k1") == "hello"]
+    checks << [:ms_unless_exist_true, ms.write("k_new", "fresh", unless_exist: true) == true && ms.read("k_new") == "fresh"]
+    # fetch HIT stays in C (no Ruby miss callback), MISS yields (key, WriteOptions)
+    mc0 = ms.fetch_miss_calls
+    checks << [:ms_fetch_hit_c, ms.fetch("k1") { "never" } == "hello" && ms.fetch_miss_calls == mc0]
+    wo_seen = nil
+    fv = ms.fetch("k_wo") { |k, wo| wo_seen = [k, wo.class.name]; wo.expires_in = 30; "computed" }
+    checks << [:ms_fetch_miss_write_opts, fv == "computed" && wo_seen == ["k_wo", "Rails::MemoryStore::WriteOptions"] && ms.read("k_wo") == "computed"]
+    checks << [:ms_fetch_force, ms.fetch("k1", force: true) { "forced" } == "forced" && ms.read("k1") == "forced"]
+    checks << [:ms_fetch_skip_nil, ms.fetch("k_nil", skip_nil: true) { nil }.nil? && ms.read("k_nil").nil?]
+    # fetch_str HIT in C + MISS delegates cleanly
+    mc1 = ms.fetch_miss_calls
+    checks << [:ms_fetch_str_hit_c, ms.fetch_str("k1", 60) { "never" } == "forced" && ms.fetch_miss_calls == mc1]
+    fs_wo = nil
+    checks << [:ms_fetch_str_miss_wo, ms.fetch_str("k_fs", 60) { |k, wo| fs_wo = wo.expires_in; "fs_val" } == "fs_val" && fs_wo == 60]
+    # read_multi with trailing opts hash
+    rm = ms.read_multi("k1", namespace: "app")
+    checks << [:ms_read_multi_ns, rm == { "k1" => "ns_val" }]
+    # increment_str writes 4-tuple ImmutableBox(n, 8) and preserves version
+    ms.write("cnt", 10, version: "v7")
+    checks << [:ms_incr_preserves_4tuple, ms.increment_str("cnt", 5, 60) == 15]
+    ecnt = ms.shards[ms.shard_of("cnt")]["cnt"]
+    checks << [:ms_incr_imm_box_ver, ecnt.length == 4 && ecnt[0].is_a?(Rails::MemoryStore::ImmutableBox) && ecnt[0].value == 15 && ecnt[2] == "v7"]
+    # DAG-deduped byte estimation: 200 shared refs to one 4 KiB frozen String must NOT blow past 32 KiB shard cap!
+    shared_str = ("S" * 4096).freeze
+    dag_val = Array.new(200, shared_str).freeze
+    cc_before = ms.coordinated_calls
+    checks << [:ms_dag_write_ok, ms.write("k_dag", dag_val, expires_in: 60) == true]
+    edag = ms.shards[ms.shard_of("k_dag")]["k_dag"]
+    checks << [:ms_dag_deduped_bytes, edag[3] < 12_000 && ms.coordinated_calls == cc_before]
+    checks << [:ms_dag_zero_copy_read, ms.read("k_dag").equal?(dag_val)]
+    # Oversized entry (> 32 KiB/shard) triggers store_coordinated_in_shard and sets @oversized_active
+    big_val = ("B" * 48_000).freeze
+    checks << [:ms_oversized_coord, ms.write("k_big", big_val, expires_in: 60) == true && ms.coordinated_calls == cc_before + 1 && ms.oversized_active == true]
+    # While @oversized_active == true, normal write ALSO coordinates cleanly
+    checks << [:ms_active_coord, ms.write("k_after_big", "ok", expires_in: 60) == true && ms.coordinated_calls == cc_before + 2]
+
+    # 2. ActiveRecord::Relation @shared_mask guard (future bitmask packing delegates cleanly to Ruby!)
+    rel = ActiveRecord::Relation.new
+    rel.share_lists
+    w_arr = rel.own_wheres
+    checks << [:rel_shared_mask_delegated, rel.ruby_share_calls == 1 && rel.ruby_own_wheres_calls == 1 && !rel.instance_variable_defined?(:@shared_wheres) && rel.shared_mask == 0xfe && w_arr == ["a = 1"]]
+
+    failed = checks.reject { |_, ok| ok }
+    puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+  RUBY
+  assert_eq(0, $?.exitstatus, "W58 runtime subprocess exited 0 (#{w58_rt_sub})")
+  assert_true(w58_rt_sub.strip.start_with?("OK:"), "W58 runtime checks passed (got: #{w58_rt_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

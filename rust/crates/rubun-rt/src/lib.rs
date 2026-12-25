@@ -44,10 +44,11 @@ pub use fast_wave32::{
     rubun_as_blank_p_aot, rubun_as_presence_aot, rubun_as_present_p_aot, rubun_assoc_loaded_p48,
     rubun_data_new_kw, rubun_empty_frozen_hash48, rubun_hash_keys_flat47, rubun_hash_pairs_flat47,
     rubun_hash_vals_flat47, rubun_is_stock_ary_subclass49, rubun_is_stock_index_by47,
-    rubun_sort_by_finish47, rubun_str_append_obj, rubun_str_eq_bytes,
-    rubun_str_scan_anchor_miss44, rubun_str_scan_nobackref, rubun_to_h_store,
-    rubun_unloaded_allows_col44, rubun_vh_html_escape_append, rubun_vh_nested_tag_attr_append47,
+    rubun_lshift_lit58, rubun_sort_by_finish47, rubun_str_append_obj, rubun_str_eq_bytes,
+    rubun_str_lshift_fast_p58, rubun_str_scan_anchor_miss44, rubun_str_scan_nobackref,
+    rubun_to_h_store, rubun_unloaded_allows_col44, rubun_vh_html_escape_append,
+    rubun_vh_html_escape_lshift58, rubun_vh_nested_tag_attr_append47,
     rubun_vh_nested_tag_attr_lit_append57, rubun_vh_tag_attr_append47,
-    rubun_vh_tag_attr_lit_append57,
+    rubun_vh_tag_attr_lit_append57, rubun_vh_tag_attr_lit_lshift58, rubun_vh_tag_attr_lshift58,
 };
 pub use patch_rt::*;
