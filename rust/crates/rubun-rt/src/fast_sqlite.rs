@@ -380,6 +380,44 @@ impl DirectStmt {
             _ => QNIL,
         }
     }
+    /// Wave 61: Same as `column_value_rb`, but returns unfrozen (mutable) strings
+    /// matching `sqlite3` gem `Statement#to_a` semantics for `Db._fetch_rows`.
+    #[inline(always)]
+    pub(crate) unsafe fn column_value_mutable_rb(&self, col: c_int) -> VALUE {
+        let v = self.column_value(col);
+        if v.is_null() {
+            return QNIL;
+        }
+        match self.value_type(v) {
+            SQLITE_NULL => QNIL,
+            SQLITE_INTEGER => {
+                let n = self.value_int64(v);
+                if n >= -(1i64 << 62) && n < (1i64 << 62) {
+                    long2fix(n)
+                } else {
+                    rb_ll2inum(n)
+                }
+            }
+            SQLITE_TEXT => {
+                let (p, len) = self.value_text_bytes(v);
+                if p.is_null() || len <= 0 {
+                    rb_utf8_str_new(c"".as_ptr(), 0)
+                } else {
+                    rb_utf8_str_new(p as *const c_char, len as libc::c_long)
+                }
+            }
+            SQLITE_FLOAT => rb_float_new(self.value_double(v)),
+            SQLITE_BLOB => {
+                let (p, len) = self.value_blob_bytes(v);
+                if p.is_null() || len <= 0 {
+                    rb_str_new(c"".as_ptr(), 0)
+                } else {
+                    rb_str_new(p as *const c_char, len as libc::c_long)
+                }
+            }
+            _ => QNIL,
+        }
+    }
 }
 
 #[inline]

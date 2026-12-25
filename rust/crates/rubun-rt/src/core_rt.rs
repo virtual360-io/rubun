@@ -1675,6 +1675,11 @@ pub unsafe fn rubun_ic_call0_public(ic: *mut RubunIC, recv: VALUE, id: ID) -> VA
         if a == -2 {
             return rubun_ivar_get_ic(&mut (*ic).ivc, recv, (*ic).ivar_id);
         }
+        if a == -5 {
+            if ((*ic).fast_fn as usize as u64) == rubun_struct_method_epoch && !special_const_p(recv) {
+                return rstruct_get(recv, (*ic).ivar_id as isize);
+            }
+        }
     }
     rubun_ic_call0_public_miss(ic, recv, id, rk, ep)
 }
@@ -2298,6 +2303,11 @@ pub unsafe fn rubun_install_method(
     }
     if !fast_fn.is_null() {
         rubun_mt_put(target, id, fast_fn, fast_arity as i8, visibility as u8, ov_ptr);
+    } else if !wrapper.is_null() {
+        // Still track `needs_cfunc_frame` methods (arity -4, never directly IC-called)
+        // so `rubun_mt_invalidate` / `rubun_mt_invalidate_prepended` flip `*ov_ptr = 1`
+        // and `rubun_direct_matches` can verify the active method entry.
+        rubun_mt_put(target, id, wrapper as *mut c_void, -4, visibility as u8, ov_ptr);
     }
     rubun_bump_id_epoch(id);
 }

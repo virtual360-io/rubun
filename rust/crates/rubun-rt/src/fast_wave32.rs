@@ -1446,11 +1446,22 @@ unsafe fn ms_val_deeply_immutable(v: VALUE, depth: u8) -> bool {
         return false;
     }
     // Reject any heap object carrying instance variables (frozen String/Array/Hash/Data/Struct/Time
-    // can still hold unfrozen mutable state in ivars -> cross-request leak if shared via ImmutableBox).
-    if rb_ivar_count(v) != 0 {
+    // can still hold unfrozen mutable state in ivars -> cross-request leak if shared via ImmutableBox),
+    // EXCEPT exact frozen SafeString whose single ivar is the immutable boolean `@html_safe`.
+    let cls = rbasic_class(v);
+    let ivc = rb_ivar_count(v);
+    if ivc != 0 {
+        if !nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING && obj_frozen(v) && ivc == 1 {
+            let iv = if IV_HTML_SAFE53 != 0 { IV_HTML_SAFE53 } else { IV_HTML_SAFE45 };
+            if iv != 0 {
+                let fv = rb_attr_get(v, iv);
+                if fv == QTRUE || fv == QFALSE {
+                    return true;
+                }
+            }
+        }
         return false;
     }
-    let cls = rbasic_class(v);
     // Date is 100% immutable in Ruby stdlib (zero mutator methods).
     // Verify no ivars (checked above; rbasic_class == C_DATE32 already proves no singleton class).
     if !nil_p(C_DATE32) && cls == C_DATE32 {
@@ -1462,7 +1473,7 @@ unsafe fn ms_val_deeply_immutable(v: VALUE, depth: u8) -> bool {
     if !obj_frozen(v) {
         return false;
     }
-    if cls == rb_cString || cls == rb_cTime {
+    if cls == rb_cString || cls == rb_cTime || (!nil_p(C_SAFE_STRING) && cls == C_SAFE_STRING) {
         return true;
     }
     if cls == rb_cArray {
@@ -13567,6 +13578,15 @@ unsafe extern "C" fn rubun_rel_pluck(argc: c_int, argv: *const VALUE, self_val: 
     out
 }
 
+struct PluckSqlPlan61 {
+    sel_str: VALUE,
+    specs: Vec<PluckSpec>,
+}
+
+static mut PLUCK_SQL_PLAN_CACHE61: Option<HashMap<(VALUE, Vec<u8>), Arc<PluckSqlPlan61>>> = None;
+static mut PLUCK_SQL_PLAN_CONST_EP61: u64 = 0;
+static mut PLUCK_SQL_PLAN_FULL_EP61: u64 = 0;
+
 unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALUE {
     if !exact_ary_p(cols_v) || nil_p(C_AREL_SQL_LIT32) {
         return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
@@ -13577,69 +13597,169 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
     }
     let model = rb_ivar_get(self_val, IV_REL_MODEL);
     let ncols_in = rarray_len(cols_v) as usize;
-    let mut proj_sql = String::with_capacity(ncols_in * 40);
-    let mut specs = Vec::with_capacity(ncols_in);
-    let spec_roots = rb_ary_new_capa(ncols_in as c_long);
-    for idx in 0..ncols_in {
-        let col = rarray_aref(cols_v, idx as isize);
-        if idx > 0 {
-            proj_sql.push_str(", ");
-        }
-        if rtest(rb_obj_is_kind_of(col, C_AREL_SQL_LIT32)) {
-            let s = rb_obj_as_string(col);
-            if !exact_str_p(s) {
-                return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
-            }
-            rb_ary_push(spec_roots, s);
-            // Verify single-column literal (if multi-column SQL literal like "a, b", bail cleanly to Ruby)
-            let width = rb_funcallv(self_val, ID_SQL_PROJ_WIDTH, 1, &s);
-            if !fixnum_p(width) || fix2long(width) != 1 {
-                return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
-            }
-            let sb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
-            proj_sql.push_str(std::str::from_utf8(sb).unwrap_or(""));
-            let gcol = rb_funcallv(self_val, ID_SCHEMA_GROUP_COL, 1, &s);
-            let cast = schema_col_to_pluck_sql_cast(model, gcol);
-            let needs_decode = if symbol_p(gcol) {
-                model_col_needs_decode(model, s)
-            } else {
-                false
-            };
-            specs.push(PluckSpec {
-                target_model: model,
-                col_sym: s,
-                needs_decode,
-                cast,
-            });
-        } else {
-            let p = rb_funcallv(self_val, ID_PLUCK_COL_SQL, 1, &col);
-            if !exact_str_p(p) {
-                return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
-            }
-            let pb = std::slice::from_raw_parts(rstring_ptr(p), rstring_len(p) as usize);
-            proj_sql.push_str(std::str::from_utf8(pb).unwrap_or(""));
-            proj_sql.push_str(" AS v");
-            let mut nbuf = [0u8; 24];
-            let nb = fmt_i64_stack(idx as i64, &mut nbuf);
-            proj_sql.push_str(std::str::from_utf8(nb).unwrap_or("0"));
 
-            let col_s = rb_obj_as_string(col);
-            let gcol = rb_funcallv(self_val, ID_SCHEMA_GROUP_COL, 1, &col_s);
-            let cast = schema_col_to_pluck_sql_cast(model, gcol);
-            let col_key = if symbol_p(col) { col } else { col_s };
-            rb_ary_push(spec_roots, col_key);
-            let needs_decode = model_col_needs_decode(model, col_key);
-            specs.push(PluckSpec {
-                target_model: model,
-                col_sym: col_key,
-                needs_decode,
-                cast,
-            });
+    // Wave 61: Check cached (model, schema_epoch, cols_sig) decoder plan to skip
+    // 2-3 uncached Ruby schema-reflection calls per projected column.
+    let mut cache_sig: Option<Vec<u8>> = None;
+    let perm_model = !special_const_p(model) && rubun_is_permanent_class(model);
+    if perm_model && ncols_in > 0 && ncols_in <= 16 {
+        let mut sig = Vec::with_capacity(ncols_in * 24);
+        let mut ok_sig = true;
+        for idx in 0..ncols_in {
+            let col = rarray_aref(cols_v, idx as isize);
+            let (tag, s_val) = if rtest(rb_obj_is_kind_of(col, C_AREL_SQL_LIT32)) {
+                (1u8, rb_obj_as_string(col))
+            } else if symbol_p(col) {
+                (2u8, rb_sym2str(col))
+            } else if exact_str_p(col) {
+                (3u8, col)
+            } else {
+                ok_sig = false;
+                break;
+            };
+            if !exact_str_p(s_val) {
+                ok_sig = false;
+                break;
+            }
+            let sl = rstring_len(s_val) as usize;
+            if sig.len() + sl + 2 > 512 {
+                ok_sig = false;
+                break;
+            }
+            sig.push(tag);
+            sig.extend_from_slice(std::slice::from_raw_parts(rstring_ptr(s_val), sl));
+            sig.push(0xFF);
+        }
+        if ok_sig {
+            cache_sig = Some(sig);
         }
     }
 
+    let const_ep = rubun_const_epoch;
+    let full_ep = full_model_plan_epoch();
+    if PLUCK_SQL_PLAN_CONST_EP61 != const_ep || PLUCK_SQL_PLAN_FULL_EP61 != full_ep {
+        if let Some(m) = PLUCK_SQL_PLAN_CACHE61.as_mut() {
+            m.clear();
+        }
+        PLUCK_SQL_PLAN_CONST_EP61 = const_ep;
+        PLUCK_SQL_PLAN_FULL_EP61 = full_ep;
+    }
+
+    let cached_plan: Option<Arc<PluckSqlPlan61>> = if let Some(ref sig) = cache_sig {
+        PLUCK_SQL_PLAN_CACHE61
+            .as_ref()
+            .and_then(|m| m.get(&(model, sig.clone())).map(Arc::clone))
+    } else {
+        None
+    };
+
+    let (sel_str, specs_vec, _plan_guard, spec_roots) = if let Some(plan) = cached_plan {
+        (plan.sel_str, Vec::new(), Some(plan), QNIL)
+    } else {
+        let mut proj_sql = String::with_capacity(ncols_in * 40);
+        let mut specs = Vec::with_capacity(ncols_in);
+        let spec_roots = rb_ary_new_capa(ncols_in as c_long);
+        for idx in 0..ncols_in {
+            let col = rarray_aref(cols_v, idx as isize);
+            if idx > 0 {
+                proj_sql.push_str(", ");
+            }
+            if rtest(rb_obj_is_kind_of(col, C_AREL_SQL_LIT32)) {
+                let s = rb_obj_as_string(col);
+                if !exact_str_p(s) {
+                    return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
+                }
+                rb_ary_push(spec_roots, s);
+                // Verify single-column literal (if multi-column SQL literal like "a, b", bail cleanly to Ruby)
+                let width = rb_funcallv(self_val, ID_SQL_PROJ_WIDTH, 1, &s);
+                if !fixnum_p(width) || fix2long(width) != 1 {
+                    return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
+                }
+                let sb = std::slice::from_raw_parts(rstring_ptr(s), rstring_len(s) as usize);
+                proj_sql.push_str(std::str::from_utf8(sb).unwrap_or(""));
+                let gcol = rb_funcallv(self_val, ID_SCHEMA_GROUP_COL, 1, &s);
+                let cast = schema_col_to_pluck_sql_cast(model, gcol);
+                let needs_decode = if symbol_p(gcol) {
+                    model_col_needs_decode(model, s)
+                } else {
+                    false
+                };
+                specs.push(PluckSpec {
+                    target_model: model,
+                    col_sym: s,
+                    needs_decode,
+                    cast,
+                });
+            } else {
+                let p = rb_funcallv(self_val, ID_PLUCK_COL_SQL, 1, &col);
+                if !exact_str_p(p) {
+                    return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
+                }
+                let pb = std::slice::from_raw_parts(rstring_ptr(p), rstring_len(p) as usize);
+                proj_sql.push_str(std::str::from_utf8(pb).unwrap_or(""));
+                proj_sql.push_str(" AS v");
+                let mut nbuf = [0u8; 24];
+                let nb = fmt_i64_stack(idx as i64, &mut nbuf);
+                proj_sql.push_str(std::str::from_utf8(nb).unwrap_or("0"));
+
+                let col_s = rb_obj_as_string(col);
+                let gcol = rb_funcallv(self_val, ID_SCHEMA_GROUP_COL, 1, &col_s);
+                let cast = schema_col_to_pluck_sql_cast(model, gcol);
+                let col_key = if symbol_p(col) { col } else { col_s };
+                rb_ary_push(spec_roots, col_key);
+                let needs_decode = model_col_needs_decode(model, col_key);
+                specs.push(PluckSpec {
+                    target_model: model,
+                    col_sym: col_key,
+                    needs_decode,
+                    cast,
+                });
+            }
+        }
+        let sel_str = rb_str_new_frozen(rb_utf8_str_new(proj_sql.as_ptr() as *const c_char, proj_sql.len() as c_long));
+        if let Some(sig) = cache_sig {
+            if rubun_const_epoch == const_ep && full_model_plan_epoch() == full_ep {
+                let map = PLUCK_SQL_PLAN_CACHE61.get_or_insert_with(HashMap::new);
+                if map.len() < 512 {
+                    rubun_gc_pin_class(model);
+                    rubun_gc_pin(sel_str);
+                    let mut pinned_specs = Vec::with_capacity(specs.len());
+                    for sp in &specs {
+                        let ckey = if exact_str_p(sp.col_sym) {
+                            let fs = rb_str_new_frozen(rb_str_dup(sp.col_sym));
+                            rubun_gc_pin(fs);
+                            fs
+                        } else {
+                            sp.col_sym
+                        };
+                        pinned_specs.push(PluckSpec {
+                            target_model: sp.target_model,
+                            col_sym: ckey,
+                            needs_decode: sp.needs_decode,
+                            cast: sp.cast,
+                        });
+                    }
+                    let arc = Arc::new(PluckSqlPlan61 { sel_str, specs: pinned_specs });
+                    map.insert((model, sig), Arc::clone(&arc));
+                    // Return using the pinned Arc directly
+                    (sel_str, Vec::new(), Some(arc), QNIL)
+                } else {
+                    (sel_str, specs, None, spec_roots)
+                }
+            } else {
+                (sel_str, specs, None, spec_roots)
+            }
+        } else {
+            (sel_str, specs, None, spec_roots)
+        }
+    };
+
+    let active_specs: &[PluckSpec] = match _plan_guard.as_ref() {
+        Some(p) => &p.specs,
+        None => &specs_vec,
+    };
+
     let prior = rb_ivar_get(self_val, IV_REL_SELECT_SQL);
-    let sel_str = rb_utf8_str_new(proj_sql.as_ptr() as *const c_char, proj_sql.len() as c_long);
     rb_ivar_set(self_val, IV_REL_SELECT_SQL, sel_str);
     let mut bstate: c_int = 0;
     unsafe extern "C" fn bound_sql_cb2(rel: VALUE) -> VALUE {
@@ -13662,8 +13782,8 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
     let out = rb_ary_new();
     let mut pctx = PluckDrainCtx {
         stmt,
-        specs: specs.as_ptr(),
-        ncols: specs.len(),
+        specs: active_specs.as_ptr(),
+        ncols: active_specs.len(),
         out,
         bounced: false,
     };
@@ -13674,6 +13794,7 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
         stmt,
     );
     std::hint::black_box(spec_roots);
+    std::hint::black_box(sel_str);
     if pctx.bounced {
         return call_orig_um1(UM_ORIG_REL_PLUCK_SQL, self_val, cols_v);
     }
@@ -20550,6 +20671,9 @@ pub unsafe fn install() {
                     if stock_method(c_ms, rb_intern(c"increment_str".as_ptr()), b"rails_cache.rb") {
                         install_own_hook(c_ms, c_ms, false, false, b"increment_str\0", rubun_ms_increment_str46 as *const c_void, 3, ptr::addr_of_mut!(UM_ORIG_MS_INCR_STR46));
                     }
+                    if !fast_skipped("w61_ms_write_multi") && stock_method(c_ms, rb_intern(c"write_multi".as_ptr()), b"rails_cache.rb") {
+                        install_own_hook(c_ms, c_ms, false, false, b"write_multi\0", rubun_ms_write_multi61 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_MS_WRITE_MULTI61));
+                    }
                 }
             }
         }
@@ -21563,6 +21687,7 @@ pub unsafe fn install() {
     install_wave47_fastpaths();
     install_wave48_fastpaths();
     install_wave60_fastpaths();
+    install_wave61_fastpaths();
 
     rubun_installing = prev;
 }
@@ -25373,6 +25498,567 @@ unsafe fn install_wave60_fastpaths() {
                 rubun_ar_hash60 as *const c_void,
                 0,
                 ptr::addr_of_mut!(UM_ORIG_AR_HASH60),
+            );
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 61 Runtime Breakthroughs:
+ *   - W61-1: Direct C `libsqlite3` `Db._fetch_rows` & `Db._fetch_rows_with_meta`
+ *   - W61-3: Native `MemoryStore#write_multi`
+ *   - W61-4: `ActiveSupport.{squish, squish!, truncate}` SIMD hooks +
+ *            exported early-exit `rubun_str_squish_truncate61`
+ * ============================================================================ */
+
+static mut UM_ORIG_DB_FETCH_ROWS61: VALUE = QNIL;
+static mut UM_ORIG_DB_FETCH_ROWS_META61: VALUE = QNIL;
+static mut SYM_DB_NAMES61: VALUE = QNIL;
+static mut SYM_DB_TYPES61: VALUE = QNIL;
+
+struct DbFetchRowsCtx61 {
+    stmt: VALUE,
+    with_meta: bool,
+    out_rows: VALUE,
+    out_cols: VALUE,
+    out_types: VALUE,
+    bounced: bool,
+}
+
+#[inline]
+unsafe fn dup_row_strings_fast61(src_row: VALUE) -> VALUE {
+    if !exact_ary_p(src_row) {
+        return src_row;
+    }
+    let n = rarray_len(src_row);
+    let out = rb_ary_new_capa(n as c_long);
+    for i in 0..n {
+        let cell = rarray_aref(src_row, i);
+        if exact_str_p(cell) {
+            rb_ary_push(out, rb_str_dup(cell));
+        } else {
+            rb_ary_push(out, cell);
+        }
+    }
+    out
+}
+
+unsafe extern "C" fn db_fetch_rows_body_cb61(arg: VALUE) -> VALUE {
+    let ctx = &mut *(arg as *mut DbFetchRowsCtx61);
+
+    // Path 1: Query-cache replay hit
+    if db_handle_is_valid49(ctx.stmt) {
+        let hit = db_handle_get49(ctx.stmt, SYM_DB_REPLAY, IV_DB_REPLAY);
+        if exact_hash_p(hit) {
+            let rows_v = rb_hash_lookup2(hit, SYM_DB_ROWS, QNIL);
+            let pos_v = db_handle_get49(ctx.stmt, SYM_DB_POS, IV_DB_POS);
+            if exact_ary_p(rows_v)
+                && fixnum_p(pos_v)
+                && fix2long(pos_v) == 0
+                && rtest(rb_hash_lookup2(hit, SYM_DB_EOF, QNIL))
+            {
+                if ctx.with_meta {
+                    ctx.out_cols = rb_hash_lookup2(hit, SYM_DB_NAMES61, QNIL);
+                    ctx.out_types = rb_hash_lookup2(hit, SYM_DB_TYPES61, QNIL);
+                    if nil_p(ctx.out_cols) {
+                        ctx.bounced = true;
+                        return QNIL;
+                    }
+                }
+                let n = rarray_len(rows_v);
+                let out = rb_ary_new_capa(n as c_long);
+                for ri in 0..n {
+                    rb_ary_push(out, dup_row_strings_fast61(rarray_aref(rows_v, ri)));
+                }
+                db_handle_set49(ctx.stmt, SYM_DB_POS, IV_DB_POS, long2fix(n as i64));
+                db_handle_set49(ctx.stmt, SYM_DB_ROW, IV_DB_ROW, QNIL);
+                ctx.out_rows = out;
+                return QNIL;
+            }
+            ctx.bounced = true;
+            return QNIL;
+        }
+    }
+
+    // Path 2: Direct C libsqlite3 step -> UTF-8 Ruby rows (zero sqlite3 gem stmt.to_a / Encoding::BINARY churn!)
+    if let Some((ds, spent_v, mut cap, cap_rows)) = try_begin_direct_drain(ctx.stmt) {
+        if ctx.with_meta {
+            ctx.out_cols = ds.column_names_rb();
+            ctx.out_types = ds.column_decltypes_rb();
+        }
+        let t0_ns = if rtest(spent_v) && fixnum_p(spent_v) { monotonic_nanos() } else { 0 };
+        let t0_f = if rtest(spent_v) && !fixnum_p(spent_v) {
+            crate::fast_wave30::monotonic_secs()
+        } else {
+            0.0
+        };
+        let out = rb_ary_new();
+        let mut row_count: usize = 0;
+        let ncols = ds.column_count() as usize;
+        loop {
+            let rc = ds.step();
+            if rc == SQLITE_DONE {
+                finish_direct_handle_eof(ctx.stmt, ds, spent_v, t0_ns, t0_f, cap);
+                ctx.out_rows = out;
+                return QNIL;
+            }
+            if rc != SQLITE_ROW {
+                let _ = ds.reset_and_clear_done();
+                ctx.bounced = true;
+                return QNIL;
+            }
+            let row = if ncols <= 64 {
+                let mut buf = [QNIL; 64];
+                for i in 0..ncols {
+                    buf[i] = ds.column_value_mutable_rb(i as c_int);
+                }
+                rb_ary_new_from_values(ncols as c_long, buf.as_ptr())
+            } else {
+                let r = rb_ary_new_capa(ncols as c_long);
+                for i in 0..ncols {
+                    rb_ary_push(r, ds.column_value_mutable_rb(i as c_int));
+                }
+                r
+            };
+            if !nil_p(cap) {
+                if rarray_len(cap_rows) >= DB_QC_CAPTURE_ROWS {
+                    db_handle_set49(ctx.stmt, SYM_DB_CAPTURE, IV_DB_CAPTURE, QNIL);
+                    cap = QNIL;
+                } else {
+                    let cap_row = dup_row_strings_fast61(row);
+                    rb_obj_freeze(cap_row);
+                    db_qc_append_row49(ctx.stmt, &mut cap, cap_rows, cap_row);
+                }
+            }
+            rb_ary_push(out, row);
+            row_count += 1;
+            if (row_count & 255) == 0 {
+                rb_thread_check_ints();
+            }
+        }
+    }
+
+    ctx.bounced = true;
+    QNIL
+}
+
+unsafe extern "C" fn rubun_db_fetch_rows61(self_val: VALUE, sql_v: VALUE) -> VALUE {
+    if exact_str_p(sql_v) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(sql_v), rstring_len(sql_v) as usize);
+        if is_plain_select_sql(sb) {
+            let stmt = db_prepare_fast57(sql_v);
+            let mut ctx = DbFetchRowsCtx61 {
+                stmt,
+                with_meta: false,
+                out_rows: QNIL,
+                out_cols: QNIL,
+                out_types: QNIL,
+                bounced: false,
+            };
+            let _ = rb_ensure(
+                db_fetch_rows_body_cb61,
+                &mut ctx as *mut DbFetchRowsCtx61 as VALUE,
+                db_finalize_ensure_cb,
+                stmt,
+            );
+            if !ctx.bounced {
+                return ctx.out_rows;
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_DB_FETCH_ROWS61, self_val, sql_v)
+}
+
+unsafe extern "C" fn rubun_db_fetch_rows_meta61(self_val: VALUE, sql_v: VALUE) -> VALUE {
+    if exact_str_p(sql_v) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(sql_v), rstring_len(sql_v) as usize);
+        if is_plain_select_sql(sb) {
+            let stmt = db_prepare_fast57(sql_v);
+            let mut ctx = DbFetchRowsCtx61 {
+                stmt,
+                with_meta: true,
+                out_rows: QNIL,
+                out_cols: QNIL,
+                out_types: QNIL,
+                bounced: false,
+            };
+            let _ = rb_ensure(
+                db_fetch_rows_body_cb61,
+                &mut ctx as *mut DbFetchRowsCtx61 as VALUE,
+                db_finalize_ensure_cb,
+                stmt,
+            );
+            if !ctx.bounced {
+                let triple = [ctx.out_rows, ctx.out_cols, ctx.out_types];
+                return rb_ary_new_from_values(3, triple.as_ptr());
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_DB_FETCH_ROWS_META61, self_val, sql_v)
+}
+
+// W61-3: Native MemoryStore#write_multi(hash, opts = nil)
+static mut UM_ORIG_MS_WRITE_MULTI61: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_ms_write_multi61(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if (argc == 1 || argc == 2) && exact_hash_p(*argv) {
+        let hash_v = *argv;
+        let opts_v = if argc == 2 { *argv.add(1) } else { QNIL };
+        if nil_p(opts_v) || exact_hash_p(opts_v) {
+            let pairs = rubun_hash_pairs_flat47(hash_v);
+            let n = rarray_len(pairs);
+            let mut i = 0isize;
+            while i + 1 < n {
+                let k = rarray_aref(pairs, i);
+                let v = rarray_aref(pairs, i + 1);
+                if nil_p(opts_v) {
+                    let av = [k, v];
+                    rubun_ms_write(2, av.as_ptr(), self_val);
+                } else {
+                    let av = [k, v, opts_v];
+                    rubun_ms_write(3, av.as_ptr(), self_val);
+                }
+                i += 2;
+            }
+            std::hint::black_box(pairs);
+            return QTRUE;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_MS_WRITE_MULTI61, self_val, argc, argv)
+}
+
+// W61-4: ActiveSupport.{squish, squish!, truncate} SIMD hooks + early-exit squish_truncate
+static mut UM_ORIG_AS_SQUISH61: VALUE = QNIL;
+static mut UM_ORIG_AS_SQUISH_BANG61: VALUE = QNIL;
+static mut UM_ORIG_AS_TRUNCATE61: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_as_squish61(self_val: VALUE, text_v: VALUE) -> VALUE {
+    if let Some(out) = rubun_wave12_squish_opt(text_v) {
+        return out;
+    }
+    call_orig_um1(UM_ORIG_AS_SQUISH61, self_val, text_v)
+}
+
+unsafe extern "C" fn rubun_as_squish_bang61(self_val: VALUE, text_v: VALUE) -> VALUE {
+    if let Some(out) = rubun_wave12_squish_bang_opt(text_v) {
+        return out;
+    }
+    call_orig_um1(UM_ORIG_AS_SQUISH_BANG61, self_val, text_v)
+}
+
+unsafe extern "C" fn rubun_as_truncate61(
+    self_val: VALUE,
+    text_v: VALUE,
+    truncate_to_v: VALUE,
+    omission_v: VALUE,
+    separator_v: VALUE,
+) -> VALUE {
+    if let Some(out) = rubun_wave12_truncate_opt(text_v, truncate_to_v, omission_v, separator_v) {
+        return out;
+    }
+    call_orig_um4(UM_ORIG_AS_TRUNCATE61, self_val, text_v, truncate_to_v, omission_v, separator_v)
+}
+
+static mut SQ_TR_OK_EP61: u64 = 0;
+static mut SQ_TR_OK_VAL61: bool = false;
+static mut SQ_HOOK_EP61: u64 = u64::MAX;
+static mut SQ_HOOK_OK61: bool = false;
+static mut TR_HOOK_EP61: u64 = u64::MAX;
+static mut TR_HOOK_OK61: bool = false;
+static mut AS_SQ_HOOK_EP61: u64 = u64::MAX;
+static mut AS_SQ_HOOK_OK61: bool = false;
+static mut AS_TR_HOOK_EP61: u64 = u64::MAX;
+static mut AS_TR_HOOK_OK61: bool = false;
+static mut ID_STR_TR61: ID = 0;
+static mut ID_STR_SQUISH61: ID = 0;
+static mut ID_STR_TRUNC61: ID = 0;
+static mut ID_ORIG_STR_SQ61: ID = 0;
+static mut ID_ORIG_STR_TR61: ID = 0;
+
+#[inline]
+unsafe fn ensure_w61_sq_tr_ids() {
+    if ID_STR_TR61 == 0 {
+        ID_STR_TR61 = rb_intern(c"tr".as_ptr());
+        ID_STR_SQUISH61 = rb_intern(c"squish".as_ptr());
+        ID_STR_TRUNC61 = rb_intern(c"truncate".as_ptr());
+        ID_ORIG_STR_SQ61 = rb_intern(c"__rubun_orig_str_squish".as_ptr());
+        ID_ORIG_STR_TR61 = rb_intern(c"__rubun_orig_str_truncate".as_ptr());
+        rubun_aot_id_add(ID_STR_TR61);
+        rubun_aot_id_add(ID_STR_SQUISH61);
+        rubun_aot_id_add(ID_STR_TRUNC61);
+    }
+}
+
+#[inline]
+unsafe fn squish_truncate_stock_ok61(tr_nul: bool) -> bool {
+    ensure_w61_sq_tr_ids();
+    if tr_nul && rb_method_basic_definition_p(rb_cString, ID_STR_TR61) == 0 {
+        return false;
+    }
+    let ep = rubun_epoch_for_id(ID_STR_SQUISH61)
+        .wrapping_add(rubun_epoch_for_id(ID_STR_TRUNC61))
+        .wrapping_add(rubun_mixin_epoch);
+    if SQ_TR_OK_EP61 == ep {
+        return SQ_TR_OK_VAL61;
+    }
+    let sq_ok = if rb_method_boundp(rb_cString, ID_ORIG_STR_SQ61, 0) != 0 {
+        c_hook_still_active40(
+            rb_cString,
+            ID_STR_SQUISH61,
+            ptr::addr_of_mut!(SQ_HOOK_EP61),
+            ptr::addr_of_mut!(SQ_HOOK_OK61),
+        )
+    } else {
+        stock_method(rb_cString, ID_STR_SQUISH61, b"/active_support/core_ext/string/filters.rb")
+            || stock_method(rb_cString, ID_STR_SQUISH61, b"/active_support_core_ext.rb")
+    };
+    let tr_ok = if rb_method_boundp(rb_cString, ID_ORIG_STR_TR61, 0) != 0 {
+        c_hook_still_active40(
+            rb_cString,
+            ID_STR_TRUNC61,
+            ptr::addr_of_mut!(TR_HOOK_EP61),
+            ptr::addr_of_mut!(TR_HOOK_OK61),
+        )
+    } else {
+        stock_method(rb_cString, ID_STR_TRUNC61, b"/active_support/core_ext/string/filters.rb")
+            || stock_method(rb_cString, ID_STR_TRUNC61, b"/active_support_core_ext.rb")
+    };
+    SQ_TR_OK_VAL61 = sq_ok && tr_ok;
+    SQ_TR_OK_EP61 = ep;
+    SQ_TR_OK_VAL61
+}
+
+#[inline]
+unsafe fn as_squish_truncate_stock_ok61(as_recv: VALUE) -> bool {
+    ensure_w61_sq_tr_ids();
+    if nil_p(M_ACTIVE_SUPPORT)
+        || as_recv != M_ACTIVE_SUPPORT
+        || nil_p(UM_ORIG_AS_SQUISH61)
+        || nil_p(UM_ORIG_AS_TRUNCATE61)
+    {
+        return false;
+    }
+    let sc = rb_singleton_class(M_ACTIVE_SUPPORT);
+    c_hook_still_active40(
+        sc,
+        ID_STR_SQUISH61,
+        ptr::addr_of_mut!(AS_SQ_HOOK_EP61),
+        ptr::addr_of_mut!(AS_SQ_HOOK_OK61),
+    ) && c_hook_still_active40(
+        sc,
+        ID_STR_TRUNC61,
+        ptr::addr_of_mut!(AS_TR_HOOK_EP61),
+        ptr::addr_of_mut!(AS_TR_HOOK_OK61),
+    )
+}
+
+/// Wave 61: Single-pass O(min(len, limit)) early-exit squish + truncate.
+/// `mode`: 0 = `s.squish.truncate(lim)`, 1 = `s.tr("\0", " ").squish.truncate(lim)`,
+///         2 = `ActiveSupport.truncate(ActiveSupport.squish(s), lim, nil, nil)`.
+/// Stops scanning as soon as the `(limit + 1)`-th squished character is detected, avoiding O(len)
+/// intermediate String copies on long text bodies, while respecting all monkey-patches.
+pub unsafe extern "C" fn rubun_str_squish_truncate61(
+    val: VALUE,
+    limit_v: VALUE,
+    mode: u8,
+    as_recv: VALUE,
+) -> VALUE {
+    let tr_nul = mode == 1;
+    let stock_ok = if mode == 2 {
+        as_squish_truncate_stock_ok61(as_recv)
+    } else {
+        squish_truncate_stock_ok61(tr_nul)
+    };
+    if stock_ok && exact_str_p(val) && fixnum_p(limit_v) {
+        let limit = fix2long(limit_v);
+        if limit >= 3 && limit <= 2048 {
+            let enc = string_encoding_index(val);
+            let utf8_idx = rb_utf8_encindex();
+            let usascii_idx = rb_usascii_encindex();
+            let cr = rb_enc_coderange(val);
+            if (enc == utf8_idx || enc == usascii_idx) && cr != RUBY_ENC_CODERANGE_BROKEN {
+                let len = rstring_len(val) as usize;
+                let src = std::slice::from_raw_parts(rstring_ptr(val), len);
+                let lim = limit as usize;
+                let mut buf = [0u8; 2056];
+                let mut out_len = 0usize;
+                let mut pending_space = false;
+                let mut truncated = false;
+                let mut saw_non_ascii = false;
+                for &b in src {
+                    if b >= 0x80 {
+                        saw_non_ascii = true;
+                        break;
+                    }
+                    let is_ws = b == b' '
+                        || b == b'\t'
+                        || b == b'\n'
+                        || b == b'\r'
+                        || b == 0x0b
+                        || b == 0x0c
+                        || (tr_nul && b == 0);
+                    if is_ws {
+                        if out_len > 0 {
+                            pending_space = true;
+                        }
+                    } else {
+                        if pending_space {
+                            if out_len + 2 > lim {
+                                truncated = true;
+                                break;
+                            }
+                            buf[out_len] = b' ';
+                            out_len += 1;
+                            pending_space = false;
+                        }
+                        if out_len >= lim {
+                            truncated = true;
+                            break;
+                        }
+                        buf[out_len] = b;
+                        out_len += 1;
+                    }
+                }
+                if !saw_non_ascii {
+                    let final_len = if truncated {
+                        let room = lim - 3;
+                        buf[room] = b'.';
+                        buf[room + 1] = b'.';
+                        buf[room + 2] = b'.';
+                        lim
+                    } else {
+                        out_len
+                    };
+                    let out = rb_enc_str_new(
+                        buf.as_ptr() as *const c_char,
+                        final_len as c_long,
+                        rb_enc_from_index(enc),
+                    );
+                    rb_enc_coderange_set(out, RUBY_ENC_CODERANGE_7BIT);
+                    return out;
+                }
+            }
+        }
+        // Non-ASCII / large limit fallback with stock SIMD kernels (only when stock_ok!)
+        let s1 = if tr_nul {
+            let a = [
+                rb_utf8_str_new(b"\0".as_ptr() as *const c_char, 1),
+                rb_utf8_str_new(b" ".as_ptr() as *const c_char, 1),
+            ];
+            rb_funcallv(val, ID_STR_TR61, 2, a.as_ptr())
+        } else {
+            val
+        };
+        let s2 = if let Some(sq) = rubun_wave12_squish_opt(s1) {
+            sq
+        } else if mode == 2 {
+            rb_funcallv(as_recv, ID_STR_SQUISH61, 1, &s1)
+        } else {
+            rb_funcallv(s1, ID_STR_SQUISH61, 0, ptr::null())
+        };
+        if let Some(tr) = rubun_wave12_truncate_opt(s2, limit_v, QNIL, QNIL) {
+            return tr;
+        }
+        return if mode == 2 {
+            let a = [s2, limit_v, QNIL, QNIL];
+            rb_funcallv(as_recv, ID_STR_TRUNC61, 4, a.as_ptr())
+        } else {
+            rb_funcallv(s2, ID_STR_TRUNC61, 1, &limit_v)
+        };
+    }
+    // Full dynamic fallback when monkey-patched, shadowed ActiveSupport, or non-String
+    if mode == 2 {
+        let s2 = rb_funcallv(as_recv, ID_STR_SQUISH61, 1, &val);
+        let a = [s2, limit_v, QNIL, QNIL];
+        return rb_funcallv(as_recv, ID_STR_TRUNC61, 4, a.as_ptr());
+    }
+    let s1 = if tr_nul {
+        let a = [
+            rb_utf8_str_new(b"\0".as_ptr() as *const c_char, 1),
+            rb_utf8_str_new(b" ".as_ptr() as *const c_char, 1),
+        ];
+        rb_funcallv(val, ID_STR_TR61, 2, a.as_ptr())
+    } else {
+        val
+    };
+    let s2 = rb_funcallv(s1, ID_STR_SQUISH61, 0, ptr::null());
+    rb_funcallv(s2, ID_STR_TRUNC61, 1, &limit_v)
+}
+
+unsafe fn install_wave61_fastpaths() {
+    // W61-1: Direct C libsqlite3 Db._fetch_rows & Db._fetch_rows_with_meta
+    if !fast_skipped("w61_db_fetch_rows") && !nil_p(M_DB32) && DB_PREPARE_HOOK_ACTIVE57 {
+        SYM_DB_NAMES61 = id2sym(rb_intern(c"names".as_ptr()));
+        SYM_DB_TYPES61 = id2sym(rb_intern(c"types".as_ptr()));
+        let sc = rb_singleton_class(M_DB32);
+        let id_fr = rb_intern(c"_fetch_rows".as_ptr());
+        let id_frm = rb_intern(c"_fetch_rows_with_meta".as_ptr());
+        if stock_method(sc, id_fr, b"db.rb") && nil_p(UM_ORIG_DB_FETCH_ROWS61) {
+            install_own_hook_fast(
+                sc,
+                M_DB32,
+                true,
+                false,
+                b"_fetch_rows\0",
+                rubun_db_fetch_rows61 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_DB_FETCH_ROWS61),
+            );
+        }
+        if stock_method(sc, id_frm, b"db.rb") && nil_p(UM_ORIG_DB_FETCH_ROWS_META61) {
+            install_own_hook_fast(
+                sc,
+                M_DB32,
+                true,
+                false,
+                b"_fetch_rows_with_meta\0",
+                rubun_db_fetch_rows_meta61 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_DB_FETCH_ROWS_META61),
+            );
+        }
+    }
+
+    // W61-4: ActiveSupport.{squish, squish!, truncate} SIMD hooks
+    if !fast_skipped("w61_as_squish_trunc") && !nil_p(M_ACTIVE_SUPPORT) {
+        let sc_as = rb_singleton_class(M_ACTIVE_SUPPORT);
+        let id_sq = rb_intern(c"squish".as_ptr());
+        let id_sqb = rb_intern(c"squish!".as_ptr());
+        let id_tr = rb_intern(c"truncate".as_ptr());
+        if stock_method(sc_as, id_sq, b"active_support_ext.rb") && nil_p(UM_ORIG_AS_SQUISH61) {
+            install_own_hook_fast(
+                sc_as,
+                M_ACTIVE_SUPPORT,
+                true,
+                false,
+                b"squish\0",
+                rubun_as_squish61 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_AS_SQUISH61),
+            );
+        }
+        if stock_method(sc_as, id_sqb, b"active_support_ext.rb") && nil_p(UM_ORIG_AS_SQUISH_BANG61) {
+            install_own_hook_fast(
+                sc_as,
+                M_ACTIVE_SUPPORT,
+                true,
+                false,
+                b"squish!\0",
+                rubun_as_squish_bang61 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_AS_SQUISH_BANG61),
+            );
+        }
+        if stock_method(sc_as, id_tr, b"active_support_ext.rb") && nil_p(UM_ORIG_AS_TRUNCATE61) {
+            install_own_hook_fast(
+                sc_as,
+                M_ACTIVE_SUPPORT,
+                true,
+                false,
+                b"truncate\0",
+                rubun_as_truncate61 as *const c_void,
+                4,
+                ptr::addr_of_mut!(UM_ORIG_AS_TRUNCATE61),
             );
         }
     }
