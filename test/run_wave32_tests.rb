@@ -2145,6 +2145,7 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
       assert_eq([1, 2], mr1, "W41 prepare_marked mixed ts + ? bind query 1")
       assert_eq([3], mr2, "W41 prepare_marked mixed ts + ? bind query 2")
       assert_true(ms1.equal?(ms2), "W41 prepare_marked reuses cached statement across ts + ? binds")
+      ActiveRecord::Relation.define_singleton_method(:lift_binds, orig_lift)
 
       # Safety: LIKE / AS / numbered ?1 must NOT lift timestamps!
       q_like = "SELECT id FROM ts_events WHERE at LIKE '2026-12-20 10:00:00'"
@@ -2996,6 +2997,65 @@ Dir.mktmpdir("rubun_w32_test_") do |tmp|
   rec_for_vp.instance_variable_set(:@id, 555)
   rec_for_vp.define_singleton_method(:id) { @id }
   assert_eq("\"items\".\"id\" = \x01555\x02", rel47.value_predicate("id", '"items"."id"', rec_for_vp), "W49-3 value_predicate AR::Base -> .id")
+
+  # W49-2b: Native Db::StmtHandle + QC_MAX_ENTRY_BYTES + MULTI_IN_LITERAL_RE + MemoryStore DEFAULT_MAX_BYTES
+  if defined?(SQLite3::Database)
+    unless Db.const_defined?(:StmtHandle, false)
+      Db.const_set(:StmtHandle, Class.new do
+        attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
+                      :replay, :pos, :stepped, :stale, :live, :promoted,
+                      :read_ahead, :done, :closed, :step_t0
+        def [](key) = instance_variable_get(:"@#{key}")
+      end)
+    end
+    Db.const_set(:MULTI_IN_LITERAL_RE, /\bIN\s*\(\s*-?\d+\s*,\s*-?\d+/i.freeze) unless Db.const_defined?(:MULTI_IN_LITERAL_RE, false)
+    Db.const_set(:QC_MAX_ENTRY_BYTES, 128) unless Db.const_defined?(:QC_MAX_ENTRY_BYTES, false)
+    Db.const_set(:STMT_CACHE_MAX_TOTAL_SQL_BYTES, 24_576) unless Db.const_defined?(:STMT_CACHE_MAX_TOTAL_SQL_BYTES, false)
+    Db.const_set(:STMT_CACHE_MAX_TOTAL_BYTES, 8 * 1024 * 1024) unless Db.const_defined?(:STMT_CACHE_MAX_TOTAL_BYTES, false)
+    Rails::MemoryStore.const_set(:DEFAULT_MAX_BYTES, 32 * 1024 * 1024) unless Rails::MemoryStore.const_defined?(:DEFAULT_MAX_BYTES, false)
+    Db.define_singleton_method(:flush_statement_timing) { |_h| nil } unless Db.respond_to?(:flush_statement_timing)
+    Db.define_singleton_method(:statement_failed) { |_h, _op, e| raise e } unless Db.respond_to?(:statement_failed)
+    Db.define_singleton_method(:step?) { |h| r = h[:stmt].step; h.row = r; !r.nil? } unless Db.respond_to?(:step?)
+    Db.define_singleton_method(:column_value) { |h, i| h[:row][i] } unless Db.respond_to?(:column_value)
+    Rubun.activate_aot!
+
+    sh_conn = SQLite3::Database.new(":memory:")
+    sh_conn.execute("CREATE TABLE sh_items (id INTEGER PRIMARY KEY, body TEXT)")
+    sh_conn.execute("INSERT INTO sh_items (id, body) VALUES (1, 'short'), (2, '#{'x' * 200}')")
+    sh_conn.instance_variable_set(:@rh_stmt_cache, {})
+    sh_conn.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+    sh_conn.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+    sh_conn.instance_variable_set(:@rh_stmt_bytes, 0)
+    sh_conn.instance_variable_set(:@rh_open, {}.compare_by_identity)
+    prev_dbh = Db.current_dbh
+    Db.dbh = sh_conn
+    begin
+      sh_h1 = Db.prepare_plain("SELECT id, body FROM sh_items WHERE id = 1")
+      assert_eq(Db::StmtHandle, sh_h1.class, "W49-2b prepare_plain allocates Db::StmtHandle directly")
+      assert_true(Db.step?(sh_h1), "W49-2b step? works on Db::StmtHandle")
+      assert_eq(1, Db.column_value(sh_h1, 0), "W49-2b column_value on Db::StmtHandle")
+      assert_eq("short", Db.column_value(sh_h1, 1), "W49-2b column_value text on Db::StmtHandle")
+      assert_eq(false, Db.step?(sh_h1), "W49-2b step? EOF on Db::StmtHandle")
+      assert_true(sh_conn.instance_variable_get(:@rh_stmt_bytes) > 0, "W49-2b @rh_stmt_bytes updated on cache miss")
+      Db.release_handle(sh_h1)
+
+      sh_m = Db.prepare_marked("SELECT id, body FROM sh_items WHERE id = \x012\x02")
+      assert_eq(Db::StmtHandle, sh_m.class, "W49-2b prepare_marked allocates Db::StmtHandle directly")
+      sh_m.capture = { rows: [], bytes: 0, eof: false }
+      assert_true(Db.step?(sh_m), "W49-2b prepare_marked bound row fetched")
+      assert_eq(2, Db.column_value(sh_m, 0), "W49-2b prepare_marked bound id=2")
+      assert_eq(nil, sh_m.capture, "W49-2b QC_MAX_ENTRY_BYTES drops oversized row capture")
+      Db.release_handle(sh_m)
+
+      # Multi-integer IN (1, 2) must bypass stmt cache when MULTI_IN_LITERAL_RE is defined
+      sh_in = Db.prepare_plain("SELECT id FROM sh_items WHERE id IN (1, 2)")
+      assert_eq(Hash, sh_in.class, "W49-2b MULTI_IN_LITERAL_RE routes multi-int IN list to Ruby path")
+      Db.release_handle(sh_in)
+    ensure
+      Db.dbh = prev_dbh
+      sh_conn.close
+    end
+  end
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

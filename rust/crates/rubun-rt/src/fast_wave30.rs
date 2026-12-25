@@ -1931,6 +1931,7 @@ unsafe extern "C" fn rubun_ms_increment_str(
 
 static mut UM_ORIG_DB_STEP: VALUE = QNIL;
 pub(crate) static mut DB_QC_CAPTURE_ROWS: isize = 16;
+pub(crate) static mut DB_QC_MAX_ENTRY_BYTES49: isize = 0;
 static mut ID_STMT_STEP: ID = 0;
 pub(crate) static mut ID_DB_FLUSH_TIMING: ID = 0;
 static mut ID_DB_STMT_FAILED: ID = 0;
@@ -1946,6 +1947,7 @@ pub(crate) static mut SYM_DB_SQL: VALUE = QNIL;
 pub(crate) static mut SYM_DB_STMT: VALUE = QNIL;
 pub(crate) static mut SYM_DB_SQL_SPENT: VALUE = QNIL;
 pub(crate) static mut SYM_DB_CAPTURE: VALUE = QNIL;
+pub(crate) static mut SYM_DB_BYTES49: VALUE = QNIL;
 pub(crate) static mut C_DB_STMT_HANDLE49: VALUE = QNIL;
 pub(crate) static mut IV_DB_REPLAY: ID = 0;
 pub(crate) static mut IV_DB_POS: ID = 0;
@@ -1957,6 +1959,50 @@ pub(crate) static mut IV_DB_STMT: ID = 0;
 pub(crate) static mut IV_DB_SQL_SPENT: ID = 0;
 pub(crate) static mut IV_DB_CAPTURE: ID = 0;
 pub(crate) static mut IV_DB_CACHED: ID = 0;
+pub(crate) static mut IV_DB_OPEN49: ID = 0;
+pub(crate) static mut IV_DB_LIVE49: ID = 0;
+pub(crate) static mut IV_DB_PROMOTED49: ID = 0;
+pub(crate) static mut IV_DB_READ_AHEAD49: ID = 0;
+pub(crate) static mut IV_DB_DONE49: ID = 0;
+pub(crate) static mut IV_DB_CLOSED49: ID = 0;
+pub(crate) static mut IV_DB_STEP_T0_49: ID = 0;
+
+/// Wave 49-2b: Approximate row byte size matching Roundhouse v59 `Db.row_approx_bytes`.
+#[inline]
+pub(crate) unsafe fn db_row_approx_bytes49(row: VALUE) -> isize {
+    let n = rarray_len(row);
+    let mut bytes: isize = 64 + n * 8;
+    for i in 0..n {
+        let v = rarray_aref(row, i);
+        if exact_str_p(v) {
+            bytes += 40 + (rstring_len(v) as isize);
+        }
+    }
+    bytes
+}
+
+/// Wave 49-2b: Bounded query-cache row capture respecting BOTH `DB_QC_CAPTURE_ROWS`
+/// and `DB_QC_MAX_ENTRY_BYTES49` (Roundhouse v59 `Db::QC_MAX_ENTRY_BYTES`).
+#[inline]
+pub(crate) unsafe fn db_qc_append_row49(handle: VALUE, cap: &mut VALUE, cap_rows: VALUE, row: VALUE) {
+    if rarray_len(cap_rows) >= DB_QC_CAPTURE_ROWS {
+        db_handle_set49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE, QNIL);
+        *cap = QNIL;
+        return;
+    }
+    if DB_QC_MAX_ENTRY_BYTES49 > 0 {
+        let prev_v = rb_hash_lookup2(*cap, SYM_DB_BYTES49, QNIL);
+        let prev = if fixnum_p(prev_v) { fix2long(prev_v) as isize } else { 0 };
+        let next = prev + db_row_approx_bytes49(row);
+        if next > DB_QC_MAX_ENTRY_BYTES49 {
+            db_handle_set49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE, QNIL);
+            *cap = QNIL;
+            return;
+        }
+        rb_hash_aset(*cap, SYM_DB_BYTES49, long2fix(next as i64));
+    }
+    rb_ary_push(cap_rows, row);
+}
 
 /// Wave 49-2b: Dual-compatible Db handle check & field access supporting both
 /// Hash handles (`v58`) and `Db::StmtHandle` object handles (`v59`) at C speed.
@@ -2091,18 +2137,14 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
                 }
             }
             db_handle_set49(handle, SYM_DB_ROW, IV_DB_ROW, row);
-            let cap = db_handle_get49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE);
+            let mut cap = db_handle_get49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE);
             if exact_hash_p(cap) {
                 if nil_p(row) {
                     rb_hash_aset(cap, SYM_DB_EOF, QTRUE);
                 } else {
                     let rows = rb_hash_lookup2(cap, SYM_DB_ROWS, QNIL);
                     if exact_ary_p(rows) {
-                        if rarray_len(rows) >= DB_QC_CAPTURE_ROWS {
-                            db_handle_set49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE, QNIL);
-                        } else {
-                            rb_ary_push(rows, row);
-                        }
+                        db_qc_append_row49(handle, &mut cap, rows, row);
                     }
                 }
             }
@@ -2172,18 +2214,14 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
     };
 
     db_handle_set49(handle, SYM_DB_ROW, IV_DB_ROW, row);
-    let cap = db_handle_get49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE);
+    let mut cap = db_handle_get49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE);
     if exact_hash_p(cap) {
         if nil_p(row) {
             rb_hash_aset(cap, SYM_DB_EOF, QTRUE);
         } else {
             let rows = rb_hash_lookup2(cap, SYM_DB_ROWS, QNIL);
             if exact_ary_p(rows) {
-                if rarray_len(rows) >= DB_QC_CAPTURE_ROWS {
-                    db_handle_set49(handle, SYM_DB_CAPTURE, IV_DB_CAPTURE, QNIL);
-                } else {
-                    rb_ary_push(rows, row);
-                }
+                db_qc_append_row49(handle, &mut cap, rows, row);
             }
         }
     }
@@ -3413,6 +3451,7 @@ pub unsafe fn install() {
         SYM_DB_STMT = id2sym(rb_intern(c"stmt".as_ptr()));
         SYM_DB_SQL_SPENT = id2sym(rb_intern(c"sql_spent".as_ptr()));
         SYM_DB_CAPTURE = id2sym(rb_intern(c"capture".as_ptr()));
+        SYM_DB_BYTES49 = id2sym(rb_intern(c"bytes".as_ptr()));
         IV_DB_REPLAY = rb_intern(c"@replay".as_ptr());
         IV_DB_POS = rb_intern(c"@pos".as_ptr());
         IV_DB_ROW = rb_intern(c"@row".as_ptr());
@@ -3423,6 +3462,13 @@ pub unsafe fn install() {
         IV_DB_SQL_SPENT = rb_intern(c"@sql_spent".as_ptr());
         IV_DB_CAPTURE = rb_intern(c"@capture".as_ptr());
         IV_DB_CACHED = rb_intern(c"@cached".as_ptr());
+        IV_DB_OPEN49 = rb_intern(c"@open".as_ptr());
+        IV_DB_LIVE49 = rb_intern(c"@live".as_ptr());
+        IV_DB_PROMOTED49 = rb_intern(c"@promoted".as_ptr());
+        IV_DB_READ_AHEAD49 = rb_intern(c"@read_ahead".as_ptr());
+        IV_DB_DONE49 = rb_intern(c"@done".as_ptr());
+        IV_DB_CLOSED49 = rb_intern(c"@closed".as_ptr());
+        IV_DB_STEP_T0_49 = rb_intern(c"@step_t0".as_ptr());
         ID_STMT_STEP = rb_intern(c"step".as_ptr());
         ID_DB_FLUSH_TIMING = rb_intern(c"flush_statement_timing".as_ptr());
         ID_DB_STMT_FAILED = rb_intern(c"statement_failed".as_ptr());
@@ -3649,16 +3695,21 @@ pub unsafe fn install() {
         let id_ms = rb_intern(c"MemoryStore".as_ptr());
         if const_ready(m_rails, id_ms) {
             let c_ms = rb_const_get_at(m_rails, id_ms);
-            install_own_hook(
-                c_ms,
-                c_ms,
-                false,
-                false,
-                b"increment_str\0",
-                rubun_ms_increment_str as *const c_void,
-                3,
-                ptr::addr_of_mut!(UM_ORIG_MS_INCREMENT_STR),
-            );
+            let has_ms_byte_cap = const_ready(c_ms, rb_intern(c"MAX_BYTES".as_ptr()))
+                || const_ready(c_ms, rb_intern(c"MAX_BYTES_PER_SHARD".as_ptr()))
+                || const_ready(c_ms, rb_intern(c"DEFAULT_MAX_BYTES".as_ptr()));
+            if !has_ms_byte_cap {
+                install_own_hook(
+                    c_ms,
+                    c_ms,
+                    false,
+                    false,
+                    b"increment_str\0",
+                    rubun_ms_increment_str as *const c_void,
+                    3,
+                    ptr::addr_of_mut!(UM_ORIG_MS_INCREMENT_STR),
+                );
+            }
         }
     }
 
@@ -3695,21 +3746,29 @@ pub unsafe fn install() {
                 && rb_method_boundp(sc, ID_DB_STMT_FAILED, 0) != 0
             {
                 if !fast_skipped("db_step") {
-                    if nil_p(UM_ORIG_DB_STEP) {
-                        let id_cap = rb_intern(c"QC_CAPTURE_ROWS".as_ptr());
-                        let has_qc_bytes_cap = const_ready(m_db, rb_intern(c"QC_MAX_BYTES".as_ptr()))
-                            || const_ready(m_db, rb_intern(c"QC_CAPTURE_MAX_BYTES".as_ptr()));
-                        if const_ready(m_db, id_cap) {
-                            let v = rb_const_get_at(m_db, id_cap);
-                            if fixnum_p(v) && fix2long(v) > 0 {
-                                let raw_cap = fix2long(v) as isize;
-                                DB_QC_CAPTURE_ROWS = if raw_cap == 16 && !has_qc_bytes_cap && !fast_skipped("w47_qc_cap") {
-                                    512
-                                } else {
-                                    raw_cap
-                                };
-                            }
+                    let id_cap = rb_intern(c"QC_CAPTURE_ROWS".as_ptr());
+                    let id_qc_eb = rb_intern(c"QC_MAX_ENTRY_BYTES".as_ptr());
+                    let has_qc_bytes_cap = const_ready(m_db, rb_intern(c"QC_MAX_BYTES".as_ptr()))
+                        || const_ready(m_db, rb_intern(c"QC_CAPTURE_MAX_BYTES".as_ptr()))
+                        || const_ready(m_db, id_qc_eb);
+                    if const_ready(m_db, id_qc_eb) {
+                        let vb = rb_const_get_at(m_db, id_qc_eb);
+                        if fixnum_p(vb) && fix2long(vb) > 0 {
+                            DB_QC_MAX_ENTRY_BYTES49 = fix2long(vb) as isize;
                         }
+                    }
+                    if const_ready(m_db, id_cap) {
+                        let v = rb_const_get_at(m_db, id_cap);
+                        if fixnum_p(v) && fix2long(v) > 0 {
+                            let raw_cap = fix2long(v) as isize;
+                            DB_QC_CAPTURE_ROWS = if raw_cap == 16 && !has_qc_bytes_cap && !fast_skipped("w47_qc_cap") {
+                                512
+                            } else {
+                                raw_cap
+                            };
+                        }
+                    }
+                    if nil_p(UM_ORIG_DB_STEP) {
                         install_own_hook(
                             sc,
                             m_db,
