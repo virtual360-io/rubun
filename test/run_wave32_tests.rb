@@ -5457,6 +5457,20 @@ Dir.mktmpdir("rubun_w61_test_") do |tmp|
         acc
       end
 
+      def self.lambda_in_range_and_hash(n, h, scale)
+        room = ->(k, mult) { (k + 1) * mult }
+        arr = (0...n).map { |i| room.call(i, scale) }
+        fmt = ->(v) { v * scale + 1 }
+        mapped = h.to_h { |k, v| [k, fmt.call(v)] }
+        [arr, mapped]
+      end
+
+      def self.lambda_any_and_filter(items, limit)
+        pred = ->(x) { x > limit }
+        return [] unless items.any?(&pred)
+        items.filter { |it| pred.call(it) || it == 0 }
+      end
+
       def self.lambda_recursive(n)
         fact = ->(k) { k <= 1 ? 1 : k * fact.call(k - 1) }
         fact.call(n)
@@ -5671,6 +5685,9 @@ Dir.mktmpdir("rubun_w61_test_") do |tmp|
       checks << [:w61_lam_bp_cold, W61Aot.lambda_block_pass_enum(custom_enum, 10, 99) == [10, 99]]
       checks << [:w61_lam_ret_val, W61Aot.lambda_with_return([[3, 0, 5], [2, 4, 3]]) == [300, 18]]
       checks << [:w61_lam_mut_val, W61Aot.lambda_mutates_outer([1, 2, 3, 4]) == 10]
+      checks << [:w61_lam_mut_range, W61Aot.lambda_mutates_outer(1..4) == 10]
+      checks << [:w61_lam_range_hash, W61Aot.lambda_in_range_and_hash(4, { a: 2, b: 5 }, 3) == [[3, 6, 9, 12], { a: 7, b: 16 }]]
+      checks << [:w61_lam_any_filter, W61Aot.lambda_any_and_filter([0, 2, 5, 1, 8], 4) == [0, 5, 8] && W61Aot.lambda_any_and_filter([1, 2], 4) == []]
       checks << [:w61_lam_rec_safe, W61Aot.lambda_recursive(5) == 120]
       checks << [:w61_lam_esc_safe, W61Aot.lambda_escaping(7).call(5) == 12]
       checks << [:w61_lam_nested_blk_safe, W61Aot.lambda_with_nested_block([[:a, "A"], [:b, "B"]], { a: 1, b: 2 }, { a: 3, b: 4 }) == "A:1,B:2|A:3,B:4"]

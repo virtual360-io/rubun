@@ -2833,7 +2833,7 @@ impl<'a> Codegen<'a> {
         if let Some((cl_call, bnode)) = match_chunked_caller_locations_find(node) {
             return self.emit_chunked_caller_locations_find(ctx, node, &cl_call, &bnode);
         }
-        if !node.is_safe_navigation() && !ctx.in_cold_fallback {
+        if !node.is_safe_navigation() {
             if let Some(res) = self.try_emit_wave61_inline_local_lambda(ctx, node) {
                 return res;
             }
@@ -4011,8 +4011,9 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        // Case B: `recv.<iter>(&f)` where `<iter>` is a 1-arg array iterator
-        if node.arguments().is_none()
+        // Case B: `recv.<iter>(&f)` where `<iter>` is a 1-arg array iterator (top-level only)
+        if !ctx.in_cold_fallback
+            && node.arguments().is_none()
             && matches!(
                 cname,
                 "map" | "collect" | "select" | "filter" | "reject" | "each"
@@ -4035,11 +4036,10 @@ impl<'a> Codegen<'a> {
                         let n_v = self.next_tmp();
                         let el_v = self.next_tmp();
                         let mid = self.intern_id(cname);
-                        let each_id = self.intern_id("each");
                         let _ = writeln!(ctx.out, "    let mut {res}: VALUE = QNIL;");
                         let _ = writeln!(
                             ctx.out,
-                            "    if exact_ary_p({rtmp}) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{"
+                            "    if exact_ary_p({rtmp}) && rubun_enum_chain_stock_ok60({mid}, 0) != 0 {{"
                         );
                         let _ = writeln!(ctx.out, "        let {n_v}: isize = rarray_len({rtmp});");
                         match cname {

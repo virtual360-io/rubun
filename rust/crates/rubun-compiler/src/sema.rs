@@ -5575,19 +5575,19 @@ fn collect_inline_local_lambdas<'a>(
         (v.ok, !v.writes_outer)
     }
 
-    // Pass 1: Gather all writes, param names, and statement-level lambda candidates.
+    // Pass 1: Gather all writes, param names, and top-level statement lambda candidates.
     struct Pass1<'a> {
         all_set: HashSet<String>,
         write_counts: HashMap<String, usize>,
         disqualified: HashSet<String>,
         cands: HashMap<String, Cand<'a>>,
-        non_inlined_depth: usize,
+        any_block_depth: usize,
     }
     impl<'pr> Visit<'pr> for Pass1<'pr> {
         fn visit_statements_node(&mut self, n: &ruby_prism::StatementsNode<'pr>) {
             let sk = loc_key(0, &n.location());
             for (idx, st) in n.body().iter().enumerate() {
-                if self.non_inlined_depth == 0 {
+                if self.any_block_depth == 0 {
                     if let Some(lvw) = st.as_local_variable_write_node() {
                         let nm = cid_string(lvw.name());
                         let rhs = lvw.value();
@@ -5648,18 +5648,14 @@ fn collect_inline_local_lambdas<'a>(
             }
         }
         fn visit_lambda_node(&mut self, n: &LambdaNode<'pr>) {
-            self.non_inlined_depth += 1;
+            self.any_block_depth += 1;
             ruby_prism::visit_lambda_node(self, n);
-            self.non_inlined_depth -= 1;
+            self.any_block_depth -= 1;
         }
-        fn visit_call_node(&mut self, n: &CallNode<'pr>) {
-            if n.block().and_then(|b| b.as_block_node()).is_some() && !can_inline_block_call(n) {
-                self.non_inlined_depth += 1;
-                ruby_prism::visit_call_node(self, n);
-                self.non_inlined_depth -= 1;
-                return;
-            }
-            ruby_prism::visit_call_node(self, n);
+        fn visit_block_node(&mut self, n: &ruby_prism::BlockNode<'pr>) {
+            self.any_block_depth += 1;
+            ruby_prism::visit_block_node(self, n);
+            self.any_block_depth -= 1;
         }
     }
 
@@ -5668,7 +5664,7 @@ fn collect_inline_local_lambdas<'a>(
         write_counts: HashMap::new(),
         disqualified: HashSet::new(),
         cands: HashMap::new(),
-        non_inlined_depth: 0,
+        any_block_depth: 0,
     };
     p1.visit(body);
 
@@ -5688,6 +5684,7 @@ fn collect_inline_local_lambdas<'a>(
         use_counts: HashMap<String, usize>,
         stmts_stack: Vec<(NodeKey, usize)>,
         non_inlined_depth: usize,
+        any_block_depth: usize,
     }
     impl<'c, 'a> Pass2<'c, 'a> {
         fn is_dominated(&self, nm: &str) -> bool {
@@ -5711,9 +5708,12 @@ fn collect_inline_local_lambdas<'a>(
             if let Some(c) = self.cands.get(nm) {
                 if c.write_key == loc_key(0, &n.location()) {
                     // Visit lambda body without treating it as non_inlined so outer reads inside
-                    // one lambda to ANOTHER earlier candidate lambda are still validated properly!
+                    // one lambda to ANOTHER earlier candidate lambda are still validated properly,
+                    // while tracking `any_block_depth` so Pattern B (`&f`) cannot nest inside a lambda.
                     if let Some(ref b) = c.body {
+                        self.any_block_depth += 1;
                         self.visit(b);
+                        self.any_block_depth -= 1;
                     }
                     return;
                 }
@@ -5722,8 +5722,15 @@ fn collect_inline_local_lambdas<'a>(
         }
         fn visit_lambda_node(&mut self, n: &LambdaNode<'pr>) {
             self.non_inlined_depth += 1;
+            self.any_block_depth += 1;
             ruby_prism::visit_lambda_node(self, n);
+            self.any_block_depth -= 1;
             self.non_inlined_depth -= 1;
+        }
+        fn visit_block_node(&mut self, n: &ruby_prism::BlockNode<'pr>) {
+            self.any_block_depth += 1;
+            ruby_prism::visit_block_node(self, n);
+            self.any_block_depth -= 1;
         }
         fn visit_call_node(&mut self, n: &CallNode<'pr>) {
             // Pattern A: `f.call(a1, ..., ak)`
@@ -5757,8 +5764,9 @@ fn collect_inline_local_lambdas<'a>(
                 }
             }
 
-            // Pattern B: `recv.<iter>(&f)` where <iter> is a 1-arg array iterator
+            // Pattern B: `recv.<iter>(&f)` where <iter> is a 1-arg array iterator (top-level only)
             if self.non_inlined_depth == 0
+                && self.any_block_depth == 0
                 && !n.is_safe_navigation()
                 && n.receiver().is_some()
                 && n.arguments().is_none()
@@ -5813,6 +5821,7 @@ fn collect_inline_local_lambdas<'a>(
         use_counts: HashMap::new(),
         stmts_stack: Vec::new(),
         non_inlined_depth: 0,
+        any_block_depth: 0,
     };
     p2.visit(body);
     let valid = p2.valid;
