@@ -362,6 +362,17 @@ impl<'a> Sema<'a> {
         self
     }
 
+    /// Wave 74: Multi-group bundles (`compile_gems = :auto`) compile each gem in
+    /// isolation so gem part cache keys remain app-independent; cross-group calls
+    /// from app/ERBs/sibling gems can target any compiled method via `rubun_mt`.
+    pub fn mark_all_yjit_reachable(&mut self) {
+        for m in self.methods.iter_mut() {
+            if m.arity_kind != ArityKind::YarvFallback {
+                m.yjit_reachable = true;
+            }
+        }
+    }
+
     /// Wave 50 (P1): Sound method-name reachability BFS rooted at `NativeKernelMethod`s
     /// and ERB templates. Under `--yjit`, `PatchKind::Method` / `DualMethod` entries are
     /// only callable from compiled AOT/ERB code via `rubun_mt` using static call-site names

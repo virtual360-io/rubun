@@ -595,5 +595,56 @@ assert_eq("post_gc:json", json_baselines["times"], ActiveSupport::JSON.encode(js
 assert_eq("post_gc:num", "12.35", ActiveSupport::NumberHelper.number_to_rounded(12.346, precision: 2))
 assert_eq("post_gc:fs", "hello-world", fs.read("k1"))
 
+# 10. Wave 74: FileStore#lock_file EWOULDBLOCK contention fallback (private alias) + concurrent increment stress
+fs.write("w74_cnt", 1, raw: true)
+w74_path = fs.send(:normalize_key, "w74_cnt", {})
+w74_err = nil
+w74_res = nil
+File.open(w74_path, "r+") do |lf|
+  lf.flock(File::LOCK_EX)
+  t_wait = Thread.new do
+    begin
+      w74_res = fs.increment("w74_cnt", 1)
+    rescue => e
+      w74_err = e
+    end
+  end
+  sleep 0.03
+  lf.flock(File::LOCK_UN)
+  t_wait.join
+end
+assert_eq("fs:lock_file_ewouldblock_no_err", nil, w74_err)
+assert_eq("fs:lock_file_ewouldblock_val", 2, w74_res)
+
+w74_mt_keys = (1..4).map { |i| "w74_mt_#{i}" }
+w74_mt_keys.each { |k| fs.write(k, 1, raw: true) }
+w74_mt_errs = []
+w74_mu = Mutex.new
+6.times.map do
+  Thread.new do
+    80.times do |i|
+      begin
+        v = fs.increment(w74_mt_keys[i % w74_mt_keys.size], 1)
+        raise "bad inc #{v.inspect}" unless v.is_a?(Integer) && v >= 1
+      rescue => e
+        w74_mu.synchronize { w74_mt_errs << "#{e.class}: #{e.message}" }
+      end
+    end
+  end
+end.each(&:join)
+assert_eq("fs:concurrent_increment_errs", [], w74_mt_errs)
+
+# 11. Wave 74: StringInquirer#method_missing private alias fallback (must not fail with private __rubun_orig_si_mm)
+si = ActiveSupport::StringInquirer.new("production")
+assert_eq("si:prod?", true, si.production?)
+assert_eq("si:dev?", false, si.development?)
+si_err_msg = nil
+begin
+  si.not_a_predicate_w74
+rescue NoMethodError => e
+  si_err_msg = e.message
+end
+assert_true("si:fallback_no_private_orig", si_err_msg && !si_err_msg.include?("__rubun_orig_si_mm"))
+
 puts "Wave 12 tests (yjit=#{defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?}): #{$pass} passed, #{$fail} failed"
 exit($fail == 0 ? 0 : 1)

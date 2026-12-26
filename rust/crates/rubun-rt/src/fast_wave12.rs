@@ -562,6 +562,7 @@ unsafe extern "C" fn rubun_ad_static_call(self_val: VALUE, env: VALUE) -> VALUE 
             if rtest(found) {
                 return found;
             }
+            rb_thread_check_ints();
             let app = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_app), self_val, id_ivar_mw_app);
             return rubun_dispatch_mw_call(app, env);
         }
@@ -3370,7 +3371,7 @@ unsafe extern "C" fn rubun_fs_lock_file(self_val: VALUE, file_name: VALUE) -> VA
             }
         }
     }
-    rb_funcall_passing_block_kw(self_val, id_orig_fs_lock_file, 1, &file_name, RB_NO_KEYWORDS)
+    rubun_fcall_passing_block_kw(self_val, id_orig_fs_lock_file, 1, &file_name, RB_NO_KEYWORDS)
 }
 
 unsafe extern "C" fn rubun_fs_normalize_key(self_val: VALUE, key: VALUE, options: VALUE) -> VALUE {
