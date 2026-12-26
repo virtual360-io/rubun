@@ -81,9 +81,9 @@ pub struct MethodInfo<'a> {
     pub dual_entry: DualEntry,
     pub dual_ivar_name: Option<String>,
     pub memo_ivar_name: Option<String>,
-    pub guarded_ivar_reader: Option<(String, String, bool, Option<String>)>,
-    pub timestamp_ivar_reader: Option<(Option<String>, String, String)>,
-    pub date_ivar_reader: Option<(Option<String>, String)>,
+    pub guarded_ivar_reader: Option<(String, String, bool, Option<String>, Option<i64>)>,
+    pub timestamp_ivar_reader: Option<(Option<String>, String, String, Option<i64>)>,
+    pub date_ivar_reader: Option<(Option<String>, String, Option<i64>)>,
     pub has_nokw_fast_entry: bool,
     pub has_kwfast_entry: bool,
     pub kwfast_req_pos: usize,
@@ -175,6 +175,7 @@ pub fn is_inline_block_method(name: &str) -> bool {
             | "collect_concat"
             | "group_by"
             | "to_h"
+            | "to_set"
             | "uniq"
             | "partition"
             | "sum"
@@ -696,6 +697,8 @@ impl<'a> Sema<'a> {
                     continue;
                 }
                 if !has_loop
+                    && !(self.methods[idx].name == "initialize"
+                        && self.methods[idx].view_stream_count < 3)
                     && !(self.methods[idx].flat_ivar_writes >= 25 && self.methods[idx].view_stream_count < 3)
                     && (self.methods[idx].has_data_new_kw
                         || (self.methods[idx].has_kwfast_entry
@@ -709,11 +712,14 @@ impl<'a> Sema<'a> {
                     continue;
                 }
             }
+            let init_yjit = self.methods[idx].name == "initialize"
+                && !has_loop
+                && self.methods[idx].view_stream_count < 3;
             let keyword_glue = self.methods[idx].uses_keywords
                 && !self.methods[idx].has_nokw_fast_entry
                 && !has_loop
                 && native_ops < 16;
-            let profitable = if keyword_glue {
+            let profitable = if init_yjit || keyword_glue {
                 false
             } else if self.methods[idx].has_nokw_fast_entry
                 && !has_loop
@@ -808,7 +814,13 @@ impl<'a> Sema<'a> {
                 _ => {}
             }
             self.methods[idx].arity_kind = ArityKind::YarvFallback;
-            let reason = if keyword_glue { "abi_cost:keywords" } else { "abi_cost:thin_glue" };
+            let reason = if init_yjit {
+                "abi_cost:init_yjit"
+            } else if keyword_glue {
+                "abi_cost:keywords"
+            } else {
+                "abi_cost:thin_glue"
+            };
             self.methods[idx].fallback_reason = Some(reason.to_string());
             self.stats.yarv_fallback += 1;
             *self
@@ -3789,42 +3801,103 @@ fn single_memo_ivar_name(def_node: &DefNode<'_>) -> Option<String> {
 /// - Pattern A (checked column getter): `_missing_attribute(:col) if @guard; @val` -> `(guard, val, false, Some("col"))`
 ///   or generic `<anything> if @guard; @val` -> `(guard, val, false, None)`
 /// - Pattern B (cached association getter): `return @cache if @loaded; ...` -> `(loaded, cache, true, None)`
-/// Matches both `_missing_attribute(:col) if @__unloaded_columns` and
-/// `_missing_attribute(:col) if @__unloaded_columns && @__unloaded_columns.include?(:col)`.
-fn extract_unloaded_col_guard(ifn: &ruby_prism::IfNode<'_>) -> Option<String> {
+/// Matches:
+/// - `_missing_attribute(:col) if @__unloaded_columns`
+/// - `_missing_attribute(:col) if @__unloaded_columns && @__unloaded_columns.include?(:col)`
+/// - `_missing_attribute(:col) if @__unloaded_mask && (@__unloaded_mask & <BIT>) != 0`
+/// Returns `Some((col, mask_bit))` where `mask_bit` is `Some(bit)` for `@__unloaded_mask`
+/// and `None` for `@__unloaded_columns`.
+fn extract_unloaded_col_guard(ifn: &ruby_prism::IfNode<'_>) -> Option<(String, Option<i64>)> {
     if ifn.subsequent().is_some() {
         return None;
     }
     let pred = ifn.predicate();
-    let pred_col: Option<String> = if let Some(iv) = pred.as_instance_variable_read_node() {
-        if cid_str(&iv.name()) != "@__unloaded_columns" {
+    let (pred_col, mask_bit): (Option<String>, Option<i64>) =
+        if let Some(iv) = pred.as_instance_variable_read_node() {
+            if cid_str(&iv.name()) != "@__unloaded_columns" {
+                return None;
+            }
+            (None, None)
+        } else if let Some(and_n) = pred.as_and_node() {
+            let liv = and_n.left().as_instance_variable_read_node()?;
+            let lname = cid_str(&liv.name());
+            if lname == "@__unloaded_columns" {
+                let rcall = and_n.right().as_call_node()?;
+                if cid_str(&rcall.name()) != "include?"
+                    || rcall.block().is_some()
+                    || rcall.is_safe_navigation()
+                {
+                    return None;
+                }
+                let rrecv = rcall.receiver()?.as_instance_variable_read_node()?;
+                if cid_str(&rrecv.name()) != "@__unloaded_columns" {
+                    return None;
+                }
+                let rargs = rcall.arguments()?;
+                let mut rai = rargs.arguments().iter();
+                let ra0 = rai.next()?;
+                if rai.next().is_some() {
+                    return None;
+                }
+                let rsym = ra0.as_symbol_node()?;
+                (Some(std::str::from_utf8(rsym.unescaped()).ok()?.to_string()), None)
+            } else if lname == "@__unloaded_mask" {
+                // Match `(@__unloaded_mask & <BIT>) != 0` or `(@__unloaded_mask & <BIT>) > 0`
+                let cmp_call = and_n.right().as_call_node()?;
+                let cmp_nm = cid_str(&cmp_call.name());
+                if !matches!(cmp_nm, "!=" | ">")
+                    || cmp_call.block().is_some()
+                    || cmp_call.is_safe_navigation()
+                {
+                    return None;
+                }
+                let cargs = cmp_call.arguments()?;
+                let mut cai = cargs.arguments().iter();
+                let ca0 = cai.next()?;
+                if cai.next().is_some() {
+                    return None;
+                }
+                if integer_to_i64(&ca0.as_integer_node()?.value()) != Some(0) {
+                    return None;
+                }
+                let mut inner_node = cmp_call.receiver()?;
+                if let Some(par) = inner_node.as_parentheses_node() {
+                    let body = par.body()?.as_statements_node()?;
+                    let mut bi = body.body().iter();
+                    let b0 = bi.next()?;
+                    if bi.next().is_some() {
+                        return None;
+                    }
+                    inner_node = b0;
+                }
+                let bit_call = inner_node.as_call_node()?;
+                if cid_str(&bit_call.name()) != "&"
+                    || bit_call.block().is_some()
+                    || bit_call.is_safe_navigation()
+                {
+                    return None;
+                }
+                let brecv = bit_call.receiver()?.as_instance_variable_read_node()?;
+                if cid_str(&brecv.name()) != "@__unloaded_mask" {
+                    return None;
+                }
+                let bargs = bit_call.arguments()?;
+                let mut bai = bargs.arguments().iter();
+                let ba0 = bai.next()?;
+                if bai.next().is_some() {
+                    return None;
+                }
+                let bit = integer_to_i64(&ba0.as_integer_node()?.value())?;
+                if bit <= 0 || bit > (1i64 << 60) {
+                    return None;
+                }
+                (None, Some(bit))
+            } else {
+                return None;
+            }
+        } else {
             return None;
-        }
-        None
-    } else if let Some(and_n) = pred.as_and_node() {
-        let liv = and_n.left().as_instance_variable_read_node()?;
-        if cid_str(&liv.name()) != "@__unloaded_columns" {
-            return None;
-        }
-        let rcall = and_n.right().as_call_node()?;
-        if cid_str(&rcall.name()) != "include?" || rcall.block().is_some() || rcall.is_safe_navigation() {
-            return None;
-        }
-        let rrecv = rcall.receiver()?.as_instance_variable_read_node()?;
-        if cid_str(&rrecv.name()) != "@__unloaded_columns" {
-            return None;
-        }
-        let rargs = rcall.arguments()?;
-        let mut rai = rargs.arguments().iter();
-        let ra0 = rai.next()?;
-        if rai.next().is_some() {
-            return None;
-        }
-        let rsym = ra0.as_symbol_node()?;
-        Some(std::str::from_utf8(rsym.unescaped()).ok()?.to_string())
-    } else {
-        return None;
-    };
+        };
 
     let then_stmts = ifn.statements()?;
     let mut ti = then_stmts.body().iter();
@@ -3852,7 +3925,7 @@ fn extract_unloaded_col_guard(ifn: &ruby_prism::IfNode<'_>) -> Option<String> {
             return None;
         }
     }
-    Some(col)
+    Some((col, mask_bit))
 }
 
 /// Unwraps optional `if @raw.nil?; nil; else <inner>; end` wrapper around a DB time/date parse expression,
@@ -3889,7 +3962,7 @@ fn unwrap_nil_raw_guard<'a>(expr: &Node<'a>) -> (Option<Node<'a>>, Option<String
     (None, None)
 }
 
-fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, bool, Option<String>)> {
+fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, bool, Option<String>, Option<i64>)> {
     if let Some(recv) = def_node.receiver() {
         if recv.as_self_node().is_none() {
             return None;
@@ -3928,11 +4001,23 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
         return None;
     }
 
-    // Pattern A2 (Wave 52): `_missing_attribute(:col) if @__unloaded_columns [&& @__unloaded_columns.include?(:col)]; @val`
+    // Pattern A2 (Wave 52 + Wave 69): `_missing_attribute(:col) if @__unloaded_columns [...]`
+    // or `_missing_attribute(:col) if @__unloaded_mask && (@__unloaded_mask & <BIT>) != 0; @val`
     if !has_third {
         if let Some(val_iv) = second.as_instance_variable_read_node() {
-            if let Some(col) = extract_unloaded_col_guard(&ifn) {
-                return Some(("@__unloaded_columns".to_string(), cid_string(val_iv.name()), false, Some(col)));
+            if let Some((col, mask_bit)) = extract_unloaded_col_guard(&ifn) {
+                let guard_name = if mask_bit.is_some() {
+                    "@__unloaded_mask"
+                } else {
+                    "@__unloaded_columns"
+                };
+                return Some((
+                    guard_name.to_string(),
+                    cid_string(val_iv.name()),
+                    false,
+                    Some(col),
+                    mask_bit,
+                ));
             }
         }
     }
@@ -3948,7 +4033,7 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
                     let mut ai = args.arguments().iter();
                     if let (Some(a0), None) = (ai.next(), ai.next()) {
                         if let Some(iv) = a0.as_instance_variable_read_node() {
-                            return Some((guard_iv, cid_string(iv.name()), true, None));
+                            return Some((guard_iv, cid_string(iv.name()), true, None, None));
                         }
                     }
                 }
@@ -3959,7 +4044,7 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
     // Pattern A: `<anything> if @guard; @val` (exactly 2 statements)
     if !has_third {
         if let Some(val_iv) = second.as_instance_variable_read_node() {
-            return Some((guard_iv, cid_string(val_iv.name()), false, None));
+            return Some((guard_iv, cid_string(val_iv.name()), false, None, None));
         }
     }
 
@@ -3970,7 +4055,7 @@ fn guarded_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(String, String, b
 ///   `_missing_attribute(:col) if @__unloaded_columns [&& @__unloaded_columns.include?(:col)]` (optional)
 ///   `[if @col_raw.nil?; nil; else] ActiveSupport.present_db(@__t_col ||= ActiveSupport.parse_db_time(@col_raw)) [end]`
 /// Returns `Some((Option<col_sym_name>, cache_ivar_name, raw_ivar_name))`.
-fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String, String)> {
+fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String, String, Option<i64>)> {
     if let Some(recv) = def_node.receiver() {
         if recv.as_self_node().is_none() {
             return None;
@@ -4000,12 +4085,12 @@ fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>,
         return None;
     };
     let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
-    let (missing_col, expr_node) = match nodes.len() {
-        1 => (None, &nodes[0]),
+    let (missing_col, mask_bit, expr_node) = match nodes.len() {
+        1 => (None, None, &nodes[0]),
         2 => {
             let ifn = nodes[0].as_if_node()?;
-            let col = extract_unloaded_col_guard(&ifn)?;
-            (Some(col), &nodes[1])
+            let (col, bit) = extract_unloaded_col_guard(&ifn)?;
+            (Some(col), bit, &nodes[1])
         }
         _ => return None,
     };
@@ -4062,14 +4147,14 @@ fn timestamp_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>,
             return None;
         }
     }
-    Some((missing_col, cache_iv, raw_iv))
+    Some((missing_col, cache_iv, raw_iv, mask_bit))
 }
 
-/// Wave 47-2c + Wave 52: Match standalone date column getter pattern:
-///   `_missing_attribute(:col) if @__unloaded_columns [&& @__unloaded_columns.include?(:col)]` (optional)
+/// Wave 47-2c + Wave 52 + Wave 69: Match standalone date column getter pattern:
+///   `_missing_attribute(:col) if @__unloaded_columns [...]` or `@__unloaded_mask && (@__unloaded_mask & <BIT>) != 0` (optional)
 ///   `[if @col_raw.nil?; nil; else] ActiveSupport.parse_db_date(@col_raw) [end]`
-/// Returns `Some((Option<col_sym_name>, raw_ivar_name))`.
-fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String)> {
+/// Returns `Some((Option<col_sym_name>, raw_ivar_name, mask_bit))`.
+fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, String, Option<i64>)> {
     if let Some(recv) = def_node.receiver() {
         if recv.as_self_node().is_none() {
             return None;
@@ -4099,12 +4184,12 @@ fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, Stri
         return None;
     };
     let nodes: Vec<Node<'_>> = stmts.body().iter().collect();
-    let (missing_col, expr_node) = match nodes.len() {
-        1 => (None, &nodes[0]),
+    let (missing_col, mask_bit, expr_node) = match nodes.len() {
+        1 => (None, None, &nodes[0]),
         2 => {
             let ifn = nodes[0].as_if_node()?;
-            let col = extract_unloaded_col_guard(&ifn)?;
-            (Some(col), &nodes[1])
+            let (col, bit) = extract_unloaded_col_guard(&ifn)?;
+            (Some(col), bit, &nodes[1])
         }
         _ => return None,
     };
@@ -4137,7 +4222,7 @@ fn date_ivar_reader_spec(def_node: &DefNode<'_>) -> Option<(Option<String>, Stri
             return None;
         }
     }
-    Some((missing_col, raw_iv))
+    Some((missing_col, raw_iv, mask_bit))
 }
 
 fn count_hoistable_guards(def_node: &DefNode<'_>) -> usize {

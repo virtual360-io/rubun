@@ -2056,7 +2056,7 @@ impl<'a> Codegen<'a> {
             "\n#[no_mangle]\npub unsafe extern \"C\" fn {}(self_val: VALUE) -> VALUE {{",
             c_name
         );
-        if let Some((missing_col, cache_iv, raw_iv)) = ts_reader {
+        if let Some((missing_col, cache_iv, raw_iv, mask_bit)) = ts_reader {
             let cid = self.intern_id(&cache_iv);
             let rid = self.intern_id(&raw_iv);
             let col_expr = if let Some(col_name) = missing_col {
@@ -2065,12 +2065,20 @@ impl<'a> Codegen<'a> {
             } else {
                 "QNIL".to_string()
             };
-            let _ = writeln!(
-                s,
-                "    rubun_ar_ts_ivar_read45(self_val, {}, {}, {})",
-                col_expr, cid, rid
-            );
-        } else if let Some((missing_col, raw_iv)) = date_reader {
+            if let Some(bit) = mask_bit {
+                let _ = writeln!(
+                    s,
+                    "    rubun_ar_ts_ivar_read69(self_val, {}, {}, {}, {}i64)",
+                    col_expr, cid, rid, bit
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "    rubun_ar_ts_ivar_read45(self_val, {}, {}, {})",
+                    col_expr, cid, rid
+                );
+            }
+        } else if let Some((missing_col, raw_iv, mask_bit)) = date_reader {
             let rid = self.intern_id(&raw_iv);
             let col_expr = if let Some(col_name) = missing_col {
                 let col_id = self.intern_id(&col_name);
@@ -2078,12 +2086,20 @@ impl<'a> Codegen<'a> {
             } else {
                 "QNIL".to_string()
             };
-            let _ = writeln!(
-                s,
-                "    rubun_ar_date_ivar_read47(self_val, {}, {})",
-                col_expr, rid
-            );
-        } else if let Some((guard_iv, val_iv, when_truthy, missing_col)) = guarded {
+            if let Some(bit) = mask_bit {
+                let _ = writeln!(
+                    s,
+                    "    rubun_ar_date_ivar_read69(self_val, {}, {}, {}i64)",
+                    col_expr, rid, bit
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "    rubun_ar_date_ivar_read47(self_val, {}, {})",
+                    col_expr, rid
+                );
+            }
+        } else if let Some((guard_iv, val_iv, when_truthy, missing_col, mask_bit)) = guarded {
             let gid = self.intern_id(&guard_iv);
             let vid = self.intern_id(&val_iv);
             let ivc_g = self.next_ivc();
@@ -2098,17 +2114,46 @@ impl<'a> Codegen<'a> {
             if let Some(col_name) = missing_col {
                 let col_id = self.intern_id(&col_name);
                 let ma_id = self.intern_id("_missing_attribute");
-                let _ = writeln!(
-                    s,
-                    "    if !rtest(g) || rubun_unloaded_allows_col44(self_val, g, id2sym({})) != 0 {{",
-                    col_id
-                );
-                let _ = writeln!(
-                    s,
-                    "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
-                    ivc_v, vid
-                );
-                s.push_str("    }\n");
+                if let Some(bit) = mask_bit {
+                    let amp_id = self.intern_id("&");
+                    let _ = writeln!(
+                        s,
+                        "    if !rtest(g) || (fixnum_p(g) && (fix2long(g) & {bit}i64) == 0 && rb_method_basic_definition_p(rb_cInteger, {amp_id}) != 0 && rb_method_basic_definition_p(rb_cInteger, rubun_id_neq) != 0) {{"
+                    );
+                    let _ = writeln!(
+                        s,
+                        "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                        ivc_v, vid
+                    );
+                    s.push_str("    }\n");
+                    let _ = writeln!(
+                        s,
+                        "    if !fixnum_p(g) || rb_method_basic_definition_p(rb_cInteger, {amp_id}) == 0 || rb_method_basic_definition_p(rb_cInteger, rubun_id_neq) == 0 {{"
+                    );
+                    let _ = writeln!(s, "        let _bit_v: VALUE = long2fix({bit}i64);");
+                    let _ = writeln!(s, "        let _masked: VALUE = rb_funcallv(g, {amp_id}, 1, &_bit_v);");
+                    let _ = writeln!(s, "        let _zero: VALUE = int2fix(0);");
+                    let _ = writeln!(s, "        if !rtest(rb_funcallv(_masked, rubun_id_neq, 1, &_zero)) {{");
+                    let _ = writeln!(
+                        s,
+                        "            return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                        ivc_v, vid
+                    );
+                    s.push_str("        }\n");
+                    s.push_str("    }\n");
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "    if !rtest(g) || rubun_unloaded_allows_col44(self_val, g, id2sym({})) != 0 {{",
+                        col_id
+                    );
+                    let _ = writeln!(
+                        s,
+                        "        return rubun_ivar_get_ic(core::ptr::addr_of_mut!({}), self_val, {});",
+                        ivc_v, vid
+                    );
+                    s.push_str("    }\n");
+                }
                 let _ = writeln!(s, "    let _ma_sym: VALUE = id2sym({});", col_id);
                 let _ = writeln!(s, "    rb_funcallv(self_val, {}, 1, &_ma_sym);", ma_id);
                 let _ = writeln!(

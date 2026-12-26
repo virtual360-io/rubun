@@ -6504,6 +6504,7 @@ impl<'a> Codegen<'a> {
                     | "uniq"
                     | "group_by"
                     | "to_h"
+                    | "to_set"
                     | "index_by"
                     | "sum"
                     | "min_by"
@@ -7526,11 +7527,15 @@ impl<'a> Codegen<'a> {
         } else if let Some(ref cid) = compact_id {
             if m == "index_by" {
                 let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {cid}) != 0 && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+            } else if m == "to_set" {
+                let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {cid}) != 0 && rubun_ary_to_set_stock_ok65() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
             } else {
                 let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rb_method_basic_definition_p(rb_cArray, {cid}) != 0 && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
             }
         } else if m == "index_by" {
             let _ = writeln!(ctx.out, "    if (exact_ary_p({recv}) || rubun_is_stock_ary_subclass49({recv})) && rubun_is_stock_index_by47() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
+        } else if m == "to_set" {
+            let _ = writeln!(ctx.out, "    if exact_ary_p({recv}) && rubun_ary_to_set_stock_ok65() != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
         } else {
             let _ = writeln!(ctx.out, "    if (exact_ary_p({recv}) || rubun_is_stock_ary_subclass49({recv})) && rb_method_basic_definition_p(rb_cArray, {mid}) != 0 && rb_method_basic_definition_p(rb_cArray, {each_id}) != 0 {{");
         }
@@ -7571,6 +7576,9 @@ impl<'a> Codegen<'a> {
             }
             "to_h" | "index_by" => {
                 let _ = writeln!(ctx.out, "        {} = rb_hash_new_capa(_len as c_long);", res);
+            }
+            "to_set" => {
+                let _ = writeln!(ctx.out, "        {} = rubun_shim_set_new_capa(_len as usize);", res);
             }
             "sum" => {
                 let _ = writeln!(ctx.out, "        {} = {};", res, memo.unwrap_or("int2fix(0)"));
@@ -7802,6 +7810,9 @@ impl<'a> Codegen<'a> {
                 if !fused_to_h {
                     let _ = writeln!(ctx.out, "            rubun_to_h_store({res}, {er});");
                 }
+            }
+            "to_set" => {
+                let _ = writeln!(ctx.out, "            rubun_shim_set_add({res}, {er});");
             }
             "uniq" => {
                 let us = uniq_seen.as_ref().unwrap();
