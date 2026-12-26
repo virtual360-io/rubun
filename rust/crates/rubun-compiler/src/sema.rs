@@ -220,6 +220,13 @@ const RUNTIME_FASTPATH_NAMES: &[&str] = &[
     "attribute_aliases", "logger", "_reflections", "default_connection_handler",
     "__callbacks", "_validators", "table_name_prefix", "time_zone_aware_attributes",
     "immutable_strings_by_default", "backtrace_cleaner", "paper_trail_options",
+    "parse_db_time", "parse_db_date", "format_db_date", "present_in_zone",
+    "time_minus", "time_plus", "time_json", "utc_zone?", "utc_zone_name?",
+    "squish", "squish!", "presence_in", "symbol_presence_in",
+    "step?", "write_sql?", "column_value", "column_int", "column_int_opt",
+    "column_bool", "column_bool_opt", "column_text", "column_text_opt",
+    "lift_binds", "_attributes_snapshot", "pluck_sql", "preload_associations",
+    "listening?", "render_start", "render_finish", "from_query_string",
 ];
 
 const C_RUNTIME_OVERRIDDEN_NAMES: &[&str] = &[

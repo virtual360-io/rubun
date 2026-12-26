@@ -3947,7 +3947,7 @@ pub unsafe fn install() {
                 (b"inbound_flash\0".as_slice(), rubun_cs_inbound_flash as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CS_INBOUND_FLASH)),
                 (b"commit_flash\0".as_slice(), rubun_cs_commit_flash as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_COMMIT_FLASH)),
             ] {
-                install_own_hook(sc, m_cs, true, false, nm, fptr, arity, slot);
+                install_own_hook_fast(sc, m_cs, true, false, nm, fptr, arity, slot);
             }
         }
 
@@ -3959,11 +3959,20 @@ pub unsafe fn install() {
             for (nm, fptr, arity, slot) in [
                 (b"trusted_proxy_ip?\0".as_slice(), rubun_req_trusted_proxy_ip as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REQ_TRUSTED_PROXY)),
                 (b"strip_ip_port\0".as_slice(), rubun_req_strip_ip_port as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REQ_STRIP_IP_PORT)),
-                (b"resolve_remote_ip\0".as_slice(), rubun_req_resolve_remote_ip as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_REQ_RESOLVE_REMOTE_IP)),
             ] {
-                install_own_hook(sc, c_req, true, false, nm, fptr, arity, slot);
+                install_own_hook_fast(sc, c_req, true, false, nm, fptr, arity, slot);
             }
             install_own_hook(
+                sc,
+                c_req,
+                true,
+                false,
+                b"resolve_remote_ip\0",
+                rubun_req_resolve_remote_ip as *const c_void,
+                -1,
+                ptr::addr_of_mut!(UM_ORIG_REQ_RESOLVE_REMOTE_IP),
+            );
+            install_own_hook_fast(
                 c_req,
                 c_req,
                 false,
@@ -3980,7 +3989,7 @@ pub unsafe fn install() {
         if const_ready(m_ad, id_rt) {
             let m_rt = rb_const_get_at(m_ad, id_rt);
             let sc = rb_singleton_class(m_rt);
-            install_own_hook(
+            install_own_hook_fast(
                 sc,
                 m_rt,
                 true,
@@ -3990,7 +3999,7 @@ pub unsafe fn install() {
                 0,
                 ptr::addr_of_mut!(UM_ORIG_RUNTIME_CLOCK_TIME),
             );
-            install_own_hook(
+            install_own_hook_fast(
                 sc,
                 m_rt,
                 true,
@@ -4017,13 +4026,13 @@ pub unsafe fn install() {
             (b"url_host_without_port\0".as_slice(), rubun_ac_url_host_without_port as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_URL_HOST_NOPORT)),
             (b"build_host_url\0".as_slice(), rubun_ac_build_host_url as *const c_void, 4, ptr::addr_of_mut!(UM_ORIG_AC_BUILD_HOST_URL)),
         ] {
-            install_own_hook(sc, m_ac, true, false, nm, fptr, arity, slot);
+            install_own_hook_fast(sc, m_ac, true, false, nm, fptr, arity, slot);
         }
 
         let id_base = rb_intern(c"Base".as_ptr());
         if const_ready(m_ac, id_base) {
             let c_base = rb_const_get_at(m_ac, id_base);
-            install_own_hook(
+            install_own_hook_fast(
                 c_base,
                 c_base,
                 false,
@@ -4043,7 +4052,7 @@ pub unsafe fn install() {
         let id_app_path = rb_intern(c"AppPath".as_ptr());
         if const_ready(m_rails, id_app_path) {
             let sc = rb_singleton_class(m_rails);
-            install_own_hook(
+            install_own_hook_fast(
                 sc,
                 m_rails,
                 true,
@@ -4053,7 +4062,7 @@ pub unsafe fn install() {
                 0,
                 ptr::addr_of_mut!(UM_ORIG_RAILS_APPLICATION),
             );
-            install_own_hook(
+            install_own_hook_fast(
                 sc,
                 m_rails,
                 true,
@@ -4072,7 +4081,7 @@ pub unsafe fn install() {
                 || const_ready(c_ms, rb_intern(c"MAX_BYTES_PER_SHARD".as_ptr()))
                 || const_ready(c_ms, rb_intern(c"DEFAULT_MAX_BYTES".as_ptr()));
             if !has_ms_byte_cap {
-                install_own_hook(
+                install_own_hook_fast(
                     c_ms,
                     c_ms,
                     false,
@@ -4097,7 +4106,7 @@ pub unsafe fn install() {
                 let id_dec = rb_intern(c"decode".as_ptr());
                 if crate::stock_method(sc_pb, id_fqs, b"param_builder.rb") {
                     HAS_PARAM_BUILDER60 = true;
-                    install_own_hook(
+                    install_own_hook_fast(
                         sc_pb,
                         m_pb,
                         true,
@@ -4109,7 +4118,7 @@ pub unsafe fn install() {
                     );
                 }
                 if crate::stock_method(sc_pb, id_dec, b"param_builder.rb") {
-                    install_own_hook(
+                    install_own_hook_fast(
                         sc_pb,
                         m_pb,
                         true,
@@ -4134,7 +4143,7 @@ pub unsafe fn install() {
             (b"parse_form_into\0".as_slice(), rubun_cgi_parse_form_into as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CGI_PARSE_FORM_INTO)),
             (b"parse_request\0".as_slice(), rubun_cgi_parse_request as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CGI_PARSE_REQUEST)),
         ] {
-            install_own_hook(sc, m_cgi, true, false, nm, fptr, arity, slot);
+            install_own_hook_fast(sc, m_cgi, true, false, nm, fptr, arity, slot);
         }
     }
 
@@ -4180,7 +4189,7 @@ pub unsafe fn install() {
                         }
                     }
                     if nil_p(UM_ORIG_DB_STEP) {
-                        install_own_hook(
+                        install_own_hook_fast(
                             sc,
                             m_db,
                             true,
@@ -4192,7 +4201,7 @@ pub unsafe fn install() {
                         );
                     }
                     if nil_p(UM_ORIG_DB_WRITE_SQL_P) {
-                        install_own_hook(
+                        install_own_hook_fast(
                             sc,
                             m_db,
                             true,
@@ -4215,7 +4224,7 @@ pub unsafe fn install() {
                         (b"column_text_opt\0".as_slice(), rubun_db_column_text_opt as *const c_void, ptr::addr_of_mut!(UM_ORIG_DB_COL_TEXT_OPT)),
                     ] {
                         if nil_p(*slot) {
-                            install_own_hook(sc, m_db, true, false, nm, fptr, 2, slot);
+                            install_own_hook_fast(sc, m_db, true, false, nm, fptr, 2, slot);
                         }
                     }
                 }
@@ -4256,7 +4265,7 @@ pub unsafe fn install() {
                     if rb_method_boundp(sc, id_shared_piz, 0) != 0 && nil_p(M_AS_RH_TIME_ZONES) {
                         AS_TAG_TIME_ZONE_NAME = true;
                     }
-                    install_own_hook(
+                    install_own_hook_fast(
                         sc,
                         m_as,
                         true,
@@ -4266,7 +4275,7 @@ pub unsafe fn install() {
                         1,
                         ptr::addr_of_mut!(UM_ORIG_AS_PARSE_DB_TIME),
                     );
-                    install_own_hook(
+                    install_own_hook_fast(
                         sc,
                         m_as,
                         true,
@@ -4301,7 +4310,7 @@ pub unsafe fn install() {
                         }
                     }
                 }
-                install_own_hook(
+                install_own_hook_fast(
                     m_sn,
                     m_sn,
                     false,
@@ -4347,7 +4356,7 @@ pub unsafe fn install() {
                                 }
                             }
                         }
-                        install_own_hook(
+                        install_own_hook_fast(
                             sc_rel,
                             c_rel,
                             true,
@@ -4367,7 +4376,7 @@ pub unsafe fn install() {
                     let id_ts = rb_intern(c"_typed_store_stored".as_ptr());
                     let id_as = rb_intern(c"_attributes_snapshot".as_ptr());
                     if rb_method_boundp(c_b, id_ts, 0) != 0 && rb_method_boundp(c_b, id_as, 0) != 0 {
-                        install_own_hook(
+                        install_own_hook_fast(
                             c_b,
                             c_b,
                             false,
