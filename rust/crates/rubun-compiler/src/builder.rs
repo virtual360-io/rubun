@@ -664,7 +664,6 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
         let mut views_count = 0;
         let mut codegen_time = std::time::Duration::ZERO;
         // Generate the app last so its link crate can reference every gem.
-        let is_multi_group = groups.len() > 1;
         for (key, group) in groups.into_iter().rev() {
             let files = if key.is_some() {
                 let (files, skipped) = loader::parse_gem(&group.files);
@@ -708,11 +707,8 @@ pub fn build_project(cfg: &BuildConfig, inputs: &[String]) -> Result<BuildStats,
                     ruby_prism::Visit::visit(&mut c, &v.result.node());
                 }
             }
-            let mut sema = Sema::new_with_hints(&files, patch, app_hints)
+            let sema = Sema::new_with_hints(&files, patch, app_hints)
                 .analyze_with_yjit(&erb_names, patch && cfg.yjit_only);
-            if is_multi_group && patch && !cfg.yjit_only {
-                sema.mark_all_yjit_reachable();
-            }
             let codegen_start = Instant::now();
             let prefix =
                 key.map(|key| format!("gem_{}", crate::ast_util::fnv1a_hex(&[key.as_bytes()])));
