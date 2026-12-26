@@ -8102,6 +8102,310 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W68 subprocess exited 0 (#{w68_sub})")
   assert_true(w68_sub.strip.start_with?("OK:"), "W68 checks passed (got: #{w68_sub.strip})")
+
+  # ── 23. Wave 69 Tests (abi_cost:init_yjit, @__unloaded_mask, SqlName#publish,
+  #        monotonic_now, HeaderStoreLookup#index_of, _rh_parse_iso8601,
+  #        Array#to_set { |x| ... } inline, Set#<< fastpath, GC.compact & threads) ──
+  w69_ext = RbConfig::CONFIG["DLEXT"] || "so"
+  w69_rb = File.join(w65_dir, "w69_app.rb")
+  w69_so = File.join(w65_dir, "w69_app.#{w69_ext}")
+  File.write(w69_rb, <<~'RUBY')
+    module W69App
+      class FastInit
+        attr_reader :a, :b
+        def initialize(a, b)
+          @a = a
+          @b = b
+        end
+      end
+
+      class LoopInit
+        attr_reader :sum
+        def initialize(xs)
+          @sum = 0
+          xs.each { |x| @sum += x }
+        end
+      end
+
+      class MaskModel
+        attr_writer :title, :body, :created_at_raw, :due_on_raw
+        def initialize(mask = nil)
+          @__unloaded_mask = mask
+          @title = "hello"
+          @body = "world"
+          @created_at_raw = "2026-12-26 10:20:30.250000"
+          @due_on_raw = "2026-12-26"
+        end
+        def _missing_attribute(col)
+          raise KeyError, "missing:#{col}"
+        end
+        def title
+          _missing_attribute(:title) if @__unloaded_mask && (@__unloaded_mask & 1) != 0
+          @title
+        end
+        def body
+          _missing_attribute(:body) if @__unloaded_mask && (@__unloaded_mask & 2) != 0
+          @body
+        end
+        def created_at
+          _missing_attribute(:created_at) if @__unloaded_mask && (@__unloaded_mask & 4) != 0
+          if @created_at_raw.nil?
+            nil
+          else
+            ActiveSupport.present_db(@__t_created_at ||= ActiveSupport.parse_db_time(@created_at_raw))
+          end
+        end
+        def due_on
+          _missing_attribute(:due_on) if @__unloaded_mask && (@__unloaded_mask & 8) != 0
+          if @due_on_raw.nil?
+            nil
+          else
+            ActiveSupport.parse_db_date(@due_on_raw)
+          end
+        end
+      end
+
+      def self.build_sets(xs)
+        s1 = xs.to_set { |x| x * 10 }
+        s2 = xs.compact.to_set { |x| x + 1 }
+        s3 = xs.to_set { |x| break 99 if x == 2; x }
+        s4 = xs.to_set { |x| next 42 if x == 2; x }
+        [s1, s2, s3, s4]
+      end
+
+      def self.fill_set_lshift(xs)
+        s = Set.new
+        xs.each { |x| s << x }
+        s
+      end
+
+      def self.to_set_any(enum)
+        enum.to_set { |x| x * 2 }
+      end
+    end
+  RUBY
+  w69_ok = system(COMPILER, "compile", "--patch-bundle", "--split-parts", "1",
+                  "--bundle-name", "w69_app", "-o", w69_so, w69_rb,
+                  out: File::NULL, err: File::NULL)
+  assert_true(w69_ok && File.exist?(w69_so), "W69 test bundle compiled cleanly")
+
+  w69_sub = IO.popen({ "W69_BUNDLE" => w69_so, "W69_SRC" => w69_rb }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "date"
+      require "time"
+      require "set"
+
+      module Rails
+        class AppPath; end
+      end
+
+      # Runtime stubs matching Roundhouse source file paths
+      eval(<<~'SRC', binding, "/tmp/runtime/active_support_core_ext.rb", 1)
+        module ActiveSupport
+          def self.parse_db_time(raw)
+            return nil if raw.nil?
+            Time.utc(2026, 12, 26, 10, 20, 30, 250_000)
+          end
+          def self.present_db(t); t; end
+          def self.parse_db_date(raw)
+            return nil if raw.nil?
+            Date.parse(raw)
+          end
+          module Notifications
+            SUBSCRIBERS = []
+            @__rubun_test_notif_stock = true
+            class Event
+              attr_reader :name, :time, :end, :transaction_id, :payload, :cpu_time, :gc_time
+              def initialize(name, start, ending, txid, payload, span = 0.0, cpu = 0.0, gc = 0.0)
+                @name = name; @time = start; @end = ending; @transaction_id = txid
+                @payload = payload; @span = span; @cpu_time = cpu; @gc_time = gc
+              end
+            end
+            class LazySqlPayload < Hash; end
+            class Subscriber
+              attr_reader :pattern, :listener, :monotonic
+              def initialize(p, l, m = false); @pattern = p; @listener = l; @monotonic = m; end
+              def matches?(name); @pattern === name; end
+              def notify(name, s, f, w, payload)
+                @fb_notify = (@fb_notify || 0) + 1
+                @listener.call(Event.new(name, Time.at(w + s), Time.at(w + f), nil, payload, f - s))
+              end
+            end
+            def self.publish(name, s, f, payload)
+              @fb_pub = (@fb_pub || 0) + 1
+              SUBSCRIBERS.each { |sub| sub.notify(name, s, f, Time.now.to_f - monotonic_now, payload) if sub.matches?(name) }
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/active_support_notifications.rb", 1)
+        module ActiveSupport
+          module Notifications
+            def self.monotonic_now
+              @fb_mono = (@fb_mono || 0) + 1
+              Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/active_record_bang.rb", 1)
+        module ActiveSupportNotificationsSqlName
+          def publish(name, started, finished, payload)
+            @fb_sn_pub = (@fb_sn_pub || 0) + 1
+            super(name, started, finished, payload)
+          end
+        end
+        ActiveSupport::Notifications.singleton_class.prepend(ActiveSupportNotificationsSqlName)
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/response_headers_cruby.rb", 1)
+        module ActionController
+          class HeaderStore
+            def initialize(lower); @lower = lower; end
+            def index_of(key); -99; end
+          end
+          module HeaderStoreLookup
+            def index_of(key)
+              @fb_hsl = (@fb_hsl || 0) + 1
+              return super unless key.is_a?(String) && key.ascii_only?
+              @lower.index { |n| n.is_a?(String) && n.casecmp(key) == 0 } || -1
+            end
+          end
+          HeaderStore.prepend(HeaderStoreLookup)
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/active_support_time_parsing.rb", 1)
+        module ActiveSupport
+          def self._rh_parse_iso8601(str)
+            @fb_iso = (@fb_iso || 0) + 1
+            Time.iso8601(str)
+          end
+        end
+      SRC
+
+      load ENV.fetch("W69_SRC")
+      require ENV.fetch("W69_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+
+      # 1. W69-1: loop-free initialize stays YARV/YJIT; loop initialize compiles AOT
+      fi = W69App::FastInit.new(10, 20)
+      li = W69App::LoopInit.new([1, 2, 3, 4])
+      checks << [:w69_init_yjit,
+        !RubyVM::InstructionSequence.of(W69App::FastInit.instance_method(:initialize)).nil? &&
+        RubyVM::InstructionSequence.of(W69App::LoopInit.instance_method(:initialize)).nil? &&
+        fi.a == 10 && fi.b == 20 && li.sum == 10]
+
+      # 2. W69-2: @__unloaded_mask across guarded_ivar, timestamp_ivar, date_ivar
+      m_ok = W69App::MaskModel.new(nil)
+      m_part = W69App::MaskModel.new(2 | 4 | 8) # title loaded; body, created_at, due_on unloaded
+      m_big = W69App::MaskModel.new(1 << 70)    # Bignum mask, low bits 0
+      body_raised = (begin; m_part.body; false; rescue KeyError => e; e.message == "missing:body"; end)
+      ts_raised = (begin; m_part.created_at; false; rescue KeyError => e; e.message == "missing:created_at"; end)
+      date_raised = (begin; m_part.due_on; false; rescue KeyError => e; e.message == "missing:due_on"; end)
+      checks << [:w69_unloaded_mask,
+        RubyVM::InstructionSequence.of(W69App::MaskModel.instance_method(:title)).nil? &&
+        RubyVM::InstructionSequence.of(W69App::MaskModel.instance_method(:created_at)).nil? &&
+        RubyVM::InstructionSequence.of(W69App::MaskModel.instance_method(:due_on)).nil? &&
+        m_ok.title == "hello" && m_ok.body == "world" &&
+        m_ok.created_at.is_a?(Time) && m_ok.created_at.year == 2026 && m_ok.created_at.usec == 250_000 &&
+        m_ok.due_on == Date.new(2026, 12, 26) &&
+        m_part.title == "hello" && body_raised && ts_raised && date_raised &&
+        m_big.title == "hello" && m_big.body == "world"]
+
+      # 3. W69-3a: ActiveSupportNotificationsSqlName#publish + monotonic_now
+      ev_got = []
+      sub = ActiveSupport::Notifications::Subscriber.new(/\A(proc|sql)/, ->(ev) { ev_got << ev })
+      ActiveSupport::Notifications::SUBSCRIBERS << sub
+      t0 = ActiveSupport::Notifications.monotonic_now
+      t1 = ActiveSupport::Notifications.monotonic_now
+      ActiveSupport::Notifications.publish("proc.test", t0, t1, { a: 1 })
+      sn_after_non_sql = ActiveSupport::Notifications.instance_variable_get(:@fb_sn_pub)
+      notify_after_non_sql = sub.instance_variable_get(:@fb_notify)
+      ActiveSupport::Notifications.publish("sql.active_record", t0, t1, { sql: "SELECT 1" })
+      sn_after_sql = ActiveSupport::Notifications.instance_variable_get(:@fb_sn_pub)
+      checks << [:w69_notif_sql_name_and_mono,
+        ActiveSupport::Notifications.method(:monotonic_now).source_location.nil? &&
+        t0.is_a?(Float) && t1 >= t0 &&
+        ActiveSupport::Notifications.instance_variable_get(:@fb_mono).nil? &&
+        sn_after_non_sql.nil? &&
+        notify_after_non_sql.nil? &&
+        sn_after_sql == 1 &&
+        ev_got.length == 2 &&
+        ev_got[0].name == "proc.test" && ev_got[1].name == "sql.active_record"]
+
+      # 4. W69-3b: ActionController::HeaderStoreLookup#index_of
+      hs = ActionController::HeaderStore.new(["content-type", "cache-control", "x-request-id"])
+      checks << [:w69_header_index_of,
+        hs.index_of("Content-Type") == 0 &&
+        hs.index_of("CACHE-CONTROL") == 1 &&
+        hs.index_of("X-Request-Id") == 2 &&
+        hs.index_of("X-Missing") == -1 &&
+        hs.instance_variable_get(:@fb_hsl).nil? &&
+        hs.index_of("caf\u00e9") == -99 &&
+        hs.instance_variable_get(:@fb_hsl) == 1]
+
+      # 5. W69-3c: ActiveSupport._rh_parse_iso8601
+      tu = ActiveSupport._rh_parse_iso8601("2026-12-26T14:30:00.123456Z")
+      to = ActiveSupport._rh_parse_iso8601("2026-12-26T11:30:00-03:00")
+      fb_before_bad = ActiveSupport.instance_variable_get(:@fb_iso)
+      bad_raised = (begin; ActiveSupport._rh_parse_iso8601("not-a-date"); false; rescue ArgumentError; true; end)
+      checks << [:w69_parse_iso8601,
+        tu.utc? && tu.year == 2026 && tu.usec == 123_456 &&
+        to.utc_offset == -10_800 && to.hour == 11 &&
+        fb_before_bad.nil? && bad_raised &&
+        ActiveSupport.instance_variable_get(:@fb_iso) == 1]
+
+      # 6. W69-4: Array#to_set { |x| ... } inline + compact.to_set + Set#<< fastpath
+      s1, s2, s3, s4 = W69App.build_sets([1, 2, 2, 3])
+      s_compact = [1, nil, 2, nil, 2].compact.to_set { |x| x + 1 }
+      mut_str = +"alpha"
+      s_ls = W69App.fill_set_lshift([1, 2, mut_str, 1])
+      stored_str = s_ls.find { |x| x.is_a?(String) }
+      frozen_raised = (begin; s_ls.freeze; W69App.fill_set_lshift([]); s_ls << 9; false; rescue FrozenError; true; end)
+      enum_set = W69App.to_set_any(1..3)
+      checks << [:w69_to_set_and_lshift,
+        s1 == Set[10, 20, 30] && s2 == Set[2, 3, 4] && s3 == 99 && s4 == Set[1, 42, 3] &&
+        s_compact == Set[2, 3] &&
+        s_ls == Set[1, 2, "alpha"] && stored_str.frozen? && !stored_str.equal?(mut_str) &&
+        frozen_raised && enum_set == Set[2, 4, 6]]
+
+      # 7. GC.compact + 4-thread concurrency stress across W69 fastpaths
+      GC.compact if GC.respond_to?(:compact)
+      thr_ok = (0...4).map do |ti|
+        Thread.new do
+          50.times do |k|
+            mm = W69App::MaskModel.new(k.even? ? nil : 2)
+            raise "mask" unless mm.title == "hello" && mm.created_at.year == 2026 && mm.due_on.day == 26
+            raise "hsl" unless hs.index_of("X-Request-Id") == 2
+            raise "iso" unless ActiveSupport._rh_parse_iso8601("2026-12-26T14:30:00Z").year == 2026
+            raise "set" unless W69App.fill_set_lshift([ti, 1000 + k, "k#{k}"]).size == 3
+          end
+          true
+        end
+      end.all?(&:value)
+      checks << [:w69_gc_compact_threads, thr_ok]
+
+      # 8. Deopt: redefining ActiveSupport::Notifications.publish falls back to Ruby super
+      redef_hits = 0
+      ActiveSupport::Notifications.define_singleton_method(:publish) do |name, s, f, payload|
+        redef_hits += 1
+      end
+      ActiveSupport::Notifications.publish("proc.after_redef", t0, t1, {})
+      checks << [:w69_notif_deopt, redef_hits == 1]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W69 subprocess exited 0 (#{w69_sub})")
+  assert_true(w69_sub.strip.start_with?("OK:"), "W69 checks passed (got: #{w69_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

@@ -16625,35 +16625,35 @@ static mut AR_MISSING_ATTR_LAST_CLS44: VALUE = QUNDEF;
 static mut AR_MISSING_ATTR_LAST_OK44: bool = false;
 static mut AR_MISSING_ATTR_CLS_MAP44: Option<HashMap<VALUE, bool>> = None;
 
-// Wave 55 + Wave 63: Pinned identity cache for frozen partial-SELECT `@__unloaded_columns` Hashes
-// (1..=16 Symbol keys across 128 shapes). Eliminates SipHash-1-3 + st_table lookup on every column read.
+// Wave 55 + Wave 63 + Wave 69: Pinned identity cache for frozen partial-SELECT `@__unloaded_columns` Hashes
+// (1..=64 Symbol keys across 128 shapes). Eliminates SipHash-1-3 + st_table lookup on every column read.
 #[derive(Clone, Copy)]
 struct UnloadedFrozenHash55 {
     hash: VALUE,
     len: u8,
-    keys: [VALUE; 16],
+    keys: [VALUE; 64],
 }
 static mut UNLOADED_FHASH_LAST55: UnloadedFrozenHash55 = UnloadedFrozenHash55 {
     hash: 0,
     len: 0,
-    keys: [0; 16],
+    keys: [0; 64],
 };
 static mut UNLOADED_FHASH_RING55: [UnloadedFrozenHash55; 128] = [UnloadedFrozenHash55 {
     hash: 0,
     len: 0,
-    keys: [0; 16],
+    keys: [0; 64],
 }; 128];
 static mut UNLOADED_FHASH_COUNT55: usize = 0;
 
 struct CollectSymKeys55 {
-    keys: [VALUE; 16],
+    keys: [VALUE; 64],
     len: u8,
     ok: bool,
 }
 
 unsafe extern "C" fn collect_sym_keys55_cb(k: VALUE, _v: VALUE, arg: VALUE) -> c_int {
     let ctx = &mut *(arg as *mut CollectSymKeys55);
-    if !symbol_p(k) || ctx.len >= 16 {
+    if !symbol_p(k) || ctx.len >= 64 {
         ctx.ok = false;
         return ST_STOP;
     }
@@ -16689,9 +16689,9 @@ unsafe fn unloaded_hash_allows_slow55(unloaded: VALUE, col_sym: VALUE) -> bool {
     }
     if obj_frozen(unloaded) && cnt < 128 {
         let sz = rhash_size(unloaded);
-        if sz >= 1 && sz <= 16 {
+        if sz >= 1 && sz <= 64 {
             let mut acc = CollectSymKeys55 {
-                keys: [0; 16],
+                keys: [0; 64],
                 len: 0,
                 ok: true,
             };
@@ -19404,22 +19404,12 @@ pub unsafe extern "C" fn rubun_ar_ts_call_iso8601_safe52(
     rubun_ar_ts_call_iso8601_impl(obj, mid, prec, true)
 }
 
-/// Wave 45-8: Exported single-call C kernel for standalone timestamp attribute readers:
-///   `_missing_attribute(:col) if @__unloaded_columns`
-///   `ActiveSupport.present_db(@__t_col ||= ActiveSupport.parse_db_time(@col_raw))`
-#[no_mangle]
-pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
+#[inline]
+unsafe fn rubun_ar_ts_ivar_read_body45(
     self_val: VALUE,
-    col_sym: VALUE,
     cache_iv: ID,
     raw_iv: ID,
 ) -> VALUE {
-    if !nil_p(col_sym) {
-        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
-        if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
-            rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
-        }
-    }
     let fast_ok = PARSE_PRESENT_HOOKS_OK45
         && !nil_p(M_ACTIVE_SUPPORT)
         && c_hook_still_active40(
@@ -19479,6 +19469,16 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
         rb_ivar_set(self_val, cache_iv, parsed);
         return rubun_as_present_db(M_ACTIVE_SUPPORT, parsed);
     }
+    let m_as = if !nil_p(M_ACTIVE_SUPPORT) {
+        M_ACTIVE_SUPPORT
+    } else {
+        let id_as = rb_intern(c"ActiveSupport".as_ptr());
+        if const_ready(rb_cObject, id_as) {
+            rb_const_get_at(rb_cObject, id_as)
+        } else {
+            QNIL
+        }
+    };
     let val = if rtest(cached) {
         cached
     } else {
@@ -19486,11 +19486,78 @@ pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
         if nil_p(raw) {
             return QNIL;
         }
-        let parsed = rb_funcallv(M_ACTIVE_SUPPORT, ID_PARSE_DB_TIME45, 1, &raw);
+        let parsed = rb_funcallv(m_as, ID_PARSE_DB_TIME45, 1, &raw);
         rb_ivar_set(self_val, cache_iv, parsed);
         parsed
     };
-    rb_funcallv(M_ACTIVE_SUPPORT, ID_PRESENT_DB45, 1, &val)
+    rb_funcallv(m_as, ID_PRESENT_DB45, 1, &val)
+}
+
+#[inline]
+unsafe fn check_unloaded_mask_bit69(self_val: VALUE, col_sym: VALUE, mask_bit: i64) {
+    if nil_p(col_sym) {
+        return;
+    }
+    if IV_UNLOADED_MASK69 == 0 {
+        IV_UNLOADED_MASK69 = rb_intern(c"@__unloaded_mask".as_ptr());
+    }
+    if ID_MISSING_ATTR44 == 0 {
+        ID_MISSING_ATTR44 = rb_intern(c"_missing_attribute".as_ptr());
+    }
+    if ID_AMP69 == 0 {
+        ID_AMP69 = rb_intern(c"&".as_ptr());
+    }
+    let mask = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_MASK69);
+    if !rtest(mask) {
+        return;
+    }
+    if fixnum_p(mask)
+        && rb_method_basic_definition_p(rb_cInteger, ID_AMP69) != 0
+        && rb_method_basic_definition_p(rb_cInteger, rubun_id_neq) != 0
+    {
+        if (fix2long(mask) & mask_bit) != 0 {
+            rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
+        }
+        return;
+    }
+    let bit_v = long2fix(mask_bit);
+    let masked = rb_funcallv(mask, ID_AMP69, 1, &bit_v);
+    let zero = int2fix(0);
+    if rtest(rb_funcallv(masked, rubun_id_neq, 1, &zero)) {
+        rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
+    }
+}
+
+/// Wave 45-8: Exported single-call C kernel for standalone timestamp attribute readers:
+///   `_missing_attribute(:col) if @__unloaded_columns`
+///   `ActiveSupport.present_db(@__t_col ||= ActiveSupport.parse_db_time(@col_raw))`
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_ts_ivar_read45(
+    self_val: VALUE,
+    col_sym: VALUE,
+    cache_iv: ID,
+    raw_iv: ID,
+) -> VALUE {
+    if !nil_p(col_sym) {
+        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
+        if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
+            rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
+        }
+    }
+    rubun_ar_ts_ivar_read_body45(self_val, cache_iv, raw_iv)
+}
+
+/// Wave 69: Single-call C kernel for standalone timestamp attribute readers guarded by `@__unloaded_mask`.
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_ts_ivar_read69(
+    self_val: VALUE,
+    col_sym: VALUE,
+    cache_iv: ID,
+    raw_iv: ID,
+    mask_bit: i64,
+) -> VALUE {
+    check_unloaded_mask_bit69(self_val, col_sym, mask_bit);
+    rubun_ar_ts_ivar_read_body45(self_val, cache_iv, raw_iv)
 }
 
 /* ============================================================================
@@ -23514,6 +23581,7 @@ pub unsafe fn install() {
     install_wave66_fastpaths();
     install_wave67_fastpaths();
     install_wave68_fastpaths();
+    install_wave69_fastpaths();
 
     rubun_installing = prev;
 }
@@ -23739,24 +23807,8 @@ pub unsafe extern "C" fn rubun_sort_by_finish47(elems: VALUE, keys: VALUE) -> VA
 
 // ── W47-2c: Exported DateIvarReader Helper ───────────────────────────────────
 
-#[no_mangle]
-pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
-    self_val: VALUE,
-    col_sym: VALUE,
-    raw_iv: ID,
-) -> VALUE {
-    if !nil_p(col_sym) {
-        if IV_UNLOADED_COLS == 0 {
-            IV_UNLOADED_COLS = rb_intern(c"@__unloaded_columns".as_ptr());
-        }
-        if ID_MISSING_ATTR44 == 0 {
-            ID_MISSING_ATTR44 = rb_intern(c"_missing_attribute".as_ptr());
-        }
-        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
-        if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
-            rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
-        }
-    }
+#[inline]
+unsafe fn rubun_ar_date_ivar_read_body47(self_val: VALUE, raw_iv: ID) -> VALUE {
     let raw = rubun_ivar_get_shape_fast(self_val, raw_iv);
     if nil_p(raw) {
         return QNIL;
@@ -23778,8 +23830,45 @@ pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
     if !nil_p(M_ACTIVE_SUPPORT) {
         rb_funcallv(M_ACTIVE_SUPPORT, ID_PARSE_DB_DATE47, 1, &raw)
     } else {
-        QNIL
+        let id_as = rb_intern(c"ActiveSupport".as_ptr());
+        if const_ready(rb_cObject, id_as) {
+            rb_funcallv(rb_const_get_at(rb_cObject, id_as), ID_PARSE_DB_DATE47, 1, &raw)
+        } else {
+            QNIL
+        }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_date_ivar_read47(
+    self_val: VALUE,
+    col_sym: VALUE,
+    raw_iv: ID,
+) -> VALUE {
+    if !nil_p(col_sym) {
+        if IV_UNLOADED_COLS == 0 {
+            IV_UNLOADED_COLS = rb_intern(c"@__unloaded_columns".as_ptr());
+        }
+        if ID_MISSING_ATTR44 == 0 {
+            ID_MISSING_ATTR44 = rb_intern(c"_missing_attribute".as_ptr());
+        }
+        let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
+        if rtest(unloaded) && rubun_unloaded_allows_col44(self_val, unloaded, col_sym) == 0 {
+            rb_funcallv(self_val, ID_MISSING_ATTR44, 1, &col_sym);
+        }
+    }
+    rubun_ar_date_ivar_read_body47(self_val, raw_iv)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ar_date_ivar_read69(
+    self_val: VALUE,
+    col_sym: VALUE,
+    raw_iv: ID,
+    mask_bit: i64,
+) -> VALUE {
+    check_unloaded_mask_bit69(self_val, col_sym, mask_bit);
+    rubun_ar_date_ivar_read_body47(self_val, raw_iv)
 }
 
 // ── W47-2b: Self-Verifying `Model#[]` & `ActiveRecord::Base#read_attribute` ─
@@ -27346,7 +27435,10 @@ unsafe fn install_wave60_time_iso8601() {
         let sc_time = rb_singleton_class(rb_cTime);
         let id_iso = rb_intern(c"iso8601".as_ptr());
         let id_xml = rb_intern(c"xmlschema".as_ptr());
-        if stock_method(sc_time, id_iso, b"/time.rb") {
+        if stock_method(sc_time, id_iso, b"/time.rb")
+            || stock_method(sc_time, id_iso, b"active_support_time_parsing.rb")
+            || stock_method(sc_time, id_iso, b"active_support_core_ext.rb")
+        {
             install_own_hook_fast(
                 sc_time,
                 rb_cTime,
@@ -27358,7 +27450,10 @@ unsafe fn install_wave60_time_iso8601() {
                 ptr::addr_of_mut!(UM_ORIG_TIME_ISO8601_60),
             );
         }
-        if stock_method(sc_time, id_xml, b"/time.rb") {
+        if stock_method(sc_time, id_xml, b"/time.rb")
+            || stock_method(sc_time, id_xml, b"active_support_time_parsing.rb")
+            || stock_method(sc_time, id_xml, b"active_support_core_ext.rb")
+        {
             install_own_hook_fast(
                 sc_time,
                 rb_cTime,
@@ -29853,6 +29948,11 @@ unsafe fn ary_to_set_stock_ok65() -> bool {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rubun_ary_to_set_stock_ok65() -> c_int {
+    if ary_to_set_stock_ok65() { 1 } else { 0 }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rubun_ary_to_set65(recv: VALUE) -> VALUE {
     if exact_ary_p(recv) && ary_to_set_stock_ok65() {
         let len = rarray_len(recv);
@@ -32330,6 +32430,264 @@ unsafe fn install_wave68_fastpaths() {
                     );
                 }
             }
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 69:
+ *   - W69-2: `@__unloaded_mask` bitmask guard (`rubun_ar_ts/date_ivar_read69`)
+ *            + expanded 64-key frozen `@__unloaded_columns` identity ring
+ *   - W69-3a: `ActiveSupportNotificationsSqlName#publish` non-SQL bypass
+ *             & `ActiveSupport::Notifications.monotonic_now` C hook
+ *   - W69-3b: `ActionController::HeaderStoreLookup#index_of` direct ASCII loop
+ *   - W69-3c: `ActiveSupport._rh_parse_iso8601` C RFC 3339 parser hook
+ * ============================================================================ */
+
+static mut IV_UNLOADED_MASK69: ID = 0;
+static mut ID_AMP69: ID = 0;
+static mut IV_LOWER69: ID = 0;
+static mut ID_PUBLISH69: ID = 0;
+static mut UM_ORIG_NOTIF_SQL_NAME_PUBLISH69: VALUE = QNIL;
+static mut UM_ORIG_NOTIF_MONO_NOW69: VALUE = QNIL;
+static mut UM_ORIG_HSL_INDEX_OF69: VALUE = QNIL;
+static mut UM_ORIG_AS_RH_PARSE_ISO8601_69: VALUE = QNIL;
+static mut M_NOTIF_SQL_NAME69: VALUE = QNIL;
+static mut M_NOTIF_LSPW69: VALUE = QNIL;
+static mut NOTIF_SQL_NAME_ANC_EP69: u64 = u64::MAX;
+static mut NOTIF_SQL_NAME_ANC_OK69: bool = false;
+
+#[inline]
+unsafe fn notif_sql_name_direct_ok69() -> bool {
+    if nil_p(M_AS_NOTIF32) || nil_p(M_NOTIF_SQL_NAME69) || nil_p(UM_ORIG_NOTIF_PUBLISH) {
+        return false;
+    }
+    let ep = rubun_epoch_for_id(ID_PUBLISH69).wrapping_add(rubun_mixin_epoch);
+    if NOTIF_SQL_NAME_ANC_EP69 == ep {
+        return NOTIF_SQL_NAME_ANC_OK69;
+    }
+    let sc = rb_singleton_class(M_AS_NOTIF32);
+    let mut ok = false;
+    let id_bind = rb_intern(c"bind".as_ptr());
+    let id_super = rb_intern(c"super_method".as_ptr());
+    let sym = id2sym(ID_PUBLISH69);
+    let um = rb_funcallv(M_NOTIF_SQL_NAME69, ID_INST_METHOD32, 1, &sym);
+    let mut cur = rb_funcallv(rb_funcallv(um, id_bind, 1, &M_AS_NOTIF32), id_super, 0, ptr::null());
+    for _ in 0..4 {
+        if nil_p(cur) {
+            break;
+        }
+        let own = rb_funcallv(cur, ID_OWNER32, 0, ptr::null());
+        let loc = crate::patch_rt::rubun_raw_source_location(cur);
+        if !nil_p(loc) {
+            break;
+        }
+        if own == sc {
+            ok = true;
+            break;
+        }
+        if !nil_p(M_NOTIF_LSPW69) && own == M_NOTIF_LSPW69 {
+            cur = rb_funcallv(cur, id_super, 0, ptr::null());
+            continue;
+        }
+        break;
+    }
+    NOTIF_SQL_NAME_ANC_EP69 = ep;
+    NOTIF_SQL_NAME_ANC_OK69 = ok;
+    ok
+}
+
+unsafe extern "C" fn rubun_notif_sql_name_publish69(
+    self_val: VALUE,
+    name_v: VALUE,
+    started_v: VALUE,
+    finished_v: VALUE,
+    payload_v: VALUE,
+) -> VALUE {
+    if self_val == M_AS_NOTIF32 && exact_str_p(name_v) && notif_sql_name_direct_ok69() {
+        let len = rstring_len(name_v) as usize;
+        let is_sql = len == 17
+            && std::slice::from_raw_parts(rstring_ptr(name_v), 17) == b"sql.active_record";
+        if !is_sql {
+            return rubun_notif_publish(self_val, name_v, started_v, finished_v, payload_v);
+        }
+    }
+    call_orig_um4(
+        UM_ORIG_NOTIF_SQL_NAME_PUBLISH69,
+        self_val,
+        name_v,
+        started_v,
+        finished_v,
+        payload_v,
+    )
+}
+
+unsafe extern "C" fn rubun_notif_monotonic_now69(self_val: VALUE) -> VALUE {
+    if self_val == M_AS_NOTIF32 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 {
+            return rb_float_new(ts.tv_sec as f64 + (ts.tv_nsec as f64) * 1e-9);
+        }
+    }
+    call_orig_um0(UM_ORIG_NOTIF_MONO_NOW69, self_val)
+}
+
+unsafe extern "C" fn rubun_hsl_index_of69(self_val: VALUE, key_v: VALUE) -> VALUE {
+    if exact_str_p(key_v)
+        && (rb_enc_str_coderange(key_v) as usize) == RUBY_ENC_CODERANGE_7BIT
+    {
+        let lower = rubun_ivar_get_shape_fast(self_val, IV_LOWER69);
+        if exact_ary_p(lower) {
+            let klen = rstring_len(key_v) as usize;
+            let kb = std::slice::from_raw_parts(rstring_ptr(key_v), klen);
+            let n = rarray_len(lower);
+            let mut all_str = true;
+            for i in 0..n {
+                let name = rarray_aref(lower, i);
+                if exact_str_p(name) {
+                    if (rstring_len(name) as usize) == klen {
+                        let nb = std::slice::from_raw_parts(rstring_ptr(name), klen);
+                        if kb.eq_ignore_ascii_case(nb) {
+                            return long2fix(i as i64);
+                        }
+                    }
+                } else {
+                    all_str = false;
+                    break;
+                }
+            }
+            if all_str {
+                return long2fix(-1);
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_HSL_INDEX_OF69, self_val, key_v)
+}
+
+unsafe extern "C" fn rubun_as_rh_parse_iso8601_69(self_val: VALUE, str_v: VALUE) -> VALUE {
+    if self_val == M_ACTIVE_SUPPORT {
+        if let Some(res) = time_iso8601_fast60(str_v) {
+            return res;
+        }
+    }
+    call_orig_um1(UM_ORIG_AS_RH_PARSE_ISO8601_69, self_val, str_v)
+}
+
+unsafe fn install_wave69_fastpaths() {
+    if IV_UNLOADED_MASK69 == 0 {
+        IV_UNLOADED_MASK69 = rb_intern(c"@__unloaded_mask".as_ptr());
+        ID_AMP69 = rb_intern(c"&".as_ptr());
+        IV_LOWER69 = rb_intern(c"@lower".as_ptr());
+        ID_PUBLISH69 = rb_intern(c"publish".as_ptr());
+        rubun_aot_id_add(ID_PUBLISH69);
+    }
+
+    // W69-3a: ActiveSupportNotificationsSqlName#publish & ActiveSupport::Notifications.monotonic_now
+    if !fast_skipped("w69_notif") && !fast_skipped("w32_notif") && !nil_p(M_AS_NOTIF32) {
+        if nil_p(UM_ORIG_NOTIF_SQL_NAME_PUBLISH69) {
+            let id_sn = rb_intern(c"ActiveSupportNotificationsSqlName".as_ptr());
+            if const_ready(rb_cObject, id_sn) {
+                let m_sn = rb_const_get_at(rb_cObject, id_sn);
+                if rb_type_p(m_sn, RUBY_T_MODULE)
+                    && stock_method(m_sn, ID_PUBLISH69, b"active_record_bang.rb")
+                {
+                    M_NOTIF_SQL_NAME69 = m_sn;
+                    rubun_gc_pin(M_NOTIF_SQL_NAME69);
+                    let id_lspw = rb_intern(c"LazySqlPublishWrapper".as_ptr());
+                    if const_ready(M_AS_NOTIF32, id_lspw) {
+                        let m_lspw = rb_const_get_at(M_AS_NOTIF32, id_lspw);
+                        if rb_type_p(m_lspw, RUBY_T_MODULE) {
+                            M_NOTIF_LSPW69 = m_lspw;
+                            rubun_gc_pin(M_NOTIF_LSPW69);
+                        }
+                    }
+                    install_own_hook_fast(
+                        m_sn,
+                        m_sn,
+                        false,
+                        false,
+                        b"publish\0",
+                        rubun_notif_sql_name_publish69 as *const c_void,
+                        4,
+                        ptr::addr_of_mut!(UM_ORIG_NOTIF_SQL_NAME_PUBLISH69),
+                    );
+                }
+            }
+        }
+        if nil_p(UM_ORIG_NOTIF_MONO_NOW69) {
+            let sc_notif = rb_singleton_class(M_AS_NOTIF32);
+            if stock_method(sc_notif, ID_MONOTONIC_NOW40, b"active_support_notifications.rb")
+                || stock_method(sc_notif, ID_MONOTONIC_NOW40, b"active_support_core_ext.rb")
+            {
+                install_own_hook_fast(
+                    sc_notif,
+                    M_AS_NOTIF32,
+                    true,
+                    false,
+                    b"monotonic_now\0",
+                    rubun_notif_monotonic_now69 as *const c_void,
+                    0,
+                    ptr::addr_of_mut!(UM_ORIG_NOTIF_MONO_NOW69),
+                );
+                // Refresh epoch AFTER hooking monotonic_now so Notifications.publish/start_processing/process_action
+                // recognize our own C hook as stock!
+                MONO_NOW_EPOCH40 = rubun_epoch_for_id(ID_MONOTONIC_NOW40);
+                MONO_NOW_OK40 = true;
+            }
+        }
+    }
+
+    // W69-3b: ActionController::HeaderStoreLookup#index_of
+    if !fast_skipped("w69_header_index_of") && nil_p(UM_ORIG_HSL_INDEX_OF69) {
+        let id_ac = rb_intern(c"ActionController".as_ptr());
+        if const_ready(rb_cObject, id_ac) {
+            let m_ac = rb_const_get_at(rb_cObject, id_ac);
+            let id_hsl = rb_intern(c"HeaderStoreLookup".as_ptr());
+            if rb_type_p(m_ac, RUBY_T_MODULE) && const_ready(m_ac, id_hsl) {
+                let m_hsl = rb_const_get_at(m_ac, id_hsl);
+                let id_idx = rb_intern(c"index_of".as_ptr());
+                if rb_type_p(m_hsl, RUBY_T_MODULE)
+                    && stock_method(m_hsl, id_idx, b"response_headers_cruby.rb")
+                {
+                    install_own_hook_fast(
+                        m_hsl,
+                        m_hsl,
+                        false,
+                        false,
+                        b"index_of\0",
+                        rubun_hsl_index_of69 as *const c_void,
+                        1,
+                        ptr::addr_of_mut!(UM_ORIG_HSL_INDEX_OF69),
+                    );
+                }
+            }
+        }
+    }
+
+    // W69-3c: ActiveSupport._rh_parse_iso8601
+    if !fast_skipped("w69_rh_parse_iso8601")
+        && !fast_skipped("w60_time_iso8601")
+        && !nil_p(M_ACTIVE_SUPPORT)
+        && nil_p(UM_ORIG_AS_RH_PARSE_ISO8601_69)
+    {
+        let sc_as = rb_singleton_class(M_ACTIVE_SUPPORT);
+        let id_parse = rb_intern(c"_rh_parse_iso8601".as_ptr());
+        if stock_method(sc_as, id_parse, b"active_support_time_parsing.rb")
+            || stock_method(sc_as, id_parse, b"active_support_core_ext.rb")
+        {
+            install_own_hook_fast(
+                sc_as,
+                M_ACTIVE_SUPPORT,
+                true,
+                false,
+                b"_rh_parse_iso8601\0",
+                rubun_as_rh_parse_iso8601_69 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_AS_RH_PARSE_ISO8601_69),
+            );
         }
     }
 }

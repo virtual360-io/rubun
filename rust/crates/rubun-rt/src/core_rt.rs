@@ -3580,6 +3580,18 @@ pub unsafe fn rubun_lshift(a: VALUE, b: VALUE) -> VALUE {
     if exact_str_p(a) && exact_str_p(b) && !obj_frozen(a) {
         return rb_str_concat(a, b);
     }
+    if exact_set_p65(a)
+        && !obj_frozen(a)
+        && set_c_method_stock65(
+            rubun_id_lshift,
+            ptr::addr_of_mut!(SET_LSHIFT_EP69),
+            ptr::addr_of_mut!(SET_LSHIFT_OK69),
+        )
+    {
+        if rubun_shim_set_add(a, b) >= 0 {
+            return a;
+        }
+    }
     rb_funcallv(a, rubun_id_lshift, 1, &b)
 }
 
@@ -3906,6 +3918,8 @@ static mut SET_LENGTH_EP65: u64 = u64::MAX;
 static mut SET_LENGTH_OK65: bool = false;
 static mut SET_EMPTY_EP65: u64 = u64::MAX;
 static mut SET_EMPTY_OK65: bool = false;
+static mut SET_LSHIFT_EP69: u64 = u64::MAX;
+static mut SET_LSHIFT_OK69: bool = false;
 
 unsafe fn rubun_init_set_fast65() {
     let cs = rubun_shim_cSet();
@@ -3916,6 +3930,7 @@ unsafe fn rubun_init_set_fast65() {
         rubun_aot_id_add(rubun_id_size);
         rubun_aot_id_add(rubun_id_length);
         rubun_aot_id_add(rubun_id_empty_p);
+        rubun_aot_id_add(rubun_id_lshift);
     }
 }
 
