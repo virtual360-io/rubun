@@ -1448,6 +1448,16 @@ static mut C_HEADER_STORE: VALUE = QNIL;
 static mut FSTR_DH_PAIRS: [(VALUE, VALUE, VALUE); 5] = [(QNIL, QNIL, QNIL); 5];
 static mut ID_ORIG_RACK_HEADER_NAME: ID = 0;
 static mut ID_ORIG_COMMIT_COND_GET: ID = 0;
+static mut ID_ORIG_COMMIT_CACHE_CTRL67: ID = 0;
+static mut C_CACHE_CONTROL_STORE67: VALUE = QNIL;
+static mut IV_AC_CACHE_CONTROL67: ID = 0;
+static mut IV_AC_VARY_TURBO_FRAME67: ID = 0;
+static mut IV_CC_BOOLS67: [ID; 10] = [0; 10];
+static mut IV_CC_EXTRAS67: ID = 0;
+static mut ID_ORIG_MAIN_RACK_RESP67: ID = 0;
+static mut FSTR_LOCATION_LOWER67: VALUE = QNIL;
+static mut ID_RACK_HEADER_NAME67: ID = 0;
+static mut RACK_HEADER_NAME_EP67: u64 = 0;
 static mut IV_AC_HEADERS: ID = 0;
 static mut IV_AC_STATUS: ID = 0;
 static mut IV_AC_BODY: ID = 0;
@@ -1567,6 +1577,136 @@ unsafe extern "C" fn rubun_hs_set(self_val: VALUE, key: VALUE, value: VALUE) -> 
     }
     let av = [key, value];
     rb_funcallv(self_val, ID_ORIG_HS_SET, 2, av.as_ptr())
+}
+
+unsafe extern "C" fn rubun_commit_cache_control67(self_val: VALUE) -> VALUE {
+    let store = rb_ivar_get(self_val, IV_AC_HEADERS);
+    if !special_const_p(store) && rbasic_class(store) == C_HEADER_STORE {
+        let lower = rb_ivar_get(store, IV_HS_LOWER);
+        if hs_find_ascii_index(lower, b"cache-control") == Some(-1) {
+            let cc = rb_ivar_get(self_val, IV_AC_CACHE_CONTROL67);
+            let cc_empty = if nil_p(cc) {
+                true
+            } else if !special_const_p(cc) && rbasic_class(cc) == C_CACHE_CONTROL_STORE67 {
+                let mut empty = true;
+                for &iv in &IV_CC_BOOLS67 {
+                    if rtest(rb_ivar_get(cc, iv)) {
+                        empty = false;
+                        break;
+                    }
+                }
+                if empty {
+                    let ex = rb_ivar_get(cc, IV_CC_EXTRAS67);
+                    empty = nil_p(ex) || (exact_ary_p(ex) && rarray_len(ex) == 0);
+                }
+                empty
+            } else {
+                false
+            };
+            if cc_empty && !rtest(rb_ivar_get(self_val, IV_AC_VARY_TURBO_FRAME67)) {
+                return QNIL;
+            }
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_COMMIT_CACHE_CTRL67, 0, ptr::null())
+}
+
+#[inline]
+unsafe fn rack_header_name_inline67(name: VALUE) -> Option<VALUE> {
+    if !exact_str_p(name) {
+        return None;
+    }
+    let len = rstring_len(name) as usize;
+    if len > 128 {
+        return None;
+    }
+    let b = std::slice::from_raw_parts(rstring_ptr(name), len);
+    let mut has_upper = false;
+    for &c in b {
+        if c >= 0x80 {
+            return None;
+        }
+        if c >= b'A' && c <= b'Z' {
+            has_upper = true;
+        }
+    }
+    if !has_upper {
+        return Some(name);
+    }
+    let mut buf = [0u8; 128];
+    for i in 0..len {
+        let c = b[i];
+        buf[i] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+    }
+    Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, len as c_long))
+}
+
+unsafe extern "C" fn rubun_main_rack_response67(
+    self_val: VALUE,
+    env: VALUE,
+    answer: VALUE,
+) -> VALUE {
+    if exact_ary_p(answer)
+        && rarray_len(answer) >= 6
+        && rubun_epoch_for_id(ID_RACK_HEADER_NAME67) == RACK_HEADER_NAME_EP67
+    {
+        let status = rarray_aref(answer, 0);
+        let body = rarray_aref(answer, 1);
+        let content_type = rarray_aref(answer, 2);
+        let location = rarray_aref(answer, 3);
+        let set_cookies = rarray_aref(answer, 4);
+        let extra_headers = rarray_aref(answer, 5);
+        if exact_str_p(content_type)
+            && exact_hash_p(set_cookies)
+            && rhash_size(set_cookies) == 0
+            && !special_const_p(extra_headers)
+            && rbasic_class(extra_headers) == C_HEADER_STORE
+        {
+            let keys = rb_ivar_get(extra_headers, IV_HS_KEYS);
+            let lower = rb_ivar_get(extra_headers, IV_HS_LOWER);
+            let vals = rb_ivar_get(extra_headers, IV_HS_VALS);
+            if exact_ary_p(keys) && exact_ary_p(lower) && exact_ary_p(vals) {
+                let n = rarray_len(keys);
+                if rarray_len(lower) == n && rarray_len(vals) == n {
+                    let mut all_ok = true;
+                    let headers = rb_hash_new_capa((n + 2) as c_long);
+                    if rstring_len(content_type) > 0 {
+                        rb_hash_aset(headers, FSTR_CONTENT_TYPE_LOWER, content_type);
+                    }
+                    if !nil_p(location) {
+                        rb_hash_aset(headers, FSTR_LOCATION_LOWER67, location);
+                    }
+                    for i in 0..n {
+                        let v = rarray_aref(vals, i);
+                        if nil_p(v) {
+                            continue;
+                        }
+                        let k = rarray_aref(keys, i);
+                        let lk = rarray_aref(lower, i);
+                        let hdr_key = if exact_str_p(k)
+                            && rb_enc_coderange(k) == RUBY_ENC_CODERANGE_7BIT
+                            && exact_str_p(lk)
+                        {
+                            lk
+                        } else if let Some(s) = rack_header_name_inline67(k) {
+                            s
+                        } else {
+                            all_ok = false;
+                            break;
+                        };
+                        rb_hash_aset(headers, hdr_key, v);
+                    }
+                    if all_ok {
+                        let body_ary = rb_ary_new_from_values(1, &body);
+                        let out = [status, headers, body_ary];
+                        return rb_ary_new_from_values(3, out.as_ptr());
+                    }
+                }
+            }
+        }
+    }
+    let av = [env, answer];
+    rb_funcallv(self_val, ID_ORIG_MAIN_RACK_RESP67, 2, av.as_ptr())
 }
 
 unsafe extern "C" fn rubun_commit_default_headers(self_val: VALUE) -> VALUE {
@@ -2877,57 +3017,88 @@ fn pf_set_contains(set: &std::collections::HashSet<String>, ps: &str) -> bool {
     }
 }
 
+#[inline]
+unsafe fn pf_disk_is_regular_file67(stem: &[u8], suffix: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"public";
+    let total = PREFIX.len() + stem.len() + suffix.len();
+    if total >= 512 {
+        return true; // fall back to Ruby on huge paths
+    }
+    let mut buf = [0u8; 512];
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    buf[PREFIX.len()..PREFIX.len() + stem.len()].copy_from_slice(stem);
+    buf[PREFIX.len() + stem.len()..total].copy_from_slice(suffix);
+    buf[total] = 0;
+    let mut st: libc::stat = std::mem::zeroed();
+    libc::stat(buf.as_ptr() as *const c_char, &mut st) == 0
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+}
+
 unsafe extern "C" fn rubun_public_files_lookup(self_val: VALUE, path_v: VALUE) -> VALUE {
     if exact_str_p(path_v) {
         let wd = rb_ivar_get(self_val, IV_PF_WATCH_DISK);
         let files = rb_ivar_get(self_val, IV_PF_FILES);
-        if wd == QFALSE && exact_hash_p(files) {
+        if (wd == QFALSE || wd == QTRUE) && exact_hash_p(files) {
             let flen = rhash_size(files);
-            if flen == 0 {
+            if wd == QFALSE && flen == 0 {
                 return FSTR_EMPTY;
             }
             let pb = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
             // Fast path: plain ASCII/UTF-8 path with no '%'
-            if !pb.contains(&b'%') {
+            if !pb.contains(&b'%') && pb.len() <= 384 {
                 if let Ok(ps) = std::str::from_utf8(pb) {
                     if ps.contains("..") || pb.contains(&0) {
                         return FSTR_EMPTY;
                     }
-                    let hit_opt = {
-                        let guard = PF_SNAPSHOT.read().unwrap();
-                        match guard.as_ref() {
-                            Some(s) if PF_SNAPSHOT_HASH == files && s.hash_len == flen => {
-                                Some(pf_set_contains(&s.paths, ps))
-                            }
-                            _ => None,
-                        }
-                    };
-                    let hit = match hit_opt {
-                        Some(h) => h,
-                        None => {
-                            let mut guard = PF_SNAPSHOT.write().unwrap();
-                            let need_rebuild = match guard.as_ref() {
-                                Some(s) => PF_SNAPSHOT_HASH != files || s.hash_len != flen,
-                                None => true,
-                            };
-                            if need_rebuild {
-                                if !PF_SNAPSHOT_HASH_PINNED {
-                                    rb_gc_register_address(ptr::addr_of_mut!(PF_SNAPSHOT_HASH));
-                                    PF_SNAPSHOT_HASH_PINNED = true;
+                    let in_set = if flen == 0 {
+                        false
+                    } else {
+                        let hit_opt = {
+                            let guard = PF_SNAPSHOT.read().unwrap();
+                            match guard.as_ref() {
+                                Some(s) if PF_SNAPSHOT_HASH == files && s.hash_len == flen => {
+                                    Some(pf_set_contains(&s.paths, ps))
                                 }
-                                let mut paths = std::collections::HashSet::with_capacity(flen);
-                                rb_hash_foreach(files, collect_pf_key_cb, &mut paths as *mut std::collections::HashSet<String> as VALUE);
-                                PF_SNAPSHOT_HASH = files;
-                                *guard = Some(PublicFilesSnapshot {
-                                    hash_len: flen,
-                                    paths,
-                                });
+                                _ => None,
                             }
-                            pf_set_contains(&guard.as_ref().unwrap().paths, ps)
+                        };
+                        match hit_opt {
+                            Some(h) => h,
+                            None => {
+                                let mut guard = PF_SNAPSHOT.write().unwrap();
+                                let need_rebuild = match guard.as_ref() {
+                                    Some(s) => PF_SNAPSHOT_HASH != files || s.hash_len != flen,
+                                    None => true,
+                                };
+                                if need_rebuild {
+                                    if !PF_SNAPSHOT_HASH_PINNED {
+                                        rb_gc_register_address(ptr::addr_of_mut!(PF_SNAPSHOT_HASH));
+                                        PF_SNAPSHOT_HASH_PINNED = true;
+                                    }
+                                    let mut paths = std::collections::HashSet::with_capacity(flen);
+                                    rb_hash_foreach(files, collect_pf_key_cb, &mut paths as *mut std::collections::HashSet<String> as VALUE);
+                                    PF_SNAPSHOT_HASH = files;
+                                    *guard = Some(PublicFilesSnapshot {
+                                        hash_len: flen,
+                                        paths,
+                                    });
+                                }
+                                pf_set_contains(&guard.as_ref().unwrap().paths, ps)
+                            }
                         }
                     };
-                    if !hit {
-                        return FSTR_EMPTY;
+                    if !in_set {
+                        if wd == QFALSE {
+                            return FSTR_EMPTY;
+                        }
+                        // wd == QTRUE: stack-buffer stat(2) check with 0 Ruby allocations on miss
+                        let stem = pb.strip_suffix(b"/").unwrap_or(pb);
+                        let on_disk = pf_disk_is_regular_file67(pb, b"")
+                            || (!stem.is_empty() && pf_disk_is_regular_file67(stem, b".html"))
+                            || pf_disk_is_regular_file67(stem, b"/index.html");
+                        if !on_disk {
+                            return FSTR_EMPTY;
+                        }
                     }
                 }
             }
@@ -3369,6 +3540,7 @@ pub unsafe fn install() {
         FSTR_CC_LOWER = pin_fstr(b"cache-control");
         FSTR_CC_CAP = pin_fstr(b"Cache-Control");
         FSTR_CONTENT_TYPE_LOWER = pin_fstr(b"content-type");
+        FSTR_LOCATION_LOWER67 = pin_fstr(b"location");
         FSTR_CONTENT_LENGTH_LOWER = pin_fstr(b"content-length");
         FSTR_SET_COOKIE_LOWER = pin_fstr(b"set-cookie");
         FSTR_ACCEPT_ENCODING = pin_fstr(b"Accept-Encoding");
@@ -3652,11 +3824,13 @@ pub unsafe fn install() {
         let m_ac = rb_const_get_at(rb_cObject, id_ac);
         let sc_ac = rb_singleton_class(m_ac);
         let id_rhn = rb_intern(c"rack_header_name".as_ptr());
+        ID_RACK_HEADER_NAME67 = id_rhn;
         ID_ORIG_RACK_HEADER_NAME = rb_intern(c"_rubun_orig_rack_header_name".as_ptr());
         if rb_method_boundp(sc_ac, id_rhn, 0) != 0 && rb_method_boundp(sc_ac, ID_ORIG_RACK_HEADER_NAME, 0) == 0 {
             rubun_alias_once(sc_ac, ID_ORIG_RACK_HEADER_NAME, id_rhn);
             rb_define_singleton_method(m_ac, c"rack_header_name".as_ptr(), rubun_rack_header_name as *const c_void, 1);
             rubun_rt_protect_method(sc_ac, id_rhn);
+            RACK_HEADER_NAME_EP67 = rubun_epoch_for_id(id_rhn);
         }
 
         let id_jr = rb_intern(c"JsonRender".as_ptr());
@@ -3876,6 +4050,103 @@ pub unsafe fn install() {
                 rubun_alias_once(c_base, ID_ORIG_COMMIT_COND_GET, id_ccg);
                 rb_define_method(c_base, c"commit_conditional_get!".as_ptr(), rubun_commit_conditional_get as *const c_void, -1);
                 rubun_rt_protect_method(c_base, id_ccg);
+            }
+            // W67-2: ActionController::Base#commit_cache_control! empty-store fastpath
+            let id_ccs = rb_intern(c"CacheControlStore".as_ptr());
+            if !fast_skipped("w67_cache_control")
+                && !nil_p(C_HEADER_STORE)
+                && const_ready(m_ac, id_ccs)
+            {
+                let c_ccs = rb_const_get_at(m_ac, id_ccs);
+                if rb_type_p(c_ccs, RUBY_T_CLASS) {
+                    if nil_p(C_CACHE_CONTROL_STORE67) {
+                        C_CACHE_CONTROL_STORE67 = c_ccs;
+                        rubun_gc_pin(C_CACHE_CONTROL_STORE67);
+                        IV_AC_CACHE_CONTROL67 = rb_intern(c"@cache_control".as_ptr());
+                        IV_AC_VARY_TURBO_FRAME67 = rb_intern(c"@vary_on_turbo_frame".as_ptr());
+                        IV_CC_BOOLS67 = [
+                            rb_intern(c"@public".as_ptr()),
+                            rb_intern(c"@private".as_ptr()),
+                            rb_intern(c"@no_store".as_ptr()),
+                            rb_intern(c"@no_cache".as_ptr()),
+                            rb_intern(c"@must_revalidate".as_ptr()),
+                            rb_intern(c"@must_understand".as_ptr()),
+                            rb_intern(c"@immutable".as_ptr()),
+                            rb_intern(c"@has_max_age".as_ptr()),
+                            rb_intern(c"@has_stale_while_revalidate".as_ptr()),
+                            rb_intern(c"@has_stale_if_error".as_ptr()),
+                        ];
+                        IV_CC_EXTRAS67 = rb_intern(c"@extras".as_ptr());
+                    }
+                    let id_ccc = rb_intern(c"commit_cache_control!".as_ptr());
+                    ID_ORIG_COMMIT_CACHE_CTRL67 = rb_intern(c"_rubun_orig_commit_cache_ctrl67".as_ptr());
+                    if rb_method_boundp(c_base, id_ccc, 0) != 0
+                        && rb_method_boundp(c_base, ID_ORIG_COMMIT_CACHE_CTRL67, 0) == 0
+                    {
+                        let sym = id2sym(id_ccc);
+                        let um = rb_funcallv(c_base, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+                        let loc = crate::patch_rt::rubun_raw_source_location(um);
+                        let is_stock_cc = if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+                            let pv = rarray_aref(loc, 0);
+                            exact_str_p(pv)
+                                && std::slice::from_raw_parts(rstring_ptr(pv), rstring_len(pv) as usize)
+                                    .ends_with(b"cache_control.rb")
+                        } else {
+                            false
+                        };
+                        if is_stock_cc {
+                            rubun_alias_once(c_base, ID_ORIG_COMMIT_CACHE_CTRL67, id_ccc);
+                            rb_define_method(
+                                c_base,
+                                c"commit_cache_control!".as_ptr(),
+                                rubun_commit_cache_control67 as *const c_void,
+                                0,
+                            );
+                            rubun_rt_protect_method(c_base, id_ccc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // W67-3: Main.rack_response native C fastpath (empty set_cookies + HeaderStore)
+    if !fast_skipped("w67_rack_response") && !nil_p(C_HEADER_STORE) && ID_RACK_HEADER_NAME67 != 0 {
+        let id_main = rb_intern(c"Main".as_ptr());
+        if const_ready(rb_cObject, id_main) {
+            let m_main = rb_const_get_at(rb_cObject, id_main);
+            if rb_type_p(m_main, RUBY_T_MODULE) {
+                let sc_m = rb_singleton_class(m_main);
+                let id_rr = rb_intern(c"rack_response".as_ptr());
+                ID_ORIG_MAIN_RACK_RESP67 = rb_intern(c"_rubun_orig_main_rack_resp67".as_ptr());
+                if rb_method_boundp(sc_m, id_rr, 0) != 0
+                    && rb_method_boundp(sc_m, ID_ORIG_MAIN_RACK_RESP67, 0) == 0
+                {
+                    let sym = id2sym(id_rr);
+                    let um = rb_funcallv(sc_m, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+                    let loc = crate::patch_rt::rubun_raw_source_location(um);
+                    let is_stock_main = if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+                        let pv = rarray_aref(loc, 0);
+                        exact_str_p(pv)
+                            && std::slice::from_raw_parts(rstring_ptr(pv), rstring_len(pv) as usize)
+                                .ends_with(b"main.rb")
+                    } else {
+                        false
+                    };
+                    if is_stock_main {
+                        if RACK_HEADER_NAME_EP67 == 0 {
+                            RACK_HEADER_NAME_EP67 = rubun_epoch_for_id(ID_RACK_HEADER_NAME67);
+                        }
+                        rubun_alias_once(sc_m, ID_ORIG_MAIN_RACK_RESP67, id_rr);
+                        rb_define_singleton_method(
+                            m_main,
+                            c"rack_response".as_ptr(),
+                            rubun_main_rack_response67 as *const c_void,
+                            2,
+                        );
+                        rubun_rt_protect_method(sc_m, id_rr);
+                    }
+                }
             }
         }
     }
