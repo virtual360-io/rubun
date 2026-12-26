@@ -33330,9 +33330,6 @@ unsafe fn install_wave71_fastpaths() {
 
         ID_BEGIN_CARRY71 = rb_intern(c"begin_carry".as_ptr());
         ID_INCREMENT_STR71 = rb_intern(c"increment_str".as_ptr());
-        rubun_aot_id_add(ID_BEGIN_CARRY71);
-        rubun_aot_id_add(rubun_id_initialize);
-        rubun_aot_id_add(ID_NEW32);
 
         FSTR_EMPTY71 = pin_fstr(b"");
         FSTR_HTML71 = pin_fstr(b"html");
@@ -33431,6 +33428,9 @@ unsafe fn install_wave71_fastpaths() {
                     if rb_type_p(c_base, RUBY_T_CLASS)
                         && stock_method(c_base, rubun_id_initialize, b"base.rb")
                     {
+                        rubun_aot_id_add(ID_BEGIN_CARRY71);
+                        rubun_aot_id_add(rubun_id_initialize);
+                        rubun_aot_id_add(ID_NEW32);
                         C_AC_BASE71 = c_base;
                         rubun_gc_pin(c_base);
                         install_own_hook(c_base, c_base, false, true, b"initialize\0", rubun_ac_base_init71 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_BASE_INIT71));
