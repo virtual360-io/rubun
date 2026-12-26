@@ -1082,6 +1082,28 @@ assert_eq(true, MessageDigest.secure_compare("secret_tok", "secret_tok"), "L2 se
 assert_eq(false, MessageDigest.secure_compare("secret_tok", "secret_toX"), "L2 secure_compare unequal")
 assert_eq(false, MessageDigest.secure_compare("secret", "secret_longer"), "L2 secure_compare diff len")
 
+# 20. Wave 74: ThrusterCache pre-pinned common header values parity & GC.compact safety
+tc_hdr_app = ->(_env) do
+  [200, {
+    "content-type" => "text/html; charset=utf-8",
+    "cache-control" => "public, max-age=60",
+    "x-frame-options" => "SAMEORIGIN",
+    "x-content-type-options" => "nosniff",
+    "referrer-policy" => "strict-origin-when-cross-origin",
+    "vary" => "Accept-Encoding",
+  }, ["<h1>ok</h1>"]]
+end
+th1 = ThrusterCache.call(tc_hdr_app, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/w74_hdrs", "QUERY_STRING" => "", "HTTP_HOST" => "h.test" })
+2.times { GC.compact }
+th2 = ThrusterCache.call(tc_hdr_app, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/w74_hdrs", "QUERY_STRING" => "", "HTTP_HOST" => "h.test" })
+assert_eq("hit", th2[1]["x-cache"], "W74 ThrusterCache hit after GC.compact")
+assert_eq("text/html; charset=utf-8", th2[1]["content-type"], "W74 ThrusterCache content-type parity")
+assert_eq("public, max-age=60", th2[1]["cache-control"], "W74 ThrusterCache cache-control parity")
+assert_eq("SAMEORIGIN", th2[1]["x-frame-options"], "W74 ThrusterCache x-frame-options parity")
+assert_eq("nosniff", th2[1]["x-content-type-options"], "W74 ThrusterCache x-content-type-options parity")
+assert_eq("Accept-Encoding", th2[1]["vary"], "W74 ThrusterCache vary parity")
+assert_eq(["<h1>ok</h1>"], th2[2], "W74 ThrusterCache body parity")
+
 puts ""
 puts "Security & Thread-Safety Suite: #{$passed} passed, #{$failed} failed"
 exit(1) if $failed > 0

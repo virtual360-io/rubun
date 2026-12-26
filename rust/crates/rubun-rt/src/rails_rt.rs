@@ -1439,7 +1439,7 @@ unsafe extern "C" fn rubun_si_method_missing(
             }
         }
     }
-    rb_funcall_passing_block_kw(
+    rubun_fcall_passing_block_kw(
         self_val,
         id_orig_si_mm,
         argc,

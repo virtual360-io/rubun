@@ -2493,6 +2493,43 @@ static mut FSTR_HDR_EXPIRES73: VALUE = QNIL;
 static mut FSTR_HDR_AGE73: VALUE = QNIL;
 static mut FSTR_HDR_ACCEPT_RANGES73: VALUE = QNIL;
 static mut FSTR_HDR_LINK73: VALUE = QNIL;
+static mut FSTR_VAL_HTML_UTF8_74: VALUE = QNIL;
+static mut FSTR_VAL_TEXT_UTF8_74: VALUE = QNIL;
+static mut FSTR_VAL_JSON_UTF8_74: VALUE = QNIL;
+static mut FSTR_VAL_CSS_UTF8_74: VALUE = QNIL;
+static mut FSTR_VAL_JS_UTF8_74: VALUE = QNIL;
+static mut FSTR_VAL_GZIP_74: VALUE = QNIL;
+static mut FSTR_VAL_BYTES_74: VALUE = QNIL;
+static mut FSTR_VAL_CC_60_74: VALUE = QNIL;
+static mut FSTR_VAL_CC_300_74: VALUE = QNIL;
+static mut FSTR_VAL_CC_3600_74: VALUE = QNIL;
+static mut FSTR_VAL_CC_86400_74: VALUE = QNIL;
+static mut FSTR_VAL_CC_1Y_74: VALUE = QNIL;
+
+#[inline]
+unsafe fn tc_cached_hdr_val74(v: &[u8]) -> VALUE {
+    match v {
+        b"SAMEORIGIN" => FSTR_DH_PAIRS[0].2,
+        b"0" => FSTR_DH_PAIRS[1].2,
+        b"nosniff" => FSTR_DH_PAIRS[2].2,
+        b"none" => FSTR_DH_PAIRS[3].2,
+        b"strict-origin-when-cross-origin" => FSTR_DH_PAIRS[4].2,
+        b"Accept-Encoding" => FSTR_ACCEPT_ENCODING,
+        b"text/html; charset=utf-8" => FSTR_VAL_HTML_UTF8_74,
+        b"text/plain; charset=utf-8" => FSTR_VAL_TEXT_UTF8_74,
+        b"application/json; charset=utf-8" => FSTR_VAL_JSON_UTF8_74,
+        b"text/css; charset=utf-8" => FSTR_VAL_CSS_UTF8_74,
+        b"application/javascript; charset=utf-8" => FSTR_VAL_JS_UTF8_74,
+        b"gzip" => FSTR_VAL_GZIP_74,
+        b"bytes" => FSTR_VAL_BYTES_74,
+        b"public, max-age=60" => FSTR_VAL_CC_60_74,
+        b"public, max-age=300" => FSTR_VAL_CC_300_74,
+        b"public, max-age=3600" => FSTR_VAL_CC_3600_74,
+        b"public, max-age=86400" => FSTR_VAL_CC_86400_74,
+        b"public, max-age=31536000" => FSTR_VAL_CC_1Y_74,
+        _ => rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long),
+    }
+}
 
 #[inline]
 unsafe fn tc_cached_hdr_key_val73(k: &[u8]) -> VALUE {
@@ -2929,7 +2966,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
                     continue;
                 }
                 let ks = tc_cached_hdr_key_val73(k.as_ref());
-                let vs = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
+                let vs = tc_cached_hdr_val74(v.as_ref());
                 rb_hash_aset(out_hdrs, ks, vs);
             }
             rb_hash_aset(out_hdrs, FSTR_X_CACHE, FSTR_HIT);
@@ -3750,6 +3787,18 @@ pub unsafe fn install() {
         FSTR_HDR_AGE73 = pin_fstr(b"age");
         FSTR_HDR_ACCEPT_RANGES73 = pin_fstr(b"accept-ranges");
         FSTR_HDR_LINK73 = pin_fstr(b"link");
+        FSTR_VAL_HTML_UTF8_74 = pin_fstr(b"text/html; charset=utf-8");
+        FSTR_VAL_TEXT_UTF8_74 = pin_fstr(b"text/plain; charset=utf-8");
+        FSTR_VAL_JSON_UTF8_74 = pin_fstr(b"application/json; charset=utf-8");
+        FSTR_VAL_CSS_UTF8_74 = pin_fstr(b"text/css; charset=utf-8");
+        FSTR_VAL_JS_UTF8_74 = pin_fstr(b"application/javascript; charset=utf-8");
+        FSTR_VAL_GZIP_74 = pin_fstr(b"gzip");
+        FSTR_VAL_BYTES_74 = pin_fstr(b"bytes");
+        FSTR_VAL_CC_60_74 = pin_fstr(b"public, max-age=60");
+        FSTR_VAL_CC_300_74 = pin_fstr(b"public, max-age=300");
+        FSTR_VAL_CC_3600_74 = pin_fstr(b"public, max-age=3600");
+        FSTR_VAL_CC_86400_74 = pin_fstr(b"public, max-age=86400");
+        FSTR_VAL_CC_1Y_74 = pin_fstr(b"public, max-age=31536000");
         FSTR_DH_PAIRS = [
             (pin_fstr(b"X-Frame-Options"), pin_fstr(b"x-frame-options"), pin_fstr(b"SAMEORIGIN")),
             (pin_fstr(b"X-XSS-Protection"), pin_fstr(b"x-xss-protection"), pin_fstr(b"0")),

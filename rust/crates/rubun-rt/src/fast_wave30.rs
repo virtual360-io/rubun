@@ -868,6 +868,7 @@ unsafe extern "C" fn rubun_puma_str_headers(
             if !http_11 && keep_alive { QTRUE } else { QFALSE },
         );
     }
+    rb_thread_check_ints();
     resp_info
 }
 
