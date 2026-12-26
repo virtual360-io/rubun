@@ -8406,6 +8406,199 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W69 subprocess exited 0 (#{w69_sub})")
   assert_true(w69_sub.strip.start_with?("OK:"), "W69 checks passed (got: #{w69_sub.strip})")
+
+  # ── 24. Wave 70 Tests (AssociationProxy lazy_cache_reader, ActiveRecord::Base#_rh_assoc_*,
+  #        partial-SELECT plan[9] @__unloaded_mask hydration & has_attribute? String parity) ──
+  w70_sub = IO.popen({ "W70_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      module Rails
+        class AppPath; end
+      end
+
+      eval(<<~'SRC', binding, "/tmp/runtime/active_record_bang.rb", 1)
+        module ActiveRecord
+          module DynamicSelectedAliases
+            def has_attribute?(name)
+              @fb_dsa_ha = (@fb_dsa_ha || 0) + 1
+              sym = name.is_a?(Symbol) ? name : name.to_sym
+              bits = self.class._rh_schema_column_bits
+              if (bit = bits[sym])
+                mask = @__unloaded_mask
+                return true if mask.nil? || (mask & bit) == 0
+              end
+              key = name.is_a?(Symbol) ? name.name : name.to_s
+              return true if @__rh_alias0_key == key
+              selected = @__selected_aliases
+              !selected.nil? && selected.key?(key)
+            end
+          end
+          class Base
+            include DynamicSelectedAliases
+            def self._rh_assoc_proxy_slots(name)
+              sname = name.to_s
+              lazy = :"__#{sname}_cache"
+              [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, (method_defined?(lazy) || private_method_defined?(lazy)) ? lazy : nil].freeze
+            end
+            def self._rh_hydrate_selected_instance(plan, raw, cols, track_dirty)
+              @fb_hyd_sel = (@fb_hyd_sel || 0) + 1
+              rec = allocate
+              rec.instance_variable_set(:@persisted, true)
+              rec.instance_variable_set(:@destroyed, false)
+              rec.instance_variable_set(:@__unloaded_columns, plan[2]) unless plan[2].nil?
+              rec.instance_variable_set(:@__unloaded_mask, plan[9]) unless plan[9].nil?
+              plan[0].each { |op| rec.instance_variable_set(op[2], raw[op[0]]) }
+              rec
+            end
+            def association(name)
+              ActiveRecord::Associations::AssociationProxy.new(self, name)
+            end
+            def _rh_assoc_loaded?(name); @fb_rh_assoc = (@fb_rh_assoc || 0) + 1; false; end
+            def _rh_assoc_target(name); @fb_rh_assoc = (@fb_rh_assoc || 0) + 1; nil; end
+            def _rh_assoc_set_target(name, v); @fb_rh_assoc = (@fb_rh_assoc || 0) + 1; v; end
+            def _rh_assoc_reset(name); @fb_rh_assoc = (@fb_rh_assoc || 0) + 1; nil; end
+            def _rh_assoc_reader(name); @fb_rh_assoc = (@fb_rh_assoc || 0) + 1; nil; end
+          end
+          module Associations
+            class AssociationProxy
+              def initialize(owner, name)
+                @fb_ap_init = true
+                @owner = owner
+                slots = owner.class._rh_assoc_proxy_slots(name)
+                @name = name.to_s
+                @loaded_ivar = slots[0]
+                @cache_ivar = slots[1]
+                @reader_name = slots[2]
+                @lazy_cache_reader = slots[3]
+              end
+              def loaded?
+                @fb_ap = (@fb_ap || 0) + 1
+                !!@owner.instance_variable_get(@loaded_ivar)
+              end
+              def target
+                @fb_ap = (@fb_ap || 0) + 1
+                return nil unless loaded?
+                val = @owner.instance_variable_get(@cache_ivar)
+                return @owner.send(@lazy_cache_reader) if val.nil? && @lazy_cache_reader
+                val
+              end
+              def target=(v)
+                @fb_ap = (@fb_ap || 0) + 1
+                @owner.instance_variable_set(@cache_ivar, v)
+                @owner.instance_variable_set(@loaded_ivar, true)
+                v
+              end
+              def reset
+                @fb_ap = (@fb_ap || 0) + 1
+                @owner.instance_variable_set(@loaded_ivar, false)
+                @owner.instance_variable_set(@cache_ivar, nil)
+                nil
+              end
+            end
+          end
+        end
+      SRC
+
+      class W70Model < ActiveRecord::Base
+        def self.schema_columns; [:id, :title, :body].freeze; end
+        def self.schema_attribute_api_names; [].freeze; end
+        def self._rh_schema_column_bits; { id: 1, title: 2, body: 4 }.freeze; end
+        def self._rh_lazy_dirty_eligible?; true; end
+        def self._rh_cow_lazy_dirty?; true; end
+        def self._rh_has_after_initialize?; false; end
+        def initialize
+          @items_loaded = true
+          @items_cache = nil
+          @owner_loaded = true
+          @owner_cache = nil
+        end
+        def title; raise "missing:title" if @__unloaded_mask && (@__unloaded_mask & 2) != 0; @title; end
+        def body; raise "missing:body" if @__unloaded_mask && (@__unloaded_mask & 4) != 0; @body; end
+        def items; __items_cache; end
+        def __items_cache
+          c = @items_cache
+          if c.nil?
+            c = []
+            @items_cache = c
+          end
+          c
+        end
+        private :__items_cache
+      end
+
+      require ENV.fetch("W70_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+
+      # 1. AssociationProxy lazy-empty has_many materializes [] via private __items_cache
+      m1 = W70Model.new
+      ap_items = m1.association(:items)
+      ap_owner = m1.association(:owner)
+      t_items = ap_items.target
+      t_owner = ap_owner.target
+      checks << [:w70_ap_lazy_cache,
+        ap_items.loaded? == true &&
+        t_items == [] &&
+        t_items.equal?(m1.instance_variable_get(:@items_cache)) &&
+        ap_owner.loaded? == true &&
+        t_owner.nil? &&
+        ap_items.instance_variable_get(:@fb_ap_init).nil? &&
+        ap_items.instance_variable_get(:@fb_ap).nil?]
+
+      # 2. ActiveRecord::Base#_rh_assoc_* direct C hooks (including lazy-empty has_many!)
+      m2 = W70Model.new
+      t2 = m2._rh_assoc_target(:items)
+      o2 = m2._rh_assoc_target(:owner)
+      m2._rh_assoc_set_target(:owner, :boss)
+      o2_after = m2._rh_assoc_target(:owner)
+      r2 = m2._rh_assoc_reader(:items)
+      m2._rh_assoc_reset(:owner)
+      checks << [:w70_rh_assoc_helpers,
+        m2._rh_assoc_loaded?(:items) == true &&
+        t2 == [] && o2.nil? && o2_after == :boss && r2.equal?(t2) &&
+        m2._rh_assoc_loaded?(:owner) == false &&
+        m2._rh_assoc_target(:owner).nil? &&
+        m2.instance_variable_get(:@fb_rh_assoc).nil?]
+
+      # 3. Partial-SELECT plan[9] @__unloaded_mask stamping + has_attribute? String parity + GC.compact
+      plan = [
+        [[0, :int, :@id].freeze, [1, :text, :@title].freeze].freeze,
+        nil,
+        { body: true }.freeze,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        4
+      ].freeze
+      W70Model.instance_variable_set(:@__rh_selected_plans, { ["id", "title"] => plan })
+      r_a = W70Model._rh_hydrate_selected_instance(plan, [1, "Hello"], ["id", "title"], true)
+      GC.compact
+      r_b = W70Model._rh_hydrate_selected_instance(plan, [2, "World"], ["id", "title"], true)
+      body_err = begin; r_b.body; nil; rescue => e; e.message; end
+      checks << [:w70_sel_unloaded_mask,
+        r_a.instance_variable_get(:@__unloaded_mask) == 4 &&
+        r_b.instance_variable_get(:@__unloaded_mask) == 4 &&
+        r_b.title == "World" &&
+        body_err == "missing:body" &&
+        r_b.has_attribute?(:title) == true &&
+        r_b.has_attribute?("title") == true &&
+        r_b.has_attribute?(:body) == false &&
+        r_b.has_attribute?("body") == false &&
+        r_b.has_attribute?("nope") == false &&
+        r_b.instance_variable_get(:@fb_dsa_ha).nil? &&
+        W70Model.instance_variable_get(:@fb_hyd_sel).nil?]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W70 subprocess exited 0 (#{w70_sub})")
+  assert_true(w70_sub.strip.start_with?("OK:"), "W70 checks passed (got: #{w70_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
