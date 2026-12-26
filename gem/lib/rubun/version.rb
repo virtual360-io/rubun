@@ -1,9 +1,9 @@
 # frozen_string_literal: true
 
 module Rubun
-  VERSION = "0.4.44"
+  VERSION = "0.4.45"
   DEFAULT_TOOLCHAIN_REPO = "virtual360-io/rubun"
-  DEFAULT_TOOLCHAIN_TAG = "v0.4.44-ruby4.0.10"
+  DEFAULT_TOOLCHAIN_TAG = "v0.4.45-ruby4.0.10"
   DEFAULT_TOOLCHAIN_ASSET = "rubun-linux-amd64-ruby4.0.10.tar.gz"
-  DEFAULT_TOOLCHAIN_SHA256 = "f441086dbc26f28d5f9a950996cc9ea308ec3e4ad228e7d2c5784276d49ef356"
+  DEFAULT_TOOLCHAIN_SHA256 = "aa10190dde5cc06cf84e29e06ad8a4534c5628d6f940de6654384f4f8ac95c89"
 end
