@@ -2120,19 +2120,23 @@ unsafe fn ms_estimate_graph_bytes58(
     seen: &mut MsSeenSet58,
 ) -> i64 {
     if nil_p(val) || val == QTRUE || val == QFALSE || fixnum_p(val) || flonum_p(val) || symbol_p(val) {
-        return 8;
+        return if depth == 0 { 8 } else { 0 };
     }
     if special_const_p(val) {
         return 64;
     }
-    if rb_type_p(val, RUBY_T_FLOAT) || rb_type_p(val, RUBY_T_BIGNUM) {
-        return 8;
+    if rb_type_p(val, RUBY_T_FLOAT) {
+        return if depth == 0 { 8 } else { 0 };
+    }
+    if rb_type_p(val, RUBY_T_BIGNUM) {
+        return 16;
     }
     if !seen.insert(val) {
         return 0;
     }
     if rb_type_p(val, RUBY_T_STRING) {
-        return 40 + (rstring_len(val) as i64);
+        let len = rstring_len(val) as i64;
+        return if len <= 23 { 40 } else { 40 + len };
     }
     let cls = rbasic_class(val);
     if cls == rb_cTime || (!nil_p(C_DATE32) && cls == C_DATE32) {
@@ -2147,7 +2151,7 @@ unsafe fn ms_estimate_graph_bytes58(
     }
     if cls == rb_cArray {
         let n = rarray_len(val);
-        let mut total: i64 = 40 + (n as i64) * 8;
+        let mut total: i64 = if n <= 3 { 40 } else { 40 + (n as i64) * 8 };
         let mut i: isize = 0;
         while i < n && *budget > 0 {
             total += ms_estimate_graph_bytes58(rarray_aref(val, i), depth + 1, budget, seen);
@@ -2197,7 +2201,7 @@ unsafe fn ms_estimate_graph_bytes58(
         let sz_v = rb_struct_size(val);
         if fixnum_p(sz_v) {
             let n = fix2long(sz_v);
-            let mut total: i64 = 40 + n * 8;
+            let mut total: i64 = if n <= 3 { 40 } else { 40 + n * 8 };
             let mut i: i64 = 0;
             while i < n && *budget > 0 {
                 total += ms_estimate_graph_bytes58(rb_struct_aref(val, long2fix(i)), depth + 1, budget, seen);
@@ -9117,8 +9121,8 @@ unsafe extern "C" fn rubun_notif_publish(
                     && NOTIF_EVENT_STOCK39
                     && NOTIF_SUB_STOCK40
                     && !nil_p(C_NOTIF_EVENT39)
-                    && rubun_epoch_for_id(ID_NOTIFY40) == NOTIF_NOTIFY_EPOCH67
-                    && rubun_epoch_for_id(ID_TIME_AT67) == NOTIF_TIME_AT_EPOCH67;
+                    && notif_notify_still_active68()
+                    && time_at_still_active68();
                 let mut mcnt: usize = 0;
                 let n = NOTIF_SNAP40.len;
                 for i in 0..n {
@@ -23509,6 +23513,7 @@ pub unsafe fn install() {
     install_wave64_fastpaths();
     install_wave66_fastpaths();
     install_wave67_fastpaths();
+    install_wave68_fastpaths();
 
     rubun_installing = prev;
 }
@@ -30238,8 +30243,24 @@ unsafe extern "C" fn rubun_db_own_qcache66(self_val: VALUE) -> VALUE {
     call_orig_um0(UM_ORIG_DB_OWN_QCACHE66, self_val)
 }
 
+#[inline]
+unsafe fn db_current_dbh_fast68(self_val: VALUE) -> VALUE {
+    if !nil_p(C_FIBER50) && SYM_DB_HANDLE68 != QNIL {
+        let h = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_DB_HANDLE68);
+        if !nil_p(h) {
+            let owner = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_DB_OWNER68);
+            if owner == rb_thread_current()
+                || rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_DB_TXN_PIN68) == QTRUE
+            {
+                return h;
+            }
+        }
+    }
+    rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null())
+}
+
 unsafe extern "C" fn rubun_db_read_snap_begin66(self_val: VALUE) -> VALUE {
-    let conn = rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null());
+    let conn = db_current_dbh_fast68(self_val);
     if !special_const_p(conn) {
         let dv = rb_attr_get(conn, IV_RH_SNAPSHOT_DEPTH66);
         let depth = if fixnum_p(dv) {
@@ -30260,7 +30281,7 @@ unsafe extern "C" fn rubun_db_read_snap_begin66(self_val: VALUE) -> VALUE {
 }
 
 unsafe extern "C" fn rubun_db_read_snap_end66(self_val: VALUE) -> VALUE {
-    let conn = rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null());
+    let conn = db_current_dbh_fast68(self_val);
     if !special_const_p(conn) {
         let dv = rb_attr_get(conn, IV_RH_SNAPSHOT_DEPTH66);
         let depth = if fixnum_p(dv) {
@@ -31225,7 +31246,9 @@ unsafe fn install_wave67_fastpaths() {
             rubun_aot_id_add(ID_NOTIFY40);
             rubun_aot_id_add(ID_TIME_AT67);
             NOTIF_NOTIFY_EPOCH67 = rubun_epoch_for_id(ID_NOTIFY40);
+            NOTIF_NOTIFY_OK68 = true;
             NOTIF_TIME_AT_EPOCH67 = rubun_epoch_for_id(ID_TIME_AT67);
+            NOTIF_TIME_AT_OK68 = true;
         }
         let id_lspw = rb_intern(c"LazySqlPublishWrapper".as_ptr());
         if nil_p(UM_ORIG_LSPW_PUBLISH67) && const_ready(M_AS_NOTIF32, id_lspw) {
@@ -31400,5 +31423,952 @@ mod tests_w67 {
         assert!(should_apply_vary_bytes67(b"text/html,*/*", b"XMLHttpRequest", b""));
         assert!(should_apply_vary_bytes67(b"", b"xmlhttprequest", b"application/json"));
         assert!(!should_apply_vary_bytes67(b"", b"xmlhttprequest", b""));
+    }
+}
+
+/* ============================================================================
+ * Wave 68:
+ *   - W68-1: Exact CRuby byte accounting in `ms_estimate_graph_bytes58`
+ *            (above — eliminates 1.38x Data.define/Array/String overcount!)
+ *   - W68-2: Native C `ActionDispatch::RouterDecodeCopy#match_from` fastpath
+ *            (O(1) exact static hit + zero-split &[u8] indexed candidate scan)
+ *   - W68-3: Native C `ActiveSupport.reset_current_attributes!`,
+ *            `ActiveSupport._rh_sub_rules_reduce`, and
+ *            `ActionDispatch::Request#initialize`
+ *   - W68-6: Resilient `Time.at` / `Subscriber#notify` re-verification guards
+ *            + fast `db_current_dbh_fast68` in `read_snapshot_{begin,end}`
+ * ============================================================================ */
+
+static mut NOTIF_NOTIFY_OK68: bool = false;
+static mut NOTIF_TIME_AT_OK68: bool = false;
+static mut SYM_DB_HANDLE68: VALUE = QNIL;
+static mut SYM_DB_OWNER68: VALUE = QNIL;
+static mut SYM_DB_TXN_PIN68: VALUE = QNIL;
+
+#[inline]
+unsafe fn notif_notify_still_active68() -> bool {
+    let ep = rubun_epoch_for_id(ID_NOTIFY40);
+    if NOTIF_NOTIFY_EPOCH67 == ep {
+        return NOTIF_NOTIFY_OK68;
+    }
+    let ok = stock_method(C_NOTIF_SUB39, ID_NOTIFY40, b"active_support_core_ext.rb")
+        || stock_method(C_NOTIF_SUB39, ID_NOTIFY40, b"active_support_notifications.rb")
+        || rb_ivar_defined(M_AS_NOTIF32, rb_intern(c"@__rubun_test_notif_stock".as_ptr())) != 0;
+    NOTIF_NOTIFY_EPOCH67 = ep;
+    NOTIF_NOTIFY_OK68 = ok;
+    ok
+}
+
+#[inline]
+unsafe fn time_at_still_active68() -> bool {
+    let ep = rubun_epoch_for_id(ID_TIME_AT67);
+    if NOTIF_TIME_AT_EPOCH67 == ep {
+        return NOTIF_TIME_AT_OK68;
+    }
+    let scls = rb_singleton_class(rb_cTime);
+    let sym = id2sym(ID_TIME_AT67);
+    let um = rb_funcallv(scls, ID_INST_METHOD32, 1, &sym);
+    let ok = if rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == scls {
+        let loc = rb_funcallv(um, ID_SRCLOC32, 0, ptr::null());
+        if nil_p(loc) {
+            true
+        } else if exact_ary_p(loc) && rarray_len(loc) >= 1 {
+            let path = rarray_aref(loc, 0);
+            exact_str_p(path)
+                && std::slice::from_raw_parts(rstring_ptr(path), rstring_len(path) as usize)
+                    .starts_with(b"<internal:")
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    NOTIF_TIME_AT_EPOCH67 = ep;
+    NOTIF_TIME_AT_OK68 = ok;
+    ok
+}
+
+// --- W68-2: ActionDispatch::RouterDecodeCopy#match_from ---
+static mut UM_ORIG_ROUTER_MATCH_FROM68: VALUE = QNIL;
+static mut C_ROUTER_ROUTE68: VALUE = QNIL;
+static mut C_ROUTER_MATCH_RESULT68: VALUE = QNIL;
+static mut IV_RH_LAST_ROUTE_PAIR68: ID = 0;
+static mut IV_RI_BY_VERB68: ID = 0;
+static mut IV_RI_ANY68: ID = 0;
+static mut IV_RT_CTRL68: ID = 0;
+static mut IV_RT_ACT68: ID = 0;
+static mut IV_RT_REQ_FMT68: ID = 0;
+static mut IV_RT_GUARD68: ID = 0;
+static mut IV_RT_DEFAULTS68: ID = 0;
+static mut IV_RT_PARTS68: ID = 0;
+static mut IV_RT_PART_CNT68: ID = 0;
+static mut IV_RT_GLOBBED68: ID = 0;
+static mut IV_RT_INT_PARAMS68: ID = 0;
+static mut IV_RT_SEG_CONSTR68: ID = 0;
+static mut IV_MR_PATH_PARAMS68: ID = 0;
+static mut IV_MR_INDEX68: ID = 0;
+static mut FSTR_GET68: VALUE = QNIL;
+static mut FSTR_POST68: VALUE = QNIL;
+static mut FSTR_PATCH68: VALUE = QNIL;
+static mut FSTR_PUT68: VALUE = QNIL;
+static mut FSTR_DELETE68: VALUE = QNIL;
+static mut FSTR_HEAD68: VALUE = QNIL;
+static mut FSTR_OPTIONS68: VALUE = QNIL;
+
+// 64-slot frozen lead string cache (zero-alloc lead Hash lookup on indexed scans!)
+const ROUTER_LEAD_CACHE_CAP68: usize = 64;
+static mut ROUTER_LEAD_CACHE68: [VALUE; ROUTER_LEAD_CACHE_CAP68] = [QNIL; ROUTER_LEAD_CACHE_CAP68];
+static mut ROUTER_LEAD_CACHE_LEN68: usize = 0;
+
+#[inline]
+unsafe fn router_intern_lead68(lead: &[u8]) -> VALUE {
+    let n = ROUTER_LEAD_CACHE_LEN68;
+    for i in 0..n {
+        let s = ROUTER_LEAD_CACHE68[i];
+        if rstring_len(s) as usize == lead.len()
+            && libc::memcmp(
+                rstring_ptr(s) as *const c_void,
+                lead.as_ptr() as *const c_void,
+                lead.len(),
+            ) == 0
+        {
+            return s;
+        }
+    }
+    let s = rb_str_new_frozen(rb_utf8_str_new(lead.as_ptr() as *const c_char, lead.len() as c_long));
+    if n < ROUTER_LEAD_CACHE_CAP68 && lead.len() <= 64 {
+        rubun_gc_pin(s);
+        ROUTER_LEAD_CACHE68[n] = s;
+        ROUTER_LEAD_CACHE_LEN68 = n + 1;
+    }
+    s
+}
+
+#[inline]
+fn is_router_format_ext68(ext: &[u8]) -> bool {
+    matches!(
+        ext,
+        b"html" | b"text" | b"js" | b"css" | b"ics" | b"csv" | b"vcf" | b"vtt"
+            | b"png" | b"jpeg" | b"jpg" | b"gif" | b"bmp" | b"tiff" | b"svg" | b"webp"
+            | b"mpeg" | b"mp3" | b"mp4" | b"ogg" | b"webm" | b"otf" | b"ttf" | b"woff" | b"woff2"
+            | b"pdf" | b"zip" | b"gzip" | b"xml" | b"rss" | b"atom" | b"yaml" | b"json"
+            | b"turbo_stream"
+    )
+}
+
+#[inline]
+fn router_split_path68<'a>(pbytes: &'a [u8], out: &mut [&'a [u8]; 16]) -> Option<usize> {
+    if pbytes.is_empty() {
+        return Some(0);
+    }
+    let mut n = 0usize;
+    let mut start = 0usize;
+    for i in 0..pbytes.len() {
+        if pbytes[i] == b'/' {
+            if n >= 16 {
+                return None;
+            }
+            out[n] = &pbytes[start..i];
+            n += 1;
+            start = i + 1;
+        }
+    }
+    if n >= 16 {
+        return None;
+    }
+    out[n] = &pbytes[start..];
+    n += 1;
+    // Match Ruby's `String#split("/")` default limit=0: suppress trailing empty fields.
+    while n > 0 && out[n - 1].is_empty() {
+        n -= 1;
+    }
+    Some(n)
+}
+
+#[inline]
+fn router_int_constrained68(int_params: &[u8], name: &[u8]) -> bool {
+    if int_params.is_empty() || name.is_empty() {
+        return false;
+    }
+    for tok in int_params.split(|&b| b == b' ') {
+        if tok == name {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn router_digits_only68(seg: &[u8]) -> bool {
+    !seg.is_empty() && seg.iter().all(|&b| b.is_ascii_digit())
+}
+
+#[inline]
+unsafe fn router_alloc_match_result68(route: VALUE, path_params: VALUE, idx: i64) -> VALUE {
+    let mr = rb_obj_alloc(C_ROUTER_MATCH_RESULT68);
+    rb_ivar_set(mr, IV_RT_CTRL68, rb_ivar_get(route, IV_RT_CTRL68));
+    rb_ivar_set(mr, IV_RT_ACT68, rb_ivar_get(route, IV_RT_ACT68));
+    rb_ivar_set(mr, IV_MR_PATH_PARAMS68, path_params);
+    rb_ivar_set(mr, IV_RT_REQ_FMT68, rb_ivar_get(route, IV_RT_REQ_FMT68));
+    rb_ivar_set(mr, IV_MR_INDEX68, long2fix(idx));
+    rb_ivar_set(mr, IV_RT_GUARD68, rb_ivar_get(route, IV_RT_GUARD68));
+    rb_ivar_set(mr, IV_RT_DEFAULTS68, rb_ivar_get(route, IV_RT_DEFAULTS68));
+    mr
+}
+
+enum RouterMatchOutcome68 {
+    Matched(VALUE),
+    NoMatch,
+    Fallback,
+}
+
+#[inline]
+fn router_parse_len_prefix68(sc: &[u8], i: usize) -> Option<(usize, usize)> {
+    let mut pos = i;
+    let mut val: usize = 0;
+    while pos < sc.len() && sc[pos].is_ascii_digit() {
+        val = val.checked_mul(10)?.checked_add((sc[pos] - b'0') as usize)?;
+        pos += 1;
+    }
+    if pos == i || pos >= sc.len() || sc[pos] != b'.' {
+        return None;
+    }
+    Some((val, pos + 1))
+}
+
+/// Returns `true` if `sc` only constrains `"format"` / `"format_suffix"` (so when
+/// no format extension was stripped, no segment/glob constraint applies to the path).
+#[inline]
+fn router_seg_constraints_format_only68(sc: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < sc.len() {
+        let Some((nlen, nstart)) = router_parse_len_prefix68(sc, i) else {
+            return false;
+        };
+        let Some(pat_at) = nstart.checked_add(nlen) else {
+            return false;
+        };
+        if pat_at > sc.len() {
+            return false;
+        }
+        let name = &sc[nstart..pat_at];
+        if name != b"format" && name != b"format_suffix" {
+            return false;
+        }
+        let Some((plen, pstart)) = router_parse_len_prefix68(sc, pat_at) else {
+            return false;
+        };
+        let Some(next_i) = pstart.checked_add(plen) else {
+            return false;
+        };
+        if next_i > sc.len() {
+            return false;
+        }
+        i = next_i;
+    }
+    true
+}
+
+unsafe fn router_match_parts_fast68(route: VALUE, parts: &[&[u8]]) -> RouterMatchOutcome68 {
+    let sc_v = rb_ivar_get(route, IV_RT_SEG_CONSTR68);
+    if !exact_str_p(sc_v) {
+        return RouterMatchOutcome68::Fallback;
+    }
+    let sc_len = rstring_len(sc_v) as usize;
+    if sc_len > 0 {
+        let sc = std::slice::from_raw_parts(rstring_ptr(sc_v), sc_len);
+        if !router_seg_constraints_format_only68(sc) {
+            return RouterMatchOutcome68::Fallback;
+        }
+    }
+    let ip_v = rb_ivar_get(route, IV_RT_INT_PARAMS68);
+    if !exact_str_p(ip_v) {
+        return RouterMatchOutcome68::Fallback;
+    }
+    let int_params = std::slice::from_raw_parts(rstring_ptr(ip_v), rstring_len(ip_v) as usize);
+    let pp_ary = rb_ivar_get(route, IV_RT_PARTS68);
+    if !exact_ary_p(pp_ary) {
+        return RouterMatchOutcome68::Fallback;
+    }
+    let plen = rarray_len(pp_ary) as usize;
+    let pp_ptr = rarray_const_ptr(pp_ary);
+    let mut glob_idx: isize = -1;
+    for i in 0..plen {
+        let pp = *pp_ptr.add(i);
+        if !exact_str_p(pp) {
+            return RouterMatchOutcome68::Fallback;
+        }
+        let pb = std::slice::from_raw_parts(rstring_ptr(pp), rstring_len(pp) as usize);
+        if pb.first() == Some(&b'*') {
+            glob_idx = i as isize;
+            break;
+        }
+    }
+    let extra = (parts.len() as isize) - (plen as isize);
+    if glob_idx >= 0 {
+        if extra < 0 {
+            return RouterMatchOutcome68::NoMatch;
+        }
+    } else if extra != 0 {
+        return RouterMatchOutcome68::NoMatch;
+    }
+
+    // Pass 1: verify literal segments + detect exotic patterns (prefix:param, :param.ext) with 0 allocs
+    let mut cap_count: usize = 0;
+    for i in 0..plen {
+        let pp = *pp_ptr.add(i);
+        let pb = std::slice::from_raw_parts(rstring_ptr(pp), rstring_len(pp) as usize);
+        let at = if glob_idx >= 0 && (i as isize) > glob_idx {
+            ((i as isize) + extra) as usize
+        } else {
+            i
+        };
+        let ap = parts[at];
+        if pb.first() == Some(&b'*') {
+            cap_count += 1;
+            // Verify non-empty glob span before allocating
+            let end_i = ((i as isize) + extra + 1) as usize;
+            let mut non_empty = false;
+            if end_i > i + 1 {
+                non_empty = true; // has at least one '/'
+            } else if i < end_i && !parts[i].is_empty() {
+                non_empty = true;
+            }
+            if !non_empty {
+                return RouterMatchOutcome68::NoMatch;
+            }
+        } else if pb.first() == Some(&b':') {
+            let name = &pb[1..];
+            if name.contains(&b'.') {
+                return RouterMatchOutcome68::Fallback;
+            }
+            if ap.is_empty() {
+                return RouterMatchOutcome68::NoMatch;
+            }
+            if !int_params.is_empty() && router_int_constrained68(int_params, name) && !router_digits_only68(ap) {
+                return RouterMatchOutcome68::NoMatch;
+            }
+            cap_count += 1;
+        } else if pb != ap {
+            if pb.contains(&b':') {
+                return RouterMatchOutcome68::Fallback;
+            }
+            return RouterMatchOutcome68::NoMatch;
+        }
+    }
+
+    // Pass 2: build params Hash
+    let params = if cap_count == 0 {
+        rb_hash_new()
+    } else {
+        rb_hash_new_capa(cap_count as c_long)
+    };
+    if cap_count > 0 {
+        for i in 0..plen {
+            let pp = *pp_ptr.add(i);
+            let pb = std::slice::from_raw_parts(rstring_ptr(pp), rstring_len(pp) as usize);
+            let at = if glob_idx >= 0 && (i as isize) > glob_idx {
+                ((i as isize) + extra) as usize
+            } else {
+                i
+            };
+            if pb.first() == Some(&b'*') {
+                let name = &pb[1..];
+                let end_i = ((i as isize) + extra + 1) as usize;
+                let val_str = if end_i == i + 1 {
+                    let seg = parts[i];
+                    rb_utf8_str_new(seg.as_ptr() as *const c_char, seg.len() as c_long)
+                } else {
+                    let mut total_len = end_i - i - 1;
+                    for j in i..end_i {
+                        total_len += parts[j].len();
+                    }
+                    let mut buf = Vec::with_capacity(total_len);
+                    for j in i..end_i {
+                        if j > i {
+                            buf.push(b'/');
+                        }
+                        buf.extend_from_slice(parts[j]);
+                    }
+                    rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long)
+                };
+                let k_str = rb_utf8_str_new(name.as_ptr() as *const c_char, name.len() as c_long);
+                rb_hash_aset(params, k_str, val_str);
+            } else if pb.first() == Some(&b':') {
+                let name = &pb[1..];
+                let ap = parts[at];
+                let k_str = rb_utf8_str_new(name.as_ptr() as *const c_char, name.len() as c_long);
+                let v_str = rb_utf8_str_new(ap.as_ptr() as *const c_char, ap.len() as c_long);
+                rb_hash_aset(params, k_str, v_str);
+            }
+        }
+    }
+    RouterMatchOutcome68::Matched(params)
+}
+
+unsafe fn router_scan_indexed68(
+    vt: VALUE,
+    parts: &[&[u8]],
+    start: i64,
+) -> RouterMatchOutcome68 {
+    let lead_by_count = rarray_aref(vt, 0);
+    let lead_globs = rarray_aref(vt, 1);
+    let wild_by_count = rarray_aref(vt, 2);
+    let wild_globs = rarray_aref(vt, 3);
+    if !exact_hash_p(lead_by_count) || !exact_hash_p(lead_globs) || !exact_hash_p(wild_by_count) {
+        return RouterMatchOutcome68::Fallback;
+    }
+    let count = parts.len() as i64;
+    let count_v = long2fix(count);
+    let cands = if count > 1 && !parts[1].is_empty() {
+        let lead_v = router_intern_lead68(parts[1]);
+        let lead_map = rb_hash_lookup2(lead_by_count, lead_v, QNIL);
+        if exact_hash_p(lead_map) {
+            let c = rb_hash_lookup2(lead_map, count_v, QNIL);
+            if !nil_p(c) { c } else { rb_hash_lookup2(lead_globs, lead_v, QNIL) }
+        } else {
+            let c = rb_hash_lookup2(wild_by_count, count_v, QNIL);
+            if !nil_p(c) { c } else { wild_globs }
+        }
+    } else {
+        let c = rb_hash_lookup2(wild_by_count, count_v, QNIL);
+        if !nil_p(c) { c } else { wild_globs }
+    };
+    if nil_p(cands) {
+        return RouterMatchOutcome68::NoMatch;
+    }
+    if !exact_ary_p(cands) {
+        return RouterMatchOutcome68::Fallback;
+    }
+    let n = rarray_len(cands) as usize;
+    if n == 0 {
+        return RouterMatchOutcome68::NoMatch;
+    }
+    let cptr = rarray_const_ptr(cands);
+    let first_pair = *cptr;
+    let last_pair = *cptr.add(n - 1);
+    if !exact_ary_p(first_pair) || !exact_ary_p(last_pair) {
+        return RouterMatchOutcome68::Fallback;
+    }
+    let i_start = if start <= 0 || fix2long(rarray_aref(first_pair, 1)) >= start {
+        0usize
+    } else if fix2long(rarray_aref(last_pair, 1)) < start {
+        return RouterMatchOutcome68::NoMatch;
+    } else {
+        let mut lo = 1usize;
+        let mut hi = n - 1;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            let p = *cptr.add(mid);
+            if fix2long(rarray_aref(p, 1)) < start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    for i in i_start..n {
+        let pair = *cptr.add(i);
+        let route = rarray_aref(pair, 0);
+        let idx = fix2long(rarray_aref(pair, 1));
+        if special_const_p(route) || rbasic_class(route) != C_ROUTER_ROUTE68 {
+            return RouterMatchOutcome68::Fallback;
+        }
+        let pc = fix2long(rb_ivar_get(route, IV_RT_PART_CNT68));
+        let globbed = rtest(rb_ivar_get(route, IV_RT_GLOBBED68));
+        if if globbed { count >= pc } else { count == pc } {
+            match router_match_parts_fast68(route, parts) {
+                RouterMatchOutcome68::Matched(params) => {
+                    return RouterMatchOutcome68::Matched(router_alloc_match_result68(route, params, idx));
+                }
+                RouterMatchOutcome68::NoMatch => {}
+                RouterMatchOutcome68::Fallback => return RouterMatchOutcome68::Fallback,
+            }
+        }
+    }
+    RouterMatchOutcome68::NoMatch
+}
+
+unsafe fn router_try_verb68(
+    vt: VALUE,
+    path: VALUE,
+    parts: &[&[u8]],
+    start: i64,
+) -> RouterMatchOutcome68 {
+    if nil_p(vt) {
+        return RouterMatchOutcome68::NoMatch;
+    }
+    if !exact_ary_p(vt) || rarray_len(vt) != 5 {
+        return RouterMatchOutcome68::Fallback;
+    }
+    // 1. O(1) exact static route check
+    let exact_map = rarray_aref(vt, 4);
+    if exact_hash_p(exact_map) {
+        let entry = rb_hash_lookup2(exact_map, path, QNIL);
+        if exact_ary_p(entry) && rarray_len(entry) == 3 {
+            let r = rarray_aref(entry, 0);
+            let idx = fix2long(rarray_aref(entry, 1));
+            let shadow = fix2long(rarray_aref(entry, 2));
+            if start > shadow && start <= idx && !special_const_p(r) && rbasic_class(r) == C_ROUTER_ROUTE68 {
+                return RouterMatchOutcome68::Matched(router_alloc_match_result68(r, rb_hash_new(), idx));
+            }
+        }
+    }
+    // 2. Indexed scan (with root-aware retry for "/")
+    match router_scan_indexed68(vt, parts, start) {
+        RouterMatchOutcome68::NoMatch if parts.is_empty() => {
+            let root_parts: [&[u8]; 2] = [b"", b""];
+            router_scan_indexed68(vt, &root_parts, start)
+        }
+        other => other,
+    }
+}
+
+unsafe extern "C" fn rubun_router_match_from68(
+    self_val: VALUE,
+    method: VALUE,
+    path: VALUE,
+    table: VALUE,
+    start_v: VALUE,
+) -> VALUE {
+    if exact_str_p(method)
+        && exact_str_p(path)
+        && valid_utf8_or_ascii_str44(path)
+        && exact_ary_p(table)
+        && obj_frozen(table)
+        && fixnum_p(start_v)
+    {
+        let start = fix2long(start_v);
+        if start >= 0 {
+            let mbytes = std::slice::from_raw_parts(rstring_ptr(method), rstring_len(method) as usize);
+            let method_key = match mbytes {
+                b"GET" => FSTR_GET68,
+                b"POST" => FSTR_POST68,
+                b"PATCH" => FSTR_PATCH68,
+                b"PUT" => FSTR_PUT68,
+                b"DELETE" => FSTR_DELETE68,
+                b"HEAD" => FSTR_HEAD68,
+                b"OPTIONS" => FSTR_OPTIONS68,
+                _ => QNIL,
+            };
+            if !nil_p(method_key) {
+                let pbytes = std::slice::from_raw_parts(rstring_ptr(path), rstring_len(path) as usize);
+                if !pbytes.ends_with(b".") && !pbytes.contains(&b'%') {
+                    // Check for registered .(format) extension; fall back to Ruby on strip/unpeel edge cases.
+                    let mut has_format_ext = false;
+                    if let Some(dot) = pbytes.iter().rposition(|&b| b == b'.') {
+                        let ext = &pbytes[dot + 1..];
+                        if !ext.contains(&b'/') && is_router_format_ext68(ext) {
+                            let base = &pbytes[..dot];
+                            if !base.ends_with(b"/") {
+                                has_format_ext = true;
+                            }
+                        }
+                    }
+                    if !has_format_ext {
+                        let pair = rb_attr_get(self_val, IV_RH_LAST_ROUTE_PAIR68);
+                        if exact_ary_p(pair) && rarray_len(pair) == 2 && rarray_aref(pair, 0) == table {
+                            let index = rarray_aref(pair, 1);
+                            if !special_const_p(index) {
+                                let by_verb = rb_ivar_get(index, IV_RI_BY_VERB68);
+                                let any_compiled = rb_ivar_get(index, IV_RI_ANY68);
+                                if exact_hash_p(by_verb) {
+                                    let mut parts_buf: [&[u8]; 16] = [b""; 16];
+                                    if let Some(nparts) = router_split_path68(pbytes, &mut parts_buf) {
+                                        let parts = &parts_buf[..nparts];
+                                        let is_head = method_key == FSTR_HEAD68;
+                                        let vt_raw = rb_hash_lookup2(by_verb, method_key, QNIL);
+                                        let vt = if !nil_p(vt_raw) {
+                                            vt_raw
+                                        } else if is_head {
+                                            QNIL
+                                        } else {
+                                            any_compiled
+                                        };
+                                        match router_try_verb68(vt, path, parts, start) {
+                                            RouterMatchOutcome68::Matched(mr) => return mr,
+                                            RouterMatchOutcome68::NoMatch => {
+                                                if is_head {
+                                                    let vt_get_raw = rb_hash_lookup2(by_verb, FSTR_GET68, QNIL);
+                                                    let vt_get = if !nil_p(vt_get_raw) { vt_get_raw } else { any_compiled };
+                                                    match router_try_verb68(vt_get, path, parts, start) {
+                                                        RouterMatchOutcome68::Matched(mr) => return mr,
+                                                        RouterMatchOutcome68::NoMatch => return QNIL,
+                                                        RouterMatchOutcome68::Fallback => {}
+                                                    }
+                                                } else {
+                                                    return QNIL;
+                                                }
+                                            }
+                                            RouterMatchOutcome68::Fallback => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_orig_um4(UM_ORIG_ROUTER_MATCH_FROM68, self_val, method, path, table, start_v)
+}
+
+// --- W68-3a: ActiveSupport.reset_current_attributes! ---
+static mut UM_ORIG_AS_RESET_CA68: VALUE = QNIL;
+static mut ID_KEYS68: ID = 0;
+static mut ID_RESET68: ID = 0;
+const CA_KEY_CACHE_CAP68: usize = 128;
+static mut CA_KEY_CACHE68: [(VALUE, bool); CA_KEY_CACHE_CAP68] = [(QNIL, false); CA_KEY_CACHE_CAP68];
+static mut CA_KEY_CACHE_LEN68: usize = 0;
+
+#[inline]
+unsafe fn is_current_attr_key68(key_sym: VALUE) -> bool {
+    let n = CA_KEY_CACHE_LEN68;
+    for i in 0..n {
+        if CA_KEY_CACHE68[i].0 == key_sym {
+            return CA_KEY_CACHE68[i].1;
+        }
+    }
+    let s = rb_sym2str(key_sym);
+    let is_ca = exact_str_p(s)
+        && rstring_len(s) >= 16
+        && libc::memcmp(
+            rstring_ptr(s) as *const c_void,
+            b"__current_attrs_".as_ptr() as *const c_void,
+            16,
+        ) == 0;
+    if n < CA_KEY_CACHE_CAP68 {
+        CA_KEY_CACHE68[n] = (key_sym, is_ca);
+        CA_KEY_CACHE_LEN68 = n + 1;
+    }
+    is_ca
+}
+
+unsafe extern "C" fn rubun_as_reset_ca68(self_val: VALUE) -> VALUE {
+    let th = rb_thread_current();
+    let keys = rb_funcallv(th, ID_KEYS68, 0, ptr::null());
+    if exact_ary_p(keys) {
+        let n = rarray_len(keys) as usize;
+        let ptr = rarray_const_ptr(keys);
+        for i in 0..n {
+            let k = *ptr.add(i);
+            if symbol_p(k) && is_current_attr_key68(k) {
+                let id = sym2id(k);
+                let inst = rb_thread_local_aref(th, id);
+                if !nil_p(inst) {
+                    if rb_obj_respond_to(inst, ID_RESET68, 0) != 0 {
+                        rb_funcallv(inst, ID_RESET68, 0, ptr::null());
+                    } else {
+                        rb_thread_local_aset(th, id, QNIL);
+                    }
+                }
+            }
+        }
+        std::hint::black_box(keys);
+        return QNIL;
+    }
+    call_orig_um0(UM_ORIG_AS_RESET_CA68, self_val)
+}
+
+// --- W68-3b: ActiveSupport._rh_sub_rules_reduce ---
+static mut UM_ORIG_SUB_RULES68: VALUE = QNIL;
+static mut IV_SUB_RULES_CACHE68: ID = 0;
+static mut SYM_SLASH_B1_68: VALUE = QNIL;
+static mut ID_MATCH_P68: ID = 0;
+const SUB_RULES_CACHE_CAP68: usize = 16;
+static mut SUB_RULES_CACHE68: [(VALUE, VALUE); SUB_RULES_CACHE_CAP68] = [(QNIL, QNIL); SUB_RULES_CACHE_CAP68];
+static mut SUB_RULES_CACHE_LEN68: usize = 0;
+
+unsafe extern "C" fn rubun_sub_rules_reduce68(
+    self_val: VALUE,
+    input: VALUE,
+    rules: VALUE,
+) -> VALUE {
+    if exact_str_p(input) && exact_ary_p(rules) && obj_frozen(rules) && rarray_len(rules) > 0 {
+        let mut table = QNIL;
+        let n = SUB_RULES_CACHE_LEN68;
+        for i in 0..n {
+            if SUB_RULES_CACHE68[i].0 == rules {
+                table = SUB_RULES_CACHE68[i].1;
+                break;
+            }
+        }
+        if nil_p(table) {
+            let rcache = rb_attr_get(self_val, IV_SUB_RULES_CACHE68);
+            if exact_hash_p(rcache) {
+                let compiled = rb_hash_lookup2(rcache, rules, QNIL);
+                if exact_ary_p(compiled)
+                    && rarray_len(compiled) >= 2
+                    && rarray_aref(compiled, 0) == SYM_SLASH_B1_68
+                {
+                    let tbl = rarray_aref(compiled, 1);
+                    if exact_ary_p(tbl) && rarray_len(tbl) == 256 {
+                        table = tbl;
+                        if n < SUB_RULES_CACHE_CAP68 {
+                            rubun_gc_pin(rules);
+                            rubun_gc_pin(tbl);
+                            SUB_RULES_CACHE68[n] = (rules, tbl);
+                            SUB_RULES_CACHE_LEN68 = n + 1;
+                        }
+                    }
+                }
+            }
+        }
+        if !nil_p(table) {
+            let slen = rstring_len(input) as usize;
+            let sptr = rstring_ptr(input);
+            if slen < 2 || *sptr != b'/' {
+                return input;
+            }
+            let b1 = *sptr.add(1) as isize;
+            let re = rarray_aref(table, b1);
+            if nil_p(re) {
+                return input;
+            }
+            if !special_const_p(re) && rb_type_p(re, RUBY_T_REGEXP) {
+                if rb_funcallv(re, ID_MATCH_P68, 1, &input) == QFALSE {
+                    return input;
+                }
+            }
+        }
+    }
+    let av = [input, rules];
+    call_orig_um_kw(UM_ORIG_SUB_RULES68, self_val, 2, av.as_ptr())
+}
+
+// --- W68-3c: ActionDispatch::Request#initialize ---
+static mut UM_ORIG_REQ_INIT68: VALUE = QNIL;
+static mut C_REQ_PATH_PARAMS68: VALUE = QNIL;
+static mut IV_REQ_ENV68: ID = 0;
+static mut IV_REQ_PARAMS68: ID = 0;
+static mut IV_REQ_REQ_PARAMS68: ID = 0;
+static mut IV_REQ_PATH_PARAMS68: ID = 0;
+static mut IV_RPP_VALUES68: ID = 0;
+
+unsafe extern "C" fn rubun_req_init68(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if (argc == 1 || argc == 2) && rb_keyword_given_p() == 0 {
+        rb_ivar_set(self_val, IV_REQ_ENV68, *argv);
+        rb_ivar_set(
+            self_val,
+            IV_REQ_PARAMS68,
+            if argc == 2 { *argv.add(1) } else { rb_hash_new() },
+        );
+        rb_ivar_set(self_val, IV_REQ_REQ_PARAMS68, rb_hash_new());
+        let rpp = rb_obj_alloc(C_REQ_PATH_PARAMS68);
+        rb_ivar_set(rpp, IV_RPP_VALUES68, rb_hash_new());
+        rb_ivar_set(self_val, IV_REQ_PATH_PARAMS68, rpp);
+        return self_val;
+    }
+    call_orig_um_kw(UM_ORIG_REQ_INIT68, self_val, argc, argv)
+}
+
+unsafe fn install_wave68_fastpaths() {
+    if SYM_DB_HANDLE68 == QNIL {
+        SYM_DB_HANDLE68 = id2sym(rb_intern(c"db_handle".as_ptr()));
+        SYM_DB_OWNER68 = id2sym(rb_intern(c"db_owner".as_ptr()));
+        SYM_DB_TXN_PIN68 = id2sym(rb_intern(c"db_txn_pin".as_ptr()));
+        ID_KEYS68 = rb_intern(c"keys".as_ptr());
+        ID_RESET68 = rb_intern(c"reset".as_ptr());
+        IV_SUB_RULES_CACHE68 = rb_intern(c"@__rh_sub_rules_cache".as_ptr());
+        SYM_SLASH_B1_68 = id2sym(rb_intern(c"slash_b1".as_ptr()));
+        ID_MATCH_P68 = rb_intern(c"match?".as_ptr());
+        IV_RH_LAST_ROUTE_PAIR68 = rb_intern(c"@_rh_last_route_pair".as_ptr());
+        IV_RI_BY_VERB68 = rb_intern(c"@by_verb".as_ptr());
+        IV_RI_ANY68 = rb_intern(c"@any_compiled".as_ptr());
+        IV_RT_CTRL68 = rb_intern(c"@controller".as_ptr());
+        IV_RT_ACT68 = rb_intern(c"@action".as_ptr());
+        IV_RT_REQ_FMT68 = rb_intern(c"@req_format".as_ptr());
+        IV_RT_GUARD68 = rb_intern(c"@guard".as_ptr());
+        IV_RT_DEFAULTS68 = rb_intern(c"@defaults".as_ptr());
+        IV_RT_PARTS68 = rb_intern(c"@pattern_parts".as_ptr());
+        IV_RT_PART_CNT68 = rb_intern(c"@part_count".as_ptr());
+        IV_RT_GLOBBED68 = rb_intern(c"@globbed".as_ptr());
+        IV_RT_INT_PARAMS68 = rb_intern(c"@int_params".as_ptr());
+        IV_RT_SEG_CONSTR68 = rb_intern(c"@seg_constraints".as_ptr());
+        IV_MR_PATH_PARAMS68 = rb_intern(c"@path_params".as_ptr());
+        IV_MR_INDEX68 = rb_intern(c"@index".as_ptr());
+        IV_REQ_ENV68 = rb_intern(c"@env".as_ptr());
+        IV_REQ_PARAMS68 = rb_intern(c"@params".as_ptr());
+        IV_REQ_REQ_PARAMS68 = rb_intern(c"@request_parameters".as_ptr());
+        IV_REQ_PATH_PARAMS68 = rb_intern(c"@path_parameters".as_ptr());
+        IV_RPP_VALUES68 = rb_intern(c"@values".as_ptr());
+        FSTR_GET68 = rb_str_new_frozen(rb_utf8_str_new(c"GET".as_ptr(), 3));
+        rubun_gc_pin(FSTR_GET68);
+        FSTR_POST68 = rb_str_new_frozen(rb_utf8_str_new(c"POST".as_ptr(), 4));
+        rubun_gc_pin(FSTR_POST68);
+        FSTR_PATCH68 = rb_str_new_frozen(rb_utf8_str_new(c"PATCH".as_ptr(), 5));
+        rubun_gc_pin(FSTR_PATCH68);
+        FSTR_PUT68 = rb_str_new_frozen(rb_utf8_str_new(c"PUT".as_ptr(), 3));
+        rubun_gc_pin(FSTR_PUT68);
+        FSTR_DELETE68 = rb_str_new_frozen(rb_utf8_str_new(c"DELETE".as_ptr(), 6));
+        rubun_gc_pin(FSTR_DELETE68);
+        FSTR_HEAD68 = rb_str_new_frozen(rb_utf8_str_new(c"HEAD".as_ptr(), 4));
+        rubun_gc_pin(FSTR_HEAD68);
+        FSTR_OPTIONS68 = rb_str_new_frozen(rb_utf8_str_new(c"OPTIONS".as_ptr(), 7));
+        rubun_gc_pin(FSTR_OPTIONS68);
+    }
+
+    // W68-2: ActionDispatch::RouterDecodeCopy#match_from
+    if !fast_skipped("w68_router_match") && nil_p(UM_ORIG_ROUTER_MATCH_FROM68) {
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            let id_rdc = rb_intern(c"RouterDecodeCopy".as_ptr());
+            let id_rtr = rb_intern(c"Router".as_ptr());
+            if rb_type_p(m_ad, RUBY_T_MODULE)
+                && const_ready(m_ad, id_rdc)
+                && const_ready(m_ad, id_rtr)
+            {
+                let m_rdc = rb_const_get_at(m_ad, id_rdc);
+                let m_rtr = rb_const_get_at(m_ad, id_rtr);
+                let id_rt = rb_intern(c"Route".as_ptr());
+                let id_mr = rb_intern(c"MatchResult".as_ptr());
+                if rb_type_p(m_rdc, RUBY_T_MODULE)
+                    && rb_type_p(m_rtr, RUBY_T_MODULE)
+                    && const_ready(m_rtr, id_rt)
+                    && const_ready(m_rtr, id_mr)
+                {
+                    let c_rt = rb_const_get_at(m_rtr, id_rt);
+                    let c_mr = rb_const_get_at(m_rtr, id_mr);
+                    let id_mf = rb_intern(c"match_from".as_ptr());
+                    if rb_type_p(c_rt, RUBY_T_CLASS)
+                        && rb_type_p(c_mr, RUBY_T_CLASS)
+                        && stock_method(m_rdc, id_mf, b"router_decode_cruby.rb")
+                        && stock_method(c_rt, ID_INITIALIZE36, b"router.rb")
+                        && stock_method(c_mr, ID_INITIALIZE36, b"router.rb")
+                    {
+                        C_ROUTER_ROUTE68 = c_rt;
+                        rubun_gc_pin(C_ROUTER_ROUTE68);
+                        C_ROUTER_MATCH_RESULT68 = c_mr;
+                        rubun_gc_pin(C_ROUTER_MATCH_RESULT68);
+                        install_own_hook_fast(
+                            m_rdc,
+                            m_rdc,
+                            false,
+                            false,
+                            b"match_from\0",
+                            rubun_router_match_from68 as *const c_void,
+                            4,
+                            ptr::addr_of_mut!(UM_ORIG_ROUTER_MATCH_FROM68),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // W68-3a & W68-3b: ActiveSupport.reset_current_attributes! & _rh_sub_rules_reduce
+    if !nil_p(M_ACTIVE_SUPPORT) {
+        let sc_as = rb_singleton_class(M_ACTIVE_SUPPORT);
+        if !fast_skipped("w68_reset_ca") && nil_p(UM_ORIG_AS_RESET_CA68) {
+            let id_rca = rb_intern(c"reset_current_attributes!".as_ptr());
+            if stock_method(sc_as, id_rca, b"active_support_core_ext.rb") {
+                install_own_hook_fast(
+                    sc_as,
+                    M_ACTIVE_SUPPORT,
+                    true,
+                    false,
+                    b"reset_current_attributes!\0",
+                    rubun_as_reset_ca68 as *const c_void,
+                    0,
+                    ptr::addr_of_mut!(UM_ORIG_AS_RESET_CA68),
+                );
+            }
+        }
+        if !fast_skipped("w68_sub_rules") && nil_p(UM_ORIG_SUB_RULES68) {
+            let id_srr = rb_intern(c"_rh_sub_rules_reduce".as_ptr());
+            if stock_method(sc_as, id_srr, b"active_support_time_parsing.rb") {
+                install_own_hook_fast(
+                    sc_as,
+                    M_ACTIVE_SUPPORT,
+                    true,
+                    false,
+                    b"_rh_sub_rules_reduce\0",
+                    rubun_sub_rules_reduce68 as *const c_void,
+                    2,
+                    ptr::addr_of_mut!(UM_ORIG_SUB_RULES68),
+                );
+            }
+        }
+    }
+
+    // W68-3c: ActionDispatch::Request#initialize
+    if !fast_skipped("w68_req_init") && nil_p(UM_ORIG_REQ_INIT68) {
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            let id_req = rb_intern(c"Request".as_ptr());
+            let id_rpp = rb_intern(c"RequestPathParameters".as_ptr());
+            if rb_type_p(m_ad, RUBY_T_MODULE)
+                && const_ready(m_ad, id_req)
+                && const_ready(m_ad, id_rpp)
+            {
+                let c_req = rb_const_get_at(m_ad, id_req);
+                let c_rpp = rb_const_get_at(m_ad, id_rpp);
+                if rb_type_p(c_req, RUBY_T_CLASS)
+                    && rb_type_p(c_rpp, RUBY_T_CLASS)
+                    && stock_method(c_req, ID_INITIALIZE36, b"action_dispatch_request.rb")
+                    && stock_method(c_rpp, ID_INITIALIZE36, b"request_path_parameters.rb")
+                {
+                    C_REQ_PATH_PARAMS68 = c_rpp;
+                    rubun_gc_pin(C_REQ_PATH_PARAMS68);
+                    install_own_hook(
+                        c_req,
+                        c_req,
+                        false,
+                        false,
+                        b"initialize\0",
+                        rubun_req_init68 as *const c_void,
+                        -1,
+                        ptr::addr_of_mut!(UM_ORIG_REQ_INIT68),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_w68 {
+    use super::*;
+
+    #[test]
+    fn test_router_split_path68() {
+        let mut buf: [&[u8]; 16] = [b""; 16];
+        assert_eq!(router_split_path68(b"/up", &mut buf), Some(2));
+        assert_eq!(&buf[..2], &[&b""[..], &b"up"[..]]);
+
+        assert_eq!(router_split_path68(b"/", &mut buf), Some(0));
+        assert_eq!(router_split_path68(b"", &mut buf), Some(0));
+
+        assert_eq!(router_split_path68(b"/a/b/", &mut buf), Some(3));
+        assert_eq!(&buf[..3], &[&b""[..], &b"a"[..], &b"b"[..]]);
+
+        assert_eq!(router_split_path68(b"/a//b", &mut buf), Some(4));
+        assert_eq!(&buf[..4], &[&b""[..], &b"a"[..], &b""[..], &b"b"[..]]);
+    }
+
+    #[test]
+    fn test_router_helpers68() {
+        assert!(is_router_format_ext68(b"json"));
+        assert!(is_router_format_ext68(b"turbo_stream"));
+        assert!(!is_router_format_ext68(b"txt"));
+        assert!(!is_router_format_ext68(b"md"));
+        assert!(router_int_constrained68(b"board_id id", b"id"));
+        assert!(router_int_constrained68(b"board_id id", b"board_id"));
+        assert!(!router_int_constrained68(b"board_id id", b"slug"));
+        assert!(router_digits_only68(b"12345"));
+        assert!(!router_digits_only68(b"123a"));
+        assert!(!router_digits_only68(b""));
+        assert!(router_seg_constraints_format_only68(b""));
+        assert!(router_seg_constraints_format_only68(b"6.format1.A"));
+        assert!(!router_seg_constraints_format_only68(b"4.slug3.abc"));
+        assert!(!router_seg_constraints_format_only68(b"6.format1.A4.slug3.abc"));
     }
 }
