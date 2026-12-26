@@ -7429,6 +7429,377 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W66 subprocess exited 0 (#{w66_sub})")
   assert_true(w66_sub.strip.start_with?("OK:"), "W66 checks passed (got: #{w66_sub.strip})")
+
+  # ── Wave 67: Notifications end-to-end, MimeNegotiation, String#sub,
+  #             commit_cache_control!, Main.rack_response, PublicFiles watch_disk=true ──
+  w67_sub = IO.popen({ "W65_BUNDLE" => w65_bundle }, [RbConfig.ruby, "-"], "r+") do |io|
+    io.write <<~'RUBY'
+      require "tmpdir"
+      require "fileutils"
+
+      module Rails
+        class AppPath; end
+      end
+
+      module ActiveSupport
+        module Notifications
+          SUBSCRIBERS = []
+          @__rubun_test_notif_stock = true
+          @process_listening = true
+          @sql_listening = false
+          @render_listening = false
+          def self.subscribers = SUBSCRIBERS
+          def self.monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          def self.listening?(name)
+            SUBSCRIBERS.any? { |s| s.matches?(name) }
+          end
+          def self.publish(name, start, finish, payload)
+            @fb_pub = (@fb_pub || 0) + 1
+            wall = Time.now.to_f - monotonic_now
+            SUBSCRIBERS.dup.each { |s| s.notify(name, start, finish, wall, payload) if s.matches?(name) }
+            nil
+          end
+          class Subscriber
+            attr_reader :pattern, :listener, :monotonic
+            def initialize(pattern, listener, monotonic = false)
+              @pattern = pattern; @listener = listener; @monotonic = monotonic
+            end
+            def matches?(name) = @pattern === name
+          end
+          class LazySqlPayload < Hash
+            def self.from_hash(h)
+              lp = new
+              h.each { |k, v| lp[k] = v }
+              lp[:wrapped] = true
+              lp
+            end
+          end
+        end
+      end
+
+      eval <<~'SRC', binding, "runtime/active_support_core_ext.rb", 1
+        module ActiveSupport
+          module Notifications
+            module LazySqlPublishWrapper
+              def publish(name, started, finished, payload)
+                @fb_lspw = (@fb_lspw || 0) + 1
+                if name == "sql.active_record" && payload.is_a?(Hash) && !payload.is_a?(LazySqlPayload) && !payload.key?(:binds)
+                  payload = LazySqlPayload.from_hash(payload)
+                end
+                super(name, started, finished, payload)
+              end
+            end
+            singleton_class.prepend(LazySqlPublishWrapper)
+
+            class Subscriber
+              def notify(name, start, finish, wall, payload)
+                @fb_notify = (@fb_notify || 0) + 1
+                if @monotonic
+                  @listener.call(name, start, finish, nil, payload)
+                elsif @listener.arity == 1
+                  cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
+                  gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
+                  @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
+                else
+                  @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
+                end
+                nil
+              end
+            end
+
+            class Event
+              attr_reader :name, :time, :end, :transaction_id, :payload, :duration, :cpu_time, :gc_time
+              def initialize(name, start, ending, transaction_id, payload, span = nil, cpu_time = 0.0, gc_time = 0.0)
+                @name = name; @time = start; @end = ending; @transaction_id = transaction_id
+                @payload = payload; @span = span.to_f; @cpu_time = cpu_time; @gc_time = gc_time
+              end
+              def duration = @span * 1000.0
+            end
+
+            def self.start_processing(controller, action, route_pattern = "")
+              @fb_sp = (@fb_sp || 0) + 1
+              0.0
+            end
+
+            def self.process_action(controller, action, started, controller_obj = nil, exception = nil)
+              @fb_pa = (@fb_pa || 0) + 1
+              return nil if started == 0.0
+              payload = { controller: controller, action: action, exception_fb: !exception.nil? }
+              publish("process_action.action_controller", started, monotonic_now, payload)
+            end
+          end
+        end
+      SRC
+
+      eval <<~'SRC', binding, "runtime/action_dispatch/mime_negotiation.rb", 1
+        module ActionDispatch
+          module MimeNegotiation
+            def self.should_apply_vary_header?(accept, x_requested_with, content_type, format_param)
+              @fb_vary = (@fb_vary || 0) + 1
+              return false if format_param
+              ap = !accept.strip.empty?
+              xhr = x_requested_with.downcase.include?("xmlhttprequest")
+              return true if xhr && (ap || !content_type.empty?)
+              ap && !accept.match?(/,\s*\*\/\*|\*\/\*\s*,/)
+            end
+            def self.accepted_formats(accept)
+              @fb_acc = (@fb_acc || 0) + 1
+              [:fallback, accept]
+            end
+            def self.format_name(ext, accept, xhr, ct)
+              @fb_fn = (@fb_fn || 0) + 1
+              "fallback:#{accept}"
+            end
+          end
+        end
+      SRC
+
+      module ActionController
+        def self.rack_header_name(name) = name.downcase
+        class HeaderStore
+          def initialize
+            @keys = []; @lower = []; @vals = []
+          end
+          def [](k)
+            i = @lower.index(k.downcase)
+            i ? @vals[i] : nil
+          end
+          def []=(k, v)
+            lk = k.downcase
+            i = @lower.index(lk)
+            if i then @vals[i] = v else @keys << k; @lower << lk; @vals << v end
+            v
+          end
+          def each
+            @keys.each_with_index { |k, i| yield k, @vals[i] }
+          end
+        end
+        class CacheControlStore
+          attr_accessor :public, :private, :no_store, :no_cache, :must_revalidate,
+                        :must_understand, :immutable, :max_age, :has_max_age,
+                        :stale_while_revalidate, :has_stale_while_revalidate,
+                        :stale_if_error, :has_stale_if_error, :extras
+          def initialize
+            @public = false; @private = false; @no_store = false; @no_cache = false
+            @must_revalidate = false; @must_understand = false; @immutable = false
+            @max_age = 0; @has_max_age = false
+            @stale_while_revalidate = 0; @has_stale_while_revalidate = false
+            @stale_if_error = 0; @has_stale_if_error = false; @extras = []
+          end
+        end
+        module PublicFiles
+          @files = {}
+          @watch_disk = true
+          def self.lookup(path)
+            @fb_pf = (@fb_pf || 0) + 1
+            return path if File.file?("public" + path)
+            stem = path.chomp("/")
+            return stem + ".html" if !stem.empty? && File.file?("public" + stem + ".html")
+            return stem + "/index.html" if File.file?("public" + stem + "/index.html")
+            ""
+          end
+        end
+        class Base
+          attr_reader :_headers, :cache_control
+          attr_accessor :vary_on_turbo_frame
+          def initialize
+            @_headers = HeaderStore.new
+            @cache_control = CacheControlStore.new
+            @vary_on_turbo_frame = false
+          end
+        end
+      end
+
+      eval <<~'SRC', binding, "runtime/action_controller/cache_control.rb", 1
+        module ActionController
+          class Base
+            def commit_cache_control!
+              @fb_ccc = (@fb_ccc || 0) + 1
+              @_headers["Cache-Control"] = "from-ruby"
+            end
+          end
+        end
+      SRC
+
+      eval <<~'SRC', binding, "main.rb", 1
+        module Main
+          def self.rack_response(env, answer)
+            @fb_rr = (@fb_rr || 0) + 1
+            status, body, ct, loc, cookies, extra = answer
+            h = {}
+            h["content-type"] = ct unless ct.empty?
+            h["location"] = loc unless loc.nil?
+            extra.each { |k, v| h[ActionController.rack_header_name(k)] = v unless v.nil? }
+            h["set-cookie"] = cookies.map { |k, v| "#{k}=#{v}" } unless cookies.empty?
+            [status, h, [body]]
+          end
+        end
+      SRC
+
+      require ENV["W65_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+      checks << [:w67_hooks_installed,
+        ActiveSupport::Notifications.method(:start_processing).source_location.nil? &&
+        ActiveSupport::Notifications.method(:process_action).source_location.nil? &&
+        ActiveSupport::Notifications::LazySqlPublishWrapper.instance_method(:publish).source_location.nil? &&
+        ActionDispatch::MimeNegotiation.method(:should_apply_vary_header?).source_location.nil? &&
+        ActionDispatch::MimeNegotiation.method(:accepted_formats).source_location.nil? &&
+        ActionDispatch::MimeNegotiation.method(:format_name).source_location.nil? &&
+        ActionController::Base.instance_method(:commit_cache_control!).source_location.nil? &&
+        Main.method(:rack_response).source_location.nil?]
+
+      # 1. W67-1 Notifications end-to-end
+      events = []
+      sub_pa = ActiveSupport::Notifications::Subscriber.new(
+        "process_action.action_controller".freeze,
+        ->(ev) { events << ev }
+      )
+      sub_sql = ActiveSupport::Notifications::Subscriber.new(
+        "sql.active_record".freeze,
+        ->(ev) { events << ev }
+      )
+      ActiveSupport::Notifications::SUBSCRIBERS.push(sub_pa, sub_sql)
+      ctrl = Struct.new(:status) do
+        private def append_info_to_payload(p); p[:custom] = :ok; end
+      end.new(200)
+      st = ActiveSupport::Notifications.start_processing("TestCtrl", "show")
+      ActiveSupport::Notifications.process_action("TestCtrl", "show", st, ctrl, nil)
+      ev_pa = events.pop
+      # Raw SQL hash publish must still go through LazySqlPublishWrapper
+      ActiveSupport::Notifications.publish("sql.active_record", st, st + 0.001, { sql: "SELECT 1" })
+      ev_sql = events.pop
+      # Exception path falls back cleanly to Ruby
+      ActiveSupport::Notifications.process_action("TestCtrl", "show", st, ctrl, RuntimeError.new("boom"))
+      ev_exc = events.pop
+      checks << [:w67_notif,
+        st.is_a?(Float) && st > 0.0 &&
+        ev_pa.is_a?(ActiveSupport::Notifications::Event) &&
+        ev_pa.name == "process_action.action_controller" &&
+        ev_pa.time.is_a?(Time) && ev_pa.end.is_a?(Time) &&
+        ev_pa.payload[:status] == 200 && ev_pa.payload[:custom] == :ok &&
+        ev_pa.payload[:controller] == "TestCtrl" && ev_pa.payload[:action] == "show" &&
+        ev_pa.cpu_time >= 0.0 && ev_pa.gc_time >= 0.0 &&
+        sub_pa.instance_variable_get(:@fb_notify).nil? &&
+        ActiveSupport::Notifications.instance_variable_get(:@fb_sp).nil? &&
+        ActiveSupport::Notifications.instance_variable_get(:@fb_pa) == 1 &&
+        ev_sql.payload[:wrapped] == true &&
+        ev_exc.payload[:exception_fb] == true]
+
+      # 2. W67-2 commit_cache_control!
+      c_empty = ActionController::Base.new
+      c_empty.commit_cache_control!
+      c_pub = ActionController::Base.new
+      c_pub.cache_control.public = true
+      c_pub.commit_cache_control!
+      c_hdr = ActionController::Base.new
+      c_hdr._headers["Cache-Control"] = "private"
+      c_hdr.commit_cache_control!
+      c_turbo = ActionController::Base.new
+      c_turbo.vary_on_turbo_frame = true
+      c_turbo.commit_cache_control!
+      checks << [:w67_cache_control,
+        c_empty.instance_variable_get(:@fb_ccc).nil? && c_empty._headers["Cache-Control"].nil? &&
+        c_pub.instance_variable_get(:@fb_ccc) == 1 &&
+        c_hdr.instance_variable_get(:@fb_ccc) == 1 &&
+        c_turbo.instance_variable_get(:@fb_ccc) == 1]
+
+      # 3. W67-3 Main.rack_response
+      hs = ActionController::HeaderStore.new
+      hs["X-Custom-Header"] = "val1"
+      hs["X-Nil"] = nil
+      hs["ETag"] = "W/\"abc\""
+      r_fast = Main.rack_response({}, [200, "ok", "text/html; charset=utf-8", nil, {}, hs])
+      r_loc = Main.rack_response({}, [302, "", "text/html", "/next", {}, ActionController::HeaderStore.new])
+      r_ck = Main.rack_response({}, [200, "ok", "text/html", nil, { "sid" => "123" }, hs])
+      checks << [:w67_rack_response,
+        r_fast == [200, { "content-type" => "text/html; charset=utf-8", "x-custom-header" => "val1", "etag" => "W/\"abc\"" }, ["ok"]] &&
+        r_loc == [302, { "content-type" => "text/html", "location" => "/next" }, [""]] &&
+        r_ck[1]["set-cookie"] == ["sid=123"] &&
+        Main.instance_variable_get(:@fb_rr) == 1]
+
+      # 4. W67-4 MimeNegotiation
+      mn = ActionDispatch::MimeNegotiation
+      v1 = mn.should_apply_vary_header?("*/*", "", "", false)
+      v2 = mn.should_apply_vary_header?("text/html, application/xhtml+xml, */*;q=0.8", "", "", false)
+      v3 = mn.should_apply_vary_header?("*/*", "", "", true)
+      v4 = mn.should_apply_vary_header?("", "XMLHttpRequest", "application/json", false)
+      a1 = mn.accepted_formats("*/*")
+      a2 = mn.accepted_formats("text/html, */*;q=0.8")
+      a3 = mn.accepted_formats("application/json")
+      a4 = mn.accepted_formats("text/csv") # falls back
+      f1 = mn.format_name("", "*/*", "", "")
+      f2 = mn.format_name("", "application/json", "", "")
+      f3 = mn.format_name("xml", "*/*", "", "")
+      f4 = mn.format_name("", "", "XMLHttpRequest", "")
+      checks << [:w67_mime,
+        v1 == true && v2 == false && v3 == false && v4 == true &&
+        a1 == ["*/*"] && a2 == ["html"] && a3 == ["json"] && a4 == [:fallback, "text/csv"] &&
+        f1 == "html" && f2 == "json" && f3 == "xml" && f4 == "js" &&
+        mn.instance_variable_get(:@fb_vary).nil? &&
+        mn.instance_variable_get(:@fb_acc) == 1 &&
+        mn.instance_variable_get(:@fb_fn).nil?]
+
+      # 5. W67-5 PublicFiles watch_disk=true fast stat miss + hit fallback
+      pf_ok = Dir.mktmpdir do |dir|
+        Dir.chdir(dir) do
+          FileUtils.mkdir_p("public")
+          File.write("public/hello.html", "hi")
+          miss = ActionController::PublicFiles.lookup("/nope")
+          hit = ActionController::PublicFiles.lookup("/hello")
+          miss == "" && hit == "/hello.html" &&
+            ActionController::PublicFiles.instance_variable_get(:@fb_pf) == 1
+        end
+      end
+      checks << [:w67_public_files_watch, pf_ok]
+
+      # 6. W67-6 String#sub anchored-prefix miss fastpath
+      re_a = /\A\/admin\/items(?=\/|\z)/.freeze
+      re_g = /\A(\/items\/[^\/]+)\/edit\z/.freeze
+      re_i = /\A\/Alpha\/Beta\z/i.freeze
+      re_alt = /\Afoo|bar/.freeze
+      re_opt = /\A\/ab?c/.freeze
+      "seed" =~ /(seed)/
+      s_in = "/up".freeze
+      s_miss = s_in.sub(re_a, "/x")
+      backref_cleared = Regexp.last_match.nil?
+      s_dup_unfrozen = !s_miss.frozen? && s_miss == "/up" && !s_miss.equal?(s_in)
+      block_called = false
+      s_bmiss = "/up".sub(re_g) { block_called = true; "NO" }
+      s_bhit = "/items/42/edit".sub(re_g) { |m| "#{Regexp.last_match[1]}/update" }
+      s_ihit = "/alpha/beta".sub(re_i, "/ok")
+      s_imiss = "/gamma/beta".sub(re_i, "/ok")
+      s_althit = "bar".sub(re_alt, "X")
+      s_opthit = "/ac".sub(re_opt, "/z")
+      bad_utf8_raised = begin
+        "\xff".force_encoding("UTF-8").sub(re_a, "/x")
+        false
+      rescue ArgumentError
+        true
+      end
+      type_err_raised = begin
+        "/up".sub(re_a, 123)
+        false
+      rescue TypeError
+        true
+      end
+      checks << [:w67_str_sub,
+        backref_cleared && s_dup_unfrozen &&
+        !block_called && s_bmiss == "/up" &&
+        s_bhit == "/items/42/update" &&
+        s_ihit == "/ok" && s_imiss == "/gamma/beta" &&
+        s_althit == "X" && s_opthit == "/z" &&
+        bad_utf8_raised && type_err_raised]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W67 subprocess exited 0 (#{w67_sub})")
+  assert_true(w67_sub.strip.start_with?("OK:"), "W67 checks passed (got: #{w67_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

@@ -9070,6 +9070,24 @@ unsafe extern "C" fn rubun_notif_listening_p(self_val: VALUE, name_v: VALUE) -> 
     call_orig_um1(UM_ORIG_NOTIF_LISTENING_P, self_val, name_v)
 }
 
+#[inline]
+unsafe fn float_secs_to_timespec67(t: f64) -> libc::timespec {
+    let sec_f = t.floor();
+    let mut sec = sec_f as i64;
+    let mut nsec = ((t - sec_f) * 1_000_000_000.0) as i64;
+    if nsec < 0 {
+        sec -= 1;
+        nsec += 1_000_000_000;
+    } else if nsec >= 1_000_000_000 {
+        sec += 1;
+        nsec -= 1_000_000_000;
+    }
+    libc::timespec {
+        tv_sec: sec as libc::time_t,
+        tv_nsec: nsec as libc::c_long,
+    }
+}
+
 unsafe extern "C" fn rubun_notif_publish(
     self_val: VALUE,
     name_v: VALUE,
@@ -9094,12 +9112,90 @@ unsafe extern "C" fn rubun_notif_publish(
                     ))
             {
                 let mut matched = [QNIL; 16];
+                let mut matched_listeners = [QNIL; 16];
+                let mut all_direct_arity1 = NOTIF_DIRECT_DISPATCH_OK67
+                    && NOTIF_EVENT_STOCK39
+                    && NOTIF_SUB_STOCK40
+                    && !nil_p(C_NOTIF_EVENT39)
+                    && rubun_epoch_for_id(ID_NOTIFY40) == NOTIF_NOTIFY_EPOCH67
+                    && rubun_epoch_for_id(ID_TIME_AT67) == NOTIF_TIME_AT_EPOCH67;
                 let mut mcnt: usize = 0;
                 let n = NOTIF_SNAP40.len;
                 for i in 0..n {
                     if (mask & (1u16 << i)) != 0 {
                         matched[mcnt] = NOTIF_SNAP40.entries[i];
+                        if all_direct_arity1 {
+                            let l = NOTIF_SNAP40.listeners[i];
+                            if rtest(NOTIF_SNAP40.monotonics[i])
+                                || special_const_p(l)
+                                || rbasic_class(l) != rb_cProc
+                                || rb_proc_arity(l) != 1
+                            {
+                                all_direct_arity1 = false;
+                            } else {
+                                matched_listeners[mcnt] = l;
+                            }
+                        }
                         mcnt += 1;
+                    }
+                }
+                if all_direct_arity1 {
+                    let start_f_opt = if rb_float_type_p(start_v) {
+                        Some(rfloat_value(start_v))
+                    } else if fixnum_p(start_v) {
+                        Some(fix2long(start_v) as f64)
+                    } else {
+                        None
+                    };
+                    let finish_f_opt = if rb_float_type_p(finish_v) {
+                        Some(rfloat_value(finish_v))
+                    } else if fixnum_p(finish_v) {
+                        Some(fix2long(finish_v) as f64)
+                    } else {
+                        None
+                    };
+                    let is_raw_sql_hash = exact_str_p(name_v)
+                        && rstring_len(name_v) == 17
+                        && libc::memcmp(
+                            rstring_ptr(name_v) as *const c_void,
+                            b"sql.active_record".as_ptr() as *const c_void,
+                            17,
+                        ) == 0
+                        && !special_const_p(payload_v)
+                        && rb_obj_is_kind_of(payload_v, rb_cHash) == QTRUE
+                        && (nil_p(C_LAZY_SQL_PAYLOAD39)
+                            || rb_obj_is_kind_of(payload_v, C_LAZY_SQL_PAYLOAD39) == QFALSE)
+                        && rb_hash_lookup2(payload_v, SYM_BINDS67, QUNDEF) == QUNDEF;
+                    if let (Some(sf), Some(ff)) = (start_f_opt, finish_f_opt) {
+                        if !is_raw_sql_hash && sf.is_finite() && ff.is_finite() {
+                            let mut rt = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                            libc::clock_gettime(libc::CLOCK_REALTIME, &mut rt);
+                            let wall = (rt.tv_sec as f64 + rt.tv_nsec as f64 * 1e-9)
+                                - crate::fast_wave30::monotonic_secs();
+                            let start_ts = float_secs_to_timespec67(wall + sf);
+                            let end_ts = float_secs_to_timespec67(wall + ff);
+                            let start_t = rb_time_timespec_new(&start_ts, c_int::MAX);
+                            let end_t = rb_time_timespec_new(&end_ts, c_int::MAX);
+                            let span_v = rb_float_new(ff - sf);
+                            let th = rb_thread_current();
+                            let cpu_raw = rb_thread_local_aref(th, ID_TH_EVT_CPU39);
+                            let gc_raw = rb_thread_local_aref(th, ID_TH_EVT_GC39);
+                            let cpu_v = if rtest(cpu_raw) { cpu_raw } else { FLT_ZERO39 };
+                            let gc_v = if rtest(gc_raw) { gc_raw } else { FLT_ZERO39 };
+                            for i in 0..mcnt {
+                                let event = rb_obj_alloc(C_NOTIF_EVENT39);
+                                rb_ivar_set(event, IV_EVT_NAME39, name_v);
+                                rb_ivar_set(event, IV_EVT_TIME39, start_t);
+                                rb_ivar_set(event, IV_EVT_END39, end_t);
+                                rb_ivar_set(event, IV_EVT_TXID39, QNIL);
+                                rb_ivar_set(event, IV_EVT_PAYLOAD39, payload_v);
+                                rb_ivar_set(event, IV_EVT_SPAN39, span_v);
+                                rb_ivar_set(event, IV_EVT_CPU39, cpu_v);
+                                rb_ivar_set(event, IV_EVT_GC39, gc_v);
+                                rb_proc_call_with_block(matched_listeners[i], 1, &event, QNIL);
+                            }
+                            return QNIL;
+                        }
                     }
                 }
                 let mut rt = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -23412,6 +23508,7 @@ pub unsafe fn install() {
     install_wave63_fastpaths();
     install_wave64_fastpaths();
     install_wave66_fastpaths();
+    install_wave67_fastpaths();
 
     rubun_installing = prev;
 }
@@ -30309,5 +30406,999 @@ unsafe fn install_wave66_fastpaths() {
                 ptr::addr_of_mut!(UM_ORIG_DB_READ_SNAP_END66),
             );
         }
+    }
+}
+
+/* ============================================================================
+ * Wave 67:
+ *   - W67-1: ActiveSupport::Notifications end-to-end C fastpath:
+ *            direct Event/rb_time_timespec_new in `publish`,
+ *            `LazySqlPublishWrapper#publish` bypass,
+ *            `start_processing` & `process_action` native C hooks
+ *   - W67-4: ActionDispatch::MimeNegotiation.{should_apply_vary_header?,
+ *            accepted_formats, format_name} native C fastpaths
+ *   - W67-6: Generic `String#sub(regexp, rep)` anchored-literal-prefix miss
+ *            fastpath (both 2-arg and block forms, GC-pinned L2 + lock-free L1)
+ * ============================================================================ */
+
+// --- W67-1 statics ---
+static mut NOTIF_DIRECT_DISPATCH_OK67: bool = false;
+static mut NOTIF_NOTIFY_EPOCH67: u64 = 0;
+static mut NOTIF_TIME_AT_EPOCH67: u64 = 0;
+static mut ID_TIME_AT67: ID = 0;
+static mut SYM_BINDS67: VALUE = QNIL;
+static mut UM_ORIG_LSPW_PUBLISH67: VALUE = QNIL;
+static mut UM_ORIG_NOTIF_START_PROC67: VALUE = QNIL;
+static mut UM_ORIG_NOTIF_PROC_ACT67: VALUE = QNIL;
+static mut M_GC67: VALUE = QNIL;
+static mut GC_HAS_TOTAL_TIME67: bool = false;
+static mut ID_GC_TOTAL_TIME67: ID = 0;
+static mut IV_PROCESS_LISTENING67: ID = 0;
+static mut ID_TH_RENDER_DEPTH67: ID = 0;
+static mut ID_TH_RENDER_COLL_DEPTHS67: ID = 0;
+static mut ID_TH_RENDER_COLL_COUNTS67: ID = 0;
+static mut ID_STATUS67: ID = 0;
+static mut ID_APPEND_INFO_TO_PAYLOAD67: ID = 0;
+static mut SYM_CONTROLLER67: VALUE = QNIL;
+static mut SYM_ACTION67: VALUE = QNIL;
+static mut SYM_ROUTE_PATTERN67: VALUE = QNIL;
+static mut SYM_VIEW_MS67: VALUE = QNIL;
+static mut SYM_RENDERED_VIEW67: VALUE = QNIL;
+static mut SYM_CPU_START67: VALUE = QNIL;
+static mut SYM_GC_START67: VALUE = QNIL;
+static mut SYM_DB_RUNTIME67: VALUE = QNIL;
+static mut SYM_QUERIES_COUNT67: VALUE = QNIL;
+static mut SYM_VIEW_RUNTIME67: VALUE = QNIL;
+static mut SYM_STATUS67: VALUE = QNIL;
+static mut FSTR_START_PROC67: VALUE = QNIL;
+static mut FSTR_PROC_ACTION67: VALUE = QNIL;
+
+#[inline]
+unsafe fn thread_cputime_ms67() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) == 0 {
+        (ts.tv_sec as f64) * 1000.0 + (ts.tv_nsec as f64) * 1e-6
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+unsafe fn gc_total_time_ms67() -> f64 {
+    if !GC_HAS_TOTAL_TIME67 || nil_p(M_GC67) {
+        return 0.0;
+    }
+    let v = rb_funcallv(M_GC67, ID_GC_TOTAL_TIME67, 0, ptr::null());
+    if fixnum_p(v) {
+        (fix2long(v) as f64) / 1_000_000.0
+    } else if rb_float_type_p(v) {
+        rfloat_value(v) / 1_000_000.0
+    } else {
+        0.0
+    }
+}
+
+unsafe extern "C" fn rubun_notif_publish_lspw67(
+    self_val: VALUE,
+    name_v: VALUE,
+    start_v: VALUE,
+    finish_v: VALUE,
+    payload_v: VALUE,
+) -> VALUE {
+    if self_val == M_AS_NOTIF32 {
+        let is_raw_sql_hash = exact_str_p(name_v)
+            && rstring_len(name_v) == 17
+            && libc::memcmp(
+                rstring_ptr(name_v) as *const c_void,
+                b"sql.active_record".as_ptr() as *const c_void,
+                17,
+            ) == 0
+            && !special_const_p(payload_v)
+            && rb_obj_is_kind_of(payload_v, rb_cHash) == QTRUE
+            && (nil_p(C_LAZY_SQL_PAYLOAD39)
+                || rb_obj_is_kind_of(payload_v, C_LAZY_SQL_PAYLOAD39) == QFALSE)
+            && rb_hash_lookup2(payload_v, SYM_BINDS67, QUNDEF) == QUNDEF;
+        if !is_raw_sql_hash {
+            return rubun_notif_publish(self_val, name_v, start_v, finish_v, payload_v);
+        }
+    }
+    call_orig_um4(UM_ORIG_LSPW_PUBLISH67, self_val, name_v, start_v, finish_v, payload_v)
+}
+
+unsafe extern "C" fn rubun_notif_start_processing67(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if (argc == 2 || argc == 3) && self_val == M_AS_NOTIF32 && rb_keyword_given_p() == 0 {
+        let controller = *argv;
+        let action = *argv.add(1);
+        let route_pat = if argc == 3 { *argv.add(2) } else { QNIL };
+        let route_ok = argc == 2 || exact_str_p(route_pat);
+        if route_ok
+            && (rubun_epoch_for_id(ID_MONOTONIC_NOW40) == MONO_NOW_EPOCH40
+                || stock_ruby_or_aot_active40(
+                    rb_singleton_class(M_AS_NOTIF32),
+                    ID_MONOTONIC_NOW40,
+                    b"active_support_notifications.rb",
+                    ptr::addr_of_mut!(MONO_NOW_EPOCH40),
+                    ptr::addr_of_mut!(MONO_NOW_OK40),
+                ))
+        {
+            let th = rb_thread_current();
+            rb_thread_local_aset(th, ID_TH_RENDER_DEPTH67, long2fix(0));
+            rb_thread_local_aset(th, ID_TH_RENDER_COLL_DEPTHS67, rb_ary_new());
+            rb_thread_local_aset(th, ID_TH_RENDER_COLL_COUNTS67, rb_ary_new());
+            if !rtest(rb_attr_get(self_val, IV_PROCESS_LISTENING67)) {
+                return FLT_ZERO39;
+            }
+            let cpu_start = thread_cputime_ms67();
+            let gc_start = gc_total_time_ms67();
+            let mut stack = rb_thread_local_aref(th, ID_TH_PROC_STACK39);
+            if !rtest(stack) {
+                stack = rb_ary_new();
+                rb_thread_local_aset(th, ID_TH_PROC_STACK39, stack);
+            }
+            if exact_ary_p(stack) {
+                let frame = rb_hash_new_capa(6);
+                rb_hash_aset(frame, SYM_NOTIF_DB_MS39, FLT_ZERO39);
+                rb_hash_aset(frame, SYM_NOTIF_QUERIES39, long2fix(0));
+                rb_hash_aset(frame, SYM_VIEW_MS67, FLT_ZERO39);
+                rb_hash_aset(frame, SYM_RENDERED_VIEW67, QFALSE);
+                rb_hash_aset(frame, SYM_CPU_START67, rb_float_new(cpu_start));
+                rb_hash_aset(frame, SYM_GC_START67, rb_float_new(gc_start));
+                rb_ary_push(stack, frame);
+                let now_f = crate::fast_wave30::monotonic_secs();
+                let now_v = rb_float_new(now_f);
+                // Fast skip payload Hash allocation when 0 subscribers match start_processing!
+                if notif_match_mask40(FSTR_START_PROC67) != Some(0) {
+                    let has_rp = argc == 3 && rstring_len(route_pat) > 0;
+                    let payload = rb_hash_new_capa(if has_rp { 3 } else { 2 });
+                    rb_hash_aset(payload, SYM_CONTROLLER67, controller);
+                    rb_hash_aset(payload, SYM_ACTION67, action);
+                    if has_rp {
+                        rb_hash_aset(payload, SYM_ROUTE_PATTERN67, route_pat);
+                    }
+                    rubun_notif_publish(self_val, FSTR_START_PROC67, now_v, now_v, payload);
+                }
+                return now_v;
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_NOTIF_START_PROC67, self_val, argc, argv)
+}
+
+struct ProcActionPublishCtx67 {
+    th: VALUE,
+    self_val: VALUE,
+    started_v: VALUE,
+    finish_v: VALUE,
+    payload: VALUE,
+    prev_cpu: VALUE,
+    prev_gc: VALUE,
+}
+
+unsafe extern "C" fn proc_action_publish_body67(arg: VALUE) -> VALUE {
+    let ctx = &*(arg as *const ProcActionPublishCtx67);
+    rubun_notif_publish(
+        ctx.self_val,
+        FSTR_PROC_ACTION67,
+        ctx.started_v,
+        ctx.finish_v,
+        ctx.payload,
+    )
+}
+
+unsafe extern "C" fn proc_action_publish_ensure67(arg: VALUE) -> VALUE {
+    let ctx = &*(arg as *const ProcActionPublishCtx67);
+    rb_thread_local_aset(ctx.th, ID_TH_EVT_CPU39, ctx.prev_cpu);
+    rb_thread_local_aset(ctx.th, ID_TH_EVT_GC39, ctx.prev_gc);
+    QNIL
+}
+
+unsafe extern "C" fn rubun_notif_process_action67(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if argc >= 3 && argc <= 5 && self_val == M_AS_NOTIF32 && rb_keyword_given_p() == 0 {
+        let controller = *argv;
+        let action = *argv.add(1);
+        let started_v = *argv.add(2);
+        let controller_obj = if argc >= 4 { *argv.add(3) } else { QNIL };
+        let exception = if argc >= 5 { *argv.add(4) } else { QNIL };
+        let started_zero = (rb_float_type_p(started_v) && rfloat_value(started_v) == 0.0)
+            || (fixnum_p(started_v) && fix2long(started_v) == 0);
+        if started_zero {
+            return QNIL;
+        }
+        // Delegate exception cases to Ruby (keeps EXCEPTION_STATUS_CODES exact)
+        if !rtest(exception)
+            && (rubun_epoch_for_id(ID_MONOTONIC_NOW40) == MONO_NOW_EPOCH40
+                || stock_ruby_or_aot_active40(
+                    rb_singleton_class(M_AS_NOTIF32),
+                    ID_MONOTONIC_NOW40,
+                    b"active_support_notifications.rb",
+                    ptr::addr_of_mut!(MONO_NOW_EPOCH40),
+                    ptr::addr_of_mut!(MONO_NOW_OK40),
+                ))
+        {
+            let th = rb_thread_current();
+            let stack = rb_thread_local_aref(th, ID_TH_PROC_STACK39);
+            let frame = if exact_ary_p(stack) && rarray_len(stack) > 0 {
+                rb_ary_pop(stack)
+            } else {
+                QNIL
+            };
+            if nil_p(frame) || exact_hash_p(frame) {
+                let finish_v = rb_float_new(crate::fast_wave30::monotonic_secs());
+                let (cpu_ms, gc_ms, db_rt, q_cnt, view_rt_opt) = if exact_hash_p(frame) {
+                    let cs_v = rb_hash_lookup2(frame, SYM_CPU_START67, FLT_ZERO39);
+                    let cs = if rb_float_type_p(cs_v) { rfloat_value(cs_v) } else { 0.0 };
+                    let cd = thread_cputime_ms67() - cs;
+                    let cpu = if cd > 0.0 { cd } else { 0.0 };
+                    let gc = if GC_HAS_TOTAL_TIME67 {
+                        let gs_v = rb_hash_lookup2(frame, SYM_GC_START67, FLT_ZERO39);
+                        let gs = if rb_float_type_p(gs_v) { rfloat_value(gs_v) } else { 0.0 };
+                        let gd = gc_total_time_ms67() - gs;
+                        if gd > 0.0 { gd } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    let dbr = rb_hash_lookup2(frame, SYM_NOTIF_DB_MS39, FLT_ZERO39);
+                    let qc = rb_hash_lookup2(frame, SYM_NOTIF_QUERIES39, long2fix(0));
+                    let rv = rb_hash_lookup2(frame, SYM_RENDERED_VIEW67, QFALSE);
+                    let vr = if rtest(rv) {
+                        Some(rb_hash_lookup2(frame, SYM_VIEW_MS67, FLT_ZERO39))
+                    } else {
+                        None
+                    };
+                    (cpu, gc, dbr, qc, vr)
+                } else {
+                    (0.0, 0.0, FLT_ZERO39, long2fix(0), None)
+                };
+
+                let payload = rb_hash_new_capa(6);
+                rb_hash_aset(payload, SYM_CONTROLLER67, controller);
+                rb_hash_aset(payload, SYM_ACTION67, action);
+                rb_hash_aset(payload, SYM_DB_RUNTIME67, db_rt);
+                rb_hash_aset(payload, SYM_QUERIES_COUNT67, q_cnt);
+                if let Some(vr) = view_rt_opt {
+                    rb_hash_aset(payload, SYM_VIEW_RUNTIME67, vr);
+                }
+                if !nil_p(controller_obj) {
+                    let st = rb_funcallv(controller_obj, ID_STATUS67, 0, ptr::null());
+                    rb_hash_aset(payload, SYM_STATUS67, st);
+                    if rb_obj_respond_to(controller_obj, ID_APPEND_INFO_TO_PAYLOAD67, 1) != 0 {
+                        rb_funcallv(controller_obj, ID_APPEND_INFO_TO_PAYLOAD67, 1, &payload);
+                    }
+                }
+                let prev_cpu = rb_thread_local_aref(th, ID_TH_EVT_CPU39);
+                let prev_gc = rb_thread_local_aref(th, ID_TH_EVT_GC39);
+                rb_thread_local_aset(th, ID_TH_EVT_CPU39, rb_float_new(cpu_ms));
+                rb_thread_local_aset(th, ID_TH_EVT_GC39, rb_float_new(gc_ms));
+                let mut ctx = ProcActionPublishCtx67 {
+                    th,
+                    self_val,
+                    started_v,
+                    finish_v,
+                    payload,
+                    prev_cpu,
+                    prev_gc,
+                };
+                return rb_ensure(
+                    proc_action_publish_body67,
+                    &mut ctx as *mut ProcActionPublishCtx67 as VALUE,
+                    proc_action_publish_ensure67,
+                    &mut ctx as *mut ProcActionPublishCtx67 as VALUE,
+                );
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_NOTIF_PROC_ACT67, self_val, argc, argv)
+}
+
+// --- W67-4: ActionDispatch::MimeNegotiation fastpaths ---
+static mut UM_ORIG_MIME_VARY67: VALUE = QNIL;
+static mut UM_ORIG_MIME_ACCEPTED67: VALUE = QNIL;
+static mut UM_ORIG_MIME_FORMAT_NAME67: VALUE = QNIL;
+static mut FSTR_HTML67: VALUE = QNIL;
+static mut FSTR_JSON67: VALUE = QNIL;
+static mut FSTR_JS67: VALUE = QNIL;
+static mut FSTR_STAR_STAR67: VALUE = QNIL;
+static mut FSTR_TURBO_STREAM67: VALUE = QNIL;
+
+#[inline]
+fn is_ruby_ascii_space67(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn is_ruby_strip_space67(b: u8) -> bool {
+    b == 0 || is_ruby_ascii_space67(b)
+}
+
+#[inline]
+fn trim_ruby_ascii67(b: &[u8]) -> &[u8] {
+    let mut s = 0;
+    let mut e = b.len();
+    while s < e && is_ruby_strip_space67(b[s]) {
+        s += 1;
+    }
+    while e > s && is_ruby_strip_space67(b[e - 1]) {
+        e -= 1;
+    }
+    &b[s..e]
+}
+
+#[inline]
+fn contains_xmlhttprequest_ci67(hay: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"xmlhttprequest";
+    if hay.len() < NEEDLE.len() {
+        return false;
+    }
+    let last = hay.len() - NEEDLE.len();
+    for i in 0..=last {
+        if hay[i].to_ascii_lowercase() == b'x' {
+            let mut ok = true;
+            for j in 1..NEEDLE.len() {
+                if hay[i + j].to_ascii_lowercase() != NEEDLE[j] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Exact match for Ruby `/,\s*\*\/\*|\*\/\*\s*,/`.
+#[inline]
+fn has_browser_like_wildcard67(b: &[u8]) -> bool {
+    if b.len() < 4 {
+        return false;
+    }
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if b[i] == b'*' && b[i + 1] == b'/' && b[i + 2] == b'*' {
+            // Check preceding `,\s*`
+            let mut l = i;
+            while l > 0 && is_ruby_ascii_space67(b[l - 1]) {
+                l -= 1;
+            }
+            if l > 0 && b[l - 1] == b',' {
+                return true;
+            }
+            // Check following `\s*,`
+            let mut r = i + 3;
+            while r < b.len() && is_ruby_ascii_space67(b[r]) {
+                r += 1;
+            }
+            if r < b.len() && b[r] == b',' {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[inline]
+fn should_apply_vary_bytes67(accept: &[u8], xhr: &[u8], ct: &[u8]) -> bool {
+    let accept_present = !trim_ruby_ascii67(accept).is_empty();
+    let is_xhr = contains_xmlhttprequest_ci67(xhr);
+    if is_xhr && (accept_present || !ct.is_empty()) {
+        return true;
+    }
+    accept_present && !has_browser_like_wildcard67(accept)
+}
+
+unsafe extern "C" fn rubun_mime_should_vary67(
+    self_val: VALUE,
+    accept: VALUE,
+    xhr: VALUE,
+    ct: VALUE,
+    format_param: VALUE,
+) -> VALUE {
+    if rtest(format_param) {
+        return QFALSE;
+    }
+    if exact_str_p(accept) && exact_str_p(xhr) && exact_str_p(ct) {
+        let ab = std::slice::from_raw_parts(rstring_ptr(accept), rstring_len(accept) as usize);
+        let xb = std::slice::from_raw_parts(rstring_ptr(xhr), rstring_len(xhr) as usize);
+        let cb = std::slice::from_raw_parts(rstring_ptr(ct), rstring_len(ct) as usize);
+        if valid_utf8_or_ascii_str44(accept)
+            && valid_utf8_or_ascii_str44(xhr)
+            && valid_utf8_or_ascii_str44(ct)
+        {
+            return if should_apply_vary_bytes67(ab, xb, cb) { QTRUE } else { QFALSE };
+        }
+    }
+    call_orig_um4(UM_ORIG_MIME_VARY67, self_val, accept, xhr, ct, format_param)
+}
+
+unsafe extern "C" fn rubun_mime_accepted_formats67(self_val: VALUE, accept: VALUE) -> VALUE {
+    if exact_str_p(accept) && valid_utf8_or_ascii_str44(accept) {
+        let ab = std::slice::from_raw_parts(rstring_ptr(accept), rstring_len(accept) as usize);
+        let t = trim_ruby_ascii67(ab);
+        if t.is_empty() || has_browser_like_wildcard67(t) {
+            return rb_ary_new_from_values(1, &FSTR_HTML67);
+        }
+        if t == b"*/*" {
+            return rb_ary_new_from_values(1, &FSTR_STAR_STAR67);
+        }
+        if t == b"text/html" {
+            return rb_ary_new_from_values(1, &FSTR_HTML67);
+        }
+        if t == b"application/json" {
+            return rb_ary_new_from_values(1, &FSTR_JSON67);
+        }
+        if t == b"text/vnd.turbo-stream.html" {
+            return rb_ary_new_from_values(1, &FSTR_TURBO_STREAM67);
+        }
+    }
+    call_orig_um1(UM_ORIG_MIME_ACCEPTED67, self_val, accept)
+}
+
+unsafe extern "C" fn rubun_mime_format_name67(
+    self_val: VALUE,
+    ext: VALUE,
+    accept: VALUE,
+    xhr: VALUE,
+    ct: VALUE,
+) -> VALUE {
+    if exact_str_p(ext) && exact_str_p(accept) && exact_str_p(xhr) && exact_str_p(ct) {
+        if rstring_len(ext) > 0 {
+            return ext;
+        }
+        if valid_utf8_or_ascii_str44(accept)
+            && valid_utf8_or_ascii_str44(xhr)
+            && valid_utf8_or_ascii_str44(ct)
+        {
+            let ab = std::slice::from_raw_parts(rstring_ptr(accept), rstring_len(accept) as usize);
+            let xb = std::slice::from_raw_parts(rstring_ptr(xhr), rstring_len(xhr) as usize);
+            let cb = std::slice::from_raw_parts(rstring_ptr(ct), rstring_len(ct) as usize);
+            let is_xhr = contains_xmlhttprequest_ci67(xb);
+            let vary = should_apply_vary_bytes67(ab, xb, cb);
+            if !vary {
+                return if is_xhr { FSTR_JS67 } else { FSTR_HTML67 };
+            }
+            let at = trim_ruby_ascii67(ab);
+            let pref = if at.is_empty() { trim_ruby_ascii67(cb) } else { at };
+            if pref == b"*/*" {
+                return if is_xhr { FSTR_JS67 } else { FSTR_HTML67 };
+            }
+            if pref == b"text/html" {
+                return FSTR_HTML67;
+            }
+            if pref == b"application/json" {
+                return FSTR_JSON67;
+            }
+            if pref == b"text/vnd.turbo-stream.html" {
+                return FSTR_TURBO_STREAM67;
+            }
+        }
+    }
+    call_orig_um4(UM_ORIG_MIME_FORMAT_NAME67, self_val, ext, accept, xhr, ct)
+}
+
+// --- W67-6: Generic String#sub(regexp, rep) anchored-literal-prefix miss fastpath ---
+static mut UM_ORIG_STR_SUB67: VALUE = QNIL;
+
+#[derive(Clone, Copy)]
+struct AnchoredPrefix67 {
+    len: u8,
+    ci: bool,
+    bytes: [u8; 24],
+}
+
+impl AnchoredPrefix67 {
+    const EMPTY: Self = Self { len: 0, ci: false, bytes: [0; 24] };
+}
+
+static SUB_PREFIX_L2_67: std::sync::Mutex<Option<HashMap<VALUE, Option<AnchoredPrefix67>>>> =
+    std::sync::Mutex::new(None);
+
+thread_local! {
+    // 64-slot direct-mapped lock-free L1 cache: (pat_value, state [0=empty,1=none,2=some], prefix)
+    static SUB_PREFIX_L1_67: std::cell::RefCell<[(VALUE, u8, AnchoredPrefix67); 64]> =
+        std::cell::RefCell::new([(0, 0, AnchoredPrefix67::EMPTY); 64]);
+}
+
+/// Parses a guaranteed `\A<literal prefix>` from a Ruby regexp source.
+/// Conservatively returns `None` on `/x` (EXTENDED), top-level `|`, optional quantifiers,
+/// or non-ASCII patterns — guaranteeing zero false negatives.
+fn parse_anchored_prefix67(src: &[u8], opts: i64) -> Option<AnchoredPrefix67> {
+    // Bail on EXTENDED (/x = 4)
+    if (opts & 4) != 0 || src.len() < 4 || src[0] != b'\\' || src[1] != b'A' {
+        return None;
+    }
+    let ci = (opts & 1) != 0;
+    // Pass 1: verify no top-level `|` alternation at paren depth 0 outside `[...]`.
+    let mut depth: i32 = 0;
+    let mut in_class = false;
+    let mut i = 2usize;
+    while i < src.len() {
+        let c = src[i];
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'[' => in_class = true,
+            b'(' => depth += 1,
+            b')' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            b'|' if depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    // Pass 2: optionally unwrap one leading capturing/non-capturing group right after `\A`
+    // ONLY if that group has no `|` at depth 1 and is not followed by `?`/`*`/`{` after its `)`.
+    let mut pos = 2usize;
+    if pos < src.len() && src[pos] == b'(' {
+        let mut gstart = pos + 1;
+        if gstart + 1 < src.len() && src[gstart] == b'?' {
+            if src[gstart + 1] == b':' {
+                gstart += 2;
+            } else {
+                // Lookahead / inline flags / named group etc. -> don't unwrap
+                return None;
+            }
+        }
+        // Find matching ')' and ensure no '|' at group depth 1
+        let mut d = 1i32;
+        let mut ic = false;
+        let mut k = gstart;
+        let mut close_idx = None;
+        while k < src.len() {
+            let c = src[k];
+            if c == b'\\' {
+                k += 2;
+                continue;
+            }
+            if ic {
+                if c == b']' {
+                    ic = false;
+                }
+                k += 1;
+                continue;
+            }
+            match c {
+                b'[' => ic = true,
+                b'(' => d += 1,
+                b')' => {
+                    d -= 1;
+                    if d == 0 {
+                        close_idx = Some(k);
+                        break;
+                    }
+                }
+                b'|' if d == 1 => return None,
+                _ => {}
+            }
+            k += 1;
+        }
+        if let Some(ci_pos) = close_idx {
+            let next_after = src.get(ci_pos + 1).copied();
+            if matches!(next_after, Some(b'?') | Some(b'*') | Some(b'{')) {
+                return None;
+            }
+            pos = gstart;
+        } else {
+            return None;
+        }
+    }
+
+    // Extract required ASCII literal bytes starting at `pos`
+    let mut out = [0u8; 24];
+    let mut len = 0usize;
+    while pos < src.len() && len < 24 {
+        let c = src[pos];
+        if c >= 0x80 {
+            break;
+        }
+        if c == b'\\' {
+            if pos + 1 >= src.len() {
+                break;
+            }
+            let esc = src[pos + 1];
+            // Safe escaped literal punctuation only (excludes \d \w \s \b \A \z \x \u \p etc.)
+            let is_safe_punct = matches!(
+                esc,
+                b'/' | b'.' | b'-' | b'_' | b':' | b';' | b',' | b'=' | b'!' | b'@'
+                    | b'#' | b'$' | b'%' | b'&' | b'~' | b'\'' | b'"' | b'`' | b'+'
+                    | b'*' | b'?' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|'
+                    | b'^' | b'\\'
+            );
+            if !is_safe_punct {
+                break;
+            }
+            let next_pos = pos + 2;
+            if matches!(src.get(next_pos).copied(), Some(b'?') | Some(b'*') | Some(b'{')) {
+                break;
+            }
+            out[len] = if ci { esc.to_ascii_lowercase() } else { esc };
+            len += 1;
+            pos = next_pos;
+            continue;
+        }
+        if matches!(
+            c,
+            b'[' | b']' | b'(' | b')' | b'|' | b'*' | b'+' | b'?' | b'{' | b'}' | b'.' | b'^' | b'$'
+        ) {
+            break;
+        }
+        let next_pos = pos + 1;
+        if matches!(src.get(next_pos).copied(), Some(b'?') | Some(b'*') | Some(b'{')) {
+            break;
+        }
+        out[len] = if ci { c.to_ascii_lowercase() } else { c };
+        len += 1;
+        pos = next_pos;
+    }
+    if len < 2 {
+        return None;
+    }
+    Some(AnchoredPrefix67 { len: len as u8, ci, bytes: out })
+}
+
+#[inline]
+unsafe fn lookup_sub_prefix67(pat: VALUE) -> Option<AnchoredPrefix67> {
+    let slot = (((pat as usize) >> 4) ^ ((pat as usize) >> 12)) & 63;
+    let l1_hit = SUB_PREFIX_L1_67.with(|c| {
+        let tbl = c.borrow();
+        let (k, st, pref) = tbl[slot];
+        if k == pat && st != 0 {
+            Some(if st == 2 { Some(pref) } else { None })
+        } else {
+            None
+        }
+    });
+    if let Some(res) = l1_hit {
+        return res;
+    }
+    if let Ok(guard) = SUB_PREFIX_L2_67.lock() {
+        if let Some(map) = guard.as_ref() {
+            if let Some(&cached) = map.get(&pat) {
+                SUB_PREFIX_L1_67.with(|c| {
+                    let mut tbl = c.borrow_mut();
+                    tbl[slot] = match cached {
+                        Some(p) => (pat, 2, p),
+                        None => (pat, 1, AnchoredPrefix67::EMPTY),
+                    };
+                });
+                return cached;
+            }
+        }
+    }
+    if ID_RE_SOURCE32 == 0 {
+        ID_RE_SOURCE32 = rb_intern(c"source".as_ptr());
+        ID_RE_OPTIONS32 = rb_intern(c"options".as_ptr());
+    }
+    let src = rb_funcallv(pat, ID_RE_SOURCE32, 0, ptr::null());
+    let opts = rb_funcallv(pat, ID_RE_OPTIONS32, 0, ptr::null());
+    let parsed = if exact_str_p(src) && fixnum_p(opts) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(src), rstring_len(src) as usize);
+        parse_anchored_prefix67(sb, fix2long(opts))
+    } else {
+        None
+    };
+    if let Ok(mut guard) = SUB_PREFIX_L2_67.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() < 256 && !map.contains_key(&pat) {
+            rubun_gc_pin(pat);
+            map.insert(pat, parsed);
+            SUB_PREFIX_L1_67.with(|c| {
+                let mut tbl = c.borrow_mut();
+                tbl[slot] = match parsed {
+                    Some(p) => (pat, 2, p),
+                    None => (pat, 1, AnchoredPrefix67::EMPTY),
+                };
+            });
+        }
+    }
+    parsed
+}
+
+unsafe extern "C" fn rubun_str_sub67(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if exact_str_p(self_val) && rb_keyword_given_p() == 0 {
+        let valid_shape = (argc == 2
+            && (exact_str_p(*argv.add(1)) || exact_hash_p(*argv.add(1))))
+            || (argc == 1 && rb_block_given_p() != 0);
+        if valid_shape {
+            let pat = *argv;
+            if !special_const_p(pat) && rb_type_p(pat, RUBY_T_REGEXP) && obj_frozen(pat) {
+                if let Some(pref) = lookup_sub_prefix67(pat) {
+                    if valid_utf8_or_ascii_str44(self_val) {
+                        let slen = rstring_len(self_val) as usize;
+                        let plen = pref.len as usize;
+                        let matches_prefix = if slen < plen {
+                            false
+                        } else {
+                            let sb = std::slice::from_raw_parts(rstring_ptr(self_val), slen);
+                            if !pref.ci {
+                                sb[..plen] == pref.bytes[..plen]
+                            } else {
+                                sb[..plen]
+                                    .iter()
+                                    .zip(&pref.bytes[..plen])
+                                    .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+                            }
+                        };
+                        if !matches_prefix {
+                            rb_backref_set(QNIL);
+                            return rb_str_dup(self_val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_orig_um_kw(UM_ORIG_STR_SUB67, self_val, argc, argv)
+}
+
+unsafe fn install_wave67_fastpaths() {
+    if SYM_BINDS67 == QNIL {
+        SYM_BINDS67 = id2sym(rb_intern(c"binds".as_ptr()));
+        ID_TIME_AT67 = rb_intern(c"at".as_ptr());
+        ID_GC_TOTAL_TIME67 = rb_intern(c"total_time".as_ptr());
+        IV_PROCESS_LISTENING67 = rb_intern(c"@process_listening".as_ptr());
+        ID_TH_RENDER_DEPTH67 = rb_intern(c"active_support_render_depth".as_ptr());
+        ID_TH_RENDER_COLL_DEPTHS67 = rb_intern(c"active_support_render_collection_depths".as_ptr());
+        ID_TH_RENDER_COLL_COUNTS67 = rb_intern(c"active_support_render_collection_counts".as_ptr());
+        ID_STATUS67 = rb_intern(c"status".as_ptr());
+        ID_APPEND_INFO_TO_PAYLOAD67 = rb_intern(c"append_info_to_payload".as_ptr());
+        SYM_CONTROLLER67 = id2sym(rb_intern(c"controller".as_ptr()));
+        SYM_ACTION67 = id2sym(rb_intern(c"action".as_ptr()));
+        SYM_ROUTE_PATTERN67 = id2sym(rb_intern(c"route_pattern".as_ptr()));
+        SYM_VIEW_MS67 = id2sym(rb_intern(c"view_ms".as_ptr()));
+        SYM_RENDERED_VIEW67 = id2sym(rb_intern(c"rendered_view".as_ptr()));
+        SYM_CPU_START67 = id2sym(rb_intern(c"cpu_start".as_ptr()));
+        SYM_GC_START67 = id2sym(rb_intern(c"gc_start".as_ptr()));
+        SYM_DB_RUNTIME67 = id2sym(rb_intern(c"db_runtime".as_ptr()));
+        SYM_QUERIES_COUNT67 = id2sym(rb_intern(c"queries_count".as_ptr()));
+        SYM_VIEW_RUNTIME67 = id2sym(rb_intern(c"view_runtime".as_ptr()));
+        SYM_STATUS67 = id2sym(rb_intern(c"status".as_ptr()));
+        FSTR_START_PROC67 = rb_str_new_frozen(rb_utf8_str_new(
+            c"start_processing.action_controller".as_ptr(),
+            34,
+        ));
+        rubun_gc_pin(FSTR_START_PROC67);
+        FSTR_PROC_ACTION67 = rb_str_new_frozen(rb_utf8_str_new(
+            c"process_action.action_controller".as_ptr(),
+            32,
+        ));
+        rubun_gc_pin(FSTR_PROC_ACTION67);
+        FSTR_HTML67 = rb_str_new_frozen(rb_utf8_str_new(c"html".as_ptr(), 4));
+        rubun_gc_pin(FSTR_HTML67);
+        FSTR_JSON67 = rb_str_new_frozen(rb_utf8_str_new(c"json".as_ptr(), 4));
+        rubun_gc_pin(FSTR_JSON67);
+        FSTR_JS67 = rb_str_new_frozen(rb_utf8_str_new(c"js".as_ptr(), 2));
+        rubun_gc_pin(FSTR_JS67);
+        FSTR_STAR_STAR67 = rb_str_new_frozen(rb_utf8_str_new(c"*/*".as_ptr(), 3));
+        rubun_gc_pin(FSTR_STAR_STAR67);
+        FSTR_TURBO_STREAM67 = rb_str_new_frozen(rb_utf8_str_new(c"turbo_stream".as_ptr(), 12));
+        rubun_gc_pin(FSTR_TURBO_STREAM67);
+        let id_gc = rb_intern(c"GC".as_ptr());
+        if const_ready(rb_cObject, id_gc) {
+            M_GC67 = rb_const_get_at(rb_cObject, id_gc);
+            rubun_gc_pin(M_GC67);
+            GC_HAS_TOTAL_TIME67 = rb_obj_respond_to(M_GC67, ID_GC_TOTAL_TIME67, 0) != 0;
+        }
+    }
+
+    // W67-1: ActiveSupport::Notifications direct Event dispatch, LazySqlPublishWrapper bypass,
+    // and start_processing / process_action native C hooks
+    if !fast_skipped("w67_notif")
+        && !fast_skipped("w32_notif")
+        && !nil_p(M_AS_NOTIF32)
+        && !nil_p(C_NOTIF_SUB39)
+        && !nil_p(C_NOTIF_EVENT39)
+    {
+        if stock_method(C_NOTIF_SUB39, ID_NOTIFY40, b"active_support_core_ext.rb")
+            || stock_method(C_NOTIF_SUB39, ID_NOTIFY40, b"active_support_notifications.rb")
+            || rb_ivar_defined(M_AS_NOTIF32, rb_intern(c"@__rubun_test_notif_stock".as_ptr())) != 0
+        {
+            NOTIF_DIRECT_DISPATCH_OK67 = true;
+            rubun_aot_id_add(ID_NOTIFY40);
+            rubun_aot_id_add(ID_TIME_AT67);
+            NOTIF_NOTIFY_EPOCH67 = rubun_epoch_for_id(ID_NOTIFY40);
+            NOTIF_TIME_AT_EPOCH67 = rubun_epoch_for_id(ID_TIME_AT67);
+        }
+        let id_lspw = rb_intern(c"LazySqlPublishWrapper".as_ptr());
+        if nil_p(UM_ORIG_LSPW_PUBLISH67) && const_ready(M_AS_NOTIF32, id_lspw) {
+            let m_lspw = rb_const_get_at(M_AS_NOTIF32, id_lspw);
+            let id_pub = rb_intern(c"publish".as_ptr());
+            if rb_type_p(m_lspw, RUBY_T_MODULE)
+                && stock_method(m_lspw, id_pub, b"active_support_core_ext.rb")
+            {
+                install_own_hook_fast(
+                    m_lspw,
+                    m_lspw,
+                    false,
+                    false,
+                    b"publish\0",
+                    rubun_notif_publish_lspw67 as *const c_void,
+                    4,
+                    ptr::addr_of_mut!(UM_ORIG_LSPW_PUBLISH67),
+                );
+            }
+        }
+        let sc_notif = rb_singleton_class(M_AS_NOTIF32);
+        let id_sp = rb_intern(c"start_processing".as_ptr());
+        if nil_p(UM_ORIG_NOTIF_START_PROC67)
+            && stock_method(sc_notif, id_sp, b"active_support_core_ext.rb")
+        {
+            install_own_hook(
+                sc_notif,
+                M_AS_NOTIF32,
+                true,
+                false,
+                b"start_processing\0",
+                rubun_notif_start_processing67 as *const c_void,
+                -1,
+                ptr::addr_of_mut!(UM_ORIG_NOTIF_START_PROC67),
+            );
+        }
+        let id_pa = rb_intern(c"process_action".as_ptr());
+        if nil_p(UM_ORIG_NOTIF_PROC_ACT67)
+            && stock_method(sc_notif, id_pa, b"active_support_core_ext.rb")
+        {
+            install_own_hook(
+                sc_notif,
+                M_AS_NOTIF32,
+                true,
+                false,
+                b"process_action\0",
+                rubun_notif_process_action67 as *const c_void,
+                -1,
+                ptr::addr_of_mut!(UM_ORIG_NOTIF_PROC_ACT67),
+            );
+        }
+    }
+
+    // W67-4: ActionDispatch::MimeNegotiation fastpaths
+    if !fast_skipped("w67_mime") {
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            let id_mn = rb_intern(c"MimeNegotiation".as_ptr());
+            if const_ready(m_ad, id_mn) {
+                let m_mn = rb_const_get_at(m_ad, id_mn);
+                if rb_type_p(m_mn, RUBY_T_MODULE) {
+                    let sc_mn = rb_singleton_class(m_mn);
+                    let id_sv = rb_intern(c"should_apply_vary_header?".as_ptr());
+                    if nil_p(UM_ORIG_MIME_VARY67)
+                        && stock_method(sc_mn, id_sv, b"mime_negotiation.rb")
+                    {
+                        install_own_hook_fast(
+                            sc_mn,
+                            m_mn,
+                            true,
+                            false,
+                            b"should_apply_vary_header?\0",
+                            rubun_mime_should_vary67 as *const c_void,
+                            4,
+                            ptr::addr_of_mut!(UM_ORIG_MIME_VARY67),
+                        );
+                    }
+                    let id_af = rb_intern(c"accepted_formats".as_ptr());
+                    if nil_p(UM_ORIG_MIME_ACCEPTED67)
+                        && stock_method(sc_mn, id_af, b"mime_negotiation.rb")
+                    {
+                        install_own_hook_fast(
+                            sc_mn,
+                            m_mn,
+                            true,
+                            false,
+                            b"accepted_formats\0",
+                            rubun_mime_accepted_formats67 as *const c_void,
+                            1,
+                            ptr::addr_of_mut!(UM_ORIG_MIME_ACCEPTED67),
+                        );
+                    }
+                    let id_fn = rb_intern(c"format_name".as_ptr());
+                    if nil_p(UM_ORIG_MIME_FORMAT_NAME67)
+                        && stock_method(sc_mn, id_fn, b"mime_negotiation.rb")
+                    {
+                        install_own_hook_fast(
+                            sc_mn,
+                            m_mn,
+                            true,
+                            false,
+                            b"format_name\0",
+                            rubun_mime_format_name67 as *const c_void,
+                            4,
+                            ptr::addr_of_mut!(UM_ORIG_MIME_FORMAT_NAME67),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // W67-6: Generic String#sub anchored-prefix miss fastpath (stock C builtin String#sub only)
+    if !fast_skipped("w67_str_sub") && nil_p(UM_ORIG_STR_SUB67) {
+        let id_sub = rb_intern(c"sub".as_ptr());
+        if rb_method_boundp(rb_cString, id_sub, 0) != 0 {
+            let sym = id2sym(id_sub);
+            let um = rb_funcallv(rb_cString, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+            if !nil_p(um) && nil_p(crate::patch_rt::rubun_raw_source_location(um)) {
+                install_own_hook(
+                    rb_cString,
+                    rb_cString,
+                    false,
+                    false,
+                    b"sub\0",
+                    rubun_str_sub67 as *const c_void,
+                    -1,
+                    ptr::addr_of_mut!(UM_ORIG_STR_SUB67),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_w67 {
+    use super::*;
+
+    #[test]
+    fn test_parse_anchored_prefix67() {
+        let p = parse_anchored_prefix67(br"\A\/admin\/items(?=\/|\z)", 0).unwrap();
+        assert_eq!(&p.bytes[..p.len as usize], b"/admin/items");
+        assert!(!p.ci);
+
+        let p2 = parse_anchored_prefix67(br"\A(\/items\/[^\/]+)\/details\z", 0).unwrap();
+        assert_eq!(&p2.bytes[..p2.len as usize], b"/items/");
+
+        let p3 = parse_anchored_prefix67(br"\A(?:\/alpha\/beta)\z", 1).unwrap();
+        assert_eq!(&p3.bytes[..p3.len as usize], b"/alpha/beta");
+        assert!(p3.ci);
+
+        // Must reject top-level alternation, optional quantifiers, /x, non-\A, group alternation
+        assert!(parse_anchored_prefix67(br"\Afoo|bar", 0).is_none());
+        assert!(parse_anchored_prefix67(br"\A(\/foo|\/bar)\/baz", 0).is_none());
+        assert!(parse_anchored_prefix67(br"\A(\/foo)?\/bar", 0).is_none());
+        assert!(parse_anchored_prefix67(br"\Aa?b", 0).is_none());
+        assert!(parse_anchored_prefix67(br"\A\/foo", 4).is_none()); // EXTENDED
+        assert!(parse_anchored_prefix67(br"\/foo", 0).is_none());
+        // Optional char at end of prefix trims that last char
+        let p4 = parse_anchored_prefix67(br"\A\/ab?c", 0).unwrap();
+        assert_eq!(&p4.bytes[..p4.len as usize], b"/a");
+    }
+
+    #[test]
+    fn test_mime_helpers67() {
+        assert!(should_apply_vary_bytes67(b"*/*", b"", b""));
+        assert!(should_apply_vary_bytes67(b"application/json", b"", b""));
+        assert!(!should_apply_vary_bytes67(b"", b"", b""));
+        assert!(!should_apply_vary_bytes67(b"text/html,application/xhtml+xml,*/*;q=0.8", b"", b""));
+        assert!(!should_apply_vary_bytes67(b"*/* , text/html", b"", b""));
+        assert!(should_apply_vary_bytes67(b"text/html,*/*", b"XMLHttpRequest", b""));
+        assert!(should_apply_vary_bytes67(b"", b"xmlhttprequest", b"application/json"));
+        assert!(!should_apply_vary_bytes67(b"", b"xmlhttprequest", b""));
     }
 }
