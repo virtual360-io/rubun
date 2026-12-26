@@ -6551,6 +6551,427 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W63 subprocess exited 0 (#{w63_sub})")
   assert_true(w63_sub.strip.start_with?("OK:"), "W63 checks passed (got: #{w63_sub.strip})")
+
+  # ── Wave 64: xreq qcache finalize tracking, ActiveSupport/AR/Db v64 C hooks, ewi.to_a, squish.length ──
+  w64_src = File.join(tmp, "w64_aot.rb")
+  w64_bundle = File.join(tmp, "w64_aot.bundle")
+  File.write(w64_src, <<~'RUBY')
+    module W64Aot
+      def self.ewi_to_a_bare(arr)
+        arr.each_with_index.to_a
+      end
+
+      def self.squish_len_sum(items)
+        total = 0
+        items.each { |s| total += s.squish.length }
+        total
+      end
+
+      def self.squish_sz_sum(items)
+        total = 0
+        items.each { |s| total += s.squish.size }
+        total
+      end
+    end
+  RUBY
+  w64_build = `#{COMPILER} compile --patch-bundle -j 2 --split-parts 2 -o #{w64_bundle} #{w64_src} 2>&1`
+  assert_eq(0, $?.exitstatus, "W64 patch-bundle compiled cleanly: #{w64_build}")
+
+  w64_sub = IO.popen({ "W64_SRC" => w64_src, "W64_BUNDLE" => w64_bundle }, [RbConfig.ruby, "-e", "eval(STDIN.read)"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "date"
+      require "bigdecimal"
+      require "time"
+      require ENV["W64_SRC"]
+
+      module Rails
+        class AppPath; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_core_ext.rb", 1)
+      class String
+        def squish
+          dup.squish!
+        end
+        def squish!
+          gsub!(/\A[[:space:]]+/, "")
+          gsub!(/[[:space:]]+\z/, "")
+          gsub!(/[[:space:]]+/, " ")
+          self
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_time_parsing.rb", 1)
+      module ActiveSupport
+        @default_zone = "UTC"
+        RH_TOKEN_INTERN_CAP = 128
+        RH_PURE_MEMO_CAP = 64
+        RH_PURE_MEMO_MAX_ARG_BYTES = 1024
+
+        def self.utc_zone_name?
+          @default_zone == "UTC"
+        end
+        def self.blank?(v)
+          v.nil? || (v.is_a?(String) && v.strip.empty?)
+        end
+        def self.present?(v)
+          !blank?(v)
+        end
+        def self.parse_db_time(s)
+          Time.utc(2026, 4, 1, 12, 34, 56)
+        end
+        def self.present_db(t)
+          t
+        end
+        def self._raw_db_time_to_iso8601(raw, digits = 0)
+          @fb_iso = (@fb_iso || 0) + 1
+          return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+          t = raw.is_a?(Time) ? present_db(raw) : parse_db_time(raw.to_s)
+          digits.to_i > 0 ? t.iso8601(digits.to_i) : t.iso8601
+        end
+        def self._raw_db_time_to_json(raw)
+          @fb_json = (@fb_json || 0) + 1
+          return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+          t = raw.is_a?(Time) ? present_db(raw) : parse_db_time(raw.to_s)
+          t.xmlschema(3)
+        end
+        def self._raw_db_time_utc_iso8601(raw, digits = 0)
+          @fb_utc_iso = (@fb_utc_iso || 0) + 1
+          return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+          t = raw.is_a?(Time) ? raw.getutc : parse_db_time(raw.to_s).getutc
+          digits.to_i > 0 ? t.iso8601(digits.to_i) : t.iso8601
+        end
+        def self._rh_split_normalized_uniq(text, sep = ",")
+          @fb_split = (@fb_split || 0) + 1
+          text.to_s.split(sep).map { |x| x.strip.downcase }.reject { |x| blank?(x) }.uniq
+        end
+        def self._rh_first_present_line(text, stripped = true)
+          @fb_fpl = (@fb_fpl || 0) + 1
+          text.to_s.each_line do |l|
+            st = l.strip
+            return stripped ? st : l if present?(st)
+          end
+          nil
+        end
+        def self._rh_scan_prefiltered(text, re, exact_lit, ci_re, full_match)
+          @fb_scan = (@fb_scan || 0) + 1
+          s = text.to_s
+          return [] if s.empty?
+          return [] if exact_lit && !s.include?(exact_lit)
+          return [] if ci_re && !ci_re.match?(s)
+          return s.scan(re) unless full_match
+          out = []
+          pos = 0
+          while (m = re.match(s, pos))
+            out << m[0]
+            nxt = m.end(0)
+            pos = nxt > pos ? nxt : (pos + 1)
+          end
+          out
+        end
+        def self._rh_pure_memo_lookup_key(tag, args)
+          @fb_pmk = (@fb_pmk || 0) + 1
+          return nil if args.length > 64
+          [tag, *args]
+        end
+        def self._rh_pure_memo_store(memo, key, val)
+          @fb_pms = (@fb_pms || 0) + 1
+          return val if memo.size >= RH_PURE_MEMO_CAP
+          memo[key.freeze] = val.is_a?(Array) ? val.dup.freeze : val
+          val
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "db.rb", 1)
+      module Db
+        QC_CAPTURE_ROWS = 256
+        QC_MAX_ENTRIES = 128
+        QC_MAX_CACHED_ROWS = 4096
+        QC_MAX_TOTAL_BYTES = 1_048_576
+        @write_generation = 7
+        def self.write_generation
+          @write_generation.nil? ? 0 : @write_generation
+        end
+        def self.bump_write_gen!
+          @write_generation = write_generation + 1
+        end
+        def self.own_qcache
+          Fiber[:rh_qcache]
+        end
+        def self.qc_generation
+          gen = Fiber[:rh_qc_gen]
+          gen.nil? ? nil : gen[0]
+        end
+        def self.flush_statement_timing(_e); end
+        def self.release_statement(_e, _c = nil); nil; end
+        def self.finalize(entry)
+          @fb_fin = (@fb_fin || 0) + 1
+          nil
+        end
+        def self.dup_row_strings(row)
+          @fb_drs = (@fb_drs || 0) + 1
+          row.map { |v| v.is_a?(String) && !v.frozen? ? v.dup : v }
+        end
+        def self.row_approx_bytes(row)
+          @fb_rab = (@fb_rab || 0) + 1
+          64 + row.length * 8 + row.sum { |v| v.is_a?(String) ? 40 + v.bytesize : 0 }
+        end
+        class StmtHandle
+          attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
+                        :replay, :pos, :stepped, :stale, :live, :promoted,
+                        :read_ahead, :done, :closed, :step_t0
+          def initialize(stmt, cached, open, sql, replay = nil, pos = 0)
+            @stmt = stmt; @cached = cached; @open = open; @sql = sql; @replay = replay; @pos = pos
+          end
+        end
+      end
+      SRC
+
+      module SQLite3; end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/connection.rb", 1)
+      module ActiveRecord
+        class Base
+          def self.decode_plucked(_col, val)
+            val
+          end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
+      module ActiveRecord
+        class Base
+          RH_BATCH_PEERS_MAX = 512
+          RH_PEER_MISS = Object.new.freeze
+          def self._rh_peer_batch_lookup(rec, peers, assoc, key)
+            @fb_pbl = (@fb_pbl || 0) + 1
+            RH_PEER_MISS
+          end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+      module ActiveRecord
+        class Relation
+          def _cruby_decode_plucked_typed(target_model, attr_sym, col_type, raw)
+            val = target_model.decode_plucked(attr_sym, raw)
+            return nil if val.nil?
+            return val if col_type.nil?
+            case col_type
+            when :boolean
+              return val if val == true || val == false
+              return val != 0 if val.is_a?(Integer)
+              s = val.to_s.downcase
+              return false if s == "0" || s == "f" || s == "false" || s.empty?
+              true
+            when :datetime
+              val.is_a?(String) ? ActiveSupport.present_db(ActiveSupport.parse_db_time(val)) : val
+            when :date
+              val.is_a?(String) ? Date.iso8601(val[0, 10]) : val
+            when :decimal
+              !val.is_a?(BigDecimal) ? BigDecimal(val.to_s) : val
+            else
+              val
+            end
+          end
+
+          def _cruby_decode_positional_rows(rows, decoders, types, ncols)
+            @fb_pos = (@fb_pos || 0) + 1
+            rows
+          end
+          private :_cruby_decode_positional_rows
+        end
+      end
+      SRC
+
+      require ENV["W64_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+
+      # 1. W64-1: Db.finalize tracks Fiber[:rh_qcache_xreq_new] when xreq conn active
+      gen_tok = Object.new
+      Fiber[:rh_qcache] = {}
+      Fiber[:rh_qc_gen] = [gen_tok]
+      Fiber[:rh_qc_rows] = [0]
+      Fiber[:rh_qc_bytes] = [0]
+      Fiber[:rh_qcache_xreq_conn] = Object.new
+      Fiber[:rh_qcache_xreq_new] = nil
+      h1 = Db::StmtHandle.new(Object.new, false, {}, "SELECT 1")
+      h1.capture = { sql: "SELECT 1", gen: gen_tok, rows: [[1]], bytes: 72, eof: true }
+      Db.finalize(h1)
+      h2 = Db::StmtHandle.new(Object.new, false, {}, "SELECT 2")
+      h2.capture = { sql: "SELECT 2", gen: gen_tok, rows: [[2]], bytes: 72, eof: true }
+      Db.finalize(h2)
+      checks << [:w64_xreq_finalize_track,
+        Fiber[:rh_qcache].key?("SELECT 1") && Fiber[:rh_qcache].key?("SELECT 2") &&
+        Fiber[:rh_qcache_xreq_new] == ["SELECT 1", "SELECT 2"] &&
+        Fiber[:rh_qc_rows] == [2] && Fiber[:rh_qc_bytes] == [144] &&
+        Db.instance_variable_get(:@fb_fin).nil?]
+
+      # 2. W64-2: nil/empty fast-return + _raw_db_time_utc_iso8601 regardless of Time.zone
+      t_off = Time.new(2026, 4, 1, 9, 34, 56.789, "-03:00")
+      checks << [:w64_raw_time_nil_fast,
+        ActiveSupport._raw_db_time_to_iso8601(nil).nil? &&
+        ActiveSupport._raw_db_time_to_iso8601("").nil? &&
+        ActiveSupport._raw_db_time_to_json(nil).nil? &&
+        ActiveSupport._raw_db_time_to_json("").nil? &&
+        ActiveSupport._raw_db_time_utc_iso8601(nil).nil? &&
+        ActiveSupport._raw_db_time_utc_iso8601("").nil? &&
+        ActiveSupport.instance_variable_get(:@fb_iso).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_json).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_utc_iso).nil?]
+      ActiveSupport.instance_variable_set(:@default_zone, "America/Sao_Paulo")
+      checks << [:w64_raw_utc_iso_zone_indep,
+        ActiveSupport._raw_db_time_utc_iso8601("2026-04-01 12:34:56.789123", 3) == "2026-04-01T12:34:56.789Z" &&
+        ActiveSupport._raw_db_time_utc_iso8601("2026-04-01 12:34:56", 0) == "2026-04-01T12:34:56Z" &&
+        ActiveSupport._raw_db_time_utc_iso8601(t_off, 3) == "2026-04-01T12:34:56.789Z" &&
+        ActiveSupport._raw_db_time_utc_iso8601(t_off, 0) == "2026-04-01T12:34:56Z" &&
+        ActiveSupport.instance_variable_get(:@fb_utc_iso).nil?]
+      ActiveSupport.instance_variable_set(:@default_zone, "UTC")
+
+      # 3. W64-3: ActiveSupport v64 primitives
+      r_split1 = ActiveSupport._rh_split_normalized_uniq("  Foo, bar , FOO, ,  Baz  ")
+      GC.compact
+      r_split2 = ActiveSupport._rh_split_normalized_uniq("foo,BAR,baz")
+      checks << [:w64_split_norm_uniq,
+        r_split1 == ["foo", "bar", "baz"] &&
+        r_split2 == ["foo", "bar", "baz"] &&
+        r_split1[0].frozen? && r_split1[0].equal?(r_split2[0]) &&
+        ActiveSupport._rh_split_normalized_uniq("") == [] &&
+        ActiveSupport._rh_split_normalized_uniq(nil) == [] &&
+        ActiveSupport._rh_split_normalized_uniq("a; B ; a", ";") == ["a", "b"] &&
+        ActiveSupport.instance_variable_get(:@fb_split).nil?]
+      # Cap overflow + non-ASCII fallback
+      (0...160).each { |i| ActiveSupport._rh_split_normalized_uniq("tok#{i}") }
+      GC.compact
+      checks << [:w64_split_cap_and_utf8,
+        ActiveSupport._rh_split_normalized_uniq("A, a") == ["a"] &&
+        ActiveSupport._rh_split_normalized_uniq("ação, AÇÃO") == ["ação"] &&
+        ActiveSupport.instance_variable_get(:@fb_split) == 1]
+
+      checks << [:w64_first_present_line,
+        ActiveSupport._rh_first_present_line("\n  \t \n  hello world \nsecond") == "hello world" &&
+        ActiveSupport._rh_first_present_line("\n  \n  hello \n", false) == "  hello \n" &&
+        ActiveSupport._rh_first_present_line("   \n\t\r\n  ").nil? &&
+        ActiveSupport._rh_first_present_line(nil).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_fpl).nil?]
+
+      checks << [:w64_scan_prefiltered,
+        ActiveSupport._rh_scan_prefiltered("plain text no url", /https:\/\/example\.com\/\d+/i, "://", /example\.com/i, true) == [] &&
+        ActiveSupport._rh_scan_prefiltered("has :// but wrong host", /https:\/\/example\.com\/\d+/i, "://", /example\.com/i, true) == [] &&
+        ActiveSupport.instance_variable_get(:@fb_scan).nil? &&
+        ActiveSupport._rh_scan_prefiltered("see https://example.com/42 ok", /https:\/\/example\.com\/\d+/i, "://", /example\.com/i, true) == ["https://example.com/42"] &&
+        ActiveSupport.instance_variable_get(:@fb_scan) == 1]
+
+      memo = {}
+      mut_s = +"abc"
+      pk = ActiveSupport._rh_pure_memo_lookup_key(:tag1, [mut_s, nil])
+      val_arr = [1, 2]
+      ActiveSupport._rh_pure_memo_store(memo, pk, val_arr)
+      mut_s << "!"
+      val_arr << 3
+      pk_after = ActiveSupport._rh_pure_memo_lookup_key(:tag1, ["abc", nil])
+      checks << [:w64_pure_memo,
+        memo[pk_after] == [1, 2] &&
+        memo[pk_after].frozen? &&
+        ActiveSupport._rh_pure_memo_lookup_key(:t, [123]).nil? &&
+        ActiveSupport._rh_pure_memo_lookup_key(:t, ["x" * 2000]).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_pmk).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_pms).nil?]
+
+      # 4. W64-4: ActiveRecord::Base._rh_peer_batch_lookup C fastpath
+      peers = [Object.new, Object.new]
+      batches = {}.compare_by_identity
+      batches[peers] = { board: { 10 => :board_10, 20 => nil } }
+      Fiber[:__rh_peer_batches] = batches
+      Fiber[:__rh_peer_batches_wgen] = 7
+      checks << [:w64_peer_batch_hit,
+        ActiveRecord::Base._rh_peer_batch_lookup(peers[0], peers, :board, 10) == :board_10 &&
+        ActiveRecord::Base._rh_peer_batch_lookup(peers[0], peers, :board, 20).nil? &&
+        ActiveRecord::Base._rh_peer_batch_lookup(peers[0], peers, :board, 99).equal?(ActiveRecord::Base::RH_PEER_MISS) &&
+        ActiveRecord::Base._rh_peer_batch_lookup(peers[0], [peers[0]], :board, 10).equal?(ActiveRecord::Base::RH_PEER_MISS) &&
+        ActiveRecord::Base.instance_variable_get(:@fb_pbl).nil?]
+      Db.bump_write_gen!
+      checks << [:w64_peer_batch_wgen_inval,
+        ActiveRecord::Base._rh_peer_batch_lookup(peers[0], peers, :board, 10).equal?(ActiveRecord::Base::RH_PEER_MISS) &&
+        ActiveRecord::Base.instance_variable_get(:@fb_pbl) == 1]
+
+      # 5. W64-5: Db.dup_row_strings, Db.row_approx_bytes, Relation#_cruby_decode_positional_rows
+      s_mut = +"hello"
+      s_frz = "world".freeze
+      row = [1, s_mut, s_frz, nil]
+      duped = Db.dup_row_strings(row)
+      s_mut << "!"
+      checks << [:w64_db_rows,
+        duped == [1, "hello", "world", nil] && !duped[1].equal?(s_mut) && duped[2].equal?(s_frz) &&
+        Db.row_approx_bytes([1, "abc", "defg"]) == (64 + 24 + 43 + 44) &&
+        Db.instance_variable_get(:@fb_drs).nil? && Db.instance_variable_get(:@fb_rab).nil?]
+
+      rel = ActiveRecord::Relation.new
+      custom_model = Class.new(ActiveRecord::Base) do
+        def self.decode_plucked(col, val)
+          col == :tag ? "CUSTOM:#{val}" : val
+        end
+      end
+      bin_utf8 = "olá".b
+      bin_raw = "\xff\xfe".b
+      raw_rows = [[1, "true", "2026-04-01 12:34:56", "2026-04-01", "12.5", "x", bin_utf8, bin_raw],
+                  [2, 0, nil, nil, nil, "y", nil, bin_raw]]
+      decs = [
+        [ActiveRecord::Base, :id, nil, "v0", true],
+        [ActiveRecord::Base, :flag, :boolean, "v1", false],
+        [ActiveRecord::Base, :at, :datetime, "v2", false],
+        [ActiveRecord::Base, :on, :date, "v3", false],
+        [ActiveRecord::Base, :amt, :decimal, "v4", false],
+        [custom_model, :tag, nil, "v5", false],
+        [ActiveRecord::Base, :txt, nil, "v6", true],
+        [ActiveRecord::Base, :raw, nil, "v7", true],
+      ]
+      types = ["integer", "boolean", "datetime", "date", "decimal", "varchar", "text", "BLOB"]
+      decoded = rel.send(:_cruby_decode_positional_rows, raw_rows, decs, types, 8)
+      decoded_1 = rel.send(:_cruby_decode_positional_rows, [[10], [20]], [[ActiveRecord::Base, :id, nil, "v0", true]], ["integer"], 1)
+      checks << [:w64_decode_pos,
+        decoded.length == 2 &&
+        decoded[0][0] == 1 && decoded[0][1] == true && decoded[0][2] == Time.utc(2026, 4, 1, 12, 34, 56) &&
+        decoded[0][3] == Date.new(2026, 4, 1) && decoded[0][4] == BigDecimal("12.5") &&
+        decoded[0][5] == "CUSTOM:x" && decoded[0][6] == "olá" && decoded[0][6].encoding == Encoding::UTF_8 &&
+        decoded[0][7].encoding == Encoding::BINARY &&
+        decoded[1][1] == false && decoded[1][2].nil? && decoded[1][5] == "CUSTOM:y" &&
+        decoded_1 == [10, 20] &&
+        rel.instance_variable_get(:@fb_pos).nil?]
+
+      # 6. W64-6: Compiler arr.each_with_index.to_a + str.squish.length/size (zero-alloc!)
+      checks << [:w64_ewi_to_a,
+        W64Aot.ewi_to_a_bare([:x, :y, :z]) == [[:x, 0], [:y, 1], [:z, 2]] &&
+        W64Aot.ewi_to_a_bare([]) == []]
+      big_s = ("   olá   mundo   🚀   " * 20).freeze
+      arr_big = Array.new(50, big_s).freeze
+      W64Aot.squish_len_sum(arr_big) # warmup
+      W64Aot.squish_sz_sum(arr_big)
+      GC.disable
+      sa0 = GC.stat(:total_allocated_objects)
+      slen = W64Aot.squish_len_sum(arr_big)
+      ssz = W64Aot.squish_sz_sum(arr_big)
+      sa1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      checks << [:w64_squish_len_zero_alloc,
+        slen == big_s.squish.length * 50 && ssz == slen && (sa1 - sa0) <= 4 &&
+        W64Aot.squish_len_sum(["  \t\n  "]) == 0 &&
+        W64Aot.squish_len_sum(["  café\u00A0com\u3000leite  "]) == "café com leite".length]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W64 subprocess exited 0 (#{w64_sub})")
+  assert_true(w64_sub.strip.start_with?("OK:"), "W64 checks passed (got: #{w64_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
