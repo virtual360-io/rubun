@@ -8119,6 +8119,18 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         end
       end
 
+      class KwInit
+        attr_reader :a, :b, :c, :d, :e, :f
+        def initialize(a: 10, b: 20, c: 30, d: 40, e: 50, f: 60)
+          @a = a + 0
+          @b = b + 0
+          @c = c + 0
+          @d = d + 0
+          @e = e + 0
+          @f = f + 0
+        end
+      end
+
       class LoopInit
         attr_reader :sum
         def initialize(xs)
@@ -8292,12 +8304,15 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
       checks = []
 
-      # 1. Loop-free (DualEntry AOT+YJIT) & loop (AOT) initialize both work cleanly
+      # 1. W69-1 + W71-1: trivial positional initialize stays YARV/YJIT; keyword & loop initialize compile AOT
       fi = W69App::FastInit.new(10, 20)
+      ki = W69App::KwInit.new(a: 10)
       li = W69App::LoopInit.new([1, 2, 3, 4])
-      checks << [:w69_init_aot,
+      checks << [:w69_init_yjit,
+        !RubyVM::InstructionSequence.of(W69App::FastInit.instance_method(:initialize)).nil? &&
+        RubyVM::InstructionSequence.of(W69App::KwInit.instance_method(:initialize)).nil? &&
         RubyVM::InstructionSequence.of(W69App::LoopInit.instance_method(:initialize)).nil? &&
-        fi.a == 10 && fi.b == 20 && li.sum == 10]
+        fi.a == 10 && fi.b == 20 && ki.a == 10 && ki.b == 20 && ki.f == 60 && li.sum == 10]
 
       # 2. W69-2: @__unloaded_mask across guarded_ivar, timestamp_ivar, date_ivar
       m_ok = W69App::MaskModel.new(nil)

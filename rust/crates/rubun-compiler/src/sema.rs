@@ -710,11 +710,19 @@ impl<'a> Sema<'a> {
                     continue;
                 }
             }
+            let init_yjit = self.methods[idx].name == "initialize"
+                && !has_loop
+                && !self.methods[idx].uses_keywords
+                && !self.methods[idx].has_kwfast_entry
+                && !self.methods[idx].has_nokw_fast_entry
+                && !self.methods[idx].has_data_new_kw
+                && self.methods[idx].view_stream_count < 3
+                && ext_calls <= 2;
             let keyword_glue = self.methods[idx].uses_keywords
                 && !self.methods[idx].has_nokw_fast_entry
                 && !has_loop
                 && native_ops < 16;
-            let profitable = if keyword_glue {
+            let profitable = if init_yjit || keyword_glue {
                 false
             } else if self.methods[idx].has_nokw_fast_entry
                 && !has_loop
@@ -809,7 +817,13 @@ impl<'a> Sema<'a> {
                 _ => {}
             }
             self.methods[idx].arity_kind = ArityKind::YarvFallback;
-            let reason = if keyword_glue { "abi_cost:keywords" } else { "abi_cost:thin_glue" };
+            let reason = if init_yjit {
+                "abi_cost:init_yjit"
+            } else if keyword_glue {
+                "abi_cost:keywords"
+            } else {
+                "abi_cost:thin_glue"
+            };
             self.methods[idx].fallback_reason = Some(reason.to_string());
             self.stats.yarv_fallback += 1;
             *self
