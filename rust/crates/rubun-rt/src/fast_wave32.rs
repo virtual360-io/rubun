@@ -9352,6 +9352,10 @@ unsafe fn make_qc_capture_hash49(self_val: VALUE, stmt: VALUE, sql_v: VALUE) -> 
     rb_hash_aset(cap, SYM_C_EOF, QFALSE);
     rb_hash_aset(cap, SYM_H_SQL, sql_v);
     rb_hash_aset(cap, SYM_C_GEN, rb_funcallv(self_val, ID_DB_QC_GEN, 0, ptr::null()));
+    if !nil_p(SYM_C_EPOCH66) {
+        let ep = rb_attr_get(self_val, IV_DB_QC_WRITE_EPOCH66);
+        rb_hash_aset(cap, SYM_C_EPOCH66, ep);
+    }
     if DB_QC_MAX_ENTRY_BYTES49 > 0 {
         rb_hash_aset(cap, SYM_DB_BYTES49, long2fix(0));
     }
@@ -11165,6 +11169,20 @@ static mut SYM_RH_QC_ROWS50: VALUE = QNIL;
 static mut SYM_RH_QC_BYTES50: VALUE = QNIL;
 static mut SYM_RH_QC_XREQ_CONN64: VALUE = QNIL;
 static mut SYM_RH_QC_XREQ_NEW64: VALUE = QNIL;
+static mut SYM_C_EPOCH66: VALUE = QNIL;
+static mut IV_DB_QC_WRITE_EPOCH66: ID = 0;
+static mut SYM_RH_QCACHE66: VALUE = QNIL;
+static mut SYM_RH_QCACHE_OWNER66: VALUE = QNIL;
+static mut ID_FIBER_CURRENT66: ID = 0;
+static mut UM_ORIG_DB_OWN_QCACHE66: VALUE = QNIL;
+static mut UM_ORIG_DB_READ_SNAP_BEGIN66: VALUE = QNIL;
+static mut UM_ORIG_DB_READ_SNAP_END66: VALUE = QNIL;
+static mut IV_RH_SNAPSHOT66: ID = 0;
+static mut IV_RH_SNAPSHOT_DEPTH66: ID = 0;
+static mut SYM_WANTED66: VALUE = QNIL;
+static mut SYM_OPEN66: VALUE = QNIL;
+static mut ID_CONN_EXECUTE66: ID = 0;
+static mut FSTR_COMMIT66: VALUE = QNIL;
 static mut ID_ASET64: ID = 0;
 
 unsafe fn db_release_statement_fast50(entry: VALUE) -> bool {
@@ -11242,7 +11260,18 @@ unsafe extern "C" fn rubun_db_finalize50(self_val: VALUE, entry: VALUE) -> VALUE
                 if !nil_p(c_sql) && rb_hash_lookup2(qcache, c_sql, QUNDEF) == QUNDEF {
                     let c_gen = rb_hash_lookup2(cap, SYM_C_GEN, QNIL);
                     let cur_gen = rb_funcallv(self_val, ID_DB_QC_GEN, 0, ptr::null());
-                    if c_gen == cur_gen {
+                    let cur_ep = if IV_DB_QC_WRITE_EPOCH66 != 0 {
+                        rb_attr_get(self_val, IV_DB_QC_WRITE_EPOCH66)
+                    } else {
+                        QNIL
+                    };
+                    let c_ep = if !nil_p(SYM_C_EPOCH66) {
+                        rb_hash_lookup2(cap, SYM_C_EPOCH66, QUNDEF)
+                    } else {
+                        QUNDEF
+                    };
+                    let ep_ok = (c_ep == cur_ep) || (c_ep == QUNDEF && nil_p(cur_ep));
+                    if c_gen == cur_gen && ep_ok {
                         let c_rows_ary = rb_hash_lookup2(cap, SYM_C_ROWS, QNIL);
                         let c_rows = if exact_ary_p(c_rows_ary) { rarray_len(c_rows_ary) } else { 0 };
                         let c_bytes_v = rb_hash_lookup2(cap, SYM_DB_BYTES49, QNIL);
@@ -23382,6 +23411,7 @@ pub unsafe fn install() {
     install_wave61_fastpaths();
     install_wave63_fastpaths();
     install_wave64_fastpaths();
+    install_wave66_fastpaths();
 
     rubun_installing = prev;
 }
@@ -29841,4 +29871,443 @@ pub unsafe extern "C" fn rubun_str_tr_ascii65(
     let a1 = if frozen_lits != 0 { to_lit } else { rb_str_dup(to_lit) };
     let av = [a0, a1];
     rb_funcallv(recv, ID_STR_TR61, 2, av.as_ptr())
+}
+
+/* ============================================================================
+ * Wave 66: v65 Interop + Zero-overhead Pure Memo & Snapshot/QueryCache C Hooks
+ *   - W66-1: `@qc_write_epoch` interop + fast `Db.own_qcache`
+ *   - W66-2: `ActiveSupport._rh_pure_memo_get` & `_rh_pure_memo_put`
+ *   - W66-3: `Db.read_snapshot_begin` & `Db.read_snapshot_end`
+ * ============================================================================ */
+
+static mut UM_ORIG_PURE_MEMO_GET66: VALUE = QNIL;
+static mut UM_ORIG_PURE_MEMO_PUT66: VALUE = QNIL;
+static mut RH_PURE_MEMO_MISS66: VALUE = QNIL;
+static mut SYM_RH_PURE_MEMO66: VALUE = QNIL;
+static mut PURE_MEMO_MAX_ARGS66: usize = 4;
+static mut PURE_MEMO_MAX_TOTAL_BYTES66: usize = 1_024;
+static mut PURE_MEMO_EMPTY_MAX_BYTES66: usize = 128;
+
+#[inline]
+unsafe fn pure_memo_return_val66(hit: VALUE) -> VALUE {
+    if exact_ary_p(hit) {
+        return rb_ary_dup(hit);
+    }
+    if !special_const_p(hit) && rb_obj_is_kind_of(hit, rb_cArray) == QTRUE {
+        return rb_funcallv(hit, rubun_id_dup, 0, ptr::null());
+    }
+    hit
+}
+
+#[inline]
+unsafe fn pure_memo_val_is_empty_ary66(val: VALUE) -> bool {
+    if exact_ary_p(val) {
+        return rarray_len(val) == 0;
+    }
+    if !special_const_p(val) && rb_obj_is_kind_of(val, rb_cArray) == QTRUE {
+        return rtest(rb_funcallv(val, rubun_id_empty_p, 0, ptr::null()));
+    }
+    false
+}
+
+#[inline]
+unsafe fn pure_memo_freeze_val66(val: VALUE) -> VALUE {
+    if exact_ary_p(val) {
+        let d = rb_ary_dup(val);
+        rb_obj_freeze(d);
+        return d;
+    }
+    if !special_const_p(val) && rb_obj_is_kind_of(val, rb_cArray) == QTRUE {
+        let d = rb_funcallv(val, rubun_id_dup, 0, ptr::null());
+        rb_obj_freeze(d);
+        return d;
+    }
+    val
+}
+
+unsafe extern "C" fn rubun_pure_memo_get66(
+    self_val: VALUE,
+    memo: VALUE,
+    tag: VALUE,
+    args: VALUE,
+) -> VALUE {
+    if memo == QTRUE {
+        return RH_PURE_MEMO_MISS66;
+    }
+    if !exact_hash_p(memo) {
+        let av = [memo, tag, args];
+        return call_orig_um_kw(UM_ORIG_PURE_MEMO_GET66, self_val, 3, av.as_ptr());
+    }
+    let sub = rb_hash_lookup2(memo, tag, QNIL);
+    if nil_p(sub) {
+        return RH_PURE_MEMO_MISS66;
+    }
+    if !exact_hash_p(sub) {
+        let av = [memo, tag, args];
+        return call_orig_um_kw(UM_ORIG_PURE_MEMO_GET66, self_val, 3, av.as_ptr());
+    }
+    if !exact_ary_p(args) {
+        if !nil_p(args)
+            && !(exact_str_p(args) && (rstring_len(args) as usize) <= PURE_MEMO_MAX_TOTAL_BYTES66)
+        {
+            return RH_PURE_MEMO_MISS66;
+        }
+        let hit = rb_hash_lookup2(sub, args, RH_PURE_MEMO_MISS66);
+        if hit == RH_PURE_MEMO_MISS66 {
+            return hit;
+        }
+        return pure_memo_return_val66(hit);
+    }
+    let n = rarray_len(args) as usize;
+    if n == 0 || n > PURE_MEMO_MAX_ARGS66 {
+        return RH_PURE_MEMO_MISS66;
+    }
+    if n == 1 {
+        let a0 = rarray_aref(args, 0);
+        if !nil_p(a0)
+            && !(exact_str_p(a0) && (rstring_len(a0) as usize) <= PURE_MEMO_MAX_TOTAL_BYTES66)
+        {
+            return RH_PURE_MEMO_MISS66;
+        }
+        let hit = rb_hash_lookup2(sub, a0, RH_PURE_MEMO_MISS66);
+        if hit == RH_PURE_MEMO_MISS66 {
+            return hit;
+        }
+        return pure_memo_return_val66(hit);
+    }
+    let ptr_a = rarray_const_ptr(args);
+    let mut total: usize = 0;
+    for i in 0..n {
+        let a = *ptr_a.add(i);
+        if exact_str_p(a) {
+            total += rstring_len(a) as usize;
+            if total > PURE_MEMO_MAX_TOTAL_BYTES66 {
+                return RH_PURE_MEMO_MISS66;
+            }
+        } else if !nil_p(a) {
+            return RH_PURE_MEMO_MISS66;
+        }
+    }
+    let hit = rb_hash_lookup2(sub, args, RH_PURE_MEMO_MISS66);
+    if hit == RH_PURE_MEMO_MISS66 {
+        return hit;
+    }
+    pure_memo_return_val66(hit)
+}
+
+unsafe extern "C" fn rubun_pure_memo_put66(
+    self_val: VALUE,
+    mut memo: VALUE,
+    tag: VALUE,
+    args: VALUE,
+    val: VALUE,
+) -> VALUE {
+    if memo != QTRUE && !exact_hash_p(memo) {
+        let av = [memo, tag, args, val];
+        return call_orig_um_kw(UM_ORIG_PURE_MEMO_PUT66, self_val, 4, av.as_ptr());
+    }
+    let is_ary = exact_ary_p(args);
+    if !is_ary || rarray_len(args) == 1 {
+        let a0 = if is_ary { rarray_aref(args, 0) } else { args };
+        if exact_str_p(a0) {
+            let sz = rstring_len(a0) as usize;
+            if sz > PURE_MEMO_MAX_TOTAL_BYTES66 {
+                return val;
+            }
+            if sz > PURE_MEMO_EMPTY_MAX_BYTES66 && pure_memo_val_is_empty_ary66(val) {
+                return val;
+            }
+        } else if !nil_p(a0) {
+            return val;
+        }
+        if memo == QTRUE {
+            let cur = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_PURE_MEMO66);
+            if exact_hash_p(cur) {
+                memo = cur;
+            } else if !special_const_p(cur) && rb_obj_is_kind_of(cur, rb_cHash) == QTRUE {
+                memo = cur;
+            } else {
+                let h = rb_hash_new();
+                let av = [SYM_RH_PURE_MEMO66, h];
+                rb_funcallv(C_FIBER50, ID_ASET64, 2, av.as_ptr());
+                memo = h;
+            }
+        }
+        if !exact_hash_p(memo) {
+            let av = [memo, tag, args, val];
+            return call_orig_um_kw(UM_ORIG_PURE_MEMO_PUT66, self_val, 4, av.as_ptr());
+        }
+        let mut sub = rb_hash_lookup2(memo, tag, QNIL);
+        if nil_p(sub) {
+            sub = rb_hash_new();
+            rb_hash_aset(memo, tag, sub);
+        } else if !exact_hash_p(sub) {
+            let av = [memo, tag, args, val];
+            return call_orig_um_kw(UM_ORIG_PURE_MEMO_PUT66, self_val, 4, av.as_ptr());
+        }
+        if (rhash_size(sub) as usize) >= PURE_MEMO_CAP64 {
+            return val;
+        }
+        let key = if exact_str_p(a0) && !obj_frozen(a0) {
+            rb_str_new_frozen(a0)
+        } else {
+            a0
+        };
+        let stored = pure_memo_freeze_val66(val);
+        rb_hash_aset(sub, key, stored);
+        return val;
+    }
+    let n = rarray_len(args) as usize;
+    if n == 0 || n > PURE_MEMO_MAX_ARGS66 {
+        return val;
+    }
+    if pure_memo_val_is_empty_ary66(val) {
+        return val;
+    }
+    let ptr_a = rarray_const_ptr(args);
+    let mut total: usize = 0;
+    for i in 0..n {
+        let a = *ptr_a.add(i);
+        if exact_str_p(a) {
+            total += rstring_len(a) as usize;
+            if total > PURE_MEMO_MAX_TOTAL_BYTES66 {
+                return val;
+            }
+        } else if !nil_p(a) {
+            return val;
+        }
+    }
+    if memo == QTRUE {
+        let cur = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_PURE_MEMO66);
+        if exact_hash_p(cur) {
+            memo = cur;
+        } else if !special_const_p(cur) && rb_obj_is_kind_of(cur, rb_cHash) == QTRUE {
+            memo = cur;
+        } else {
+            let h = rb_hash_new();
+            let av = [SYM_RH_PURE_MEMO66, h];
+            rb_funcallv(C_FIBER50, ID_ASET64, 2, av.as_ptr());
+            memo = h;
+        }
+    }
+    if !exact_hash_p(memo) {
+        let av = [memo, tag, args, val];
+        return call_orig_um_kw(UM_ORIG_PURE_MEMO_PUT66, self_val, 4, av.as_ptr());
+    }
+    let mut sub = rb_hash_lookup2(memo, tag, QNIL);
+    if nil_p(sub) {
+        sub = rb_hash_new();
+        rb_hash_aset(memo, tag, sub);
+    } else if !exact_hash_p(sub) {
+        let av = [memo, tag, args, val];
+        return call_orig_um_kw(UM_ORIG_PURE_MEMO_PUT66, self_val, 4, av.as_ptr());
+    }
+    if (rhash_size(sub) as usize) >= PURE_MEMO_CAP64 {
+        return val;
+    }
+    let key = rb_ary_new_capa(n as c_long);
+    for i in 0..n {
+        let a = rarray_aref(args, i as isize);
+        let elem = if exact_str_p(a) && !obj_frozen(a) {
+            rb_str_new_frozen(a)
+        } else {
+            a
+        };
+        rb_ary_push(key, elem);
+    }
+    rb_obj_freeze(key);
+    let stored = pure_memo_freeze_val66(val);
+    rb_hash_aset(sub, key, stored);
+    val
+}
+
+unsafe extern "C" fn rubun_db_own_qcache66(self_val: VALUE) -> VALUE {
+    if !nil_p(C_FIBER50) {
+        let qcache = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QCACHE66);
+        if nil_p(qcache) {
+            return QNIL;
+        }
+        let owner = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QCACHE_OWNER66);
+        if !nil_p(owner) {
+            let cur = rb_funcallv(C_FIBER50, ID_FIBER_CURRENT66, 0, ptr::null());
+            if owner != cur {
+                return QNIL;
+            }
+            if exact_hash_p(qcache) {
+                return qcache;
+            }
+        }
+    }
+    call_orig_um0(UM_ORIG_DB_OWN_QCACHE66, self_val)
+}
+
+unsafe extern "C" fn rubun_db_read_snap_begin66(self_val: VALUE) -> VALUE {
+    let conn = rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null());
+    if !special_const_p(conn) {
+        let dv = rb_attr_get(conn, IV_RH_SNAPSHOT_DEPTH66);
+        let depth = if fixnum_p(dv) {
+            fix2long(dv)
+        } else if nil_p(dv) {
+            0
+        } else {
+            return call_orig_um0(UM_ORIG_DB_READ_SNAP_BEGIN66, self_val);
+        };
+        if depth == 0 {
+            rb_ivar_set(conn, IV_RH_SNAPSHOT66, SYM_WANTED66);
+        }
+        let nxt = long2fix(depth + 1);
+        rb_ivar_set(conn, IV_RH_SNAPSHOT_DEPTH66, nxt);
+        return nxt;
+    }
+    call_orig_um0(UM_ORIG_DB_READ_SNAP_BEGIN66, self_val)
+}
+
+unsafe extern "C" fn rubun_db_read_snap_end66(self_val: VALUE) -> VALUE {
+    let conn = rb_funcallv(self_val, ID_DB_CURRENT_DBH, 0, ptr::null());
+    if !special_const_p(conn) {
+        let dv = rb_attr_get(conn, IV_RH_SNAPSHOT_DEPTH66);
+        let depth = if fixnum_p(dv) {
+            fix2long(dv) - 1
+        } else if nil_p(dv) {
+            -1
+        } else {
+            return call_orig_um0(UM_ORIG_DB_READ_SNAP_END66, self_val);
+        };
+        rb_ivar_set(conn, IV_RH_SNAPSHOT_DEPTH66, long2fix(depth));
+        if depth > 0 {
+            return QNIL;
+        }
+        let state = rb_attr_get(conn, IV_RH_SNAPSHOT66);
+        rb_ivar_set(conn, IV_RH_SNAPSHOT66, QNIL);
+        if state == SYM_OPEN66 {
+            return rb_funcallv(conn, ID_CONN_EXECUTE66, 1, &FSTR_COMMIT66);
+        }
+        return QNIL;
+    }
+    call_orig_um0(UM_ORIG_DB_READ_SNAP_END66, self_val)
+}
+
+unsafe fn install_wave66_fastpaths() {
+    if IV_DB_QC_WRITE_EPOCH66 == 0 {
+        SYM_C_EPOCH66 = id2sym(rb_intern(c"epoch".as_ptr()));
+        IV_DB_QC_WRITE_EPOCH66 = rb_intern(c"@qc_write_epoch".as_ptr());
+        SYM_RH_QCACHE66 = id2sym(rb_intern(c"rh_qcache".as_ptr()));
+        SYM_RH_QCACHE_OWNER66 = id2sym(rb_intern(c"rh_qcache_owner".as_ptr()));
+        ID_FIBER_CURRENT66 = rb_intern(c"current".as_ptr());
+        IV_RH_SNAPSHOT66 = rb_intern(c"@rh_snapshot".as_ptr());
+        IV_RH_SNAPSHOT_DEPTH66 = rb_intern(c"@rh_snapshot_depth".as_ptr());
+        SYM_WANTED66 = id2sym(rb_intern(c"wanted".as_ptr()));
+        SYM_OPEN66 = id2sym(rb_intern(c"open".as_ptr()));
+        ID_CONN_EXECUTE66 = rb_intern(c"execute".as_ptr());
+        FSTR_COMMIT66 = rb_str_new_frozen(rb_utf8_str_new(c"COMMIT".as_ptr(), 6));
+        rubun_gc_pin(FSTR_COMMIT66);
+        SYM_RH_PURE_MEMO66 = id2sym(rb_intern(c"__rh_pure_memo".as_ptr()));
+    }
+
+    // W66-2: ActiveSupport._rh_pure_memo_get & _rh_pure_memo_put (v65)
+    if !fast_skipped("w66_pure_memo") && !nil_p(M_ACTIVE_SUPPORT) && !nil_p(C_FIBER50) {
+        let id_miss = rb_intern(c"RH_PURE_MEMO_MISS".as_ptr());
+        if nil_p(RH_PURE_MEMO_MISS66) && const_ready(M_ACTIVE_SUPPORT, id_miss) {
+            RH_PURE_MEMO_MISS66 = rb_const_get_at(M_ACTIVE_SUPPORT, id_miss);
+            rubun_gc_pin(RH_PURE_MEMO_MISS66);
+        }
+        let id_ma = rb_intern(c"RH_PURE_MEMO_MAX_ARGS".as_ptr());
+        if const_ready(M_ACTIVE_SUPPORT, id_ma) {
+            let v = rb_const_get_at(M_ACTIVE_SUPPORT, id_ma);
+            if fixnum_p(v) && fix2long(v) > 0 {
+                PURE_MEMO_MAX_ARGS66 = fix2long(v) as usize;
+            }
+        }
+        let id_mtb = rb_intern(c"RH_PURE_MEMO_MAX_TOTAL_BYTES".as_ptr());
+        if const_ready(M_ACTIVE_SUPPORT, id_mtb) {
+            let v = rb_const_get_at(M_ACTIVE_SUPPORT, id_mtb);
+            if fixnum_p(v) && fix2long(v) > 0 {
+                PURE_MEMO_MAX_TOTAL_BYTES66 = fix2long(v) as usize;
+            }
+        }
+        let id_emb = rb_intern(c"RH_PURE_MEMO_EMPTY_MAX_BYTES".as_ptr());
+        if const_ready(M_ACTIVE_SUPPORT, id_emb) {
+            let v = rb_const_get_at(M_ACTIVE_SUPPORT, id_emb);
+            if fixnum_p(v) && fix2long(v) >= 0 {
+                PURE_MEMO_EMPTY_MAX_BYTES66 = fix2long(v) as usize;
+            }
+        }
+        let sc_as = rb_singleton_class(M_ACTIVE_SUPPORT);
+        let id_pmg = rb_intern(c"_rh_pure_memo_get".as_ptr());
+        if nil_p(UM_ORIG_PURE_MEMO_GET66)
+            && !nil_p(RH_PURE_MEMO_MISS66)
+            && stock_method(sc_as, id_pmg, b"active_support_time_parsing.rb")
+        {
+            install_own_hook_fast(
+                sc_as,
+                M_ACTIVE_SUPPORT,
+                true,
+                false,
+                b"_rh_pure_memo_get\0",
+                rubun_pure_memo_get66 as *const c_void,
+                3,
+                ptr::addr_of_mut!(UM_ORIG_PURE_MEMO_GET66),
+            );
+        }
+        let id_pmp = rb_intern(c"_rh_pure_memo_put".as_ptr());
+        if nil_p(UM_ORIG_PURE_MEMO_PUT66)
+            && !nil_p(RH_PURE_MEMO_MISS66)
+            && stock_method(sc_as, id_pmp, b"active_support_time_parsing.rb")
+        {
+            install_own_hook_fast(
+                sc_as,
+                M_ACTIVE_SUPPORT,
+                true,
+                false,
+                b"_rh_pure_memo_put\0",
+                rubun_pure_memo_put66 as *const c_void,
+                4,
+                ptr::addr_of_mut!(UM_ORIG_PURE_MEMO_PUT66),
+            );
+        }
+    }
+
+    // W66-1 & W66-3: Db.own_qcache, Db.read_snapshot_begin, Db.read_snapshot_end
+    if !fast_skipped("w66_db_qc_snap") && !nil_p(M_DB32) {
+        let sc_db = rb_singleton_class(M_DB32);
+        let id_oq = rb_intern(c"own_qcache".as_ptr());
+        if nil_p(UM_ORIG_DB_OWN_QCACHE66) && stock_method(sc_db, id_oq, b"db.rb") {
+            install_own_hook_fast(
+                sc_db,
+                M_DB32,
+                true,
+                false,
+                b"own_qcache\0",
+                rubun_db_own_qcache66 as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_DB_OWN_QCACHE66),
+            );
+        }
+        let id_rsb = rb_intern(c"read_snapshot_begin".as_ptr());
+        if nil_p(UM_ORIG_DB_READ_SNAP_BEGIN66) && stock_method(sc_db, id_rsb, b"db.rb") {
+            install_own_hook_fast(
+                sc_db,
+                M_DB32,
+                true,
+                false,
+                b"read_snapshot_begin\0",
+                rubun_db_read_snap_begin66 as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_DB_READ_SNAP_BEGIN66),
+            );
+        }
+        let id_rse = rb_intern(c"read_snapshot_end".as_ptr());
+        if nil_p(UM_ORIG_DB_READ_SNAP_END66) && stock_method(sc_db, id_rse, b"db.rb") {
+            install_own_hook_fast(
+                sc_db,
+                M_DB32,
+                true,
+                false,
+                b"read_snapshot_end\0",
+                rubun_db_read_snap_end66 as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_DB_READ_SNAP_END66),
+            );
+        }
+    }
 }
