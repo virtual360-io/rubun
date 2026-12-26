@@ -7800,6 +7800,308 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W67 subprocess exited 0 (#{w67_sub})")
   assert_true(w67_sub.strip.start_with?("OK:"), "W67 checks passed (got: #{w67_sub.strip})")
+
+  # ----------------------------------------------------------------------------
+  # Wave 68: MemoryStore exact CRuby byte accounting, RouterDecodeCopy#match_from,
+  #          ActiveSupport.{reset_current_attributes!,_rh_sub_rules_reduce},
+  #          ActionDispatch::Request#initialize, and resilient Time.at guard
+  # ----------------------------------------------------------------------------
+  puts "\n--- Wave 68: MemoryStore byte parity, Router match_from, reset_current_attributes!, _rh_sub_rules_reduce, Request#initialize ---"
+  w68_sub = IO.popen({ "W65_BUNDLE" => w65_bundle }, [RbConfig.ruby, "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      # frozen_string_literal: true
+      require "tmpdir"
+      module Rails
+        class AppPath; end
+      end
+
+      # 1. W68-1: MemoryStore exact CRuby byte estimation parity
+      module Rails
+        class MemoryStore
+          SHARD_COUNT = 32
+          DEFAULT_MAX_BYTES = 16 * 1024 * 1024
+          class ImmutableBox
+            attr_reader :value, :bytes
+            def initialize(value, bytes = 64); @value = value; @bytes = bytes; end
+          end
+          class CopyBox
+            attr_reader :value, :immutable_nodes, :bytes
+            def initialize(value, immutable_nodes = nil, bytes = 64); @value = value; @immutable_nodes = immutable_nodes; @bytes = bytes; end
+          end
+          def initialize(size: 16 * 1024 * 1024)
+            @max_bytes = size
+            @max_bytes_per_shard = size / 32
+            @shards = Array.new(32) { {} }
+            @mutexes = Array.new(32) { Mutex.new }
+            @shard_bytes = Array.new(32, 0)
+            @oversized_mutex = Mutex.new
+            @oversized_active = false
+          end
+          def shard_of(k); k.hash & 31; end
+          def store_in_shard(s, k, enc, exp, ver = nil, bytes = nil)
+            @shards[s][k] = [enc, exp, ver, bytes]
+            @shard_bytes[s] += bytes.to_i
+            true
+          end
+          def store_coordinated_in_shard(s, k, enc, exp, ver, bytes, ue)
+            store_in_shard(s, k, enc, exp, ver, bytes)
+          end
+          def write(key, value, opts = nil)
+            @fb_write = (@fb_write || 0) + 1
+            true
+          end
+          def read(key, opts = nil); nil; end
+          def total_bytes; @shard_bytes.sum; end
+        end
+      end
+
+      # 2. W68-2: ActionDispatch::Router + RouterDecodeCopy
+      eval(<<~'SRC', binding, "/tmp/runtime/action_dispatch/router.rb", 1)
+        module ActionDispatch
+          module Router
+            class Route
+              attr_reader :verb, :pattern, :controller, :action, :req_format, :int_params,
+                          :pattern_parts, :seg_constraints, :part_count, :globbed, :lead, :guard, :defaults
+              def initialize(verb, pattern, controller, action, req_format = nil, int_params = +"", seg_constraints = +"", guard = -1, defaults = -1)
+                @guard = guard; @defaults = defaults; @verb = verb; @pattern = pattern
+                @controller = controller; @action = action; @req_format = req_format
+                @int_params = int_params; @seg_constraints = seg_constraints
+                parts = pattern.split("/")
+                @pattern_parts = parts; @part_count = parts.length
+                @globbed = pattern.include?("/*")
+                first = parts.length > 1 ? parts[1].to_s : +""
+                @lead = first.include?(":") || first.start_with?("*") ? +"" : first
+              end
+            end
+            class MatchResult
+              attr_reader :controller, :action, :path_params, :req_format, :index, :guard, :defaults
+              def initialize(controller, action, path_params, req_format = nil, index = 0, guard = -1, defaults = -1)
+                @controller = controller; @action = action; @path_params = path_params
+                @req_format = req_format; @index = index; @guard = guard; @defaults = defaults
+              end
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/router_decode_cruby.rb", 1)
+        module ActionDispatch
+          module RouterDecodeCopy
+            class RouteIndex
+              attr_reader :by_verb, :any_compiled
+              def initialize(by_verb, any_compiled)
+                @by_verb = by_verb; @any_compiled = any_compiled
+              end
+            end
+            def match_from(method, path, table, start)
+              @fb_mf = (@fb_mf || 0) + 1
+              unless @_rh_last_route_pair && @_rh_last_route_pair[0].equal?(table)
+                r0, r1, r2, r3, r4 = table[0], table[1], table[2], table[3], table[4]
+                lead_by_count = {
+                  "up" => { 2 => [[r0, 0].freeze, [r1, 1].freeze].freeze }.freeze,
+                  "items" => { 3 => [[r0, 0].freeze, [r2, 2].freeze, [r3, 3].freeze].freeze }.freeze,
+                  "files" => { 3 => [[r0, 0].freeze, [r4, 4].freeze].freeze }.freeze,
+                }.freeze
+                lead_globs = {
+                  "files" => [[r0, 0].freeze, [r4, 4].freeze].freeze,
+                }.freeze
+                wild_by_count = {
+                  2 => [[r0, 0].freeze].freeze,
+                }.freeze
+                wild_globs = [[r0, 0].freeze].freeze
+                exact = {
+                  "/up" => [r1, 1, 0].freeze,
+                }.freeze
+                vt_get = [lead_by_count, lead_globs, wild_by_count, wild_globs, exact].freeze
+                idx = RouteIndex.new({ "GET" => vt_get }.freeze, [ {}, {}, {}, [].freeze, {}.freeze ].freeze)
+                @_rh_last_route_pair = [table, idx].freeze
+              end
+              :ruby_fallback
+            end
+          end
+          Router.singleton_class.prepend(RouterDecodeCopy)
+        end
+      SRC
+
+      # 3. W68-3a & W68-3b: ActiveSupport.reset_current_attributes! & _rh_sub_rules_reduce
+      eval(<<~'SRC', binding, "/tmp/runtime/active_support_core_ext.rb", 1)
+        module ActiveSupport
+          def self.reset_current_attributes!
+            @fb_rca = (@fb_rca || 0) + 1
+            nil
+          end
+          module Notifications
+            SUBSCRIBERS = []
+            @__rubun_test_notif_stock = true
+            class Event
+              attr_reader :name, :time, :end, :transaction_id, :payload, :cpu_time, :gc_time
+              def initialize(name, start, ending, txid, payload, span = 0.0, cpu = 0.0, gc = 0.0)
+                @name = name; @time = start; @end = ending; @transaction_id = txid
+                @payload = payload; @span = span; @cpu_time = cpu; @gc_time = gc
+              end
+            end
+            class LazySqlPayload < Hash; end
+            class Subscriber
+              attr_reader :pattern, :listener, :monotonic
+              def initialize(p, l, m = false); @pattern = p; @listener = l; @monotonic = m; end
+              def matches?(name); @pattern === name; end
+              def notify(name, s, f, w, payload)
+                @fb_notify = (@fb_notify || 0) + 1
+                @listener.call(Event.new(name, Time.at(w + s), Time.at(w + f), nil, payload, f - s))
+              end
+            end
+            def self.monotonic_now; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+            def self.publish(name, s, f, payload)
+              @fb_pub = (@fb_pub || 0) + 1
+              SUBSCRIBERS.each { |sub| sub.notify(name, s, f, Time.now.to_f - monotonic_now, payload) if sub.matches?(name) }
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/active_support_time_parsing.rb", 1)
+        module ActiveSupport
+          def self._rh_sub_rules_reduce(input, rules)
+            @fb_srr = (@fb_srr || 0) + 1
+            s = input.to_s
+            @__rh_sub_rules_cache ||= {}.compare_by_identity
+            unless @__rh_sub_rules_cache[rules]
+              tbl = Array.new(256)
+              tbl["f".ord] = /\A\/foo(?=\/|\z)/
+              @__rh_sub_rules_cache[rules] = [:slash_b1, tbl].freeze
+            end
+            s.sub(/\A\/foo(?=\/|\z)/, "/bar")
+          end
+        end
+      SRC
+
+      # 4. W68-3c: ActionDispatch::Request + RequestPathParameters
+      eval(<<~'SRC', binding, "/tmp/runtime/action_dispatch/request_path_parameters.rb", 1)
+        module ActionDispatch
+          class RequestPathParameters
+            attr_reader :values
+            def initialize(values); @values = values; end
+            def to_h; @values; end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/action_dispatch_request.rb", 1)
+        module ActionDispatch
+          class Request
+            attr_reader :env, :params, :request_parameters, :path_parameters
+            def initialize(env, params = {})
+              @fb_req = true
+              @env = env; @params = params; @request_parameters = {}
+              @path_parameters = RequestPathParameters.new({})
+            end
+          end
+        end
+      SRC
+
+      require ENV.fetch("W65_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+
+      # Check 1: W68-1 exact byte accounting (immediates=0 inside container, embed str <= 23 => 40, embed ary/Data <= 3 => 40)
+      ItemD = Data.define(:id, :tag, :score) # 3 fields => embedded 40B, immediates 0B!
+      BigD  = Data.define(:a, :b, :c, :d, :e) # 5 fields => 40 + 5*8 = 80B
+      ms = Rails::MemoryStore.new
+      d3 = ItemD.new(id: 42, tag: "short".freeze, score: 1.5) # 40 (Data) + 40 (embed str) = 80B
+      d5 = BigD.new(a: 1, b: nil, c: true, d: :sym, e: ("x" * 30).freeze) # 80 (Data) + 70 (40+30 heap str) = 150B
+      arr = [d3, d5].freeze # 40 (embed ary <=3) + 80 + 150 = 270B
+      ms.write("k", arr) # base 64 + 1 (key) + 270 = 335B
+      checks << [:w68_ms_bytes, ms.total_bytes == 335 && ms.instance_variable_get(:@fb_write).nil?]
+
+      # Check 2: W68-2 RouterDecodeCopy#match_from (including format-only seg_constraints "6.format1.A" & % fallback!)
+      r0 = ActionDispatch::Router::Route.new("GET", "/*legacy", :redirects, :legacy, nil, +"", +"6.format1.A", 0, -1)
+      r1 = ActionDispatch::Router::Route.new("GET", "/up", :health, :show)
+      r2 = ActionDispatch::Router::Route.new("GET", "/items/:id", :items, :show, nil, +"id")
+      r3 = ActionDispatch::Router::Route.new("GET", "/items/:slug", :items, :by_slug)
+      r4 = ActionDispatch::Router::Route.new("GET", "/files/*path", :files, :show)
+      table = [r0, r1, r2, r3, r4].freeze
+      # Warm index on call 1 (fb=1)
+      w1 = ActionDispatch::Router.match_from("GET", "/up", table, 0)
+      # Fast C calls:
+      m_glob = ActionDispatch::Router.match_from("GET", "/up", table, 0)
+      m_exact = ActionDispatch::Router.match_from("GET", "/up", table, 1)
+      m_head = ActionDispatch::Router.match_from("HEAD", "/up", table, 1)
+      m_int = ActionDispatch::Router.match_from("GET", "/items/42", table, 1)
+      m_slug = ActionDispatch::Router.match_from("GET", "/items/abc", table, 1)
+      m_file = ActionDispatch::Router.match_from("GET", "/files/a/b/c.txt", table, 1)
+      m_miss = ActionDispatch::Router.match_from("POST", "/up", table, 0)
+      m_fmt = ActionDispatch::Router.match_from("GET", "/items/42.json", table, 1) # fb=2
+      m_pct = ActionDispatch::Router.match_from("GET", "/items/a%20b", table, 1)   # fb=3
+      checks << [:w68_router,
+        w1 == :ruby_fallback &&
+        m_glob.controller == :redirects && m_glob.index == 0 && m_glob.path_params == { "legacy" => "up" } &&
+        m_exact.controller == :health && m_exact.action == :show && m_exact.index == 1 && m_exact.path_params == {} &&
+        m_head.controller == :health && m_head.index == 1 &&
+        m_int.controller == :items && m_int.action == :show && m_int.path_params == { "id" => "42" } &&
+        m_slug.controller == :items && m_slug.action == :by_slug && m_slug.path_params == { "slug" => "abc" } &&
+        m_file.controller == :files && m_file.path_params == { "path" => "a/b/c.txt" } &&
+        m_miss.nil? &&
+        m_fmt == :ruby_fallback && m_pct == :ruby_fallback &&
+        ActionDispatch::Router.instance_variable_get(:@fb_mf) == 3]
+
+      # Check 3: W68-3a ActiveSupport.reset_current_attributes!
+      reset_calls = 0
+      obj_with_reset = Object.new
+      obj_with_reset.define_singleton_method(:reset) { reset_calls += 1 }
+      Thread.current[:__current_attrs_one] = obj_with_reset
+      Thread.current[:__current_attrs_plain] = "clear_me"
+      Thread.current[:other_thread_key] = "keep_me"
+      ActiveSupport.reset_current_attributes!
+      checks << [:w68_reset_ca,
+        reset_calls == 1 &&
+        Thread.current[:__current_attrs_plain].nil? &&
+        Thread.current[:other_thread_key] == "keep_me" &&
+        ActiveSupport.instance_variable_get(:@fb_rca).nil?]
+
+      # Check 4: W68-3b ActiveSupport._rh_sub_rules_reduce
+      rules = [[/\A\/foo(?=\/|\z)/, "/bar"]].freeze
+      r_warm = ActiveSupport._rh_sub_rules_reduce("/foo/1", rules) # warms cache (fb=1)
+      "seed" =~ /(seed)/
+      r_miss_b1 = ActiveSupport._rh_sub_rules_reduce("/up", rules) # b1='u' nil => C fastpath!
+      r_miss_re = ActiveSupport._rh_sub_rules_reduce("/fast", rules) # b1='f' re.match? false => C fastpath!
+      r_no_slash = ActiveSupport._rh_sub_rules_reduce("nope", rules) # no leading '/' => C fastpath!
+      backref_ok = Regexp.last_match && Regexp.last_match[1] == "seed"
+      r_hit = ActiveSupport._rh_sub_rules_reduce("/foo/2", rules) # matches => fb=2
+      checks << [:w68_sub_rules,
+        r_warm == "/bar/1" && r_miss_b1 == "/up" && r_miss_re == "/fast" &&
+        r_no_slash == "nope" && backref_ok && r_hit == "/bar/2" &&
+        ActiveSupport.instance_variable_get(:@fb_srr) == 2]
+
+      # Check 5: W68-3c ActionDispatch::Request#initialize
+      req1 = ActionDispatch::Request.new({ "PATH_INFO" => "/up" })
+      req2 = ActionDispatch::Request.new({ "PATH_INFO" => "/x" }, { "a" => "1" })
+      checks << [:w68_req_init,
+        req1.env["PATH_INFO"] == "/up" && req1.params == {} && req1.request_parameters == {} &&
+        req1.path_parameters.is_a?(ActionDispatch::RequestPathParameters) && req1.path_parameters.to_h == {} &&
+        req2.params == { "a" => "1" } &&
+        req1.instance_variable_get(:@fb_req).nil? && req2.instance_variable_get(:@fb_req).nil?]
+
+      # Check 6: W68-6 resilient Time.at guard (unrelated def at must NOT break direct Event dispatch!)
+      got_ev = nil
+      sub = ActiveSupport::Notifications::Subscriber.new("ping", ->(ev) { got_ev = ev })
+      ActiveSupport::Notifications::SUBSCRIBERS << sub
+      class UnrelatedAtClass; def at; :x; end; end
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      ActiveSupport::Notifications.publish("ping", now - 0.001, now, { ok: 1 })
+      checks << [:w68_time_at_resilient,
+        got_ev.is_a?(ActiveSupport::Notifications::Event) &&
+        got_ev.payload[:ok] == 1 &&
+        sub.instance_variable_get(:@fb_notify).nil?]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W68 subprocess exited 0 (#{w68_sub})")
+  assert_true(w68_sub.strip.start_with?("OK:"), "W68 checks passed (got: #{w68_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

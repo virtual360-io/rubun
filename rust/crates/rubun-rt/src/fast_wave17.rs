@@ -4082,28 +4082,16 @@ pub unsafe fn install() {
                     ID_ORIG_COMMIT_CACHE_CTRL67 = rb_intern(c"_rubun_orig_commit_cache_ctrl67".as_ptr());
                     if rb_method_boundp(c_base, id_ccc, 0) != 0
                         && rb_method_boundp(c_base, ID_ORIG_COMMIT_CACHE_CTRL67, 0) == 0
+                        && crate::fast_rails::stock_method(c_base, id_ccc, b"cache_control.rb")
                     {
-                        let sym = id2sym(id_ccc);
-                        let um = rb_funcallv(c_base, rb_intern(c"instance_method".as_ptr()), 1, &sym);
-                        let loc = crate::patch_rt::rubun_raw_source_location(um);
-                        let is_stock_cc = if exact_ary_p(loc) && rarray_len(loc) >= 1 {
-                            let pv = rarray_aref(loc, 0);
-                            exact_str_p(pv)
-                                && std::slice::from_raw_parts(rstring_ptr(pv), rstring_len(pv) as usize)
-                                    .ends_with(b"cache_control.rb")
-                        } else {
-                            false
-                        };
-                        if is_stock_cc {
-                            rubun_alias_once(c_base, ID_ORIG_COMMIT_CACHE_CTRL67, id_ccc);
-                            rb_define_method(
-                                c_base,
-                                c"commit_cache_control!".as_ptr(),
-                                rubun_commit_cache_control67 as *const c_void,
-                                0,
-                            );
-                            rubun_rt_protect_method(c_base, id_ccc);
-                        }
+                        rubun_alias_once(c_base, ID_ORIG_COMMIT_CACHE_CTRL67, id_ccc);
+                        rb_define_method(
+                            c_base,
+                            c"commit_cache_control!".as_ptr(),
+                            rubun_commit_cache_control67 as *const c_void,
+                            0,
+                        );
+                        rubun_rt_protect_method(c_base, id_ccc);
                     }
                 }
             }
@@ -4121,31 +4109,19 @@ pub unsafe fn install() {
                 ID_ORIG_MAIN_RACK_RESP67 = rb_intern(c"_rubun_orig_main_rack_resp67".as_ptr());
                 if rb_method_boundp(sc_m, id_rr, 0) != 0
                     && rb_method_boundp(sc_m, ID_ORIG_MAIN_RACK_RESP67, 0) == 0
+                    && crate::fast_rails::stock_method(sc_m, id_rr, b"main.rb")
                 {
-                    let sym = id2sym(id_rr);
-                    let um = rb_funcallv(sc_m, rb_intern(c"instance_method".as_ptr()), 1, &sym);
-                    let loc = crate::patch_rt::rubun_raw_source_location(um);
-                    let is_stock_main = if exact_ary_p(loc) && rarray_len(loc) >= 1 {
-                        let pv = rarray_aref(loc, 0);
-                        exact_str_p(pv)
-                            && std::slice::from_raw_parts(rstring_ptr(pv), rstring_len(pv) as usize)
-                                .ends_with(b"main.rb")
-                    } else {
-                        false
-                    };
-                    if is_stock_main {
-                        if RACK_HEADER_NAME_EP67 == 0 {
-                            RACK_HEADER_NAME_EP67 = rubun_epoch_for_id(ID_RACK_HEADER_NAME67);
-                        }
-                        rubun_alias_once(sc_m, ID_ORIG_MAIN_RACK_RESP67, id_rr);
-                        rb_define_singleton_method(
-                            m_main,
-                            c"rack_response".as_ptr(),
-                            rubun_main_rack_response67 as *const c_void,
-                            2,
-                        );
-                        rubun_rt_protect_method(sc_m, id_rr);
+                    if RACK_HEADER_NAME_EP67 == 0 {
+                        RACK_HEADER_NAME_EP67 = rubun_epoch_for_id(ID_RACK_HEADER_NAME67);
                     }
+                    rubun_alias_once(sc_m, ID_ORIG_MAIN_RACK_RESP67, id_rr);
+                    rb_define_singleton_method(
+                        m_main,
+                        c"rack_response".as_ptr(),
+                        rubun_main_rack_response67 as *const c_void,
+                        2,
+                    );
+                    rubun_rt_protect_method(sc_m, id_rr);
                 }
             }
         }
