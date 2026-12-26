@@ -697,8 +697,6 @@ impl<'a> Sema<'a> {
                     continue;
                 }
                 if !has_loop
-                    && !(self.methods[idx].name == "initialize"
-                        && self.methods[idx].view_stream_count < 3)
                     && !(self.methods[idx].flat_ivar_writes >= 25 && self.methods[idx].view_stream_count < 3)
                     && (self.methods[idx].has_data_new_kw
                         || (self.methods[idx].has_kwfast_entry
@@ -714,7 +712,12 @@ impl<'a> Sema<'a> {
             }
             let init_yjit = self.methods[idx].name == "initialize"
                 && !has_loop
-                && self.methods[idx].view_stream_count < 3;
+                && !self.methods[idx].uses_keywords
+                && !self.methods[idx].has_kwfast_entry
+                && !self.methods[idx].has_nokw_fast_entry
+                && !self.methods[idx].has_data_new_kw
+                && self.methods[idx].view_stream_count < 3
+                && ext_calls <= 2;
             let keyword_glue = self.methods[idx].uses_keywords
                 && !self.methods[idx].has_nokw_fast_entry
                 && !has_loop

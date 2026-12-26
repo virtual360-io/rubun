@@ -8119,6 +8119,18 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         end
       end
 
+      class KwInit
+        attr_reader :a, :b, :c, :d, :e, :f
+        def initialize(a: 10, b: 20, c: 30, d: 40, e: 50, f: 60)
+          @a = a + 0
+          @b = b + 0
+          @c = c + 0
+          @d = d + 0
+          @e = e + 0
+          @f = f + 0
+        end
+      end
+
       class LoopInit
         attr_reader :sum
         def initialize(xs)
@@ -8292,13 +8304,15 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
       checks = []
 
-      # 1. W69-1: loop-free initialize stays YARV/YJIT; loop initialize compiles AOT
+      # 1. W69-1 + W71-1: trivial positional initialize stays YARV/YJIT; keyword & loop initialize compile AOT
       fi = W69App::FastInit.new(10, 20)
+      ki = W69App::KwInit.new(a: 10)
       li = W69App::LoopInit.new([1, 2, 3, 4])
       checks << [:w69_init_yjit,
         !RubyVM::InstructionSequence.of(W69App::FastInit.instance_method(:initialize)).nil? &&
+        RubyVM::InstructionSequence.of(W69App::KwInit.instance_method(:initialize)).nil? &&
         RubyVM::InstructionSequence.of(W69App::LoopInit.instance_method(:initialize)).nil? &&
-        fi.a == 10 && fi.b == 20 && li.sum == 10]
+        fi.a == 10 && fi.b == 20 && ki.a == 10 && ki.b == 20 && ki.f == 60 && li.sum == 10]
 
       # 2. W69-2: @__unloaded_mask across guarded_ivar, timestamp_ivar, date_ivar
       m_ok = W69App::MaskModel.new(nil)
@@ -8599,6 +8613,199 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W70 subprocess exited 0 (#{w70_sub})")
   assert_true(w70_sub.strip.start_with?("OK:"), "W70 checks passed (got: #{w70_sub.strip})")
+
+  # ── 25. Wave 71 Tests (ActionController::Base/HeaderStore/CacheControlStore/Session/Flash C inits
+  #        + ActionController::RateLimiter.exceeded? + stub/monkey-patch deopt + GC.compact) ──
+  w71_sub = IO.popen({ "W71_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      module Rails
+        class AppPath; end
+      end
+
+      eval(<<~'SRC', binding, "/tmp/runtime/rails.rb", 1)
+        module Rails
+          class MemoryStore
+            def initialize
+              @counts = {}
+            end
+            def increment(key, amount = 1, expires_in: 0)
+              @fb_inc = (@fb_inc || 0) + 1
+              increment_str(key.to_s, amount, expires_in.to_i)
+            end
+            def increment_str(key, amount, _ttl)
+              @counts[key] = (@counts[key] || 0) + amount
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/action_dispatch/session.rb", 1)
+        module ActionDispatch
+          class Session
+            def initialize(other = nil)
+              @fb_sess = true
+              @data = {}
+              other.each { |k, v| @data[k.to_s] = v } unless other.nil?
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/action_dispatch/flash.rb", 1)
+        module ActionDispatch
+          class Flash
+            def initialize(other = nil)
+              @fb_flash = true
+              @notice = nil
+              @alert = nil
+              @notice_was = nil
+              @alert_was = nil
+              begin_carry
+              return if other.nil?
+              other.each do |k, v|
+                if k == "notice"
+                  @notice = v; @notice_was = v
+                elsif k == "alert"
+                  @alert = v; @alert_was = v
+                else
+                  @others[k] = v if @others
+                end
+                @discard.push(k) if @discard
+              end
+            end
+            def begin_carry; nil; end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/flash_any_key.rb", 1)
+        module ActionDispatch
+          class Flash
+            def begin_carry
+              @others = {}
+              @discard = []
+              nil
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/action_controller/base.rb", 1)
+        module ActionController
+          class HeaderStore
+            def initialize; @fb_hs = true; @keys = []; @lower = []; @vals = []; end
+          end
+          class CacheControlStore
+            def initialize
+              @fb_cc = true
+              @public = false; @private = false; @no_store = false; @no_cache = false
+              @must_revalidate = false; @must_understand = false; @immutable = false
+              @max_age = 0; @has_max_age = false
+              @stale_while_revalidate = 0; @has_stale_while_revalidate = false
+              @stale_if_error = 0; @has_stale_if_error = false
+              @extras = []
+            end
+          end
+          class Base
+            def initialize
+              @fb_ac = true
+              @params = {}; @path_parameters = {}; @action_name = ""
+              @session = ActionDispatch::Session.new
+              @flash = ActionDispatch::Flash.new
+              @_status = 200; @_body = +""; @_location = nil
+              @request_method = +""; @request_path = +""; @request_format = :html
+              @query_string = +""; @accepts_any_format = false; @accept_header = +""
+              @explicit_format = +""; @explicit_format_registered = true
+              @accepted_format_names = ["html"]
+              @vary_on_accept = false; @vary_on_turbo_frame = false
+              @_content_type = "text/html; charset=utf-8"; @_content_type_explicit = false
+              @_headers = ActionController::HeaderStore.new
+              @_performed = false; @_head_response = false
+              @cache_control = ActionController::CacheControlStore.new
+              @marked_for_same_origin_verification = false
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', binding, "/tmp/runtime/action_controller/rate_limiter.rb", 1)
+        module ActionController
+          module RateLimiter
+            def self.exceeded?(store, key, within, to)
+              @fb_rl = (@fb_rl || 0) + 1
+              count = store.increment(key, 1, expires_in: within)
+              return false if count.nil?
+              count > to
+            end
+          end
+        end
+      SRC
+
+      class W71Controller < ActionController::Base; end
+
+      require ENV.fetch("W71_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+
+      # 1. W71-1: Controller + Session + Flash + HeaderStore + CacheControlStore C inits + GC.compact
+      c1 = W71Controller.new
+      GC.compact
+      c2 = W71Controller.new
+      fl_empty = ActionDispatch::Flash.new({})
+      fl_pop = ActionDispatch::Flash.new({ "notice" => "saved" })
+      sess_pop = ActionDispatch::Session.new({ a: 1 })
+      checks << [:w71_ctrl_inits,
+        c2.instance_variable_get(:@fb_ac).nil? &&
+        c2.instance_variable_get(:@session).instance_variable_get(:@fb_sess).nil? &&
+        c2.instance_variable_get(:@session).instance_variable_get(:@data) == {} &&
+        c2.instance_variable_get(:@flash).instance_variable_get(:@fb_flash).nil? &&
+        c2.instance_variable_get(:@flash).instance_variable_get(:@others) == {} &&
+        c2.instance_variable_get(:@flash).instance_variable_get(:@discard) == [] &&
+        c2.instance_variable_get(:@_headers).instance_variable_get(:@fb_hs).nil? &&
+        c2.instance_variable_get(:@_headers).instance_variable_get(:@keys) == [] &&
+        c2.instance_variable_get(:@cache_control).instance_variable_get(:@fb_cc).nil? &&
+        c2.instance_variable_get(:@cache_control).instance_variable_get(:@max_age) == 0 &&
+        c2.instance_variable_get(:@_status) == 200 &&
+        c2.instance_variable_get(:@_body) == "" && !c2.instance_variable_get(:@_body).frozen? &&
+        c2.instance_variable_get(:@_content_type) == "text/html; charset=utf-8" &&
+        c2.instance_variable_get(:@accepted_format_names) == ["html"] &&
+        fl_empty.instance_variable_get(:@fb_flash).nil? &&
+        fl_pop.instance_variable_get(:@fb_flash) == true &&
+        fl_pop.instance_variable_get(:@notice) == "saved" &&
+        sess_pop.instance_variable_get(:@fb_sess) == true &&
+        sess_pop.instance_variable_get(:@data) == { "a" => 1 }]
+
+      # 2. W71-2: RateLimiter.exceeded? fastpath + singleton stub deopt + class reopen deopt
+      ms = Rails::MemoryStore.new
+      r1 = ActionController::RateLimiter.exceeded?(ms, "rl:k", 60, 2)
+      r2 = ActionController::RateLimiter.exceeded?(ms, "rl:k", 60, 2)
+      r3 = ActionController::RateLimiter.exceeded?(ms, "rl:k", 60, 2)
+      fb_before = [ActionController::RateLimiter.instance_variable_get(:@fb_rl), ms.instance_variable_get(:@fb_inc)]
+      # Singleton stub (Mocha/Minitest pattern) must deopt cleanly!
+      ms_stub = Rails::MemoryStore.new
+      ms_stub.define_singleton_method(:increment) { |_k, _a = 1, expires_in: 0| 999 }
+      r_stub = ActionController::RateLimiter.exceeded?(ms_stub, "rl:stub", 60, 2)
+      checks << [:w71_rate_limiter,
+        r1 == false && r2 == false && r3 == true &&
+        fb_before == [nil, nil] &&
+        r_stub == true]
+
+      # 3. Monkey-patching Flash#initialize deopts Base#initialize cleanly
+      ActionDispatch::Flash.define_method(:initialize) { |_o = nil| @custom_fl = :patched }
+      c3 = W71Controller.new
+      checks << [:w71_ctrl_init_deopt,
+        c3.instance_variable_get(:@fb_ac) == true &&
+        c3.instance_variable_get(:@flash).instance_variable_get(:@custom_fl) == :patched]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W71 subprocess exited 0 (#{w71_sub})")
+  assert_true(w71_sub.strip.start_with?("OK:"), "W71 checks passed (got: #{w71_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
