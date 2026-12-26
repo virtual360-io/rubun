@@ -8919,9 +8919,18 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
       h1 = ActionView::ViewHelpers.csrf_token_hidden_input
       h2 = ActionView::ViewHelpers.csrf_token_hidden_input_for("/x", "post")
+      # Wave 73 regression test: subsequent `require` triggers rubun_refresh_runtime_fastpaths()
+      # a second time; VH_CSRF_SELF_CLOSING72 must NOT revert to true (` />`) after hooking!
+      late_rb = File.join(tmpdir, "late_boot_require.rb")
+      File.write(late_rb, "LATE_BOOT_REQ73 = true\n")
+      require late_rb
+      h1_after = ActionView::ViewHelpers.csrf_token_hidden_input
+      h2_after = ActionView::ViewHelpers.csrf_token_hidden_input_for("/x", "post")
       checks << [:w72_csrf_html5_exact,
         h1 == '<input type="hidden" name="authenticity_token" value="tok_abc123">' &&
         h2 == '<input type="hidden" name="authenticity_token" value="tok_for456">' &&
+        h1_after == '<input type="hidden" name="authenticity_token" value="tok_abc123">' &&
+        h2_after == '<input type="hidden" name="authenticity_token" value="tok_for456">' &&
         ActionView::ViewHelpers.instance_variable_get(:@fb_csrf).nil? &&
         ActionView::ViewHelpers.instance_variable_get(:@fb_csrf_for).nil?]
 
