@@ -2901,6 +2901,9 @@ impl<'a> Codegen<'a> {
                 if let Some(res) = self.try_emit_wave61_squish_truncate(ctx, node) {
                     return res;
                 }
+                if let Some(res) = self.try_emit_wave64_squish_length(ctx, node) {
+                    return res;
+                }
                 if let Some(res) = self.try_emit_wave17_pattern(ctx, node) {
                     return res;
                 }
@@ -4372,8 +4375,36 @@ impl<'a> Codegen<'a> {
         ))
     }
 
-    /// Wave 63: Zero-Enumerator fastpaths for blockless `arr.each_with_index.to_h` and
-    /// `arr.each_cons(2).to_a`.
+    /// Wave 64: Zero-allocation `expr.squish.length` / `expr.squish.size`.
+    fn try_emit_wave64_squish_length(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+    ) -> Option<String> {
+        let name = cid_str(&node.name());
+        let use_size = match name {
+            "length" => 0u8,
+            "size" => 1u8,
+            _ => return None,
+        };
+        if node.arguments().is_some() || node.block().is_some() || node.is_safe_navigation() {
+            return None;
+        }
+        let sq_call = node.receiver()?.as_call_node()?;
+        if cid_str(&sq_call.name()) != "squish"
+            || sq_call.arguments().is_some()
+            || sq_call.block().is_some()
+            || sq_call.is_safe_navigation()
+        {
+            return None;
+        }
+        let inner = sq_call.receiver()?;
+        let sv = self.emit_expr(ctx, &inner);
+        Some(self.bind_tmp(ctx, &format!("rubun_str_squish_length64({sv}, {use_size})")))
+    }
+
+    /// Wave 63 + Wave 64: Zero-Enumerator fastpaths for blockless `arr.each_with_index.to_h`,
+    /// `arr.each_with_index.to_a`, and `arr.each_cons(2).to_a`.
     fn try_emit_wave63_blockless_enum_chain(
         &mut self,
         ctx: &mut Ctx,
@@ -4392,6 +4423,10 @@ impl<'a> Codegen<'a> {
         if name == "to_h" && rname == "each_with_index" && rc.arguments().is_none() {
             let iv = self.emit_expr(ctx, &inner);
             return Some(self.bind_tmp(ctx, &format!("rubun_ary_ewi_to_h63({iv})")));
+        }
+        if name == "to_a" && rname == "each_with_index" && rc.arguments().is_none() {
+            let iv = self.emit_expr(ctx, &inner);
+            return Some(self.bind_tmp(ctx, &format!("rubun_ary_ewi_to_a64({iv})")));
         }
         if name == "to_a" && rname == "each_cons" {
             let is_arg2 = rc.arguments().is_some_and(|a| {
