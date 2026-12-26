@@ -7744,7 +7744,7 @@ unsafe fn detect_csrf_self_closing72(sc: VALUE) -> bool {
             if line.contains(" />") || line.contains("/>") {
                 return true;
             }
-            if line.contains(">)") || line.ends_with('>') {
+            if line.contains(">)") || line.contains(">\"") || line.contains(">\'") || line.ends_with('>') {
                 return false;
             }
         }
@@ -22796,7 +22796,7 @@ pub unsafe fn install() {
             }
             install_own_hook_fast(sc, m_vh, true, false, b"escape_segment\0", rubun_vh_escape_segment as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ESCAPE_SEG));
             install_own_hook_fast(sc, m_vh, true, false, b"tag_attr\0", rubun_vh_tag_attr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_TAG_ATTR));
-            if !fast_skipped("w32_csrf") {
+            if !fast_skipped("w32_csrf") && nil_p(UM_ORIG_VH_CSRF_INPUT) {
                 VH_CSRF_SELF_CLOSING72 = detect_csrf_self_closing72(sc);
                 install_own_hook_fast(sc, m_vh, true, false, b"csrf_token_hidden_input\0", rubun_vh_csrf_input as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT));
                 install_own_hook_fast(sc, m_vh, true, false, b"csrf_token_hidden_input_for\0", rubun_vh_csrf_input_for as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT_FOR));

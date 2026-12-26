@@ -40,8 +40,8 @@ use libc::{c_char, c_int, c_long, c_uchar, c_uint, c_void, size_t};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[inline(always)]
 unsafe fn const_ready(parent: VALUE, id: ID) -> bool {
@@ -1972,12 +1972,46 @@ enum ColKind {
     Int,
 }
 
-#[derive(Clone)]
 struct FindByPlan {
     eligible: bool,
     kind: ColKind,
     sql_val: VALUE,
     sql_prefix: String,
+    qc_names: AtomicUsize,
+    qc_types: AtomicUsize,
+}
+
+impl FindByPlan {
+    fn new(eligible: bool, kind: ColKind, sql_val: VALUE, sql_prefix: String) -> Self {
+        Self {
+            eligible,
+            kind,
+            sql_val,
+            sql_prefix,
+            qc_names: AtomicUsize::new(QUNDEF as usize),
+            qc_types: AtomicUsize::new(QUNDEF as usize),
+        }
+    }
+}
+
+unsafe fn deep_freeze_and_pin_str_ary73(ary: VALUE) -> VALUE {
+    if !exact_ary_p(ary) {
+        return QNIL;
+    }
+    let n = rarray_len(ary);
+    let out = rb_ary_new_capa(n as c_long);
+    for i in 0..n {
+        let e = rarray_aref(ary, i);
+        let fe = if exact_str_p(e) {
+            rb_str_new_frozen(e)
+        } else {
+            e
+        };
+        rb_ary_push(out, fe);
+    }
+    rb_obj_freeze(out);
+    rubun_gc_pin(out);
+    out
 }
 
 // CRuby holds the GVL on every C-ext entry; Arc prevents UAF across rb_funcallv/GVL switches.
@@ -2000,12 +2034,7 @@ unsafe extern "C" fn single_hash_cb(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
 }
 
 unsafe fn compute_find_by_plan(model: VALUE, col_name: &str) -> FindByPlan {
-    let nope = FindByPlan {
-        eligible: false,
-        kind: ColKind::Text,
-        sql_val: QNIL,
-        sql_prefix: String::new(),
-    };
+    let nope = FindByPlan::new(false, ColKind::Text, QNIL, String::new());
     if !col_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || col_name.is_empty() {
         return nope;
     }
@@ -2055,54 +2084,91 @@ unsafe fn compute_find_by_plan(model: VALUE, col_name: &str) -> FindByPlan {
     let sql_val = rb_str_new_frozen(rb_utf8_str_new(sql.as_ptr() as *const c_char, sql.len() as c_long));
     rubun_gc_pin(sql_val);
     rubun_gc_pin(model);
-    FindByPlan {
-        eligible: true,
-        kind,
-        sql_val,
-        sql_prefix,
-    }
+    FindByPlan::new(true, kind, sql_val, sql_prefix)
 }
 
 unsafe fn build_find_by_qcache_key(prefix: &str, kind: ColKind, val: VALUE) -> Option<VALUE> {
-    TL_SCRATCH_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        buf.clear();
-        buf.extend_from_slice(prefix.as_bytes());
-        match kind {
-            ColKind::Int => {
-                let mut n = fix2long(val);
-                if n == 0 {
-                    buf.push(b'0');
-                } else {
-                    let mut tmp = [0u8; 24];
-                    let mut i = 24usize;
-                    let neg = n < 0;
-                    let mut u = if neg { n.wrapping_neg() as u64 } else { n as u64 };
-                    while u > 0 {
-                        i -= 1;
-                        tmp[i] = b'0' + (u % 10) as u8;
-                        u /= 10;
-                    }
-                    if neg {
-                        i -= 1;
-                        tmp[i] = b'-';
-                    }
-                    buf.extend_from_slice(&tmp[i..24]);
-                    let _ = &mut n;
+    let pbytes = prefix.as_bytes();
+    match kind {
+        ColKind::Int => {
+            let n = fix2long(val);
+            let mut tmp = [0u8; 24];
+            let num_slice: &[u8] = if n == 0 {
+                b"0"
+            } else {
+                let mut i = 24usize;
+                let neg = n < 0;
+                let mut u = if neg { n.wrapping_neg() as u64 } else { n as u64 };
+                while u > 0 {
+                    i -= 1;
+                    tmp[i] = b'0' + (u % 10) as u8;
+                    u /= 10;
                 }
+                if neg {
+                    i -= 1;
+                    tmp[i] = b'-';
+                }
+                &tmp[i..24]
+            };
+            let total = pbytes.len() + num_slice.len() + 8;
+            if total <= 512 {
+                let mut sbuf = [0u8; 512];
+                let mut w = 0usize;
+                sbuf[w..w + pbytes.len()].copy_from_slice(pbytes);
+                w += pbytes.len();
+                sbuf[w..w + num_slice.len()].copy_from_slice(num_slice);
+                w += num_slice.len();
+                sbuf[w..w + 8].copy_from_slice(b" LIMIT 1");
+                w += 8;
+                return Some(rb_utf8_str_new(sbuf.as_ptr() as *const c_char, w as c_long));
             }
-            ColKind::Text => {
-                let b = std::slice::from_raw_parts(rstring_ptr(val), rstring_len(val) as usize);
-                // Match Db.escape_string: bail on NUL or non-ASCII BINARY blobs
-                if b.contains(&0) {
-                    return None;
+            TL_SCRATCH_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                buf.clear();
+                buf.extend_from_slice(pbytes);
+                buf.extend_from_slice(num_slice);
+                buf.extend_from_slice(b" LIMIT 1");
+                Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long))
+            })
+        }
+        ColKind::Text => {
+            let b = std::slice::from_raw_parts(rstring_ptr(val), rstring_len(val) as usize);
+            // Match Db.escape_string: bail on NUL or non-ASCII BINARY blobs
+            if b.contains(&0) {
+                return None;
+            }
+            if string_encoding_index(val) == rb_ascii8bit_encindex()
+                && rb_enc_coderange(val) != RUBY_ENC_CODERANGE_7BIT
+                && b.iter().any(|&c| c >= 0x80)
+            {
+                return None;
+            }
+            let max_len = pbytes.len() + b.len() * 2 + 10;
+            if max_len <= 512 {
+                let mut sbuf = [0u8; 512];
+                let mut w = 0usize;
+                sbuf[w..w + pbytes.len()].copy_from_slice(pbytes);
+                w += pbytes.len();
+                sbuf[w] = b'\'';
+                w += 1;
+                for &c in b {
+                    if c == b'\'' {
+                        sbuf[w] = b'\'';
+                        w += 1;
+                    }
+                    sbuf[w] = c;
+                    w += 1;
                 }
-                if string_encoding_index(val) == rb_ascii8bit_encindex()
-                    && rb_enc_coderange(val) != RUBY_ENC_CODERANGE_7BIT
-                    && b.iter().any(|&c| c >= 0x80)
-                {
-                    return None;
-                }
+                sbuf[w] = b'\'';
+                w += 1;
+                sbuf[w..w + 8].copy_from_slice(b" LIMIT 1");
+                w += 8;
+                return Some(rb_utf8_str_new(sbuf.as_ptr() as *const c_char, w as c_long));
+            }
+            TL_SCRATCH_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                buf.clear();
+                buf.extend_from_slice(pbytes);
                 buf.push(b'\'');
                 for &c in b {
                     if c == b'\'' {
@@ -2111,23 +2177,24 @@ unsafe fn build_find_by_qcache_key(prefix: &str, kind: ColKind, val: VALUE) -> O
                     buf.push(c);
                 }
                 buf.push(b'\'');
-            }
+                buf.extend_from_slice(b" LIMIT 1");
+                Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long))
+            })
         }
-        buf.extend_from_slice(b" LIMIT 1");
-        Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, buf.len() as c_long))
-    })
+    }
 }
 
-struct FindByExec {
+struct FindByExec<'a> {
     model: VALUE,
     stmt: VALUE,
     val: VALUE,
     kind: ColKind,
     qcache_key: VALUE,
+    plan: &'a FindByPlan,
 }
 
 unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
-    let ex = &*(arg as *const FindByExec);
+    let ex = &*(arg as *const FindByExec<'_>);
     let bind_id = match ex.kind {
         ColKind::Text => ID_DB_BIND_TEXT,
         ColKind::Int => ID_DB_BIND_INT,
@@ -2138,12 +2205,27 @@ unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
     if !nil_p(ex.qcache_key) && exact_hash_p(ex.stmt) {
         let raw_stmt = rb_hash_lookup2(ex.stmt, SYM_QC_STMT, QNIL);
         if !nil_p(raw_stmt) {
-            let names = rb_funcallv(raw_stmt, ID_STMT_COLUMNS, 0, ptr::null());
-            let types = if rb_respond_to(raw_stmt, ID_STMT_TYPES) != 0 {
-                rb_funcallv(raw_stmt, ID_STMT_TYPES, 0, ptr::null())
-            } else {
-                QNIL
-            };
+            let mut names = ex.plan.qc_names.load(Ordering::Relaxed) as VALUE;
+            let mut types = ex.plan.qc_types.load(Ordering::Relaxed) as VALUE;
+            if names == QUNDEF {
+                let raw_names = rb_funcallv(raw_stmt, ID_STMT_COLUMNS, 0, ptr::null());
+                names = deep_freeze_and_pin_str_ary73(raw_names);
+                if nil_p(names) {
+                    names = raw_names;
+                } else {
+                    ex.plan.qc_names.store(names as usize, Ordering::Relaxed);
+                }
+                types = if rb_respond_to(raw_stmt, ID_STMT_TYPES) != 0 {
+                    let raw_types = rb_funcallv(raw_stmt, ID_STMT_TYPES, 0, ptr::null());
+                    let pinned = deep_freeze_and_pin_str_ary73(raw_types);
+                    if nil_p(pinned) { raw_types } else { pinned }
+                } else {
+                    QNIL
+                };
+                if exact_ary_p(names) {
+                    ex.plan.qc_types.store(types as usize, Ordering::Relaxed);
+                }
+            }
             let gen = if ID_DB_QC_GEN != 0 {
                 rb_funcallv(M_DB, ID_DB_QC_GEN, 0, ptr::null())
             } else {
@@ -2209,7 +2291,7 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
                         let kb = std::slice::from_raw_parts(rstring_ptr(kstr_v), rstring_len(kstr_v) as usize);
                         let p = match std::str::from_utf8(kb) {
                             Ok(col_name) => compute_find_by_plan(self_val, col_name),
-                            Err(_) => FindByPlan { eligible: false, kind: ColKind::Text, sql_val: QNIL, sql_prefix: String::new() },
+                            Err(_) => FindByPlan::new(false, ColKind::Text, QNIL, String::new()),
                         };
                         let arc = std::sync::Arc::new(p);
                         let map2 = AR_FIND_BY_PLANS.get_or_insert_with(HashMap::new);
@@ -2285,10 +2367,11 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
                             val: entry.val,
                             kind,
                             qcache_key,
+                            plan: plan.as_ref(),
                         };
                         return rb_ensure(
                             find_by_body_cb,
-                            &ex as *const FindByExec as VALUE,
+                            &ex as *const FindByExec<'_> as VALUE,
                             db_finalize_ensure_cb,
                             stmt,
                         );
@@ -2400,6 +2483,93 @@ static mut FSTR_CONTENT_TYPE_LOWER: VALUE = QNIL;
 static mut FSTR_CONTENT_LENGTH_LOWER: VALUE = QNIL;
 static mut FSTR_SET_COOKIE_LOWER: VALUE = QNIL;
 static mut FSTR_ACCEPT_ENCODING: VALUE = QNIL;
+static mut FSTR_HDR_LAST_MODIFIED73: VALUE = QNIL;
+static mut FSTR_HDR_CONTENT_ENC73: VALUE = QNIL;
+static mut FSTR_HDR_CSP73: VALUE = QNIL;
+static mut FSTR_HDR_X_DOWNLOAD_OPTS73: VALUE = QNIL;
+static mut FSTR_HDR_X_REQUEST_ID73: VALUE = QNIL;
+static mut FSTR_HDR_DATE73: VALUE = QNIL;
+static mut FSTR_HDR_EXPIRES73: VALUE = QNIL;
+static mut FSTR_HDR_AGE73: VALUE = QNIL;
+static mut FSTR_HDR_ACCEPT_RANGES73: VALUE = QNIL;
+static mut FSTR_HDR_LINK73: VALUE = QNIL;
+
+#[inline]
+unsafe fn tc_cached_hdr_key_val73(k: &[u8]) -> VALUE {
+    match k {
+        b"content-type" => FSTR_CONTENT_TYPE_LOWER,
+        b"content-length" => FSTR_CONTENT_LENGTH_LOWER,
+        b"cache-control" => FSTR_CC_LOWER,
+        b"etag" => FSTR_ETAG_LOWER,
+        b"vary" => FSTR_VARY,
+        b"location" => FSTR_LOCATION_LOWER67,
+        b"last-modified" => FSTR_HDR_LAST_MODIFIED73,
+        b"content-encoding" => FSTR_HDR_CONTENT_ENC73,
+        b"x-frame-options" => FSTR_DH_PAIRS[0].1,
+        b"x-xss-protection" => FSTR_DH_PAIRS[1].1,
+        b"x-content-type-options" => FSTR_DH_PAIRS[2].1,
+        b"x-permitted-cross-domain-policies" => FSTR_DH_PAIRS[3].1,
+        b"referrer-policy" => FSTR_DH_PAIRS[4].1,
+        b"content-security-policy" => FSTR_HDR_CSP73,
+        b"x-download-options" => FSTR_HDR_X_DOWNLOAD_OPTS73,
+        b"x-request-id" => FSTR_HDR_X_REQUEST_ID73,
+        b"date" => FSTR_HDR_DATE73,
+        b"expires" => FSTR_HDR_EXPIRES73,
+        b"age" => FSTR_HDR_AGE73,
+        b"accept-ranges" => FSTR_HDR_ACCEPT_RANGES73,
+        b"link" => FSTR_HDR_LINK73,
+        _ => rb_utf8_str_new(k.as_ptr() as *const c_char, k.len() as c_long),
+    }
+}
+
+enum TcKeyBuf73 {
+    Stack([u8; 384], usize),
+    Heap(Vec<u8>),
+}
+
+impl TcKeyBuf73 {
+    #[inline]
+    fn new() -> Self {
+        Self::Stack([0u8; 384], 0)
+    }
+
+    #[inline]
+    fn push_slice(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Stack(arr, len) => {
+                if *len + bytes.len() <= arr.len() {
+                    arr[*len..*len + bytes.len()].copy_from_slice(bytes);
+                    *len += bytes.len();
+                } else {
+                    let mut v = Vec::with_capacity((*len + bytes.len()).max(512));
+                    v.extend_from_slice(&arr[..*len]);
+                    v.extend_from_slice(bytes);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.extend_from_slice(bytes),
+        }
+    }
+
+    #[inline]
+    fn push_len_prefixed(&mut self, bytes: &[u8]) {
+        self.push_slice(&(bytes.len() as u32).to_le_bytes());
+        self.push_slice(bytes);
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn to_boxed(&self) -> Box<[u8]> {
+        self.as_slice().into()
+    }
+}
 
 #[inline]
 fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
@@ -2430,20 +2600,20 @@ unsafe extern "C" fn rubun_gzip_cache_call(self_val: VALUE, app: VALUE, env: VAL
     rb_funcallv(self_val, ID_ORIG_GZIP_CALL, 2, av.as_ptr())
 }
 
-// Native concurrent HTTP public cache for ThrusterCache.call (pure Rust bytes — zero immortal GC pins!)
+// Native concurrent HTTP public cache for ThrusterCache.call (pure Rust Arc bytes — zero immortal GC pins, zero per-hit clones!)
 struct CachedHttpItem {
     status: i64,
-    headers: Vec<(Vec<u8>, Vec<u8>)>, // normalized lowercase header pairs (no set-cookie, includes x-cache: hit)
-    etag: Option<String>,
-    body: Vec<u8>,
+    headers: Arc<[(Box<[u8]>, Box<[u8]>)]>, // normalized lowercase header pairs (no set-cookie, no x-cache)
+    etag: Option<Box<str>>,
+    body: Arc<[u8]>,
     body_enc_idx: c_int,
-    variant: Vec<(String, String)>, // (Rack HTTP_* env key name, expected value)
+    variant: Box<[(Box<str>, Box<[u8]>, bool)]>, // (Rack HTTP_* env key name, expected value bytes, is_accept_encoding)
     expires_at: f64,
     size: usize,
 }
 
 struct NativeHttpCache {
-    entries: HashMap<Vec<u8>, CachedHttpItem>,
+    entries: HashMap<Box<[u8]>, CachedHttpItem>,
     total_size: usize,
     max_bytes: usize,
 }
@@ -2649,14 +2819,14 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
 
     let is_head = mb == b"HEAD";
 
-    // Build owned length-prefixed cache key BEFORE invoking `app.call(env)` (eliminates dangling env slices & \n collisions).
-    let mut base_key = Vec::with_capacity(mb.len() + pb.len() + qb.len() + hb.len() + 16);
-    tc_push_len_prefixed(&mut base_key, mb);
-    tc_push_len_prefixed(&mut base_key, pb);
-    tc_push_len_prefixed(&mut base_key, qb);
-    tc_push_len_prefixed(&mut base_key, hb);
+    // Build length-prefixed cache key on stack (zero heap alloc on cache hit!) BEFORE invoking `app.call(env)`.
+    let mut base_key = TcKeyBuf73::new();
+    base_key.push_len_prefixed(mb);
+    base_key.push_len_prefixed(pb);
+    base_key.push_len_prefixed(qb);
+    base_key.push_len_prefixed(hb);
 
-    // 2. Fast concurrent read-lock cache lookup
+    // 2. Fast concurrent read-lock cache lookup (zero heap mallocs & zero body memcpy under read lock!)
     if NATIVE_HTTP_CACHE_NONEMPTY.load(Ordering::Relaxed) {
         let now = monotonic_secs();
         let inm = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
@@ -2667,49 +2837,63 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
             None
         };
 
-        let mut expired_key: Option<Vec<u8>> = None;
-        let hit_data: Option<(i64, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, c_int, bool)> = {
+        let mut expired_key: Option<Box<[u8]>> = None;
+        let hit_data: Option<(i64, Arc<[(Box<[u8]>, Box<[u8]>)]>, Arc<[u8]>, c_int, bool)> = {
             let guard = NATIVE_HTTP_CACHE.read().unwrap();
             if let Some(cache) = guard.as_ref() {
-                if let Some(item) = cache.entries.get(&base_key) {
+                if let Some(item) = cache.entries.get(base_key.as_slice()) {
                     if item.expires_at < now {
-                        expired_key = Some(base_key.clone());
+                        expired_key = Some(base_key.to_boxed());
                         None
                     } else {
                         let mut var_ok = true;
-                        let mut actual_vals: Vec<Vec<u8>> = Vec::with_capacity(item.variant.len());
-                        for (ekey, expected) in &item.variant {
-                            let actual_v = lookup_env_str_by_name(env, ekey);
+                        for (ekey, expected, is_ae) in item.variant.iter() {
+                            let actual_v = if *is_ae {
+                                rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL)
+                            } else {
+                                lookup_env_str_by_name(env, ekey)
+                            };
                             let actual_b = if exact_str_p(actual_v) {
                                 std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
                             } else {
                                 b""
                             };
-                            if actual_b != expected.as_bytes() {
+                            if actual_b != expected.as_ref() {
                                 var_ok = false;
+                                break;
                             }
-                            actual_vals.push(actual_b.to_vec());
                         }
                         if var_ok {
                             let is_304 = match (inm_owned.as_deref(), item.etag.as_deref()) {
                                 (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
                                 _ => false,
                             };
-                            Some((item.status, item.headers.clone(), item.body.clone(), item.body_enc_idx, is_304))
+                            Some((item.status, Arc::clone(&item.headers), Arc::clone(&item.body), item.body_enc_idx, is_304))
                         } else {
-                            let mut vkey = base_key.clone();
-                            for av in &actual_vals {
-                                tc_push_len_prefixed(&mut vkey, av);
+                            let mut vkey = TcKeyBuf73::new();
+                            vkey.push_slice(base_key.as_slice());
+                            for (ekey, _, is_ae) in item.variant.iter() {
+                                let actual_v = if *is_ae {
+                                    rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL)
+                                } else {
+                                    lookup_env_str_by_name(env, ekey)
+                                };
+                                let actual_b = if exact_str_p(actual_v) {
+                                    std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
+                                } else {
+                                    b""
+                                };
+                                vkey.push_len_prefixed(actual_b);
                             }
-                            if let Some(vitem) = cache.entries.get(&vkey) {
+                            if let Some(vitem) = cache.entries.get(vkey.as_slice()) {
                                 if vitem.expires_at >= now {
                                     let is_304 = match (inm_owned.as_deref(), vitem.etag.as_deref()) {
                                         (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
                                         _ => false,
                                     };
-                                    Some((vitem.status, vitem.headers.clone(), vitem.body.clone(), vitem.body_enc_idx, is_304))
+                                    Some((vitem.status, Arc::clone(&vitem.headers), Arc::clone(&vitem.body), vitem.body_enc_idx, is_304))
                                 } else {
-                                    expired_key = Some(vkey);
+                                    expired_key = Some(vkey.to_boxed());
                                     None
                                 }
                             } else {
@@ -2728,7 +2912,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         if let Some(ek) = expired_key {
             let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
             if let Some(cache) = guard.as_mut() {
-                if let Some(old) = cache.entries.remove(&ek) {
+                if let Some(old) = cache.entries.remove(ek.as_ref()) {
                     cache.total_size = cache.total_size.saturating_sub(old.size);
                 }
                 if cache.entries.is_empty() {
@@ -2740,11 +2924,11 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         if let Some((status, hdr_pairs, body_bytes, body_enc_idx, is_304)) = hit_data {
             let mut out_status = status;
             let out_hdrs = rb_hash_new_capa((hdr_pairs.len() + 1) as c_long);
-            for (k, v) in &hdr_pairs {
-                if is_304 && (k.as_slice() == b"content-type" || k.as_slice() == b"content-length") {
+            for (k, v) in hdr_pairs.iter() {
+                if is_304 && (k.as_ref() == b"content-type" || k.as_ref() == b"content-length") {
                     continue;
                 }
-                let ks = rb_utf8_str_new(k.as_ptr() as *const c_char, k.len() as c_long);
+                let ks = tc_cached_hdr_key_val73(k.as_ref());
                 let vs = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
                 rb_hash_aset(out_hdrs, ks, vs);
             }
@@ -2821,7 +3005,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         pairs: Vec::with_capacity(rhash_size(hdrs_v) + 2),
         vary_val: None,
         etag: None,
-        size_acc: blen + base_key.len() + 256,
+        size_acc: blen + base_key.as_slice().len() + 256,
         ok: true,
     };
     rb_hash_foreach(hdrs_v, copy_lower_headers_cb, &mut cctx as *mut CopyHeadersCtx as VALUE);
@@ -2832,7 +3016,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         cctx.pairs.push((b"vary".to_vec(), b"Accept-Encoding".to_vec()));
         cctx.vary_val = Some("Accept-Encoding".to_string());
     }
-    let mut variant: Vec<(String, String)> = Vec::new();
+    let mut variant_vec: Vec<(Box<str>, Box<[u8]>, bool)> = Vec::new();
     if let Some(ref svs) = cctx.vary_val {
         let mut names: Vec<String> = svs
             .split(',')
@@ -2846,30 +3030,41 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         }
         for nm in names {
             let ekey = rack_env_key_name_for_header(&nm);
-            let val_v = lookup_env_str_by_name(env, &ekey);
-            let val_s = if exact_str_p(val_v) {
-                std::str::from_utf8(std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize))
-                    .unwrap_or("")
-                    .to_string()
+            let is_ae = ekey == "HTTP_ACCEPT_ENCODING";
+            let val_v = if is_ae {
+                rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL)
             } else {
-                String::new()
+                lookup_env_str_by_name(env, &ekey)
             };
-            variant.push((ekey, val_s));
+            let val_b: Box<[u8]> = if exact_str_p(val_v) {
+                std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize).into()
+            } else {
+                Box::new([])
+            };
+            variant_vec.push((ekey.into_boxed_str(), val_b, is_ae));
         }
     }
+    let variant: Box<[(Box<str>, Box<[u8]>, bool)]> = variant_vec.into_boxed_slice();
 
-    // Re-read chunk bytes into owned Vec<u8> (zero immortal GC pinning!)
-    let body_bytes = std::slice::from_raw_parts(rstring_ptr(chunk), blen).to_vec();
+    // Re-read chunk bytes into owned Arc<[u8]> (zero immortal GC pinning, zero per-hit memcpy!)
+    let body_bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(rstring_ptr(chunk), blen));
     let body_enc_idx = string_encoding_index(chunk);
 
     // Build response headers for THIS miss with "x-cache" => "miss"
     let resp_hdrs = rb_hash_new_capa((cctx.pairs.len() + 1) as c_long);
     for (k, v) in &cctx.pairs {
-        let ks = rb_utf8_str_new(k.as_ptr() as *const c_char, k.len() as c_long);
+        let ks = tc_cached_hdr_key_val73(k.as_slice());
         let vs = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
         rb_hash_aset(resp_hdrs, ks, vs);
     }
     rb_hash_aset(resp_hdrs, FSTR_X_CACHE, FSTR_MISS);
+
+    let cached_headers: Arc<[(Box<[u8]>, Box<[u8]>)]> = cctx
+        .pairs
+        .into_iter()
+        .map(|(k, v)| (k.into_boxed_slice(), v.into_boxed_slice()))
+        .collect::<Vec<_>>()
+        .into();
 
     {
         let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
@@ -2882,20 +3077,21 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
             cache.entries.clear();
             cache.total_size = 0;
         }
-        let store_key = if let Some(existing) = cache.entries.get(&base_key) {
+        let store_key: Box<[u8]> = if let Some(existing) = cache.entries.get(base_key.as_slice()) {
             if existing.variant != variant {
-                let mut vk = base_key.clone();
-                for (_, val_s) in &variant {
-                    tc_push_len_prefixed(&mut vk, val_s.as_bytes());
+                let mut vk = TcKeyBuf73::new();
+                vk.push_slice(base_key.as_slice());
+                for (_, val_b, _) in variant.iter() {
+                    vk.push_len_prefixed(val_b.as_ref());
                 }
-                vk
+                vk.to_boxed()
             } else {
-                base_key
+                base_key.to_boxed()
             }
         } else {
-            base_key
+            base_key.to_boxed()
         };
-        if let Some(old) = cache.entries.remove(&store_key) {
+        if let Some(old) = cache.entries.remove(store_key.as_ref()) {
             cache.total_size = cache.total_size.saturating_sub(old.size);
         }
         cache.total_size += cctx.size_acc;
@@ -2903,8 +3099,8 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
             store_key,
             CachedHttpItem {
                 status,
-                headers: cctx.pairs,
-                etag: cctx.etag,
+                headers: cached_headers,
+                etag: cctx.etag.map(|s| s.into_boxed_str()),
                 body: body_bytes,
                 body_enc_idx,
                 variant,
@@ -3544,6 +3740,16 @@ pub unsafe fn install() {
         FSTR_CONTENT_LENGTH_LOWER = pin_fstr(b"content-length");
         FSTR_SET_COOKIE_LOWER = pin_fstr(b"set-cookie");
         FSTR_ACCEPT_ENCODING = pin_fstr(b"Accept-Encoding");
+        FSTR_HDR_LAST_MODIFIED73 = pin_fstr(b"last-modified");
+        FSTR_HDR_CONTENT_ENC73 = pin_fstr(b"content-encoding");
+        FSTR_HDR_CSP73 = pin_fstr(b"content-security-policy");
+        FSTR_HDR_X_DOWNLOAD_OPTS73 = pin_fstr(b"x-download-options");
+        FSTR_HDR_X_REQUEST_ID73 = pin_fstr(b"x-request-id");
+        FSTR_HDR_DATE73 = pin_fstr(b"date");
+        FSTR_HDR_EXPIRES73 = pin_fstr(b"expires");
+        FSTR_HDR_AGE73 = pin_fstr(b"age");
+        FSTR_HDR_ACCEPT_RANGES73 = pin_fstr(b"accept-ranges");
+        FSTR_HDR_LINK73 = pin_fstr(b"link");
         FSTR_DH_PAIRS = [
             (pin_fstr(b"X-Frame-Options"), pin_fstr(b"x-frame-options"), pin_fstr(b"SAMEORIGIN")),
             (pin_fstr(b"X-XSS-Protection"), pin_fstr(b"x-xss-protection"), pin_fstr(b"0")),
