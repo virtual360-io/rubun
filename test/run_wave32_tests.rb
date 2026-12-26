@@ -6028,5 +6028,530 @@ Dir.mktmpdir("rubun_w62_test_") do |tmp|
   assert_true(w62_sub.strip.start_with?("OK:"), "W62 checks passed (got: #{w62_sub.strip})")
 end
 
+# ── Wave 63: Lazy has_many auto-cache, @__rh_batch_peers, single-alias ivars,
+#             128x16 unloaded ring, UTC-alias counter, _raw_db_time_to_{iso8601,json},
+#             single-pass Rust ActionController::JsonRender, ^-anchored line-start SIMD,
+#             full UTF-8 squish+truncate, chained enumerators & tuple-key Hash += / 3-tuple ──
+Dir.mktmpdir("rubun_w63") do |tmp|
+  aot_src = File.join(tmp, "w63_aot.rb")
+  File.write(aot_src, <<~'RB')
+    module W63Aot
+      DECL_LINE_RE = /^[ \t>*_-]*PR\b[^\n]*$/i
+      HEAD_START_RE = /\A##[ \t]+\S+/
+
+      def self.match_decl_line(s)
+        DECL_LINE_RE.match?(s)
+      end
+
+      def self.match_head_start(s)
+        HEAD_START_RE.match?(s)
+      end
+
+      def self.squish_trunc_utf8(s, lim)
+        s.squish.truncate(lim)
+      end
+
+      def self.squish_trunc_nul(s, lim)
+        s.tr("\0", " ").squish.truncate(lim)
+      end
+
+      def self.as_squish_trunc(s, lim)
+        ActiveSupport.truncate(ActiveSupport.squish(s), lim, nil, nil)
+      end
+
+      def self.ewi_to_h_block(arr)
+        arr.each_with_index.to_h { |el, i| [el, i * 10] }
+      end
+
+      def self.ewi_to_h_bare(arr)
+        arr.each_with_index.to_h
+      end
+
+      def self.cons2_to_a_bare(arr)
+        arr.each_cons(2).to_a
+      end
+
+      def self.pair_inc_loop(h, keys, rounds)
+        i = 0
+        while i < rounds
+          keys.each { |k| h[[k[0], k[1]]] += 2 }
+          i += 1
+        end
+        h
+      end
+
+      def self.triple_lookup_loop(h, s, keys, rounds)
+        sum = 0
+        i = 0
+        while i < rounds
+          keys.each do |k|
+            sum += h[[k[0], k[1], k[2]]] if h.key?([k[0], k[1], k[2]]) && s.include?([k[0], k[1], k[2]])
+          end
+          i += 1
+        end
+        sum
+      end
+    end
+  RB
+  bundle = File.join(tmp, "w63_aot.#{RbConfig::CONFIG['DLEXT']}")
+  compile_out = `"#{COMPILER}" compile --patch-bundle --yjit --bundle-name w63_aot --split-parts 1 -j 2 -O 1 "#{aot_src}" -o "#{bundle}" 2>&1`
+  assert_eq(0, $?.exitstatus, "W63 bundle compiled (#{compile_out})")
+
+  w63_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle, "RUBUN_TEST_SRC" => aot_src }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "json"
+      require "set"
+      require "time"
+      has_sqlite = begin; require "sqlite3"; true; rescue LoadError; false; end
+
+      module Rails
+        class AppPath; end
+        class FakeApp
+          attr_accessor :config_time_zone,
+                        :action_controller_escape_json_responses,
+                        :active_support_escape_html_entities_in_json,
+                        :active_support_escape_js_separators_in_json
+          def initialize
+            @config_time_zone = "UTC"
+            @action_controller_escape_json_responses = true
+            @active_support_escape_html_entities_in_json = true
+            @active_support_escape_js_separators_in_json = true
+          end
+        end
+        def self.application; @app ||= FakeApp.new; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_time_parsing.rb", 1)
+      module ActiveSupport
+        class TimeZoneData
+          attr_reader :name
+          def initialize(name); @name = name; end
+        end
+        UTC_TZ = TimeZoneData.new("UTC").freeze
+        ETC_UTC_TZ = TimeZoneData.new("Etc/UTC").freeze
+        DEFAULT_ZONE = [UTC_TZ]
+        RH_TIME_ZONES = ObjectSpace::WeakMap.new
+        @__rh_utc_alias_tz_count = 0
+
+        def self.current_zone; Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]; end
+        def self.parse_db_time(s); Time.parse(s + " UTC"); end
+        def self.present_in_zone(t, z); t.utc; end
+        def self._raw_db_time_to_iso8601(raw, digits = 0)
+          @fb_raw_iso = (@fb_raw_iso || 0) + 1
+          return nil if raw.nil?
+          t = raw.is_a?(Time) ? raw : Time.parse("#{raw} UTC")
+          t.utc.iso8601(digits)
+        end
+        def self._raw_db_time_to_json(raw)
+          @fb_raw_json = (@fb_raw_json || 0) + 1
+          return nil if raw.nil?
+          t = raw.is_a?(Time) ? raw : Time.parse("#{raw} UTC")
+          t.utc.iso8601(3)
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_ext.rb", 1)
+      module ActiveSupport
+        def self.squish(s); s.to_s.gsub(/\A[[:space:]]+|[[:space:]]+\z/, "").gsub(/[[:space:]]+/, " "); end
+        def self.squish!(s); s.replace(squish(s)); end
+        def self.truncate(s, len = 30, _sep = nil, _om = nil)
+          str = s.to_s
+          return str if str.length <= len
+          "#{str[0, [len - 3, 0].max]}..."
+        end
+        module JSON
+          UTC_ZONE_NAMES = ["UTC", "Etc/UTC", "Universal", "Etc/Universal", "Zulu", "Etc/Zulu", "UCT", "Etc/UCT"].freeze
+          def self.utc_zone_name?(name); UTC_ZONE_NAMES.include?(name); end
+          def self.utc_zone?; utc_zone_name?(ActiveSupport.current_zone.name); end
+          def self.time_json(t)
+            zone = (t.zone == "UTC" || (t.utc_offset == 0 && utc_zone?) ? "Z" : t.strftime("%:z"))
+            t.strftime("%Y-%m-%dT%H:%M:%S") + format(".%03d", t.usec / 1000) + zone
+          end
+        end
+      end
+      class String
+        def squish; ActiveSupport.squish(self); end
+        def truncate(len); ActiveSupport.truncate(self, len); end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_json_cruby.rb", 1)
+      class Time
+        def as_json(_opts = nil)
+          ActiveSupport::JSON.time_json(self)
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller_json_render_cruby.rb", 1)
+      module JsonBuilder
+        def self.escape_html_entities(json)
+          @fb_esc_html = (@fb_esc_html || 0) + 1
+          if Rails.application.active_support_escape_html_entities_in_json
+            json = json.split("<", -1).join("\\u003c") if json.include?("<")
+            json = json.split(">", -1).join("\\u003e") if json.include?(">")
+            json = json.split("&", -1).join("\\u0026") if json.include?("&")
+          end
+          if Rails.application.active_support_escape_js_separators_in_json
+            json = json.gsub("\u2028", "\\u2028") if json.include?("\u2028")
+            json = json.gsub("\u2029", "\\u2029") if json.include?("\u2029")
+          end
+          json
+        end
+        def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)
+          @fb_esc_resp = (@fb_esc_resp || 0) + 1
+          escape ? escape_html_entities(json) : json
+        end
+      end
+      module ActionController
+        module JsonRender
+          FAST_CODER = ::JSON::Coder.new do |obj, is_key = false|
+            next obj.to_s if is_key
+            case obj
+            when ::Time then obj.as_json
+            when ::Float then obj.finite? ? obj : nil
+            else obj.respond_to?(:as_json) ? obj.as_json : obj.to_s
+            end
+          end
+          def self.encode_raw_json(value)
+            @fb_raw = (@fb_raw || 0) + 1
+            FAST_CODER.dump(value)
+          end
+          def self.encode_escaped(value)
+            @fb_esc = (@fb_esc || 0) + 1
+            JsonBuilder.escape_json_response(encode_raw_json(value), true)
+          end
+          def self.encode(value, escape = Rails.application.action_controller_escape_json_responses)
+            @fb_enc = (@fb_enc || 0) + 1
+            JsonBuilder.escape_json_response(encode_raw_json(value), escape)
+          end
+        end
+      end
+      SRC
+
+      module Db
+        QC_CAPTURE_ROWS = 256
+        @scopes = nil
+        def self._current_scopes; @scopes; end
+        def self._current_scopes=(v); @scopes = v; end
+        def self.current_dbh; @dbh; end
+        def self.dbh=(d); @dbh = d; end
+        def self.prepare(sql)
+          st = @dbh.prepare(sql)
+          { stmt: st, cached: false, stepped: false, row: nil, sql_spent: nil, replay: nil, capture: nil, stale: false, pos: 0 }
+        end
+        def self.finalize(h); h[:stmt].close if h && h[:stmt] && !h[:stmt].closed?; end
+        def self._stmt_columns(h); h[:stmt].columns; end
+        def self._stmt_types(h); h[:stmt].types; end
+        def self._row_int(v); v.to_i; end
+        def self._row_int_opt(v); v.nil? ? nil : v.to_i; end
+        def self._row_text(v); v.to_s; end
+        def self._row_text_opt(v); v.nil? ? nil : v.to_s; end
+        def self._row_value(v, _t = nil); v; end
+        def self.step?(h)
+          row = h[:stmt].step
+          if row
+            h[:row] = row
+            true
+          else
+            h[:row] = nil
+            false
+          end
+        end
+      end
+
+      module SqliteAdapter; end
+      module ActiveModel; class MissingAttributeError < StandardError; end; end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/connection.rb", 1)
+      module ActiveRecord
+        def self.adapter; SqliteAdapter; end
+        module AutoCachedAssocInvalidation; end
+        module HydrateAllInstrumentation
+          def _hydrate_all(sql); super; end
+        end
+        module DynamicSelectedAliases
+          def respond_to?(name, include_all = false)
+            super || respond_to_missing?(name, include_all)
+          end
+          def respond_to_missing?(name, _include_all = false)
+            k = name.to_s
+            return true if @__selected_aliases && @__selected_aliases.key?(k)
+            return true if @__rh_alias0_key == k
+            false
+          end
+          def has_attribute?(name)
+            s = name.to_sym
+            return true if self.class.schema_columns.include?(s) && (!@__unloaded_columns || !@__unloaded_columns.key?(s))
+            k = name.to_s
+            return true if @__selected_aliases && @__selected_aliases.key?(k)
+            @__rh_alias0_key == k
+          end
+        end
+        class Base
+          RH_BATCH_PEERS_MAX = 4
+          RH_SINGLE_ALIAS_IVARS = true
+          include DynamicSelectedAliases
+          def persisted?; @persisted == true; end
+          def new_record?; !persisted?; end
+          def _missing_attribute(name); raise ActiveModel::MissingAttributeError, name.to_s; end
+          def read_attribute(name); self[name]; end
+          def self._hydrate_selected_all(_sql); raise "should not hit Ruby _hydrate_selected_all"; end
+          def self._rh_hydrate_selected_instance(_p, _r, _c, _d); raise "should not hit Ruby"; end
+        end
+        module Associations
+          class CollectionProxy < Array
+            attr_reader :_assoc_owner, :_assoc_name
+            def initialize(rows, source, owner, assoc_name)
+              super(rows)
+              @source = source
+              @_assoc_owner = owner
+              @_assoc_name = assoc_name
+            end
+          end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1)
+      module ActiveRecord
+        class Relation
+          def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false)
+            @fb_ap = (@fb_ap || 0) + 1
+            source = [model, nil, fk_col, owner_id, type_col, type_val, unscope_fk, rows]
+            ActiveRecord::Associations::CollectionProxy.new(rows || [], source, owner, assoc_name)
+          end
+        end
+      end
+      SRC
+
+      class Item63 < ActiveRecord::Base
+        singleton_class.prepend(ActiveRecord::HydrateAllInstrumentation)
+        def self.name; "Item63"; end
+        def self.table_name; "items63"; end
+        def self.schema_columns; [:id, :title].freeze; end
+        def self.schema_column_types; { id: :integer, title: :string }.freeze; end
+        def self._columns_sql; '"items63"."id", "items63"."title"'; end
+        def self._rh_hydrate_specs; { "id" => [:int, :@id], "title" => [:text_opt, :@title] }; end
+        def self._rh_lazy_dirty_eligible?; true; end
+        def self._rh_cow_lazy_dirty?; true; end
+        def self._rh_hydrate_after_initialize?; false; end
+        def self._read_through_relation?; false; end
+        def self._hydrate_all(_sql); raise "should not hit Ruby _hydrate_all"; end
+        def self._rh_selected_plan(cols, types)
+          @__rh_selected_plans ||= {}
+          @__rh_selected_plans[cols] ||= begin
+            col_ops = []
+            alias_ops = []
+            cols.each_with_index do |c, i|
+              if (sp = _rh_hydrate_specs[c])
+                col_ops << [i, sp[0], sp[1]]
+              else
+                alias_ops << [i, c.dup.freeze, types ? types[i] : nil]
+              end
+            end
+            loaded = col_ops.map { |op| op[1]; cols[op[0]].to_sym }
+            unloaded = (schema_columns - loaded).each_with_object({}) { |k, h| h[k] = true }.freeze
+            [col_ops, alias_ops, unloaded.empty? ? nil : unloaded, nil]
+          end
+        end
+        attr_reader :id, :title
+        def [](name)
+          k = name.to_s
+          case k
+          when "id" then @id
+          when "title" then @title
+          else
+            return @__selected_aliases[k] if @__selected_aliases && @__selected_aliases.key?(k)
+            return @__rh_alias0_val if @__rh_alias0_key == k
+            nil
+          end
+        end
+      end
+
+      require ENV["RUBUN_TEST_SRC"]
+      require ENV["RUBUN_TEST_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+
+      # 1. B1: Lazy has_many auto-cache in rubun_rel_assoc_proxy47
+      owner = Item63.allocate
+      owner.instance_variable_set(:@persisted, true)
+      owner.instance_variable_set(:@id, 7)
+      rows = [Item63.allocate]
+      p1 = ActiveRecord::Relation._association_proxy(Item63, :item_id, 7, owner, :children, rows, :@children_cache)
+      checks << [:w63_b1_auto_cache, p1.is_a?(ActiveRecord::Associations::CollectionProxy) &&
+        owner.instance_variable_get(:@children_cache).equal?(p1) &&
+        owner.instance_variable_get(:@children_loaded) == true &&
+        owner.instance_variable_get(:@__rh_auto_cached_assocs) == { children: Item63 } &&
+        ActiveRecord::Relation.instance_variable_get(:@fb_ap).nil?]
+      # Unsaved owner must NOT auto-cache
+      unsaved = Item63.allocate
+      unsaved.instance_variable_set(:@persisted, false)
+      ActiveRecord::Relation._association_proxy(Item63, :item_id, 9, unsaved, :children, rows, :@children_cache)
+      checks << [:w63_b1_unsaved_skip, !unsaved.instance_variable_defined?(:@children_loaded)]
+      # Active Db._current_scopes must NOT auto-cache
+      scoped_o = Item63.allocate
+      scoped_o.instance_variable_set(:@persisted, true)
+      Db._current_scopes = [:active]
+      ActiveRecord::Relation._association_proxy(Item63, :item_id, 10, scoped_o, :children, rows, :@children_cache)
+      Db._current_scopes = nil
+      checks << [:w63_b1_scoped_skip, !scoped_o.instance_variable_defined?(:@children_loaded)]
+      # Non-empty @__held_<assoc> must NOT auto-cache
+      held_o = Item63.allocate
+      held_o.instance_variable_set(:@persisted, true)
+      held_o.instance_variable_set(:@__held_children, [:pending])
+      ActiveRecord::Relation._association_proxy(Item63, :item_id, 11, held_o, :children, rows, :@children_cache)
+      checks << [:w63_b1_held_skip, !held_o.instance_variable_defined?(:@children_loaded)]
+
+      # 2. B2a + B2b: @__rh_batch_peers (2..=4) + zero-Hash single SQL alias (@__rh_alias0_key/@__rh_alias0_val)
+      if has_sqlite
+        conn = SQLite3::Database.new(":memory:")
+        conn.execute("CREATE TABLE items63 (id INTEGER PRIMARY KEY, title TEXT)")
+        5.times { |i| conn.execute("INSERT INTO items63 (id, title) VALUES (?, ?)", [i + 1, "item_#{i + 1}"]) }
+        Db.dbh = conn
+        r1 = Item63._hydrate_all('SELECT "items63"."id", "items63"."title" FROM "items63" WHERE id = 1')
+        r3 = Item63._hydrate_all('SELECT "items63"."id", "items63"."title" FROM "items63" WHERE id <= 3 ORDER BY id')
+        r5 = Item63._hydrate_all('SELECT "items63"."id", "items63"."title" FROM "items63" ORDER BY id')
+        checks << [:w63_b2_peers_bounds, !r1[0].instance_variable_defined?(:@__rh_batch_peers) &&
+          r3[0].instance_variable_get(:@__rh_batch_peers).equal?(r3) &&
+          r3[2].instance_variable_get(:@__rh_batch_peers).equal?(r3) &&
+          !r5[0].instance_variable_defined?(:@__rh_batch_peers)]
+        checks << [:w63_b2_peers_aref, r3[0][:id] == 1 && r3[0][:title] == "item_1" && r3[0].read_attribute(:title) == "item_1"]
+
+        sa = Item63._hydrate_selected_all('SELECT "items63"."id", length("items63"."title") AS tlen FROM "items63" WHERE id <= 2 ORDER BY id')
+        checks << [:w63_b2_single_alias_ivars, sa.length == 2 &&
+          !sa[0].instance_variable_defined?(:@__selected_aliases) &&
+          sa[0].instance_variable_get(:@__rh_alias0_key) == "tlen" &&
+          sa[0].instance_variable_get(:@__rh_alias0_val) == 6 &&
+          sa[0].instance_variable_get(:@__rh_batch_peers).equal?(sa) &&
+          sa[0][:tlen] == 6 && sa[0]["tlen"] == 6 && sa[0][:missing_alias].nil? &&
+          sa[0].has_attribute?(:tlen) == true && sa[0].has_attribute?("tlen") == true &&
+          sa[0].has_attribute?(:nope) == false &&
+          sa[0].respond_to?(:tlen) == true && sa[0].respond_to?(:nope) == false]
+
+        ma = Item63._hydrate_selected_all('SELECT "items63"."id", length("items63"."title") AS a1, id * 2 AS a2 FROM "items63" WHERE id = 1')
+        checks << [:w63_b2_multi_alias_hash, ma[0].instance_variable_get(:@__selected_aliases) == { "a1" => 6, "a2" => 2 } &&
+          ma[0][:a1] == 6 && ma[0][:a2] == 2 && ma[0].respond_to?(:a2) == true]
+        conn.close
+      end
+
+      # 3. B2e: UTC-alias counter + _raw_db_time_to_{iso8601,json} (zero Time alloc)
+      t_utc = Time.utc(2026, 4, 1, 12, 34, 56, 789123)
+      ActiveSupport.present_in_zone(t_utc, ActiveSupport::UTC_TZ)
+      c0 = ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count)
+      ActiveSupport.present_in_zone(t_utc, ActiveSupport::ETC_UTC_TZ)
+      c1 = ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count)
+      checks << [:w63_b2_utc_alias_cnt, c0 == 0 && c1 == 1]
+      checks << [:w63_b2_raw_time_vals,
+        ActiveSupport._raw_db_time_to_iso8601("2026-04-01 12:34:56.789123") == "2026-04-01T12:34:56Z" &&
+        ActiveSupport._raw_db_time_to_iso8601("2026-04-01 12:34:56.789123", 3) == "2026-04-01T12:34:56.789Z" &&
+        ActiveSupport._raw_db_time_to_iso8601("2026-04-01 12:34:56.7", 3) == "2026-04-01T12:34:56.700Z" &&
+        ActiveSupport._raw_db_time_to_iso8601("2026-04-01 12:34:56", 3) == "2026-04-01T12:34:56.000Z" &&
+        ActiveSupport._raw_db_time_to_json("2026-04-01 12:34:56.789123") == "2026-04-01T12:34:56.789Z" &&
+        ActiveSupport._raw_db_time_to_json(t_utc) == "2026-04-01T12:34:56.789Z" &&
+        ActiveSupport._raw_db_time_to_iso8601(t_utc, 0) == "2026-04-01T12:34:56Z" &&
+        ActiveSupport.instance_variable_get(:@fb_raw_iso).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_raw_json).nil?]
+
+      # 4. B3: Single-pass Rust ActionController::JsonRender
+      t_off = Time.new(2026, 4, 1, 9, 34, 56.789, "-03:00")
+      payload = {
+        id: 42,
+        "123" => [true, false, nil, 0.0, -0.0, 1.0, 1.5, Float::NAN, Float::INFINITY],
+        text: "Olá <script>&\"\\\n\t\x01\u2028\u2029",
+        sym: :ok,
+        t1: t_utc,
+        t2: t_off,
+        10 => "int_key"
+      }
+      raw_j = ActionController::JsonRender.encode_raw_json(payload)
+      esc_j = ActionController::JsonRender.encode_escaped(payload)
+      enc_j = ActionController::JsonRender.encode(payload)
+      enc_no = ActionController::JsonRender.encode(payload, false)
+      expected_raw = ActionController::JsonRender::FAST_CODER.dump(payload)
+      checks << [:w63_b3_raw_parity, raw_j == expected_raw && enc_no == expected_raw &&
+        ActionController::JsonRender.instance_variable_get(:@fb_raw).nil? &&
+        ActionController::JsonRender.instance_variable_get(:@fb_enc).nil?]
+      expected_esc = expected_raw.gsub("<", "\\u003c").gsub(">", "\\u003e").gsub("&", "\\u0026")
+                                 .gsub("\u2028", "\\u2028").gsub("\u2029", "\\u2029")
+      checks << [:w63_b3_esc_parity, esc_j == expected_esc && enc_j == expected_esc &&
+        ActionController::JsonRender.instance_variable_get(:@fb_esc).nil?]
+      # Toggle HTML escape off while JS escape stays on
+      Rails.application.active_support_escape_html_entities_in_json = false
+      esc_js_only = ActionController::JsonRender.encode_escaped({ a: "<>\u2028" })
+      Rails.application.active_support_escape_html_entities_in_json = true
+      checks << [:w63_b3_toggle_html, esc_js_only == '{"a":"<>\\u2028"}']
+      # Custom as_json object falls back cleanly
+      custom_obj = Class.new { def as_json; { custom: 7 }; end }.new
+      checks << [:w63_b3_custom_fb, ActionController::JsonRender.encode_raw_json({ c: custom_obj }) == '{"c":{"custom":7}}']
+
+      # 5. B4: ^-anchored line-start SIMD prefilter + full UTF-8 squish+truncate
+      checks << [:w63_b4_line_re,
+        W63Aot.match_decl_line("  - PR #123 ready") == true &&
+        W63Aot.match_decl_line("descrição longa\n> * pr: ok\noutro") == true &&
+        W63Aot.match_decl_line("descrição longa sem pr no inicio\nainda nada") == false &&
+        W63Aot.match_head_start("## Título") == true &&
+        W63Aot.match_head_start("intro\n## Título") == false]
+      utf8_s = "   Revisão   de   código   com   ação   🚀   final   "
+      checks << [:w63_b4_utf8_sq_tr,
+        W63Aot.squish_trunc_utf8(utf8_s, 10) == "Revisão..." &&
+        W63Aot.squish_trunc_utf8(utf8_s, 3) == "..." &&
+        W63Aot.squish_trunc_utf8("  ação  🚀  ", 8) == "ação 🚀" &&
+        W63Aot.squish_trunc_utf8("  ação  🚀  ", 6) == "ação 🚀" &&
+        W63Aot.squish_trunc_utf8("  ação  🚀  ", 5) == "aç..." &&
+        W63Aot.squish_trunc_nul("olá\0\0mundo   grande", 9) == "olá mu..." &&
+        W63Aot.as_squish_trunc("  café\u00A0com\u3000leite  ", 12) == "café com ..." &&
+        W63Aot.squish_trunc_utf8("  café   com   leite  ", 12) == "café com ..."]
+
+      # 6. B5: Chained enumerators + pair += zero-alloc + 3-tuple lookup
+      checks << [:w63_b5_enum,
+        W63Aot.ewi_to_h_block([:a, :b, :c]) == { a: 0, b: 10, c: 20 } &&
+        W63Aot.ewi_to_h_bare([:a, :b, :c]) == { a: 0, b: 1, c: 2 } &&
+        W63Aot.cons2_to_a_bare([1, 2, 3, 4]) == [[1, 2], [2, 3], [3, 4]] &&
+        W63Aot.cons2_to_a_bare([1]) == [] &&
+        W63Aot.cons2_to_a_bare([]) == []]
+      ih = Hash.new(0)
+      pkeys = [[1, :a], [2, :b], [3, :c]]
+      W63Aot.pair_inc_loop(ih, pkeys, 2) # warm keys + cache
+      GC.disable
+      ia0 = GC.stat(:total_allocated_objects)
+      W63Aot.pair_inc_loop(ih, pkeys, 40)
+      ia1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      checks << [:w63_b5_pair_inc_zero_alloc, ih[[1, :a]] == 84 && ih[[3, :c]] == 84 && (ia1 - ia0) <= 4]
+      # Stored key from first insert is fresh mutable Array (not shared frozen cache key)
+      ih_fresh = Hash.new(0)
+      W63Aot.pair_inc_loop(ih_fresh, [[9, :z]], 1)
+      stored_k = ih_fresh.keys.first
+      checks << [:w63_b5_pair_inc_fresh_key, !stored_k.frozen? && stored_k == [9, :z]]
+      th = {}; ts = Set.new
+      tkeys = [[1, 2, :a], [3, 4, :b], [5, 6, :c]]
+      tkeys.each_with_index { |tk, i| th[tk] = i + 1; ts.add(tk) }
+      W63Aot.triple_lookup_loop(th, ts, tkeys, 2)
+      GC.disable
+      ta0 = GC.stat(:total_allocated_objects)
+      tsum = W63Aot.triple_lookup_loop(th, ts, tkeys, 40)
+      ta1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      GC.compact
+      checks << [:w63_b5_triple_zero_alloc, tsum == 240 && (ta1 - ta0) <= 4 && W63Aot.triple_lookup_loop(th, ts, tkeys, 2) == 12]
+
+      # 7. Monkey-patch deopt on Time#as_json
+      Time.class_eval { def as_json(_o = nil); "CUSTOM_TIME"; end }
+      checks << [:w63_b3_time_deopt, ActionController::JsonRender.encode_raw_json({ t: t_utc }) == '{"t":"CUSTOM_TIME"}']
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W63 subprocess exited 0 (#{w63_sub})")
+  assert_true(w63_sub.strip.start_with?("OK:"), "W63 checks passed (got: #{w63_sub.strip})")
+end
+
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
 exit($failed == 0 ? 0 : 1)

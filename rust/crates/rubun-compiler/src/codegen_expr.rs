@@ -2344,6 +2344,33 @@ impl<'a> Codegen<'a> {
         val_node: &Node<'a>,
         op: &str,
     ) -> String {
+        // Wave 63: Zero-alloc repeat counter increment `h[[a, b]] += delta` for scalar pairs
+        if op == "+" {
+            if let Some(ref an_args) = args_node {
+                let a_list: Vec<Node<'a>> = an_args.arguments().iter().collect();
+                if a_list.len() == 1 {
+                    if let Some(arr_n) = a_list[0].as_array_node() {
+                        let elems: Vec<Node<'a>> = arr_n.elements().iter().collect();
+                        if elems.len() == 2
+                            && elems[0].as_splat_node().is_none()
+                            && elems[1].as_splat_node().is_none()
+                        {
+                            let recv = match recv_node {
+                                Some(r) => self.emit_expr(ctx, &r),
+                                None => ctx.self_expr.clone(),
+                            };
+                            let av = self.emit_expr(ctx, &elems[0]);
+                            let bv = self.emit_expr(ctx, &elems[1]);
+                            let rhs = self.emit_expr(ctx, val_node);
+                            return self.bind_tmp(
+                                ctx,
+                                &format!("rubun_pair_inc_write63({recv}, {av}, {bv}, {rhs})"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let recv = match recv_node {
             Some(r) => self.emit_expr(ctx, &r),
             None => ctx.self_expr.clone(),
@@ -2855,6 +2882,9 @@ impl<'a> Codegen<'a> {
                 return res;
             }
             if let Some(res) = self.try_emit_wave62_dyn_re_recv_match_p(ctx, node) {
+                return res;
+            }
+            if let Some(res) = self.try_emit_wave63_blockless_enum_chain(ctx, node) {
                 return res;
             }
         }
@@ -3469,6 +3499,19 @@ impl<'a> Codegen<'a> {
                             return Some(self.bind_tmp(
                                 ctx,
                                 &format!("rubun_pair_read_lookup62({recv}, {av}, {bv}, {kind})"),
+                            ));
+                        }
+                        if elems.len() == 3
+                            && elems[0].as_splat_node().is_none()
+                            && elems[1].as_splat_node().is_none()
+                            && elems[2].as_splat_node().is_none()
+                        {
+                            let av = self.emit_expr(ctx, &elems[0]);
+                            let bv = self.emit_expr(ctx, &elems[1]);
+                            let cv = self.emit_expr(ctx, &elems[2]);
+                            return Some(self.bind_tmp(
+                                ctx,
+                                &format!("rubun_triple_read_lookup63({recv}, {av}, {bv}, {cv}, {kind})"),
                             ));
                         }
                     }
@@ -4327,6 +4370,44 @@ impl<'a> Codegen<'a> {
             ctx,
             &format!("rubun_str_match_p_dyn_re62({str_v}, {re_cls_v}, {src_v}, {opt_v}, {flags})"),
         ))
+    }
+
+    /// Wave 63: Zero-Enumerator fastpaths for blockless `arr.each_with_index.to_h` and
+    /// `arr.each_cons(2).to_a`.
+    fn try_emit_wave63_blockless_enum_chain(
+        &mut self,
+        ctx: &mut Ctx,
+        node: &CallNode<'a>,
+    ) -> Option<String> {
+        if node.block().is_some() || node.is_safe_navigation() || node.arguments().is_some() {
+            return None;
+        }
+        let name = cid_str(&node.name());
+        let rc = node.receiver()?.as_call_node()?;
+        if rc.block().is_some() || rc.is_safe_navigation() {
+            return None;
+        }
+        let inner = rc.receiver()?;
+        let rname = cid_str(&rc.name());
+        if name == "to_h" && rname == "each_with_index" && rc.arguments().is_none() {
+            let iv = self.emit_expr(ctx, &inner);
+            return Some(self.bind_tmp(ctx, &format!("rubun_ary_ewi_to_h63({iv})")));
+        }
+        if name == "to_a" && rname == "each_cons" {
+            let is_arg2 = rc.arguments().is_some_and(|a| {
+                a.arguments().len() == 1
+                    && a.arguments()
+                        .first()
+                        .and_then(|n| n.as_integer_node())
+                        .and_then(|i| integer_to_i64(&i.value()))
+                        == Some(2)
+            });
+            if is_arg2 {
+                let iv = self.emit_expr(ctx, &inner);
+                return Some(self.bind_tmp(ctx, &format!("rubun_ary_cons2_to_a63({iv})")));
+            }
+        }
+        None
     }
 
     fn try_emit_wave37_as_blank_call(&mut self, ctx: &mut Ctx, node: &CallNode<'a>) -> Option<String> {
@@ -6445,6 +6526,7 @@ impl<'a> Codegen<'a> {
                                 | "map"
                                 | "collect"
                                 | "filter_map"
+                                | "to_h"
                                 | "count"
                                 | "any?"
                                 | "all?"

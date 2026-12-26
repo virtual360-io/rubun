@@ -1807,10 +1807,34 @@ unsafe fn jbuf_push_float(b: &mut JsonBuf, v: VALUE) {
         jbuf_push_slice(b, b".0");
         return;
     }
-    // Ruby Float#to_s matches JSON.generate bit-for-bit in [1e-4, 1e15); outside that
-    // range (scientific notation), ruby json gem differs from Float#to_s (e.g. 1e+20 vs 1.0e+20,
-    // 0.0000123 vs 1.23e-05), so delegate that single leaf to ::JSON.generate(v).
+    // Wave 63: Zero-alloc stack shortest-roundtrip formatting for finite floats in [1e-4, 1e15)
+    // (matches Ruby Float#to_s / JSON.generate bit-for-bit without rb_protect or T_STRING alloc!).
     if af >= 1e-4 && af < 1e15 {
+        struct FloatStackBuf63 {
+            buf: [u8; 48],
+            len: usize,
+        }
+        impl std::fmt::Write for FloatStackBuf63 {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let bytes = s.as_bytes();
+                if self.len + bytes.len() > self.buf.len() {
+                    return Err(std::fmt::Error);
+                }
+                self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+        use std::fmt::Write;
+        let mut sb = FloatStackBuf63 { buf: [0u8; 48], len: 0 };
+        if write!(&mut sb, "{}", f).is_ok() {
+            let sl = &sb.buf[..sb.len];
+            jbuf_push_slice(b, sl);
+            if !sl.contains(&b'.') && !sl.contains(&b'e') && !sl.contains(&b'E') {
+                jbuf_push_slice(b, b".0");
+            }
+            return;
+        }
         let mut state: c_int = 0;
         let s = rb_protect(jbuf_call_to_s_cb, v, &mut state);
         if state != 0 {
@@ -2029,42 +2053,50 @@ unsafe fn jbuf_encode_val(b: &mut JsonBuf, v: VALUE, depth: u32) {
         return;
     }
     if cls == rb_cTime {
-        let mut sec: i64 = 0;
-        let mut nsec: i64 = 0;
-        rubun_shim_time_timespec(v, &mut sec, &mut nsec);
-        if crate::fast_wave30::fast_time_utc_p(v) {
-            jbuf_push_utc_iso8601(b, sec, nsec);
-            return;
-        }
-        let off_v = rb_time_utc_offset(v);
-        if fixnum_p(off_v) {
-            let off = fix2long(off_v) as i32;
-            if off != 0 {
-                jbuf_push_offset_iso8601(b, sec, nsec, off, false);
+        // Wave 63: Respect monkey-patched Time#as_json / ActiveSupport::JSON.time_json on standalone runtimes!
+        let time_fast_ok = !b.bail_non_utc_zero_offset
+            || crate::fast_wave32::standalone_time_as_json_stock_ok63();
+        if time_fast_ok {
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            rubun_shim_time_timespec(v, &mut sec, &mut nsec);
+            if crate::fast_wave30::fast_time_utc_p(v) {
+                jbuf_push_utc_iso8601(b, sec, nsec);
                 return;
             }
-            if !b.bail_non_utc_zero_offset {
-                jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
-                return;
-            }
-            // Wave 50 (P2): Standalone ActiveSupport::JSON.time_json zero-offset UTC fast path.
-            // Eliminates per-Time rb_protect(v.as_json) + String allocation while preserving
-            // stock Rails 8.1 behavior (returns None unless standalone JSON hooks are active).
-            if let Some(use_z) = crate::fast_wave32::standalone_time_zero_offset_is_z50(v) {
-                if use_z {
-                    jbuf_push_utc_iso8601(b, sec, nsec);
-                } else {
-                    jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
+            let off_v = rb_time_utc_offset(v);
+            if fixnum_p(off_v) {
+                let off = fix2long(off_v) as i32;
+                if off != 0 {
+                    jbuf_push_offset_iso8601(b, sec, nsec, off, false);
+                    return;
                 }
-                return;
-            }
-            // Non-UTC 0-offset Time (e.g. Time.new(..., "+00:00") or TZ=UTC/Europe/London):
-            // fall through to per-leaf `v.as_json` when allowed instead of aborting the whole SIMD pass!
-            if !b.allow_as_json {
+                if !b.bail_non_utc_zero_offset {
+                    jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
+                    return;
+                }
+                // Wave 50 (P2): Standalone ActiveSupport::JSON.time_json zero-offset UTC fast path.
+                // Eliminates per-Time rb_protect(v.as_json) + String allocation while preserving
+                // stock Rails 8.1 behavior (returns None unless standalone JSON hooks are active).
+                if let Some(use_z) = crate::fast_wave32::standalone_time_zero_offset_is_z50(v) {
+                    if use_z {
+                        jbuf_push_utc_iso8601(b, sec, nsec);
+                    } else {
+                        jbuf_push_offset_iso8601(b, sec, nsec, 0, false);
+                    }
+                    return;
+                }
+                // Non-UTC 0-offset Time (e.g. Time.new(..., "+00:00") or TZ=UTC/Europe/London):
+                // fall through to per-leaf `v.as_json` when allowed instead of aborting the whole SIMD pass!
+                if !b.allow_as_json {
+                    b.failed = true;
+                    return;
+                }
+            } else {
                 b.failed = true;
                 return;
             }
-        } else {
+        } else if !b.allow_as_json {
             b.failed = true;
             return;
         }

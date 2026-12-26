@@ -221,6 +221,7 @@ const RUNTIME_FASTPATH_NAMES: &[&str] = &[
     "__callbacks", "_validators", "table_name_prefix", "time_zone_aware_attributes",
     "immutable_strings_by_default", "backtrace_cleaner", "paper_trail_options",
     "parse_db_time", "parse_db_date", "format_db_date", "present_in_zone",
+    "_raw_db_time_to_iso8601", "_raw_db_time_to_json", "encode_raw_json", "encode_escaped",
     "time_minus", "time_plus", "time_json", "utc_zone?", "utc_zone_name?",
     "squish", "squish!", "presence_in", "symbol_presence_in",
     "step?", "write_sql?", "column_value", "column_int", "column_int_opt",

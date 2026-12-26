@@ -1189,7 +1189,7 @@ unsafe extern "C" fn rubun_ac_jr_encode(argc: c_int, argv: *mut VALUE, self_val:
         };
         let (esc_html, esc_js) = jr_escape_flags(esc);
         let r = crate::fast_rails::rubun_simd_json_encode_generic(
-            val, esc_html, esc_js, 3, false, true, true,
+            val, esc_html, esc_js, 3, true, true, true,
         );
         if r != QUNDEF {
             return r;
@@ -1201,7 +1201,7 @@ unsafe extern "C" fn rubun_ac_jr_encode(argc: c_int, argv: *mut VALUE, self_val:
 unsafe extern "C" fn rubun_ac_jr_encode_esc(self_val: VALUE, val: VALUE) -> VALUE {
     let (esc_html, esc_js) = jr_escape_flags(true);
     let r = crate::fast_rails::rubun_simd_json_encode_generic(
-        val, esc_html, esc_js, 3, false, true, true,
+        val, esc_html, esc_js, 3, true, true, true,
     );
     if r != QUNDEF {
         return r;
@@ -1211,7 +1211,7 @@ unsafe extern "C" fn rubun_ac_jr_encode_esc(self_val: VALUE, val: VALUE) -> VALU
 
 unsafe extern "C" fn rubun_ac_jr_encode_raw(self_val: VALUE, val: VALUE) -> VALUE {
     let r = crate::fast_rails::rubun_simd_json_encode_generic(
-        val, false, false, 3, false, true, true,
+        val, false, false, 3, true, true, true,
     );
     if r != QUNDEF {
         return r;

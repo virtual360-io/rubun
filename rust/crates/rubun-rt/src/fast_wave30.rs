@@ -2790,6 +2790,8 @@ static mut UM_ORIG_AS_PRESENT_IN_ZONE: VALUE = QNIL;
 pub(crate) static mut C_AS_TZDATA: VALUE = QNIL;
 pub(crate) static mut A_AS_DEFAULT_ZONE: VALUE = QNIL;
 pub(crate) static mut M_AS_RH_TIME_ZONES: VALUE = QNIL;
+static mut M_AS_MOD30: VALUE = QNIL;
+static mut IV_RH_UTC_ALIAS_TZ_COUNT63: ID = 0;
 static mut ID_WM_AREF30: ID = 0;
 static mut ID_WM_ASET30: ID = 0;
 pub(crate) static mut ID_TH_RH_TIME_ZONE: ID = 0;
@@ -2798,16 +2800,23 @@ pub(crate) static mut IV_RH_TIME_ZONE_NAME: ID = 0;
 pub(crate) static mut AS_TAG_TIME_ZONE_NAME: bool = false;
 pub(crate) static mut IV_TZ_NAME: ID = 0;
 
-/// Wave 49-1b: Attach zone metadata using `ActiveSupport::RH_TIME_ZONES` WeakMap when
+/// Wave 49-1b + Wave 63: Attach zone metadata using `ActiveSupport::RH_TIME_ZONES` WeakMap when
 /// present (v58+/v59+: ZERO `FL_EXIVAR` and ZERO WeakMap storage on canonical `"UTC"`!),
-/// falling back to legacy `@__rh_zone` ivar only on older runtimes without `RH_TIME_ZONES`.
+/// maintaining `@__rh_utc_alias_tz_count` on `ActiveSupport` whenever a non-`"UTC"` UTC-alias
+/// zone is stored in `RH_TIME_ZONES`, falling back to legacy `@__rh_zone` ivar only on older
+/// runtimes without `RH_TIME_ZONES`.
 #[inline]
 pub(crate) unsafe fn rh_tag_time_zone(res: VALUE, zone: VALUE, name_v: VALUE) {
     if !nil_p(M_AS_RH_TIME_ZONES) {
-        if exact_str_p(name_v) && rstring_len(name_v) == 3 {
-            let nb = std::slice::from_raw_parts(rstring_ptr(name_v), 3);
+        if exact_str_p(name_v) {
+            let nb = std::slice::from_raw_parts(rstring_ptr(name_v), rstring_len(name_v) as usize);
             if nb == b"UTC" {
                 return;
+            }
+            if is_utc_zone_name_bytes(nb) && !nil_p(M_AS_MOD30) && IV_RH_UTC_ALIAS_TZ_COUNT63 != 0 {
+                let cur = rb_attr_get(M_AS_MOD30, IV_RH_UTC_ALIAS_TZ_COUNT63);
+                let next = if fixnum_p(cur) { fix2long(cur) + 1 } else { 1 };
+                rb_ivar_set(M_AS_MOD30, IV_RH_UTC_ALIAS_TZ_COUNT63, long2fix(next));
             }
         }
         let av = [res, zone];
@@ -4251,6 +4260,13 @@ pub unsafe fn install() {
                     }
                 }
                 if !nil_p(C_AS_TZDATA) {
+                    if nil_p(M_AS_MOD30) {
+                        M_AS_MOD30 = m_as;
+                        rubun_gc_pin(M_AS_MOD30);
+                    }
+                    if IV_RH_UTC_ALIAS_TZ_COUNT63 == 0 {
+                        IV_RH_UTC_ALIAS_TZ_COUNT63 = rb_intern(c"@__rh_utc_alias_tz_count".as_ptr());
+                    }
                     let id_rh_tz = rb_intern(c"RH_TIME_ZONES".as_ptr());
                     if nil_p(M_AS_RH_TIME_ZONES) && const_ready(m_as, id_rh_tz) {
                         M_AS_RH_TIME_ZONES = rb_const_get_at(m_as, id_rh_tz);
