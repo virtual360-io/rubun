@@ -3915,23 +3915,69 @@ unsafe extern "C" fn rubun_vh_tag_attr(self_val: VALUE, key_v: VALUE, val_v: VAL
                     w += 1;
                     return rb_utf8_str_new(out.as_ptr() as *const c_char, w as c_long);
                 }
+            } else if (flonum_p(val_v)
+                || (!special_const_p(val_v) && rb_type_p(val_v, RUBY_T_FLOAT)))
+                && rb_method_basic_definition_p(rb_cFloat, rubun_id_to_s) != 0
+            {
+                let fs = rb_funcallv(val_v, rubun_id_to_s, 0, ptr::null());
+                if exact_str_p(fs) {
+                    let kb2 = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+                    let fb = std::slice::from_raw_parts(rstring_ptr(fs), rstring_len(fs) as usize);
+                    let total = kb2.len() + fb.len() + 4;
+                    if total <= 256 {
+                        let mut out = [0u8; 256];
+                        let mut w = 0usize;
+                        out[w] = b' ';
+                        w += 1;
+                        out[w..w + kb2.len()].copy_from_slice(kb2);
+                        w += kb2.len();
+                        out[w] = b'=';
+                        out[w + 1] = b'"';
+                        w += 2;
+                        out[w..w + fb.len()].copy_from_slice(fb);
+                        w += fb.len();
+                        out[w] = b'"';
+                        w += 1;
+                        return rb_utf8_str_new(out.as_ptr() as *const c_char, w as c_long);
+                    }
+                }
             } else if exact_str_p(val_v) {
                 let vb = std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize);
-                if !needs_html_escape(vb) && kb.len() + vb.len() + 4 <= 512 {
-                    let mut out = [0u8; 512];
-                    let mut w = 0usize;
-                    out[w] = b' ';
-                    w += 1;
-                    out[w..w + kb.len()].copy_from_slice(kb);
-                    w += kb.len();
-                    out[w] = b'=';
-                    out[w + 1] = b'"';
-                    w += 2;
-                    out[w..w + vb.len()].copy_from_slice(vb);
-                    w += vb.len();
-                    out[w] = b'"';
-                    w += 1;
-                    return rb_utf8_str_new(out.as_ptr() as *const c_char, w as c_long);
+                if !needs_html_escape(vb) {
+                    let total = kb.len() + vb.len() + 4;
+                    if total <= 512 {
+                        let mut out = [0u8; 512];
+                        let mut w = 0usize;
+                        out[w] = b' ';
+                        w += 1;
+                        out[w..w + kb.len()].copy_from_slice(kb);
+                        w += kb.len();
+                        out[w] = b'=';
+                        out[w + 1] = b'"';
+                        w += 2;
+                        out[w..w + vb.len()].copy_from_slice(vb);
+                        w += vb.len();
+                        out[w] = b'"';
+                        w += 1;
+                        return rb_utf8_str_new(out.as_ptr() as *const c_char, w as c_long);
+                    } else {
+                        let out_v = rb_utf8_str_new(ptr::null(), total as c_long);
+                        let kb2 = std::slice::from_raw_parts(rstring_ptr(key_s), rstring_len(key_s) as usize);
+                        let vb2 = std::slice::from_raw_parts(rstring_ptr(val_v), rstring_len(val_v) as usize);
+                        let dst = rstring_ptr(out_v) as *mut u8;
+                        let mut w = 0usize;
+                        *dst.add(w) = b' ';
+                        w += 1;
+                        ptr::copy_nonoverlapping(kb2.as_ptr(), dst.add(w), kb2.len());
+                        w += kb2.len();
+                        *dst.add(w) = b'=';
+                        *dst.add(w + 1) = b'"';
+                        w += 2;
+                        ptr::copy_nonoverlapping(vb2.as_ptr(), dst.add(w), vb2.len());
+                        w += vb2.len();
+                        *dst.add(w) = b'"';
+                        return out_v;
+                    }
                 }
             }
         }
@@ -5807,10 +5853,230 @@ fn find_lit_from(hay: &[u8], start: usize, exact: &[u8], lower: &[u8], ci: bool)
     None
 }
 
+/// Wave 65: Sound static verifier proving a regex starts with `^`, has no top-level `|`,
+/// has `/m` disabled, has no `\A`/`\z`/`\Z`/lookbehinds, and CANNOT match `\n` anywhere.
+/// Guarantees that matching the regex against each individual `\n`-delimited line slice
+/// containing a required literal anchor yields 100% identical matches to scanning the full string.
+fn is_single_line_caret_anchored65(src: &[u8], opts: i64) -> bool {
+    if (opts & 4) != 0 || src.len() < 4 {
+        return false; // Regexp::MULTILINE allows `.` to match `\n`
+    }
+    let extended = (opts & 2) != 0;
+    let n = src.len();
+    let mut i = 0usize;
+    if extended {
+        while i < n {
+            if matches!(src[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                i += 1;
+            } else if src[i] == b'#' {
+                while i < n && src[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    if i >= n || src[i] != b'^' {
+        return false;
+    }
+    i += 1;
+
+    let mut paren_depth: i32 = 0;
+    while i < n {
+        let c = src[i];
+        if extended {
+            if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                i += 1;
+                continue;
+            }
+            if c == b'#' {
+                while i < n && src[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if c == b'\n' || c == b'^' {
+            return false;
+        }
+        if c == b'|' {
+            if paren_depth == 0 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            if i + 1 >= n {
+                return false;
+            }
+            let nx = src[i + 1];
+            if matches!(
+                nx,
+                b'/' | b'.' | b'-' | b':' | b'_' | b'@' | b'#' | b'!' | b',' | b';' | b'='
+                    | b'~' | b'%' | b'\'' | b'"' | b'<' | b'>' | b'+' | b'*' | b'?' | b'('
+                    | b')' | b'[' | b']' | b'{' | b'}' | b'|' | b'^' | b'$' | b'\\' | b' '
+                    | b't' | b'd' | b'w' | b'h' | b'b' | b'B'
+            ) {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if c == b'(' {
+            if i + 1 < n && src[i + 1] == b'?' {
+                if i + 2 >= n {
+                    return false;
+                }
+                match src[i + 2] {
+                    b':' | b'=' | b'!' => {
+                        i += 3;
+                    }
+                    b'<' => {
+                        if i + 3 >= n || src[i + 3] == b'=' || src[i + 3] == b'!' {
+                            return false; // lookbehind may cross `\n`
+                        }
+                        let mut p = i + 3;
+                        while p < n && src[p] != b'>' {
+                            p += 1;
+                        }
+                        if p >= n {
+                            return false;
+                        }
+                        i = p + 1;
+                    }
+                    _ => return false, // inline flags `(?m...)` / etc.
+                }
+            } else {
+                i += 1;
+            }
+            paren_depth += 1;
+            continue;
+        }
+        if c == b')' {
+            paren_depth -= 1;
+            if paren_depth < 0 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'[' {
+            i += 1;
+            if i >= n {
+                return false;
+            }
+            let negated = if src[i] == b'^' {
+                i += 1;
+                true
+            } else {
+                false
+            };
+            let mut has_nl = false;
+            let mut first = true;
+            let mut closed = false;
+            let mut prev_ch: Option<u8> = None;
+            while i < n {
+                let bc = src[i];
+                if bc == b']' && !first {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                first = false;
+                if bc == b'[' {
+                    return false; // POSIX class / nested intersection
+                }
+                if bc == b'\\' {
+                    if i + 1 >= n {
+                        return false;
+                    }
+                    let esc = src[i + 1];
+                    match esc {
+                        b'n' => {
+                            has_nl = true;
+                            prev_ch = Some(b'\n');
+                            i += 2;
+                        }
+                        b't' => {
+                            prev_ch = Some(b'\t');
+                            i += 2;
+                        }
+                        b'r' => {
+                            prev_ch = Some(b'\r');
+                            i += 2;
+                        }
+                        b'd' | b'w' | b'h' => {
+                            prev_ch = None;
+                            i += 2;
+                        }
+                        b'/' | b'.' | b'-' | b':' | b'_' | b'@' | b'#' | b'!' | b',' | b';'
+                        | b'=' | b'~' | b'%' | b'\'' | b'"' | b'<' | b'>' | b'+' | b'*'
+                        | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|' | b'^'
+                        | b'$' | b'\\' | b' ' => {
+                            prev_ch = Some(esc);
+                            i += 2;
+                        }
+                        _ => return false,
+                    }
+                    continue;
+                }
+                if bc == b'-' && prev_ch.is_some() && i + 1 < n && src[i + 1] != b']' {
+                    let lo = prev_ch.unwrap();
+                    let hi = if src[i + 1] == b'\\' {
+                        if i + 2 >= n {
+                            return false;
+                        }
+                        let e2 = src[i + 2];
+                        let mapped = match e2 {
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            b'r' => b'\r',
+                            b'\\' | b'-' | b']' | b'[' | b'^' => e2,
+                            _ => return false,
+                        };
+                        i += 3;
+                        mapped
+                    } else {
+                        let b2 = src[i + 1];
+                        i += 2;
+                        b2
+                    };
+                    if lo <= b'\n' && b'\n' <= hi {
+                        has_nl = true;
+                    }
+                    prev_ch = None;
+                    continue;
+                }
+                if bc == b'\n' {
+                    has_nl = true;
+                }
+                prev_ch = Some(bc);
+                i += 1;
+            }
+            if !closed {
+                return false;
+            }
+            if negated {
+                if !has_nl {
+                    return false; // `[^...]` without `\n` CAN match `\n`!
+                }
+            } else if has_nl {
+                return false; // `[...]` containing `\n` CAN match `\n`!
+            }
+            continue;
+        }
+        i += 1;
+    }
+    paren_depth == 0
+}
+
 struct ScanCacheEntry {
     anchor: Option<ScanAnchor>,
     linear: Option<CompiledLinearRegex>,
     exact_match: Option<ExactMatchPlan62>,
+    line_anchored: bool,
 }
 
 static mut SCAN_CACHE36: Option<HashMap<VALUE, Arc<ScanCacheEntry>>> = None;
@@ -5825,11 +6091,86 @@ fn build_scan_cache_entry62(sb: &[u8], op: i64) -> Arc<ScanCacheEntry> {
         extract_sound_regex_anchor(sb, op)
     };
     let linear = compile_linear_regex(sb, op);
+    let line_anchored = anchor
+        .as_ref()
+        .map_or(false, |a| !a.anchors.is_empty())
+        && is_single_line_caret_anchored65(sb, op);
     Arc::new(ScanCacheEntry {
         anchor,
         linear,
         exact_match,
+        line_anchored,
     })
+}
+
+/// Wave 65: Line-slicing matcher for verified single-line `^`-anchored regexes.
+/// Finds only the `\n`-delimited lines containing the rarest required literal anchor
+/// and passing all anchors + line-start prefix, running Onigmo only on those tiny line slices.
+unsafe fn scan_line_anchored65(
+    text: VALUE,
+    pat_v: VALUE,
+    anc: &ScanAnchor,
+    full_match: bool,
+) -> VALUE {
+    if ID_SCAN_HOOK36 == 0 {
+        ID_SCAN_HOOK36 = rb_intern(c"scan".as_ptr());
+    }
+    let hlen = rstring_len(text) as usize;
+    let mut hay = std::slice::from_raw_parts(rstring_ptr(text), hlen);
+    if !anchor_matches_hay62(anc, hay) {
+        return rb_ary_new();
+    }
+    let (ref a0_exact, ref a0_lower) = anc.anchors[0];
+    let enc_idx = string_encoding_index(text);
+    let enc = rb_enc_from_index(enc_idx);
+    let out = rb_ary_new();
+    hay = std::slice::from_raw_parts(rstring_ptr(text), hlen);
+    let mut pos = 0usize;
+    while pos < hlen {
+        let Some(hit) = find_lit_from(hay, pos, a0_exact, a0_lower, anc.ignore_case) else {
+            break;
+        };
+        let ls = hay[..hit].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+        let nl_p = libc::memchr(
+            hay.as_ptr().add(hit) as *const c_void,
+            b'\n' as c_int,
+            hlen - hit,
+        );
+        let le = if nl_p.is_null() {
+            hlen
+        } else {
+            (nl_p as usize) - (hay.as_ptr() as usize)
+        };
+        pos = if le < hlen { le + 1 } else { hlen };
+        let line = &hay[ls..le];
+        if !anchor_matches_hay62(anc, line) {
+            continue;
+        }
+        let line_str = rb_enc_str_new(
+            rstring_ptr(text).add(ls) as *const c_char,
+            (le - ls) as c_long,
+            enc,
+        );
+        if full_match {
+            if rb_reg_search(pat_v, line_str, 0, 0) >= 0 {
+                let m0 = rb_reg_nth_match(0, rb_backref_get());
+                if !nil_p(m0) {
+                    rb_ary_push(out, m0);
+                }
+            }
+        } else {
+            let sub = rb_funcallv(line_str, ID_SCAN_HOOK36, 1, &pat_v);
+            if exact_ary_p(sub) {
+                let slen = rarray_len(sub);
+                for j in 0..slen {
+                    rb_ary_push(out, rarray_aref(sub, j));
+                }
+            }
+        }
+        // Re-fetch pointer after Ruby allocations for GC.compact safety
+        hay = std::slice::from_raw_parts(rstring_ptr(text), hlen);
+    }
+    out
 }
 
 #[inline]
@@ -5940,6 +6281,22 @@ unsafe fn exec_linear_scan(
         }
         if has_sk_fold {
             return None;
+        }
+    }
+    // Wave 65: Pre-check secondary required literal segments (e.g. `/pull/` after `https://github.com/`)
+    // via SIMD memchr before looping over every occurrence of `first_lit`.
+    for op in &lin.ops[1..] {
+        if let LinReOp::Lit { exact, lower, ci } = op {
+            if exact.len() >= 2 {
+                let found = if *ci {
+                    bytes_contains_ci(hay, lower)
+                } else {
+                    bytes_contains_exact(hay, exact)
+                };
+                if !found {
+                    return Some((rb_ary_new(), None));
+                }
+            }
         }
     }
     let out = rb_ary_new();
@@ -6069,6 +6426,9 @@ unsafe fn str_scan_impl(self_val: VALUE, pat_v: VALUE, set_backref: bool) -> Opt
                 rb_backref_set(QNIL);
             }
             return Some(rb_ary_new());
+        }
+        if !set_backref && entry.line_anchored && hlen >= 128 {
+            return Some(scan_line_anchored65(self_val, pat_v, anc, false));
         }
     }
     None
@@ -15682,12 +16042,26 @@ static mut IV_LAST_SAVED_ATTRS42: ID = 0;
 static mut IV_FORCED_CHANGES42: ID = 0;
 static mut IV_TOUCHED_UPDATED_AT42: ID = 0;
 static mut ID_PRIMARY_KEY42: ID = 0;
+static mut ID_ID65: ID = 0;
+static mut IV_RH_HAS_SINGLETON_OV65: ID = 0;
+static mut ID_RH_COW_DIRTY_BASE65: ID = 0;
 static mut SIMPLE_ID_MODELS42: Option<HashMap<VALUE, bool>> = None;
 static mut SIMPLE_ID_EPOCH42: u64 = 0;
 
+unsafe extern "C" fn probe_id_reader65_cb(obj: VALUE) -> VALUE {
+    rb_funcallv(obj, ID_ID65, 0, ptr::null())
+}
+
 #[inline]
 unsafe fn is_simple_id_model42(cls: VALUE) -> bool {
-    let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    if ID_ID65 == 0 {
+        ID_ID65 = rb_intern(c"id".as_ptr());
+        rubun_aot_id_add(ID_ID65);
+    }
+    let ep = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_ID65))
+        .wrapping_add(rubun_epoch_for_id(ID_PRIMARY_KEY42));
     if SIMPLE_ID_EPOCH42 != ep {
         SIMPLE_ID_EPOCH42 = ep;
         if let Some(ref mut m) = SIMPLE_ID_MODELS42 {
@@ -15700,16 +16074,42 @@ unsafe fn is_simple_id_model42(cls: VALUE) -> bool {
         }
     }
     let mut ok = false;
-    if rb_respond_to(cls, ID_RH_HYDRATE_SPECS) != 0 && rb_respond_to(cls, ID_PRIMARY_KEY42) != 0 {
+    if rb_respond_to(cls, ID_SCHEMA_COLUMNS) != 0 && rb_respond_to(cls, ID_PRIMARY_KEY42) != 0 {
         let pk = rb_funcallv(cls, ID_PRIMARY_KEY42, 0, ptr::null());
         if exact_str_p(pk) && rstring_len(pk) == 2 {
             let b = std::slice::from_raw_parts(rstring_ptr(pk), 2);
             if b == b"id" {
-                ok = true;
+                if rb_respond_to(cls, ID_RH_HYDRATE_SPECS) != 0 {
+                    ok = true;
+                } else {
+                    // Wave 65: Self-verifying `@id` reader probe for models without `_rh_hydrate_specs`
+                    // (e.g. models with JSON columns). Verifies `probe.id` directly reflects `@id`.
+                    let probe = rb_obj_alloc(cls);
+                    rb_ivar_set(probe, IV_ID42, long2fix(42));
+                    rb_ivar_set(probe, IV_PERSISTED, QTRUE);
+                    rb_ivar_set(probe, IV_DESTROYED, QFALSE);
+                    let mut st1: c_int = 0;
+                    let r1 = rb_protect(probe_id_reader65_cb, probe, &mut st1);
+                    if st1 != 0 {
+                        rb_set_errinfo(QNIL);
+                    } else if r1 == long2fix(42) {
+                        rb_ivar_set(probe, IV_ID42, long2fix(7));
+                        let mut st2: c_int = 0;
+                        let r2 = rb_protect(probe_id_reader65_cb, probe, &mut st2);
+                        if st2 != 0 {
+                            rb_set_errinfo(QNIL);
+                        } else if r2 == long2fix(7) {
+                            ok = true;
+                        }
+                    }
+                }
             }
         }
     }
-    let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
+    let ep_after = rubun_const_epoch
+        .wrapping_add(rubun_mixin_epoch)
+        .wrapping_add(rubun_epoch_for_id(ID_ID65))
+        .wrapping_add(rubun_epoch_for_id(ID_PRIMARY_KEY42));
     if ep_after == ep && rubun_is_permanent_class(cls) {
         if SIMPLE_ID_EPOCH42 != ep_after {
             SIMPLE_ID_EPOCH42 = ep_after;
@@ -15727,15 +16127,19 @@ unsafe fn is_simple_id_model42(cls: VALUE) -> bool {
 }
 
 unsafe extern "C" fn rubun_ar_persisted42(self_val: VALUE) -> VALUE {
-    rb_attr_get(self_val, IV_PERSISTED)
+    rubun_ivar_get_shape_fast(self_val, IV_PERSISTED)
 }
 
 unsafe extern "C" fn rubun_ar_eq_key42(self_val: VALUE) -> VALUE {
-    if rtest(rb_attr_get(self_val, IV_PERSISTED)) || rtest(rb_attr_get(self_val, IV_DESTROYED)) {
+    if rtest(rubun_ivar_get_shape_fast(self_val, IV_PERSISTED))
+        || rtest(rubun_ivar_get_shape_fast(self_val, IV_DESTROYED))
+    {
         return QTRUE;
     }
-    if !rtest(rb_attr_get(self_val, IV_UNLOADED_COLS)) && is_simple_id_model42(rb_obj_class(self_val)) {
-        let id_v = rb_attr_get(self_val, IV_ID42);
+    if !rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS))
+        && is_simple_id_model42(rb_obj_class(self_val))
+    {
+        let id_v = rubun_ivar_get_shape_fast(self_val, IV_ID42);
         if fixnum_p(id_v) {
             return if id_v != long2fix(0) { QTRUE } else { QFALSE };
         }
@@ -15756,18 +16160,20 @@ unsafe fn ar_eq_impl42(self_val: VALUE, other: VALUE, orig_um: VALUE) -> VALUE {
         return QFALSE;
     }
     if is_simple_id_model42(cls)
-        && !rtest(rb_attr_get(self_val, IV_UNLOADED_COLS))
-        && !rtest(rb_attr_get(other, IV_UNLOADED_COLS))
+        && !rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS))
+        && !rtest(rubun_ivar_get_shape_fast(other, IV_UNLOADED_COLS))
     {
-        let id_a = rb_attr_get(self_val, IV_ID42);
-        let id_b = rb_attr_get(other, IV_ID42);
+        let id_a = rubun_ivar_get_shape_fast(self_val, IV_ID42);
+        let id_b = rubun_ivar_get_shape_fast(other, IV_ID42);
         if fixnum_p(id_a) && fixnum_p(id_b) {
             let zero = long2fix(0);
             if id_a != zero && id_b != zero {
                 return if id_a == id_b { QTRUE } else { QFALSE };
             }
-            let ka = rtest(rb_attr_get(self_val, IV_PERSISTED)) || rtest(rb_attr_get(self_val, IV_DESTROYED));
-            let kb = rtest(rb_attr_get(other, IV_PERSISTED)) || rtest(rb_attr_get(other, IV_DESTROYED));
+            let ka = rtest(rubun_ivar_get_shape_fast(self_val, IV_PERSISTED))
+                || rtest(rubun_ivar_get_shape_fast(self_val, IV_DESTROYED));
+            let kb = rtest(rubun_ivar_get_shape_fast(other, IV_PERSISTED))
+                || rtest(rubun_ivar_get_shape_fast(other, IV_DESTROYED));
             if !ka || !kb {
                 return QFALSE;
             }
@@ -15787,8 +16193,8 @@ unsafe extern "C" fn rubun_ar_eql42(self_val: VALUE, other: VALUE) -> VALUE {
 
 unsafe extern "C" fn rubun_ar_hash42(self_val: VALUE) -> VALUE {
     let cls = rb_obj_class(self_val);
-    if is_simple_id_model42(cls) && !rtest(rb_attr_get(self_val, IV_UNLOADED_COLS)) {
-        let id_v = rb_attr_get(self_val, IV_ID42);
+    if is_simple_id_model42(cls) && !rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS)) {
+        let id_v = rubun_ivar_get_shape_fast(self_val, IV_ID42);
         if fixnum_p(id_v) && id_v != long2fix(0) {
             let h = (cls as u64)
                 .wrapping_mul(0x9e3779b97f4a7c15)
@@ -15985,7 +16391,17 @@ unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VAL
     if !exact_str_p(name_str) {
         return None;
     }
-    if rtest(rb_attr_get(self_val, IV_FORCED_CHANGES42)) {
+    if rtest(rubun_ivar_get_shape_fast(self_val, IV_FORCED_CHANGES42)) {
+        return None;
+    }
+    if IV_RH_HAS_SINGLETON_OV65 == 0 {
+        IV_RH_HAS_SINGLETON_OV65 = rb_intern(c"@__rh_has_singleton_override".as_ptr());
+        ID_RH_COW_DIRTY_BASE65 = rb_intern(c"_rh_cow_dirty_baseline".as_ptr());
+    }
+    if !nil_p(rubun_ivar_get_shape_fast(self_val, IV_RH_HAS_SINGLETON_OV65)) {
+        return None;
+    }
+    if rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS)) {
         return None;
     }
     let last_saved = rubun_ivar_get_shape_fast(self_val, IV_LAST_SAVED_ATTRS42);
@@ -15993,12 +16409,17 @@ unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VAL
     let raw_cols = rubun_ivar_get_shape_fast(self_val, IV_RH_RAW_COLS);
     let nlen = rstring_len(name_str) as usize;
     let nbytes = std::slice::from_raw_parts(rstring_ptr(name_str), nlen);
-    if nbytes == b"updated_at" && !nil_p(rubun_ivar_get_shape_fast(self_val, IV_TOUCHED_UPDATED_AT42)) {
-        return None;
+    if !nil_p(rubun_ivar_get_shape_fast(self_val, IV_TOUCHED_UPDATED_AT42)) {
+        if nbytes == b"updated_at" || (nil_p(last_saved) && raw_row == QTRUE) {
+            return None;
+        }
     }
-    // Wave 56: CoW lazy-dirty untouched record (`@__rh_raw_row == true`, `@__last_saved_attributes == nil`)
-    // has zero pending attribute changes.
+    // Wave 56 + Wave 65: CoW lazy-dirty untouched record (`@__rh_raw_row == true`, `@__last_saved_attributes == nil`)
+    // has zero pending attribute changes when no custom `_rh_cow_dirty_baseline` exists.
     if nil_p(last_saved) && raw_row == QTRUE && nil_p(raw_cols) {
+        if rb_respond_to(self_val, ID_RH_COW_DIRTY_BASE65) != 0 {
+            return None;
+        }
         return Some(QFALSE);
     }
     if nil_p(last_saved) && (nil_p(raw_row) || !nil_p(raw_cols) || !exact_ary_p(raw_row)) {
@@ -22332,10 +22753,13 @@ pub unsafe fn install() {
                     }
                 }
                 if !fast_skipped("w42_attr_changed")
-                    && stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record/base.rb")
+                    && (stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record/base.rb")
+                        || stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record_bang.rb"))
                 {
                     install_own_hook_fast(c_base, c_base, false, false, b"attribute_changed?\0", rubun_ar_attr_changed42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_ATTR_CHANGED42));
-                    if stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record/base.rb") {
+                    if stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record/base.rb")
+                        || stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record_bang.rb")
+                    {
                         install_own_hook_fast(c_base, c_base, false, false, b"will_save_change_to_attribute?\0", rubun_ar_will_save42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_WILL_SAVE42));
                     }
                 }
@@ -27149,6 +27573,39 @@ unsafe fn ensure_w61_sq_tr_ids() {
     }
 }
 
+static mut UM_ORIG_STR_SQUISH65: VALUE = QNIL;
+static mut UM_ORIG_STR_SQUISH_BANG65: VALUE = QNIL;
+static mut UM_ORIG_STR_TRUNC65: VALUE = QNIL;
+static mut STR_SQUISH_HOOK_ACTIVE65: bool = false;
+static mut STR_TRUNC_HOOK_ACTIVE65: bool = false;
+
+unsafe extern "C" fn rubun_str_squish_m65(self_val: VALUE) -> VALUE {
+    if let Some(out) = rubun_wave12_squish_opt(self_val) {
+        return out;
+    }
+    call_orig_um0(UM_ORIG_STR_SQUISH65, self_val)
+}
+
+unsafe extern "C" fn rubun_str_squish_bang_m65(self_val: VALUE) -> VALUE {
+    if let Some(out) = rubun_wave12_squish_bang_opt(self_val) {
+        return out;
+    }
+    call_orig_um0(UM_ORIG_STR_SQUISH_BANG65, self_val)
+}
+
+unsafe extern "C" fn rubun_str_truncate_m65(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if argc == 1 {
+        if let Some(out) = rubun_wave12_truncate_opt(self_val, *argv, QNIL, QNIL) {
+            return out;
+        }
+    } else if argc == 2 && exact_hash_p(*argv.add(1)) && rhash_empty_p(*argv.add(1)) {
+        if let Some(out) = rubun_wave12_truncate_opt(self_val, *argv, QNIL, QNIL) {
+            return out;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_STR_TRUNC65, self_val, argc, argv)
+}
+
 #[inline]
 unsafe fn squish_truncate_stock_ok61(tr_nul: bool) -> bool {
     ensure_w61_sq_tr_ids();
@@ -27161,7 +27618,7 @@ unsafe fn squish_truncate_stock_ok61(tr_nul: bool) -> bool {
     if SQ_TR_OK_EP61 == ep {
         return SQ_TR_OK_VAL61;
     }
-    let sq_ok = if rb_method_boundp(rb_cString, ID_ORIG_STR_SQ61, 0) != 0 {
+    let sq_ok = if STR_SQUISH_HOOK_ACTIVE65 || rb_method_boundp(rb_cString, ID_ORIG_STR_SQ61, 0) != 0 {
         c_hook_still_active40(
             rb_cString,
             ID_STR_SQUISH61,
@@ -27172,7 +27629,7 @@ unsafe fn squish_truncate_stock_ok61(tr_nul: bool) -> bool {
         stock_method(rb_cString, ID_STR_SQUISH61, b"/active_support/core_ext/string/filters.rb")
             || stock_method(rb_cString, ID_STR_SQUISH61, b"/active_support_core_ext.rb")
     };
-    let tr_ok = if rb_method_boundp(rb_cString, ID_ORIG_STR_TR61, 0) != 0 {
+    let tr_ok = if STR_TRUNC_HOOK_ACTIVE65 || rb_method_boundp(rb_cString, ID_ORIG_STR_TR61, 0) != 0 {
         c_hook_still_active40(
             rb_cString,
             ID_STR_TRUNC61,
@@ -27193,8 +27650,8 @@ unsafe fn as_squish_truncate_stock_ok61(as_recv: VALUE) -> bool {
     ensure_w61_sq_tr_ids();
     if nil_p(M_ACTIVE_SUPPORT)
         || as_recv != M_ACTIVE_SUPPORT
-        || nil_p(UM_ORIG_AS_SQUISH61)
-        || nil_p(UM_ORIG_AS_TRUNCATE61)
+        || (nil_p(UM_ORIG_AS_SQUISH61) && nil_p(UM_ORIG_AS_SQUISH))
+        || (nil_p(UM_ORIG_AS_TRUNCATE61) && nil_p(UM_ORIG_AS_TRUNCATE))
     {
         return false;
     }
@@ -27564,6 +28021,49 @@ unsafe fn install_wave61_fastpaths() {
                 4,
                 ptr::addr_of_mut!(UM_ORIG_AS_TRUNCATE61),
             );
+        }
+        // Wave 65: Hook standalone `String#{squish, squish!, truncate}` before `activate_aot!` so AOT
+        // does not clear their source_location and fused `squish.truncate` / `squish.length` stay active.
+        if nil_p(UM_ORIG_STR_SQUISH65) && stock_method(rb_cString, id_sq, b"active_support_core_ext.rb") {
+            install_own_hook_fast(
+                rb_cString,
+                rb_cString,
+                false,
+                false,
+                b"squish\0",
+                rubun_str_squish_m65 as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_STR_SQUISH65),
+            );
+            STR_SQUISH_HOOK_ACTIVE65 = true;
+            SQ_TR_OK_EP61 = u64::MAX;
+            SQ_ONLY_OK_EP64 = u64::MAX;
+        }
+        if nil_p(UM_ORIG_STR_SQUISH_BANG65) && stock_method(rb_cString, id_sqb, b"active_support_core_ext.rb") {
+            install_own_hook_fast(
+                rb_cString,
+                rb_cString,
+                false,
+                false,
+                b"squish!\0",
+                rubun_str_squish_bang_m65 as *const c_void,
+                0,
+                ptr::addr_of_mut!(UM_ORIG_STR_SQUISH_BANG65),
+            );
+        }
+        if nil_p(UM_ORIG_STR_TRUNC65) && stock_method(rb_cString, id_tr, b"active_support_core_ext.rb") {
+            install_own_hook(
+                rb_cString,
+                rb_cString,
+                false,
+                false,
+                b"truncate\0",
+                rubun_str_truncate_m65 as *const c_void,
+                -1,
+                ptr::addr_of_mut!(UM_ORIG_STR_TRUNC65),
+            );
+            STR_TRUNC_HOOK_ACTIVE65 = true;
+            SQ_TR_OK_EP61 = u64::MAX;
         }
     }
 }
@@ -28319,6 +28819,31 @@ unsafe extern "C" fn rubun_scan_prefiltered64(
                 return rb_ary_new();
             }
         }
+        // Wave 65: Apply compiled multi-anchor + line-start-prefix prefilter and single-line
+        // `^`-anchored line-slicing matcher directly on `re` before falling back to Onigmo.
+        if !special_const_p(re)
+            && rb_type_p(re, RUBY_T_REGEXP)
+            && valid_utf8_or_ascii_str44(text)
+        {
+            if let Some(entry) = get_scan_cache_entry(re) {
+                if let Some(ref anc) = entry.anchor {
+                    let hay = std::slice::from_raw_parts(rstring_ptr(text), len);
+                    if !anchor_matches_hay62(anc, hay) {
+                        return rb_ary_new();
+                    }
+                    if entry.line_anchored {
+                        if ID_SCAN_HOOK36 == 0 {
+                            ID_SCAN_HOOK36 = rb_intern(c"scan".as_ptr());
+                        }
+                        if rb_method_basic_definition_p(rb_cString, ID_SCAN_HOOK36) != 0
+                            && (rtest(full_match) || len >= 128)
+                        {
+                            return scan_line_anchored65(text, re, anc, rtest(full_match));
+                        }
+                    }
+                }
+            }
+        }
     }
     let av = [text, re, exact_lit, ci_re, full_match];
     call_orig_um_kw(UM_ORIG_SCAN_PREFILTERED64, self_val, 5, av.as_ptr())
@@ -28743,7 +29268,7 @@ unsafe fn squish_only_stock_ok64() -> bool {
     if SQ_ONLY_OK_EP64 == ep {
         return SQ_ONLY_OK_VAL64;
     }
-    let ok = if rb_method_boundp(rb_cString, ID_ORIG_STR_SQ61, 0) != 0 {
+    let ok = if STR_SQUISH_HOOK_ACTIVE65 || rb_method_boundp(rb_cString, ID_ORIG_STR_SQ61, 0) != 0 {
         c_hook_still_active40(
             rb_cString,
             ID_STR_SQUISH61,
@@ -29110,4 +29635,210 @@ unsafe fn install_wave64_fastpaths() {
             }
         }
     }
+}
+
+/* ============================================================================
+ * Wave 65 Compiler Runtime Helpers:
+ *   - W65-4: `rubun_ary_to_set65` (Ruby 4.0 core `rb_set_new_capa` + `rb_set_add`)
+ *   - W65-5: `rubun_str_tr_ascii65` (SIMD `memchr` single/short ASCII `String#tr`)
+ * ============================================================================ */
+
+static mut ID_TO_SET65: ID = 0;
+static mut ID_SET_CONST65: ID = 0;
+static mut ARY_TO_SET_EP65: u64 = u64::MAX;
+static mut ARY_TO_SET_OK65: bool = false;
+static mut C_SET65: VALUE = QNIL;
+
+#[inline]
+unsafe fn ary_to_set_stock_ok65() -> bool {
+    if ID_TO_SET65 == 0 {
+        ID_TO_SET65 = rb_intern(c"to_set".as_ptr());
+        ID_SET_CONST65 = rb_intern(c"Set".as_ptr());
+        rubun_aot_id_add(ID_TO_SET65);
+        rubun_aot_id_add(rubun_id_initialize);
+        let cs = rubun_shim_cSet();
+        if !nil_p(cs) {
+            C_SET65 = cs;
+            rubun_gc_pin_class(cs);
+            rubun_gc_pin_class(rb_cArray);
+            let id_enum = rb_intern(c"Enumerable".as_ptr());
+            if const_ready(rb_cObject, id_enum) {
+                let m_enum = rb_const_get_at(rb_cObject, id_enum);
+                rubun_gc_pin_class(m_enum);
+            }
+        }
+    }
+    if nil_p(C_SET65) {
+        return false;
+    }
+    let ep = rubun_epoch_for_id(ID_TO_SET65)
+        .wrapping_add(rubun_epoch_for_id(rubun_id_new))
+        .wrapping_add(rubun_epoch_for_id(rubun_id_initialize))
+        .wrapping_add(rubun_const_epoch)
+        .wrapping_add(rubun_mixin_epoch);
+    if ARY_TO_SET_EP65 == ep {
+        return ARY_TO_SET_OK65;
+    }
+    let mut ok = false;
+    if const_ready(rb_cObject, ID_SET_CONST65) && rb_const_get_at(rb_cObject, ID_SET_CONST65) == C_SET65 {
+        if ID_INST_METHOD32 == 0 {
+            ID_INST_METHOD32 = rb_intern(c"instance_method".as_ptr());
+            ID_OWNER32 = rb_intern(c"owner".as_ptr());
+            ID_SRCLOC32 = rb_intern(c"source_location".as_ptr());
+        }
+        let id_enum = rb_intern(c"Enumerable".as_ptr());
+        if const_ready(rb_cObject, id_enum) {
+            let m_enum = rb_const_get_at(rb_cObject, id_enum);
+            let sym_ts = id2sym(ID_TO_SET65);
+            let um_ts = rb_funcallv(rb_cArray, ID_INST_METHOD32, 1, &sym_ts);
+            let ts_own = rb_funcallv(um_ts, ID_OWNER32, 0, ptr::null());
+            let ts_loc = crate::patch_rt::rubun_raw_source_location(um_ts);
+            let ts_is_builtin = ts_own == m_enum
+                && exact_ary_p(ts_loc)
+                && rarray_len(ts_loc) >= 1
+                && exact_str_p(rarray_aref(ts_loc, 0))
+                && {
+                    let fp = rarray_aref(ts_loc, 0);
+                    let fb = std::slice::from_raw_parts(rstring_ptr(fp), rstring_len(fp) as usize);
+                    fb.starts_with(b"<internal:")
+                };
+            if ts_is_builtin {
+                let sym_init = id2sym(rubun_id_initialize);
+                let um_init = rb_funcallv(C_SET65, ID_INST_METHOD32, 1, &sym_init);
+                let init_ok = rb_funcallv(um_init, ID_OWNER32, 0, ptr::null()) == C_SET65
+                    && nil_p(crate::patch_rt::rubun_raw_source_location(um_init));
+                let sym_new = id2sym(rubun_id_new);
+                let um_new = rb_funcallv(rb_singleton_class(C_SET65), ID_INST_METHOD32, 1, &sym_new);
+                let new_ok = rb_funcallv(um_new, ID_OWNER32, 0, ptr::null()) == rb_cClass
+                    && nil_p(crate::patch_rt::rubun_raw_source_location(um_new));
+                ok = init_ok && new_ok;
+            }
+        }
+    }
+    ARY_TO_SET_EP65 = ep;
+    ARY_TO_SET_OK65 = ok;
+    ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_ary_to_set65(recv: VALUE) -> VALUE {
+    if exact_ary_p(recv) && ary_to_set_stock_ok65() {
+        let len = rarray_len(recv);
+        let set = rubun_shim_set_new_capa(len as usize);
+        if !nil_p(set) {
+            for i in 0..len {
+                let elem = rarray_aref(recv, i);
+                rubun_shim_set_add(set, elem);
+            }
+            return set;
+        }
+    }
+    if ID_TO_SET65 == 0 {
+        ID_TO_SET65 = rb_intern(c"to_set".as_ptr());
+    }
+    rb_funcallv(recv, ID_TO_SET65, 0, ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rubun_str_tr_ascii65(
+    recv: VALUE,
+    from_ptr: *const u8,
+    from_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+    from_lit: VALUE,
+    to_lit: VALUE,
+    frozen_lits: u8,
+) -> VALUE {
+    ensure_w61_sq_tr_ids();
+    if exact_str_p(recv) && rb_method_basic_definition_p(rb_cString, ID_STR_TR61) != 0 {
+        let enc_idx = string_encoding_index(recv);
+        let utf8_idx = rb_utf8_encindex();
+        let usascii_idx = rb_usascii_encindex();
+        let mut cr = rb_enc_coderange(recv);
+        if (enc_idx == utf8_idx || enc_idx == usascii_idx) && cr != RUBY_ENC_CODERANGE_BROKEN {
+            if cr == RUBY_ENC_CODERANGE_UNKNOWN {
+                cr = rb_enc_str_coderange(recv) as usize;
+            }
+            if cr == RUBY_ENC_CODERANGE_BROKEN {
+                let a0 = if frozen_lits != 0 { from_lit } else { rb_str_dup(from_lit) };
+                let a1 = if frozen_lits != 0 { to_lit } else { rb_str_dup(to_lit) };
+                let av = [a0, a1];
+                return rb_funcallv(recv, ID_STR_TR61, 2, av.as_ptr());
+            }
+            let len = rstring_len(recv) as usize;
+            if len == 0 {
+                return rb_enc_str_new(c"".as_ptr(), 0, rb_enc_from_index(enc_idx));
+            }
+            let src = std::slice::from_raw_parts(rstring_ptr(recv), len);
+            let fb = std::slice::from_raw_parts(from_ptr, from_len);
+            let tb = std::slice::from_raw_parts(to_ptr, to_len);
+            if from_len == 1 {
+                let f0 = fb[0];
+                let t0 = tb[0];
+                let hit = libc::memchr(src.as_ptr() as *const c_void, f0 as c_int, len);
+                if hit.is_null() {
+                    return rb_str_dup(recv);
+                }
+                let first = (hit as usize) - (src.as_ptr() as usize);
+                let out = rb_enc_str_new(ptr::null(), len as c_long, rb_enc_from_index(enc_idx));
+                let src2 = std::slice::from_raw_parts(rstring_ptr(recv), len);
+                let dst = rstring_ptr(out) as *mut u8;
+                if first > 0 {
+                    ptr::copy_nonoverlapping(src2.as_ptr(), dst, first);
+                }
+                let mut i = first;
+                while i < len {
+                    let b = src2[i];
+                    *dst.add(i) = if b == f0 { t0 } else { b };
+                    i += 1;
+                }
+                if cr == RUBY_ENC_CODERANGE_7BIT || cr == RUBY_ENC_CODERANGE_VALID {
+                    rb_enc_coderange_set(out, cr);
+                }
+                return out;
+            } else {
+                // 2..=4 unique ASCII bytes in `fb`; `tb.len() == from_len` or `tb.len() == 1`
+                let mut first_hit: Option<usize> = None;
+                for (i, &b) in src.iter().enumerate() {
+                    if b < 0x80 && fb.contains(&b) {
+                        first_hit = Some(i);
+                        break;
+                    }
+                }
+                let Some(first) = first_hit else {
+                    return rb_str_dup(recv);
+                };
+                let out = rb_enc_str_new(ptr::null(), len as c_long, rb_enc_from_index(enc_idx));
+                let src2 = std::slice::from_raw_parts(rstring_ptr(recv), len);
+                let dst = rstring_ptr(out) as *mut u8;
+                if first > 0 {
+                    ptr::copy_nonoverlapping(src2.as_ptr(), dst, first);
+                }
+                let mut i = first;
+                while i < len {
+                    let b = src2[i];
+                    let mut rep = b;
+                    if b < 0x80 {
+                        for k in 0..from_len {
+                            if b == fb[k] {
+                                rep = if to_len == 1 { tb[0] } else { tb[k] };
+                                break;
+                            }
+                        }
+                    }
+                    *dst.add(i) = rep;
+                    i += 1;
+                }
+                if cr == RUBY_ENC_CODERANGE_7BIT || cr == RUBY_ENC_CODERANGE_VALID {
+                    rb_enc_coderange_set(out, cr);
+                }
+                return out;
+            }
+        }
+    }
+    let a0 = if frozen_lits != 0 { from_lit } else { rb_str_dup(from_lit) };
+    let a1 = if frozen_lits != 0 { to_lit } else { rb_str_dup(to_lit) };
+    let av = [a0, a1];
+    rb_funcallv(recv, ID_STR_TR61, 2, av.as_ptr())
 }
