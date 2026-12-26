@@ -23675,6 +23675,7 @@ pub unsafe fn install() {
     install_wave68_fastpaths();
     install_wave69_fastpaths();
     install_wave70_fastpaths();
+    install_wave71_fastpaths();
 
     rubun_installing = prev;
 }
@@ -32959,6 +32960,535 @@ unsafe fn install_wave70_fastpaths() {
             && stock_method(C_AR_BASE44, rb_intern(c"_rh_assoc_reader".as_ptr()), b"active_record_bang.rb")
         {
             install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"_rh_assoc_reader\0", rubun_ar_rh_assoc_reader70 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_ASSOC_READER70));
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 71:
+ *   - W71-1: Direct C hooks for `ActionController::HeaderStore#initialize`,
+ *            `ActionController::CacheControlStore#initialize`,
+ *            `ActionDispatch::Session#initialize`, `ActionDispatch::Flash#initialize`,
+ *            and `ActionController::Base#initialize` (eliminates 5 Ruby init frames
+ *            + 27 YARV ivar writes on every request)
+ *   - W71-2: `ActionController::RateLimiter.exceeded?` zero-kw-Hash direct C hook
+ * ============================================================================ */
+
+static mut C_AC_BASE71: VALUE = QNIL;
+static mut C_AC_HEADER_STORE71: VALUE = QNIL;
+static mut C_AC_CACHE_CTRL71: VALUE = QNIL;
+static mut C_AD_SESSION71: VALUE = QNIL;
+static mut C_AD_FLASH71: VALUE = QNIL;
+static mut M_AC_RATE_LIMITER71: VALUE = QNIL;
+static mut C_RAILS_MEM_STORE71: VALUE = QNIL;
+
+static mut UM_ORIG_HS_INIT71: VALUE = QNIL;
+static mut UM_ORIG_CC_INIT71: VALUE = QNIL;
+static mut UM_ORIG_SESS_INIT71: VALUE = QNIL;
+static mut UM_ORIG_FLASH_INIT71: VALUE = QNIL;
+static mut UM_ORIG_AC_BASE_INIT71: VALUE = QNIL;
+static mut UM_ORIG_RL_EXCEEDED71: VALUE = QNIL;
+
+static mut FLASH_HAS_ANY_KEY71: bool = false;
+static mut ID_BEGIN_CARRY71: ID = 0;
+static mut ID_INCREMENT_STR71: ID = 0;
+
+static mut INIT_SESS_EP71: u64 = 0;
+static mut INIT_SESS_OK71: bool = false;
+static mut INIT_FLASH_EP71: u64 = 0;
+static mut INIT_FLASH_OK71: bool = false;
+static mut INIT_HS_EP71: u64 = 0;
+static mut INIT_HS_OK71: bool = false;
+static mut INIT_CC_EP71: u64 = 0;
+static mut INIT_CC_OK71: bool = false;
+static mut NEW_SESS_EP71: u64 = u64::MAX;
+static mut NEW_SESS_OK71: bool = false;
+static mut NEW_FLASH_EP71: u64 = u64::MAX;
+static mut NEW_FLASH_OK71: bool = false;
+static mut NEW_HS_EP71: u64 = u64::MAX;
+static mut NEW_HS_OK71: bool = false;
+static mut NEW_CC_EP71: u64 = u64::MAX;
+static mut NEW_CC_OK71: bool = false;
+static mut FLASH_BC_EP71: u64 = u64::MAX;
+static mut FLASH_BC_OK71: bool = false;
+static mut MS_INC_EP71: u64 = u64::MAX;
+static mut MS_INC_OK71: bool = false;
+
+static mut IV_HS_KEYS71: ID = 0;
+static mut IV_HS_LOWER71: ID = 0;
+static mut IV_HS_VALS71: ID = 0;
+
+static mut IV_CC_PUBLIC71: ID = 0;
+static mut IV_CC_PRIVATE71: ID = 0;
+static mut IV_CC_NO_STORE71: ID = 0;
+static mut IV_CC_NO_CACHE71: ID = 0;
+static mut IV_CC_MUST_REVAL71: ID = 0;
+static mut IV_CC_MUST_UNDER71: ID = 0;
+static mut IV_CC_IMMUTABLE71: ID = 0;
+static mut IV_CC_MAX_AGE71: ID = 0;
+static mut IV_CC_HAS_MAX_AGE71: ID = 0;
+static mut IV_CC_SWR71: ID = 0;
+static mut IV_CC_HAS_SWR71: ID = 0;
+static mut IV_CC_SIE71: ID = 0;
+static mut IV_CC_HAS_SIE71: ID = 0;
+static mut IV_CC_EXTRAS71: ID = 0;
+
+static mut IV_SESS_DATA71: ID = 0;
+
+static mut IV_FL_NOTICE71: ID = 0;
+static mut IV_FL_ALERT71: ID = 0;
+static mut IV_FL_NOTICE_WAS71: ID = 0;
+static mut IV_FL_ALERT_WAS71: ID = 0;
+static mut IV_FL_OTHERS71: ID = 0;
+static mut IV_FL_DISCARD71: ID = 0;
+
+static mut IV_AC_PARAMS71: ID = 0;
+static mut IV_AC_PATH_PARAMS71: ID = 0;
+static mut IV_AC_ACTION_NAME71: ID = 0;
+static mut IV_AC_SESSION71: ID = 0;
+static mut IV_AC_FLASH71: ID = 0;
+static mut IV_AC_STATUS71: ID = 0;
+static mut IV_AC_BODY71: ID = 0;
+static mut IV_AC_LOCATION71: ID = 0;
+static mut IV_AC_REQ_METHOD71: ID = 0;
+static mut IV_AC_REQ_PATH71: ID = 0;
+static mut IV_AC_REQ_FORMAT71: ID = 0;
+static mut IV_AC_QUERY_STRING71: ID = 0;
+static mut IV_AC_ACCEPTS_ANY71: ID = 0;
+static mut IV_AC_ACCEPT_HDR71: ID = 0;
+static mut IV_AC_EXPLICIT_FMT71: ID = 0;
+static mut IV_AC_EXPLICIT_REG71: ID = 0;
+static mut IV_AC_ACCEPTED_FMTS71: ID = 0;
+static mut IV_AC_VARY_ACCEPT71: ID = 0;
+static mut IV_AC_VARY_TF71: ID = 0;
+static mut IV_AC_CONTENT_TYPE71: ID = 0;
+static mut IV_AC_CT_EXPLICIT71: ID = 0;
+static mut IV_AC_HEADERS71: ID = 0;
+static mut IV_AC_PERFORMED71: ID = 0;
+static mut IV_AC_HEAD_RESP71: ID = 0;
+static mut IV_AC_CACHE_CTRL71: ID = 0;
+static mut IV_AC_SAME_ORIGIN71: ID = 0;
+
+static mut FSTR_EMPTY71: VALUE = QNIL;
+static mut FSTR_HTML71: VALUE = QNIL;
+static mut FSTR_TEXT_HTML71: VALUE = QNIL;
+static mut SYM_HTML71: VALUE = QNIL;
+
+#[inline]
+unsafe fn init_header_store_fields71(obj: VALUE) {
+    rb_ivar_set(obj, IV_HS_KEYS71, rb_ary_new());
+    rb_ivar_set(obj, IV_HS_LOWER71, rb_ary_new());
+    rb_ivar_set(obj, IV_HS_VALS71, rb_ary_new());
+}
+
+#[inline]
+unsafe fn init_cache_ctrl_fields71(obj: VALUE) {
+    let z = long2fix(0);
+    rb_ivar_set(obj, IV_CC_PUBLIC71, QFALSE);
+    rb_ivar_set(obj, IV_CC_PRIVATE71, QFALSE);
+    rb_ivar_set(obj, IV_CC_NO_STORE71, QFALSE);
+    rb_ivar_set(obj, IV_CC_NO_CACHE71, QFALSE);
+    rb_ivar_set(obj, IV_CC_MUST_REVAL71, QFALSE);
+    rb_ivar_set(obj, IV_CC_MUST_UNDER71, QFALSE);
+    rb_ivar_set(obj, IV_CC_IMMUTABLE71, QFALSE);
+    rb_ivar_set(obj, IV_CC_MAX_AGE71, z);
+    rb_ivar_set(obj, IV_CC_HAS_MAX_AGE71, QFALSE);
+    rb_ivar_set(obj, IV_CC_SWR71, z);
+    rb_ivar_set(obj, IV_CC_HAS_SWR71, QFALSE);
+    rb_ivar_set(obj, IV_CC_SIE71, z);
+    rb_ivar_set(obj, IV_CC_HAS_SIE71, QFALSE);
+    rb_ivar_set(obj, IV_CC_EXTRAS71, rb_ary_new());
+}
+
+#[inline]
+unsafe fn init_flash_empty_fields71(obj: VALUE) {
+    rb_ivar_set(obj, IV_FL_NOTICE71, QNIL);
+    rb_ivar_set(obj, IV_FL_ALERT71, QNIL);
+    rb_ivar_set(obj, IV_FL_NOTICE_WAS71, QNIL);
+    rb_ivar_set(obj, IV_FL_ALERT_WAS71, QNIL);
+    if FLASH_HAS_ANY_KEY71 {
+        rb_ivar_set(obj, IV_FL_OTHERS71, rb_hash_new());
+        rb_ivar_set(obj, IV_FL_DISCARD71, rb_ary_new());
+    }
+}
+
+unsafe extern "C" fn rubun_hs_init71(self_val: VALUE) -> VALUE {
+    init_header_store_fields71(self_val);
+    self_val
+}
+
+unsafe extern "C" fn rubun_cc_init71(self_val: VALUE) -> VALUE {
+    init_cache_ctrl_fields71(self_val);
+    self_val
+}
+
+unsafe extern "C" fn rubun_sess_init71(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if rb_keyword_given_p() == 0 && (argc == 0 || (argc == 1 && nil_p(*argv))) {
+        rb_ivar_set(self_val, IV_SESS_DATA71, rb_hash_new());
+        return self_val;
+    }
+    call_orig_um_kw(UM_ORIG_SESS_INIT71, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_flash_init71(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if rb_keyword_given_p() == 0
+        && rbasic_class(self_val) == C_AD_FLASH71
+        && stock_ruby_or_aot_active40(
+            C_AD_FLASH71,
+            ID_BEGIN_CARRY71,
+            if FLASH_HAS_ANY_KEY71 { b"flash_any_key.rb" } else { b"flash.rb" },
+            ptr::addr_of_mut!(FLASH_BC_EP71),
+            ptr::addr_of_mut!(FLASH_BC_OK71),
+        )
+    {
+        if argc == 0 || (argc == 1 && (nil_p(*argv) || (exact_hash_p(*argv) && rhash_size(*argv) == 0))) {
+            init_flash_empty_fields71(self_val);
+            return self_val;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_FLASH_INIT71, self_val, argc, argv)
+}
+
+#[inline]
+unsafe fn stock_class_new_active71(cls: VALUE, last_ep: *mut u64, cached_ok: *mut bool) -> bool {
+    let scls = rb_singleton_class(cls);
+    let ep = rubun_epoch_for_class_new(scls);
+    if *last_ep == ep {
+        return *cached_ok;
+    }
+    let sym = id2sym(ID_NEW32);
+    let um = rb_funcallv(scls, ID_INST_METHOD32, 1, &sym);
+    let ok = rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == rb_cClass
+        && nil_p(crate::patch_rt::rubun_raw_source_location(um));
+    *last_ep = ep;
+    *cached_ok = ok;
+    ok
+}
+
+#[inline]
+unsafe fn ac_base_sub_inits_active71() -> bool {
+    !nil_p(C_AD_SESSION71)
+        && !nil_p(C_AD_FLASH71)
+        && !nil_p(C_AC_HEADER_STORE71)
+        && !nil_p(C_AC_CACHE_CTRL71)
+        && c_hook_still_active40(C_AD_SESSION71, rubun_id_initialize, ptr::addr_of_mut!(INIT_SESS_EP71), ptr::addr_of_mut!(INIT_SESS_OK71))
+        && c_hook_still_active40(C_AD_FLASH71, rubun_id_initialize, ptr::addr_of_mut!(INIT_FLASH_EP71), ptr::addr_of_mut!(INIT_FLASH_OK71))
+        && c_hook_still_active40(C_AC_HEADER_STORE71, rubun_id_initialize, ptr::addr_of_mut!(INIT_HS_EP71), ptr::addr_of_mut!(INIT_HS_OK71))
+        && c_hook_still_active40(C_AC_CACHE_CTRL71, rubun_id_initialize, ptr::addr_of_mut!(INIT_CC_EP71), ptr::addr_of_mut!(INIT_CC_OK71))
+        && stock_class_new_active71(C_AD_SESSION71, ptr::addr_of_mut!(NEW_SESS_EP71), ptr::addr_of_mut!(NEW_SESS_OK71))
+        && stock_class_new_active71(C_AD_FLASH71, ptr::addr_of_mut!(NEW_FLASH_EP71), ptr::addr_of_mut!(NEW_FLASH_OK71))
+        && stock_class_new_active71(C_AC_HEADER_STORE71, ptr::addr_of_mut!(NEW_HS_EP71), ptr::addr_of_mut!(NEW_HS_OK71))
+        && stock_class_new_active71(C_AC_CACHE_CTRL71, ptr::addr_of_mut!(NEW_CC_EP71), ptr::addr_of_mut!(NEW_CC_OK71))
+        && stock_ruby_or_aot_active40(
+            C_AD_FLASH71,
+            ID_BEGIN_CARRY71,
+            if FLASH_HAS_ANY_KEY71 { b"flash_any_key.rb" } else { b"flash.rb" },
+            ptr::addr_of_mut!(FLASH_BC_EP71),
+            ptr::addr_of_mut!(FLASH_BC_OK71),
+        )
+}
+
+unsafe extern "C" fn rubun_ac_base_init71(self_val: VALUE) -> VALUE {
+    if ac_base_sub_inits_active71() {
+        rb_ivar_set(self_val, IV_AC_PARAMS71, rb_hash_new());
+        rb_ivar_set(self_val, IV_AC_PATH_PARAMS71, rb_hash_new());
+        rb_ivar_set(self_val, IV_AC_ACTION_NAME71, FSTR_EMPTY71);
+
+        let sess = rb_obj_alloc(C_AD_SESSION71);
+        rb_ivar_set(self_val, IV_AC_SESSION71, sess);
+        rb_ivar_set(sess, IV_SESS_DATA71, rb_hash_new());
+
+        let fl = rb_obj_alloc(C_AD_FLASH71);
+        rb_ivar_set(self_val, IV_AC_FLASH71, fl);
+        init_flash_empty_fields71(fl);
+
+        rb_ivar_set(self_val, IV_AC_STATUS71, long2fix(200));
+        rb_ivar_set(self_val, IV_AC_BODY71, rb_utf8_str_new(c"".as_ptr(), 0));
+        rb_ivar_set(self_val, IV_AC_LOCATION71, QNIL);
+        rb_ivar_set(self_val, IV_AC_REQ_METHOD71, rb_utf8_str_new(c"".as_ptr(), 0));
+        rb_ivar_set(self_val, IV_AC_REQ_PATH71, rb_utf8_str_new(c"".as_ptr(), 0));
+        rb_ivar_set(self_val, IV_AC_REQ_FORMAT71, SYM_HTML71);
+        rb_ivar_set(self_val, IV_AC_QUERY_STRING71, rb_utf8_str_new(c"".as_ptr(), 0));
+        rb_ivar_set(self_val, IV_AC_ACCEPTS_ANY71, QFALSE);
+        rb_ivar_set(self_val, IV_AC_ACCEPT_HDR71, rb_utf8_str_new(c"".as_ptr(), 0));
+        rb_ivar_set(self_val, IV_AC_EXPLICIT_FMT71, rb_utf8_str_new(c"".as_ptr(), 0));
+        rb_ivar_set(self_val, IV_AC_EXPLICIT_REG71, QTRUE);
+        rb_ivar_set(self_val, IV_AC_ACCEPTED_FMTS71, rb_ary_new_from_values(1, &FSTR_HTML71));
+        rb_ivar_set(self_val, IV_AC_VARY_ACCEPT71, QFALSE);
+        rb_ivar_set(self_val, IV_AC_VARY_TF71, QFALSE);
+        rb_ivar_set(self_val, IV_AC_CONTENT_TYPE71, FSTR_TEXT_HTML71);
+        rb_ivar_set(self_val, IV_AC_CT_EXPLICIT71, QFALSE);
+
+        let hs = rb_obj_alloc(C_AC_HEADER_STORE71);
+        rb_ivar_set(self_val, IV_AC_HEADERS71, hs);
+        init_header_store_fields71(hs);
+
+        rb_ivar_set(self_val, IV_AC_PERFORMED71, QFALSE);
+        rb_ivar_set(self_val, IV_AC_HEAD_RESP71, QFALSE);
+
+        let cc = rb_obj_alloc(C_AC_CACHE_CTRL71);
+        rb_ivar_set(self_val, IV_AC_CACHE_CTRL71, cc);
+        init_cache_ctrl_fields71(cc);
+
+        rb_ivar_set(self_val, IV_AC_SAME_ORIGIN71, QFALSE);
+        return self_val;
+    }
+    call_orig_um0(UM_ORIG_AC_BASE_INIT71, self_val)
+}
+
+unsafe extern "C" fn rubun_ac_rate_limiter_exceeded71(
+    self_val: VALUE,
+    store: VALUE,
+    key: VALUE,
+    within: VALUE,
+    to: VALUE,
+) -> VALUE {
+    if self_val == M_AC_RATE_LIMITER71
+        && !special_const_p(store)
+        && !nil_p(C_RAILS_MEM_STORE71)
+        && rbasic_class(store) == C_RAILS_MEM_STORE71
+        && exact_str_p(key)
+        && fixnum_p(within)
+        && fixnum_p(to)
+        && stock_ruby_or_aot_active40(
+            C_RAILS_MEM_STORE71,
+            ID_INCREMENT48,
+            b"rails.rb",
+            ptr::addr_of_mut!(MS_INC_EP71),
+            ptr::addr_of_mut!(MS_INC_OK71),
+        )
+    {
+        let av = [key, long2fix(1), within];
+        let count = rb_funcallv(store, ID_INCREMENT_STR71, 3, av.as_ptr());
+        if nil_p(count) {
+            return QFALSE;
+        }
+        if fixnum_p(count) {
+            return if fix2long(count) > fix2long(to) { QTRUE } else { QFALSE };
+        }
+        return rb_funcallv(count, rubun_id_gt, 1, &to);
+    }
+    call_orig_um4(UM_ORIG_RL_EXCEEDED71, self_val, store, key, within, to)
+}
+
+unsafe fn install_wave71_fastpaths() {
+    if IV_HS_KEYS71 == 0 {
+        IV_HS_KEYS71 = rb_intern(c"@keys".as_ptr());
+        IV_HS_LOWER71 = rb_intern(c"@lower".as_ptr());
+        IV_HS_VALS71 = rb_intern(c"@vals".as_ptr());
+
+        IV_CC_PUBLIC71 = rb_intern(c"@public".as_ptr());
+        IV_CC_PRIVATE71 = rb_intern(c"@private".as_ptr());
+        IV_CC_NO_STORE71 = rb_intern(c"@no_store".as_ptr());
+        IV_CC_NO_CACHE71 = rb_intern(c"@no_cache".as_ptr());
+        IV_CC_MUST_REVAL71 = rb_intern(c"@must_revalidate".as_ptr());
+        IV_CC_MUST_UNDER71 = rb_intern(c"@must_understand".as_ptr());
+        IV_CC_IMMUTABLE71 = rb_intern(c"@immutable".as_ptr());
+        IV_CC_MAX_AGE71 = rb_intern(c"@max_age".as_ptr());
+        IV_CC_HAS_MAX_AGE71 = rb_intern(c"@has_max_age".as_ptr());
+        IV_CC_SWR71 = rb_intern(c"@stale_while_revalidate".as_ptr());
+        IV_CC_HAS_SWR71 = rb_intern(c"@has_stale_while_revalidate".as_ptr());
+        IV_CC_SIE71 = rb_intern(c"@stale_if_error".as_ptr());
+        IV_CC_HAS_SIE71 = rb_intern(c"@has_stale_if_error".as_ptr());
+        IV_CC_EXTRAS71 = rb_intern(c"@extras".as_ptr());
+
+        IV_SESS_DATA71 = rb_intern(c"@data".as_ptr());
+
+        IV_FL_NOTICE71 = rb_intern(c"@notice".as_ptr());
+        IV_FL_ALERT71 = rb_intern(c"@alert".as_ptr());
+        IV_FL_NOTICE_WAS71 = rb_intern(c"@notice_was".as_ptr());
+        IV_FL_ALERT_WAS71 = rb_intern(c"@alert_was".as_ptr());
+        IV_FL_OTHERS71 = rb_intern(c"@others".as_ptr());
+        IV_FL_DISCARD71 = rb_intern(c"@discard".as_ptr());
+
+        IV_AC_PARAMS71 = rb_intern(c"@params".as_ptr());
+        IV_AC_PATH_PARAMS71 = rb_intern(c"@path_parameters".as_ptr());
+        IV_AC_ACTION_NAME71 = rb_intern(c"@action_name".as_ptr());
+        IV_AC_SESSION71 = rb_intern(c"@session".as_ptr());
+        IV_AC_FLASH71 = rb_intern(c"@flash".as_ptr());
+        IV_AC_STATUS71 = rb_intern(c"@_status".as_ptr());
+        IV_AC_BODY71 = rb_intern(c"@_body".as_ptr());
+        IV_AC_LOCATION71 = rb_intern(c"@_location".as_ptr());
+        IV_AC_REQ_METHOD71 = rb_intern(c"@request_method".as_ptr());
+        IV_AC_REQ_PATH71 = rb_intern(c"@request_path".as_ptr());
+        IV_AC_REQ_FORMAT71 = rb_intern(c"@request_format".as_ptr());
+        IV_AC_QUERY_STRING71 = rb_intern(c"@query_string".as_ptr());
+        IV_AC_ACCEPTS_ANY71 = rb_intern(c"@accepts_any_format".as_ptr());
+        IV_AC_ACCEPT_HDR71 = rb_intern(c"@accept_header".as_ptr());
+        IV_AC_EXPLICIT_FMT71 = rb_intern(c"@explicit_format".as_ptr());
+        IV_AC_EXPLICIT_REG71 = rb_intern(c"@explicit_format_registered".as_ptr());
+        IV_AC_ACCEPTED_FMTS71 = rb_intern(c"@accepted_format_names".as_ptr());
+        IV_AC_VARY_ACCEPT71 = rb_intern(c"@vary_on_accept".as_ptr());
+        IV_AC_VARY_TF71 = rb_intern(c"@vary_on_turbo_frame".as_ptr());
+        IV_AC_CONTENT_TYPE71 = rb_intern(c"@_content_type".as_ptr());
+        IV_AC_CT_EXPLICIT71 = rb_intern(c"@_content_type_explicit".as_ptr());
+        IV_AC_HEADERS71 = rb_intern(c"@_headers".as_ptr());
+        IV_AC_PERFORMED71 = rb_intern(c"@_performed".as_ptr());
+        IV_AC_HEAD_RESP71 = rb_intern(c"@_head_response".as_ptr());
+        IV_AC_CACHE_CTRL71 = rb_intern(c"@cache_control".as_ptr());
+        IV_AC_SAME_ORIGIN71 = rb_intern(c"@marked_for_same_origin_verification".as_ptr());
+
+        ID_BEGIN_CARRY71 = rb_intern(c"begin_carry".as_ptr());
+        ID_INCREMENT_STR71 = rb_intern(c"increment_str".as_ptr());
+        rubun_aot_id_add(ID_BEGIN_CARRY71);
+        rubun_aot_id_add(rubun_id_initialize);
+        rubun_aot_id_add(ID_NEW32);
+
+        FSTR_EMPTY71 = pin_fstr(b"");
+        FSTR_HTML71 = pin_fstr(b"html");
+        FSTR_TEXT_HTML71 = pin_fstr(b"text/html; charset=utf-8");
+        SYM_HTML71 = id2sym(rb_intern(c"html".as_ptr()));
+    }
+
+    // W71-1: Controller, HeaderStore, CacheControlStore, Session, Flash C initializers
+    if !fast_skipped("w71_ctrl_init") {
+        let id_ac = rb_intern(c"ActionController".as_ptr());
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            if rb_type_p(m_ad, RUBY_T_MODULE) {
+                let id_s = rb_intern(c"Session".as_ptr());
+                if nil_p(UM_ORIG_SESS_INIT71) && const_ready(m_ad, id_s) {
+                    let c_s = rb_const_get_at(m_ad, id_s);
+                    if rb_type_p(c_s, RUBY_T_CLASS)
+                        && stock_method(c_s, rubun_id_initialize, b"session.rb")
+                    {
+                        C_AD_SESSION71 = c_s;
+                        rubun_gc_pin(c_s);
+                        install_own_hook(c_s, c_s, false, true, b"initialize\0", rubun_sess_init71 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_SESS_INIT71));
+                        INIT_SESS_EP71 = rubun_epoch_for_id(rubun_id_initialize);
+                        INIT_SESS_OK71 = true;
+                        NEW_SESS_EP71 = u64::MAX;
+                        let _ = stock_class_new_active71(c_s, ptr::addr_of_mut!(NEW_SESS_EP71), ptr::addr_of_mut!(NEW_SESS_OK71));
+                    }
+                }
+                let id_f = rb_intern(c"Flash".as_ptr());
+                if nil_p(UM_ORIG_FLASH_INIT71) && const_ready(m_ad, id_f) {
+                    let c_f = rb_const_get_at(m_ad, id_f);
+                    if rb_type_p(c_f, RUBY_T_CLASS)
+                        && stock_method(c_f, rubun_id_initialize, b"flash.rb")
+                    {
+                        let any_k = stock_method(c_f, ID_BEGIN_CARRY71, b"flash_any_key.rb");
+                        let base_k = !any_k && stock_method(c_f, ID_BEGIN_CARRY71, b"flash.rb");
+                        if any_k || base_k {
+                            FLASH_HAS_ANY_KEY71 = any_k;
+                            C_AD_FLASH71 = c_f;
+                            rubun_gc_pin(c_f);
+                            install_own_hook(c_f, c_f, false, true, b"initialize\0", rubun_flash_init71 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_FLASH_INIT71));
+                            INIT_FLASH_EP71 = rubun_epoch_for_id(rubun_id_initialize);
+                            INIT_FLASH_OK71 = true;
+                            FLASH_BC_EP71 = rubun_epoch_for_id(ID_BEGIN_CARRY71);
+                            FLASH_BC_OK71 = true;
+                            NEW_FLASH_EP71 = u64::MAX;
+                            let _ = stock_class_new_active71(c_f, ptr::addr_of_mut!(NEW_FLASH_EP71), ptr::addr_of_mut!(NEW_FLASH_OK71));
+                        }
+                    }
+                }
+            }
+        }
+        if const_ready(rb_cObject, id_ac) {
+            let m_ac = rb_const_get_at(rb_cObject, id_ac);
+            if rb_type_p(m_ac, RUBY_T_MODULE) {
+                let id_hs = rb_intern(c"HeaderStore".as_ptr());
+                if nil_p(UM_ORIG_HS_INIT71) && const_ready(m_ac, id_hs) {
+                    let c_hs = rb_const_get_at(m_ac, id_hs);
+                    if rb_type_p(c_hs, RUBY_T_CLASS)
+                        && stock_method(c_hs, rubun_id_initialize, b"base.rb")
+                    {
+                        C_AC_HEADER_STORE71 = c_hs;
+                        rubun_gc_pin(c_hs);
+                        install_own_hook(c_hs, c_hs, false, true, b"initialize\0", rubun_hs_init71 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_HS_INIT71));
+                        INIT_HS_EP71 = rubun_epoch_for_id(rubun_id_initialize);
+                        INIT_HS_OK71 = true;
+                        NEW_HS_EP71 = u64::MAX;
+                        let _ = stock_class_new_active71(c_hs, ptr::addr_of_mut!(NEW_HS_EP71), ptr::addr_of_mut!(NEW_HS_OK71));
+                    }
+                }
+                let id_cc = rb_intern(c"CacheControlStore".as_ptr());
+                if nil_p(UM_ORIG_CC_INIT71) && const_ready(m_ac, id_cc) {
+                    let c_cc = rb_const_get_at(m_ac, id_cc);
+                    if rb_type_p(c_cc, RUBY_T_CLASS)
+                        && stock_method(c_cc, rubun_id_initialize, b"base.rb")
+                    {
+                        C_AC_CACHE_CTRL71 = c_cc;
+                        rubun_gc_pin(c_cc);
+                        install_own_hook(c_cc, c_cc, false, true, b"initialize\0", rubun_cc_init71 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_CC_INIT71));
+                        INIT_CC_EP71 = rubun_epoch_for_id(rubun_id_initialize);
+                        INIT_CC_OK71 = true;
+                        NEW_CC_EP71 = u64::MAX;
+                        let _ = stock_class_new_active71(c_cc, ptr::addr_of_mut!(NEW_CC_EP71), ptr::addr_of_mut!(NEW_CC_OK71));
+                    }
+                }
+                let id_base = rb_intern(c"Base".as_ptr());
+                if nil_p(UM_ORIG_AC_BASE_INIT71)
+                    && const_ready(m_ac, id_base)
+                    && !nil_p(C_AD_SESSION71)
+                    && !nil_p(C_AD_FLASH71)
+                    && !nil_p(C_AC_HEADER_STORE71)
+                    && !nil_p(C_AC_CACHE_CTRL71)
+                {
+                    let c_base = rb_const_get_at(m_ac, id_base);
+                    if rb_type_p(c_base, RUBY_T_CLASS)
+                        && stock_method(c_base, rubun_id_initialize, b"base.rb")
+                    {
+                        C_AC_BASE71 = c_base;
+                        rubun_gc_pin(c_base);
+                        install_own_hook(c_base, c_base, false, true, b"initialize\0", rubun_ac_base_init71 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_BASE_INIT71));
+                    }
+                }
+            }
+        }
+    }
+
+    // W71-2: ActionController::RateLimiter.exceeded?
+    if !fast_skipped("w71_rate_limiter") && nil_p(UM_ORIG_RL_EXCEEDED71) {
+        let id_rails = rb_intern(c"Rails".as_ptr());
+        if nil_p(C_RAILS_MEM_STORE71) && const_ready(rb_cObject, id_rails) {
+            let m_rails = rb_const_get_at(rb_cObject, id_rails);
+            let id_ms = rb_intern(c"MemoryStore".as_ptr());
+            if const_ready(m_rails, id_ms) {
+                let c_ms = rb_const_get_at(m_rails, id_ms);
+                if rb_type_p(c_ms, RUBY_T_CLASS)
+                    && rb_method_boundp(c_ms, ID_INCREMENT_STR71, 0) != 0
+                    && rb_method_boundp(c_ms, ID_INCREMENT48, 0) != 0
+                {
+                    C_RAILS_MEM_STORE71 = c_ms;
+                    rubun_gc_pin(c_ms);
+                    MS_INC_EP71 = u64::MAX;
+                    let _ = stock_ruby_or_aot_active40(
+                        c_ms,
+                        ID_INCREMENT48,
+                        b"rails.rb",
+                        ptr::addr_of_mut!(MS_INC_EP71),
+                        ptr::addr_of_mut!(MS_INC_OK71),
+                    );
+                }
+            }
+        }
+        let id_ac = rb_intern(c"ActionController".as_ptr());
+        if !nil_p(C_RAILS_MEM_STORE71) && const_ready(rb_cObject, id_ac) {
+            let m_ac = rb_const_get_at(rb_cObject, id_ac);
+            let id_rl = rb_intern(c"RateLimiter".as_ptr());
+            if rb_type_p(m_ac, RUBY_T_MODULE) && const_ready(m_ac, id_rl) {
+                let m_rl = rb_const_get_at(m_ac, id_rl);
+                if rb_type_p(m_rl, RUBY_T_MODULE) {
+                    let sc = rb_singleton_class(m_rl);
+                    if stock_method(sc, rb_intern(c"exceeded?".as_ptr()), b"rate_limiter.rb") {
+                        M_AC_RATE_LIMITER71 = m_rl;
+                        rubun_gc_pin(m_rl);
+                        install_own_hook_fast(
+                            sc,
+                            m_rl,
+                            true,
+                            false,
+                            b"exceeded?\0",
+                            rubun_ac_rate_limiter_exceeded71 as *const c_void,
+                            4,
+                            ptr::addr_of_mut!(UM_ORIG_RL_EXCEEDED71),
+                        );
+                    }
+                }
+            }
         }
     }
 }
