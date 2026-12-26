@@ -8806,6 +8806,134 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W71 subprocess exited 0 (#{w71_sub})")
   assert_true(w71_sub.strip.start_with?("OK:"), "W71 checks passed (got: #{w71_sub.strip})")
+
+  # ── 26. Wave 72 Tests (Uncapped MemoryStore >1024 keys/shard without store_in_shard
+  #        + HTML5 `>` vs XHTML ` />` closing-tag parity on csrf_token_hidden_input) ──
+  w72_sub = IO.popen({ "W72_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "tmpdir"
+      require "fileutils"
+      tmpdir = Dir.mktmpdir("rubun_w72")
+      # 1. Uncapped MemoryStore (no store_in_shard, no MAX_BYTES)
+      eval(<<~'SRC', TOPLEVEL_BINDING, "rails_cache.rb", 1)
+        module Rails
+          class AppPath; end
+          AppStub = Struct.new(:token_fields_omitted)
+          def self.application; @app ||= AppStub.new(false); end
+          class MemoryStore
+            def initialize
+              @shards = [{}]
+              @mutexes = [Mutex.new]
+            end
+            def shard_of(_k); 0; end
+            def read(key, opts = {}); nil; end
+            def read_multi(*keys); {}; end
+            def write(key, val, opts = {}); @fb_write = true; @shards[0][key.to_s] = [val.to_s.freeze, nil]; val; end
+            def decode(v); v; end
+            def fetch(key, opts = {}); yield; end
+            def fetch_str(key, ttl); yield; end
+            def increment_str(key, amount, ttl)
+              @fb_inc = true
+              @mutexes[0].synchronize do
+                e = @shards[0][key.to_s]
+                n = e ? e[0].to_i + amount : amount
+                @shards[0][key.to_s] = [n.to_s.freeze, nil]
+                n
+              end
+            end
+            def increment(key, amount = 1, expires_in: 0)
+              increment_str(key, amount, expires_in.to_i)
+            end
+          end
+        end
+      SRC
+
+      # 2. ActionController::RateLimiter (w48 fastpath calling rubun_ms_increment_str46 while w30 owns increment_str)
+      eval(<<~'RL', TOPLEVEL_BINDING, "rate_limiter.rb", 1)
+        module ActionController
+          module RateLimiter
+            def self.exceeded?(store, key, within, to)
+              count = store.increment(key, 1, expires_in: within)
+              return false if count.nil?
+              count > to
+            end
+          end
+        end
+      RL
+
+      # 3. HTML5 (no self-closing slash) ViewHelpers loaded from a real file on disk
+      vh_path = File.join(tmpdir, "thread_state.rb")
+      File.write(vh_path, <<~'VH')
+        module ActionController
+          FORGERY_OFF_SLOT = [false]
+          def self.forgery_switched_off; FORGERY_OFF_SLOT[0]; end
+        end
+        module ActionView
+          module ViewHelpers
+            def self.hidden_autocomplete_attr; ""; end
+            def self.token_fields_omitted?; false; end
+            def self.form_authenticity_token; "tok_abc123"; end
+            def self.form_authenticity_token_for(_a, _m); "tok_for456"; end
+            def self.csrf_token_hidden_input
+              @fb_csrf = true
+              %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token}"#{hidden_autocomplete_attr}>)
+            end
+            def self.csrf_token_hidden_input_for(action, method)
+              @fb_csrf_for = true
+              %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, method)}"#{hidden_autocomplete_attr}>)
+            end
+          end
+        end
+      VH
+      require vh_path
+
+      require ENV.fetch("W72_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+      ms = Rails::MemoryStore.new
+      # Insert 1100 unique keys into a SINGLE shard (>1024) via BOTH increment_str and write
+      1100.times { |i| ms.increment_str("rl:#{i}", 1, 60) }
+      1100.times { |i| ms.write("w:#{i}", "v#{i}", expires_in: 60) }
+      checks << [:w72_ms_over_1024_inc, ms.increment_str("rl:1099", 1, 60) == 2 && ms.instance_variable_get(:@fb_inc).nil?]
+      checks << [:w72_ms_over_1024_write, ms.instance_variable_get(:@shards)[0].size == 2200 && ms.instance_variable_get(:@fb_write).nil?]
+
+      # Concurrent RateLimiter.exceeded? contention on single shard (forces trylock miss when UM_ORIG_MS_INCR_STR46 is nil!)
+      ms_rl = Rails::MemoryStore.new
+      rl_errs = []
+      threads = 4.times.map do |t|
+        Thread.new do
+          500.times do |i|
+            begin
+              ActionController::RateLimiter.exceeded?(ms_rl, "hot:key", 60, 10_000)
+              ActionController::RateLimiter.exceeded?(ms_rl, "u:#{t}:#{i}", 60, 60)
+            rescue => e
+              rl_errs << e.message
+            end
+          end
+        end
+      end
+      threads.each(&:join)
+      hot_entry = ms_rl.instance_variable_get(:@shards)[0]["hot:key"]
+      checks << [:w72_rl_contention_zero_err, rl_errs.empty? && hot_entry && hot_entry[0] == "2000"]
+
+      h1 = ActionView::ViewHelpers.csrf_token_hidden_input
+      h2 = ActionView::ViewHelpers.csrf_token_hidden_input_for("/x", "post")
+      checks << [:w72_csrf_html5_exact,
+        h1 == '<input type="hidden" name="authenticity_token" value="tok_abc123">' &&
+        h2 == '<input type="hidden" name="authenticity_token" value="tok_for456">' &&
+        ActionView::ViewHelpers.instance_variable_get(:@fb_csrf).nil? &&
+        ActionView::ViewHelpers.instance_variable_get(:@fb_csrf_for).nil?]
+
+      FileUtils.rm_rf(tmpdir) rescue nil
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W72 subprocess exited 0 (#{w72_sub})")
+  assert_true(w72_sub.strip.start_with?("OK:"), "W72 checks passed (got: #{w72_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

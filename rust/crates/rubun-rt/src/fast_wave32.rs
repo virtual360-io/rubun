@@ -2312,7 +2312,10 @@ unsafe extern "C" fn rubun_ms_write(argc: c_int, argv: *const VALUE, self_val: V
                                     };
                                     let entry_pair = [encoded, exp_v];
                                     let entry = rb_ary_new_from_values(2, entry_pair.as_ptr());
-                                    if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
+                                    if MS_STORE_ARITY53 == 0
+                                        || rhash_size(shard) < 1024
+                                        || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF
+                                    {
                                         rb_hash_aset(shard, key_v, entry);
                                     } else {
                                         let av = [shard, key_v, entry];
@@ -3119,7 +3122,10 @@ unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amo
                         let fstr = rb_str_new_frozen(rb_utf8_str_new(n_str_bytes.as_ptr() as *const c_char, n_str_bytes.len() as c_long));
                         let pair = [fstr, new_exp];
                         let new_entry = rb_ary_new_from_values(2, pair.as_ptr());
-                        if rhash_size(shard) < 1024 || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF {
+                        if MS_STORE_ARITY53 == 0
+                            || rhash_size(shard) < 1024
+                            || rb_hash_lookup2(shard, key_v, QUNDEF) != QUNDEF
+                        {
                             rb_hash_aset(shard, key_v, new_entry);
                             rb_mutex_unlock(mutex);
                             return long2num(new_n);
@@ -3144,7 +3150,11 @@ unsafe extern "C" fn rubun_ms_increment_str46(self_val: VALUE, key_v: VALUE, amo
         }
     }
     let av = [key_v, amount_v, ttl_v];
-    call_orig_um_kw(UM_ORIG_MS_INCR_STR46, self_val, 3, av.as_ptr())
+    if !nil_p(UM_ORIG_MS_INCR_STR46) {
+        call_orig_um_kw(UM_ORIG_MS_INCR_STR46, self_val, 3, av.as_ptr())
+    } else {
+        rb_funcallv(self_val, ID_INCREMENT_STR71, 3, av.as_ptr())
+    }
 }
 
 /* ============================================================================
@@ -7696,6 +7706,52 @@ unsafe extern "C" fn rubun_at_xor(self_val: VALUE, a_v: VALUE, b_v: VALUE) -> VA
     call_orig_um2(UM_ORIG_AT_XOR, self_val, a_v, b_v)
 }
 
+static mut VH_CSRF_SELF_CLOSING72: bool = true;
+
+unsafe fn detect_csrf_self_closing72(sc: VALUE) -> bool {
+    let id_fn = rb_intern(c"csrf_token_hidden_input".as_ptr());
+    if rb_method_boundp(sc, id_fn, 0) == 0 {
+        return true;
+    }
+    let sym = id2sym(id_fn);
+    let um = rb_funcallv(sc, ID_INST_METHOD32, 1, &sym);
+    if nil_p(um) {
+        return true;
+    }
+    let loc = rb_funcallv(um, ID_SRCLOC32, 0, ptr::null());
+    if !exact_ary_p(loc) || rarray_len(loc) < 2 {
+        return true;
+    }
+    let path_v = rarray_aref(loc, 0);
+    let line_v = rarray_aref(loc, 1);
+    if !exact_str_p(path_v) || !fixnum_p(line_v) {
+        return true;
+    }
+    let path_b = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
+    let Ok(path_s) = std::str::from_utf8(path_b) else {
+        return true;
+    };
+    let line_no = fix2long(line_v);
+    if line_no <= 0 {
+        return true;
+    }
+    let Ok(src) = std::fs::read_to_string(path_s) else {
+        return true;
+    };
+    let start = (line_no as usize).saturating_sub(1);
+    for line in src.lines().skip(start).take(14) {
+        if line.contains("authenticity_token") && line.contains("<input") {
+            if line.contains(" />") || line.contains("/>") {
+                return true;
+            }
+            if line.contains(">)") || line.ends_with('>') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[inline]
 unsafe fn build_csrf_hidden_input(self_val: VALUE, tok_v: VALUE) -> Option<VALUE> {
     if !exact_str_p(tok_v) {
@@ -7708,8 +7764,7 @@ unsafe fn build_csrf_hidden_input(self_val: VALUE, tok_v: VALUE) -> Option<VALUE
     let tb = std::slice::from_raw_parts(rstring_ptr(tok_v), rstring_len(tok_v) as usize);
     let ab = std::slice::from_raw_parts(rstring_ptr(auto_v), rstring_len(auto_v) as usize);
     const PREFIX: &[u8] = b"<input type=\"hidden\" name=\"authenticity_token\" value=\"";
-    const SUFFIX: &[u8] = b"\" />";
-    // Note: hidden_autocomplete_attr comes AFTER closing quote of value: value="..."#{auto} />
+    // Note: hidden_autocomplete_attr comes AFTER closing quote of value: value="..."#{auto} /> or >
     if tb.len() + ab.len() <= 256 && !needs_html_escape(tb) {
         let mut buf = [0u8; 384];
         let mut w = 0usize;
@@ -7721,8 +7776,13 @@ unsafe fn build_csrf_hidden_input(self_val: VALUE, tok_v: VALUE) -> Option<VALUE
         w += 1;
         buf[w..w + ab.len()].copy_from_slice(ab);
         w += ab.len();
-        buf[w..w + 3].copy_from_slice(&SUFFIX[1..4]); // " />"
-        w += 3;
+        if VH_CSRF_SELF_CLOSING72 {
+            buf[w..w + 3].copy_from_slice(b" />");
+            w += 3;
+        } else {
+            buf[w] = b'>';
+            w += 1;
+        }
         return Some(rb_utf8_str_new(buf.as_ptr() as *const c_char, w as c_long));
     }
     None
@@ -21859,6 +21919,7 @@ pub unsafe fn install() {
         ID_AC_MASKED_AUTH_TOK_FOR57 = rb_intern(c"masked_authenticity_token_for".as_ptr());
         ID_AC_MASKED_AUTH_TOK57 = rb_intern(c"masked_authenticity_token".as_ptr());
         ID_APP_TOK_OMITTED57 = rb_intern(c"token_fields_omitted".as_ptr());
+        ID_INCREMENT_STR71 = rb_intern(c"increment_str".as_ptr());
         ensure_enc_indices57();
 
         SYM_RUBUN_CLONE_TAG = id2sym(rb_intern(c"__rubun_ms_clone__".as_ptr()));
@@ -22736,6 +22797,7 @@ pub unsafe fn install() {
             install_own_hook_fast(sc, m_vh, true, false, b"escape_segment\0", rubun_vh_escape_segment as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_ESCAPE_SEG));
             install_own_hook_fast(sc, m_vh, true, false, b"tag_attr\0", rubun_vh_tag_attr as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_TAG_ATTR));
             if !fast_skipped("w32_csrf") {
+                VH_CSRF_SELF_CLOSING72 = detect_csrf_self_closing72(sc);
                 install_own_hook_fast(sc, m_vh, true, false, b"csrf_token_hidden_input\0", rubun_vh_csrf_input as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT));
                 install_own_hook_fast(sc, m_vh, true, false, b"csrf_token_hidden_input_for\0", rubun_vh_csrf_input_for as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_VH_CSRF_INPUT_FOR));
             }

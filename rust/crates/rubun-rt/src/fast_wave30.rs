@@ -2076,6 +2076,7 @@ unsafe extern "C" fn rubun_runtime_header_value(self_val: VALUE, started: VALUE)
 static mut UM_ORIG_MS_INCREMENT_STR: VALUE = QNIL;
 static mut IV_MS_SHARDS: ID = 0;
 static mut IV_MS_MUTEXES: ID = 0;
+static mut MS_HAS_CAP30: bool = false;
 
 #[inline]
 fn parse_ascii_i64(b: &[u8]) -> Option<i64> {
@@ -2179,8 +2180,8 @@ unsafe extern "C" fn rubun_ms_increment_str(
                             handled = true;
                         }
                     } else if nil_p(entry) {
-                        // Respect bounded shard eviction (e.g. MAX_ENTRIES_PER_SHARD = 1024)
-                        if rhash_size(shard) >= 1024 {
+                        // Respect bounded shard eviction (e.g. MAX_ENTRIES_PER_SHARD = 1024 / store_in_shard)
+                        if MS_HAS_CAP30 && rhash_size(shard) >= 1024 {
                             rb_mutex_unlock(mutex);
                             return call_orig_um3(UM_ORIG_MS_INCREMENT_STR, self_val, key_v, amount_v, ttl_v);
                         }
@@ -4090,6 +4091,8 @@ pub unsafe fn install() {
                 || const_ready(c_ms, rb_intern(c"MAX_BYTES_PER_SHARD".as_ptr()))
                 || const_ready(c_ms, rb_intern(c"DEFAULT_MAX_BYTES".as_ptr()));
             if !has_ms_byte_cap {
+                MS_HAS_CAP30 = rb_method_boundp(c_ms, rb_intern(c"store_in_shard".as_ptr()), 0) != 0
+                    || const_ready(c_ms, rb_intern(c"MAX_ENTRIES_PER_SHARD".as_ptr()));
                 install_own_hook_fast(
                     c_ms,
                     c_ms,
