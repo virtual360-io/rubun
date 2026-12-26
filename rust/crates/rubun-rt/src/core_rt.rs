@@ -177,6 +177,11 @@ fn cls_new_bucket(rk: VALUE) -> usize {
     (((rk as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & (CLS_NEW_EPOCH_BUCKETS - 1)
 }
 
+#[inline(always)]
+pub(crate) unsafe fn rubun_epoch_for_class_new(scls: VALUE) -> u64 {
+    rubun_epoch_for_id(rubun_id_new).wrapping_add(rubun_cls_new_epoch[cls_new_bucket(scls)])
+}
+
 // Ask the VM on mutation. A user-defined inherited callback need not call super.
 #[cold]
 unsafe fn rubun_bump_epoch_for_class_id(cls: VALUE, id: ID) {
