@@ -842,3 +842,52 @@ int rubun_shim_stamp_embedded_shape(
 #endif
     return 1;
 }
+
+/* Wave 65: Portable Ruby 4.0 core Set C-API shims (compile cleanly on Ruby 3.x & 4.x). */
+#if RUBY_API_VERSION_MAJOR >= 4
+VALUE rubun_shim_cSet(void) {
+    return rb_cSet;
+}
+
+int rubun_shim_set_lookup(VALUE set, VALUE elem) {
+    return rb_set_lookup(set, elem) ? 1 : 0;
+}
+
+VALUE rubun_shim_set_new_capa(size_t capa) {
+    return rb_set_new_capa(capa);
+}
+
+int rubun_shim_set_add(VALUE set, VALUE elem) {
+    return rb_set_add(set, elem) ? 1 : 0;
+}
+
+size_t rubun_shim_set_size(VALUE set) {
+    return rb_set_size(set);
+}
+#else
+VALUE rubun_shim_cSet(void) {
+    return Qnil;
+}
+
+int rubun_shim_set_lookup(VALUE set, VALUE elem) {
+    (void)set;
+    (void)elem;
+    return -1;
+}
+
+VALUE rubun_shim_set_new_capa(size_t capa) {
+    (void)capa;
+    return Qnil;
+}
+
+int rubun_shim_set_add(VALUE set, VALUE elem) {
+    (void)set;
+    (void)elem;
+    return -1;
+}
+
+size_t rubun_shim_set_size(VALUE set) {
+    (void)set;
+    return 0;
+}
+#endif

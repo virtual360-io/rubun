@@ -6972,6 +6972,316 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W64 subprocess exited 0 (#{w64_sub})")
   assert_true(w64_sub.strip.start_with?("OK:"), "W64 checks passed (got: #{w64_sub.strip})")
+
+  # ── Wave 65: JSON-col AR#==/hash, String#squish/truncate hooks, line-anchored scan, Ruby 4 Set, String#tr ASCII, tag_attr Float/>512B ──
+  w65_dir = File.join(tmp, "w65_test")
+  Dir.mkdir(w65_dir) unless Dir.exist?(w65_dir)
+  w65_aot_rb = File.join(w65_dir, "w65_aot.rb")
+  File.write(w65_aot_rb, <<~'RUBY')
+    # frozen_string_literal: true
+    module W65Aot
+      def self.set_ops(arr, probe, lit_hit)
+        s = arr.to_set
+        [s.size, s.length, s.empty?, s.include?(probe), s.include?("needle"), s.include?(lit_hit)]
+      end
+
+      def self.tr_ops(s1, s2, s3, s4, s5)
+        [
+          s1.tr("-", "_"),
+          s2.tr("\0", " "),
+          s3.tr("-_", "+/"),
+          s4.tr(" -", "_"),
+          s5.tr("a-z", "A-Z"),
+        ]
+      end
+
+      def self.str_inc(s, sub)
+        [s.include?(sub), s.include?("://")]
+      end
+
+      def self.squish_trunc_tr(s, lim)
+        s.tr("\0", " ").squish.truncate(lim)
+      end
+
+      def self.as_squish_trunc(s, lim)
+        ActiveSupport.truncate(ActiveSupport.squish(s), lim, nil, nil)
+      end
+
+      def self.squish_len(s)
+        s.squish.length
+      end
+
+      def self.scan_nobackref(s, re)
+        s.scan(re)
+      end
+    end
+  RUBY
+  w65_bundle = File.join(w65_dir, "w65_aot.bundle")
+  w65_build = `#{COMPILER} compile --patch-bundle -j 2 --split-parts 2 -o #{w65_bundle} #{w65_aot_rb} 2>&1`
+  assert_eq(0, $?.exitstatus, "W65 AOT bundle compiled: #{w65_build}")
+
+  w65_sub = IO.popen({ "W65_SRC" => w65_aot_rb, "W65_BUNDLE" => w65_bundle }, [RbConfig.ruby, "-e", "eval(STDIN.read)"], "r+") do |io|
+    io.write(<<~'RUBY')
+      # frozen_string_literal: true
+      require "set"
+      module Rails; class AppPath; end; end
+
+      # Define standalone String squish/squish!/truncate from file ending in active_support_core_ext.rb
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/active_support_core_ext.rb", 1)
+        class String
+          def squish
+            dup.squish!
+          end
+          def squish!
+            gsub!(/[[:space:]]+/, " ")
+            strip!
+            self
+          end
+          def truncate(truncate_to, options = {})
+            return dup unless length > truncate_to
+            omission = options[:omission] || "..."
+            room = truncate_to - omission.length
+            return omission.dup if room <= 0
+            stop = options[:separator] ? (rindex(options[:separator], room) || room) : room
+            +"#{self[0, stop]}#{omission}"
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/active_support_ext.rb", 1)
+        module ActiveSupport
+          def self.squish(s); s.to_s.squish; end
+          def self.squish!(s); s.squish!; end
+          def self.truncate(s, limit, omission = nil, sep = nil)
+            @fb_as_tr = (@fb_as_tr || 0) + 1
+            s.to_s.truncate(limit)
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/active_support_time_parsing.rb", 1)
+        module ActiveSupport
+          def self._rh_scan_prefiltered(text, re, exact_lit, ci_re, full_match)
+            @fb_sp = (@fb_sp || 0) + 1
+            s = text.is_a?(String) ? text : text.to_s
+            return [] if s.empty?
+            return [] if exact_lit && !s.include?(exact_lit)
+            return [] if ci_re && !ci_re.match?(s)
+            return s.scan(re) unless full_match
+            out = []
+            pos = 0
+            while (m = re.match(s, pos))
+              out << m[0]
+              nxt = m.end(0)
+              pos = nxt > pos ? nxt : (pos + 1)
+            end
+            out
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/active_record_bang.rb", 1)
+        module ActiveRecord
+          class Base
+            def self.primary_key; "id"; end
+            def self.schema_columns; ["id", "name"]; end
+            def self.schema_column_types; { "id" => :integer, "name" => :string }; end
+            def self._columns_sql; '"items"."id", "items"."name"'; end
+            def self._rh_default_changes_to_save?; true; end
+            def self._rh_direct_hydration_blocked?; false; end
+            def self._rh_scalar_dirty_specs; nil; end
+            def persisted?; @persisted == true; end
+            def destroyed?; @destroyed == true; end
+            def _equality_key?
+              @fb_eqk = (@fb_eqk || 0) + 1
+              persisted? || destroyed? || !(id.nil? || id == 0 || id == "")
+            end
+            def ==(other)
+              @fb_eq = (@fb_eq || 0) + 1
+              return true if equal?(other)
+              return false unless other.instance_of?(self.class)
+              my_id = id
+              other_id = other.id
+              return false unless my_id == other_id
+              (!my_id.nil? && my_id != 0 && my_id != "") || (_equality_key? && other._equality_key?)
+            end
+            alias eql? ==
+            def hash
+              @fb_hash = (@fb_hash || 0) + 1
+              my_id = id
+              if (!my_id.nil? && my_id != 0 && my_id != "") || persisted? || destroyed?
+                self.class.hash ^ my_id.hash
+              else
+                super
+              end
+            end
+            def attribute_changed?(name)
+              @fb_ac = (@fb_ac || 0) + 1
+              false
+            end
+            def will_save_change_to_attribute?(name)
+              @fb_ws = (@fb_ws || 0) + 1
+              false
+            end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/action_view/view_helpers.rb", 1)
+        module ActionView
+          module ViewHelpers
+            def self.tag_attr(key, value)
+              @fb_ta = (@fb_ta || 0) + 1
+              value.nil? ? "" : " #{key}=\"#{value}\""
+            end
+          end
+        end
+      SRC
+
+      # Model WITHOUT _rh_hydrate_specs (simulates JSON-column models like Loop/Board/Column!)
+      class JsonColModel < ActiveRecord::Base
+        def initialize(id, persisted: true)
+          @id = id
+          @persisted = persisted
+          @destroyed = false
+          @__rh_raw_row = true
+        end
+        def id; @id; end
+      end
+
+      # Model with custom non-@id `id` reader -> must safely fall back!
+      class CustomIdModel < ActiveRecord::Base
+        def initialize(k)
+          @custom_k = k
+          @persisted = true
+          @destroyed = false
+        end
+        def id; @custom_k; end
+      end
+
+      require ENV["W65_SRC"]
+      require ENV["W65_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+
+      # 1. W65-1: AR#==/eql?/hash on JSON-column model (NO _rh_hydrate_specs!) -> ZERO fallback
+      m1a = JsonColModel.new(42)
+      m1b = JsonColModel.new(42)
+      m2  = JsonColModel.new(99)
+      m0a = JsonColModel.new(0, persisted: false)
+      m0b = JsonColModel.new(0, persisted: false)
+      h = { m1a => :found }
+      checks << [:w65_ar_eq_json_model,
+        (m1a == m1b) && !(m1a == m2) && !(m0a == m0b) &&
+        m1a.eql?(m1b) && m1a.hash == m1b.hash && h[m1b] == :found &&
+        m1a.instance_variable_get(:@fb_eq).nil? &&
+        m1a.instance_variable_get(:@fb_hash).nil? &&
+        m0a.instance_variable_get(:@fb_eq).nil?]
+
+      # Custom `def id` model must safely fall back (no wrong equality!)
+      c1a = CustomIdModel.new(5)
+      c1b = CustomIdModel.new(5)
+      c2  = CustomIdModel.new(6)
+      checks << [:w65_ar_eq_custom_id_fallback,
+        (c1a == c1b) && !(c1a == c2) && c1a.instance_variable_get(:@fb_eq) == 2]
+
+      # 2. W65-2: String squish/squish!/truncate C hooks + fused squish.truncate & squish.length active
+      checks << [:w65_str_squish_hooks,
+        String.instance_method(:squish).source_location.nil? &&
+        String.instance_method(:squish!).source_location.nil? &&
+        String.instance_method(:truncate).source_location.nil? &&
+        "  a  b\n\tc  ".squish == "a b c" &&
+        (+"  x\t y ").squish! == "x y" &&
+        "abcdefghi".truncate(6) == "abc..." &&
+        "abcdefghi".truncate(6, omission: "~") == "abcde~" &&
+        W65Aot.squish_trunc_tr("  foo\0\0bar   baz  qux  ", 10) == "foo bar..." &&
+        W65Aot.as_squish_trunc("  foo   bar   baz  ", 10) == "foo bar..." &&
+        ActiveSupport.instance_variable_get(:@fb_as_tr).nil? &&
+        W65Aot.squish_len("  olá   mundo  ") == "olá mundo".length]
+
+      # 3. W65-3: LineAnchoredScanPlan65 + multi-anchor prefilter in _rh_scan_prefiltered & scan_nobackref
+      decl_re = Regexp.new("^[ \\t>*_-]*ITEM(?:[ \\t]+(?:open|ready))?[ \\t*_]*:[ \\t*_]*<?(?:\\[[^\\]\\n]*\\]\\()?https://example\\.org/(?<org>[\\w.-]+)/(?<repo>[\\w.-]+)/item/(?<num>\\d+)(?!\\d)", Regexp::IGNORECASE).freeze
+      filler = Array.new(80) { |i| "  * line #{i}: https://example.org/acme/docs/blob/main/file_#{i}.md" }.join("\n")
+      doc_miss = filler + "\n- plain https://example.org/acme/docs/commit/abcdef123\n"
+      doc_hit  = filler + "\n> **ITEM ready**: https://example.org/acme/core/item/456\n" + filler + "\n- ITEM: [link](https://example.org/acme/web/item/789)\n"
+      res_miss = ActiveSupport._rh_scan_prefiltered(doc_miss, decl_re, "://", /https:\/\/example\.org\//i, true)
+      res_hit_full = ActiveSupport._rh_scan_prefiltered(doc_hit, decl_re, "://", /https:\/\/example\.org\//i, true)
+      res_hit_caps = ActiveSupport._rh_scan_prefiltered(doc_hit, decl_re, "://", /https:\/\/example\.org\//i, false)
+      res_scan_nb  = W65Aot.scan_nobackref(doc_hit, decl_re)
+      checks << [:w65_line_anchored_scan,
+        res_miss == [] &&
+        res_hit_full == ["> **ITEM ready**: https://example.org/acme/core/item/456", "- ITEM: [link](https://example.org/acme/web/item/789"] &&
+        res_hit_caps == [["acme", "core", "456"], ["acme", "web", "789"]] &&
+        res_scan_nb == [["acme", "core", "456"], ["acme", "web", "789"]] &&
+        ActiveSupport.instance_variable_get(:@fb_sp).nil?]
+
+      # Safety: multiline `/m` or `[^x]` without `\n` MUST fall back and match across newlines!
+      re_ml = /^HDR:.*END/m.freeze
+      re_neg = /^HDR:[^!]+END/.freeze
+      ml_doc = "HDR: line1\nline2 END\n"
+      checks << [:w65_line_anchored_multiline_safe,
+        ActiveSupport._rh_scan_prefiltered(ml_doc, re_ml, "HDR:", nil, true) == ["HDR: line1\nline2 END"] &&
+        ActiveSupport._rh_scan_prefiltered(ml_doc, re_neg, "HDR:", nil, true) == ["HDR: line1\nline2 END"] &&
+        ActiveSupport.instance_variable_get(:@fb_sp) == 2]
+
+      # Secondary literal pre-check in exec_linear_scan: pattern with two literals
+      pat_pr = /https:\/\/example\.org\/(?<o>[\w.-]+)\/(?<r>[\w.-]+)\/item\/(?<n>\d+)(?!\d)/i.freeze
+      checks << [:w65_linear_sec_lit,
+        W65Aot.scan_nobackref(doc_miss, pat_pr) == [] &&
+        W65Aot.scan_nobackref(doc_hit, pat_pr) == [["acme", "core", "456"], ["acme", "web", "789"]]]
+
+      # 4. W65-4: Ruby 4.0 Set fastpaths + String#include? memchr + monkey-patch deopt
+      checks << [:w65_set_and_str_inc,
+        W65Aot.set_ops(["a", "needle", "b"], "a", "b") == [3, 3, false, true, true, true] &&
+        W65Aot.set_ops(["a"], "z", "z") == [1, 1, false, false, false, false] &&
+        W65Aot.set_ops([], "x", "x") == [0, 0, true, false, false, false] &&
+        W65Aot.str_inc("https://example.org", "example") == [true, true] &&
+        W65Aot.str_inc("plain text", "xyz") == [false, false]]
+
+      # 5. W65-5: String#tr ASCII SIMD fastpath + invalid UTF-8 + custom receiver fallback
+      frz = "no_dashes_here".freeze
+      tr_res = W65Aot.tr_ops(frz, "hi\0there", "a-b_c", "olá - mundo", "abc")
+      tr_utf8 = W65Aot.tr_ops("olá-mundo", "a\0b", "x_y", "a b", "hi")
+      bad_utf8 = (+"a-\xFF").force_encoding(Encoding::UTF_8)
+      bad_raised = false
+      begin
+        W65Aot.tr_ops(bad_utf8, "a", "b", "c", "d")
+      rescue ArgumentError
+        bad_raised = true
+      end
+      checks << [:w65_str_tr_ascii,
+        tr_res == ["no_dashes_here", "hi there", "a+b/c", "olá___mundo", "ABC"] &&
+        !tr_res[0].frozen? && !tr_res[0].equal?(frz) &&
+        tr_utf8[0] == "olá_mundo" && tr_utf8[0].encoding == Encoding::UTF_8 &&
+        bad_raised]
+
+      # 6. W65-6: attribute_changed? in active_record_bang.rb + tag_attr Float & >512B
+      checks << [:w65_attr_changed_and_tag_attr,
+        ActiveRecord::Base.instance_method(:attribute_changed?).source_location.nil? &&
+        ActiveRecord::Base.instance_method(:will_save_change_to_attribute?).source_location.nil? &&
+        m1a.attribute_changed?("name") == false &&
+        m1a.will_save_change_to_attribute?(:name) == false &&
+        m1a.instance_variable_get(:@fb_ac).nil? &&
+        m1a.instance_variable_get(:@fb_ws).nil? &&
+        ActionView::ViewHelpers.tag_attr("x", 12.5) == ' x="12.5"' &&
+        ActionView::ViewHelpers.tag_attr("d", "M" + "0 " * 400) == ' d="M' + "0 " * 400 + '"' &&
+        ActionView::ViewHelpers.instance_variable_get(:@fb_ta).nil?]
+
+      # Monkey-patch deopt verification for Set#include? and String#tr
+      Set.class_eval { alias_method :__w65_orig_inc, :include?; def include?(x); :patched; end }
+      deopt_set = W65Aot.set_ops(["a"], "a", "a")
+      Set.class_eval { alias_method :include?, :__w65_orig_inc; remove_method :__w65_orig_inc }
+      checks << [:w65_set_deopt, deopt_set[3] == :patched && deopt_set[4] == :patched]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W65 subprocess exited 0 (#{w65_sub})")
+  assert_true(w65_sub.strip.start_with?("OK:"), "W65 checks passed (got: #{w65_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

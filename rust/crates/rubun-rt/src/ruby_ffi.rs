@@ -115,6 +115,11 @@ extern "C" {
     ) -> c_int;
     pub fn rubun_fswatch_add_file(w: *mut c_void, path: *const c_char) -> c_int;
     pub fn rubun_fswatch_poll(w: *mut c_void) -> c_int;
+    pub fn rubun_shim_cSet() -> VALUE;
+    pub fn rubun_shim_set_lookup(set: VALUE, elem: VALUE) -> c_int;
+    pub fn rubun_shim_set_new_capa(capa: size_t) -> VALUE;
+    pub fn rubun_shim_set_add(set: VALUE, elem: VALUE) -> c_int;
+    pub fn rubun_shim_set_size(set: VALUE) -> size_t;
 }
 
 /* ── Zero-Overhead Inline Layout Helpers (using exact <ruby.h> probed offsets) ── */

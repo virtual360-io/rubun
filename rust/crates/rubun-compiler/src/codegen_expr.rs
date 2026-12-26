@@ -3421,6 +3421,7 @@ impl<'a> Codegen<'a> {
                     "to_i" => format!("rubun_to_i({})", recv),
                     "to_sym" => format!("rubun_to_sym({})", recv),
                     "to_h" => format!("rubun_to_h0({})", recv),
+                    "to_set" => format!("rubun_ary_to_set65({})", recv),
                     "dup" => format!("rubun_str_dup({})", recv),
                     "freeze" => format!("rubun_str_freeze({})", recv),
                     "frozen?" => format!("rubun_frozen_p({})", recv),
@@ -3656,6 +3657,56 @@ impl<'a> Codegen<'a> {
                     let k = self.emit_expr(ctx, &args[0]);
                     let d = self.emit_expr(ctx, &args[1]);
                     return Some(self.bind_tmp(ctx, &format!("rubun_hash_fetch2({}, {}, {})", recv, k, d)));
+                }
+                if name == "tr" {
+                    if let (Some((f_sn, _)), Some((t_sn, _))) = (
+                        crate::sema::unwrap_str_lit(&args[0]),
+                        crate::sema::unwrap_str_lit(&args[1]),
+                    ) {
+                        let fb = f_sn.unescaped();
+                        let tb = t_sn.unescaped();
+                        let simple_tr_spec = |b: &[u8], unique: bool| -> bool {
+                            if b.is_empty() || b.len() > 4 {
+                                return false;
+                            }
+                            if !b.iter().all(|&c| c < 0x80 && c != b'\\') {
+                                return false;
+                            }
+                            // '-' is literal only at index 0 or last index; interior '-' is a range
+                            for (idx, &c) in b.iter().enumerate() {
+                                if c == b'-' && idx > 0 && idx + 1 < b.len() {
+                                    return false;
+                                }
+                                if unique && b[idx + 1..].contains(&c) {
+                                    return false;
+                                }
+                            }
+                            true
+                        };
+                        if simple_tr_spec(fb, true)
+                            && fb[0] != b'^'
+                            && simple_tr_spec(tb, false)
+                            && (tb.len() == fb.len() || tb.len() == 1)
+                        {
+                            let fvar = self.intern_fstr(fb);
+                            let tvar = self.intern_fstr(tb);
+                            let frozen_lits = if ctx.frozen_string_literal { 1u8 } else { 0u8 };
+                            return Some(self.bind_tmp(
+                                ctx,
+                                &format!(
+                                    "rubun_str_tr_ascii65({}, {}.as_ptr(), {}, {}.as_ptr(), {}, {}, {}, {})",
+                                    recv,
+                                    Self::rs_bytes(fb),
+                                    fb.len(),
+                                    Self::rs_bytes(tb),
+                                    tb.len(),
+                                    fvar,
+                                    tvar,
+                                    frozen_lits
+                                ),
+                            ));
+                        }
+                    }
                 }
                 if name == "slice" {
                     let k0 = self.emit_expr(ctx, &args[0]);

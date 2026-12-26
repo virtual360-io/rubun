@@ -3328,6 +3328,7 @@ unsafe fn rubun_init_common(disallow_eval: c_int, sealed_builtins: c_int) {
     rubun_id_format_percent = rb_intern(c"%".as_ptr());
     rubun_id_match_op = rb_intern(c"=~".as_ptr());
     rubun_id_not_match_op = rb_intern(c"!~".as_ptr());
+    rubun_init_set_fast65();
 }
 
 pub unsafe fn rubun_rt_init(disallow_eval: c_int, sealed_builtins: c_int) {
@@ -3895,6 +3896,87 @@ pub unsafe fn rubun_str_enc_cmp_const<const NEQ: bool, const TARGET_KIND: u8>(
     }
 }
 
+/* Wave 65: Ruby 4.0 core Set C-API fastpaths (portable no-op on Ruby 3.x). */
+static mut RUBUN_C_SET65: VALUE = QNIL;
+static mut SET_INCLUDE_EP65: u64 = u64::MAX;
+static mut SET_INCLUDE_OK65: bool = false;
+static mut SET_SIZE_EP65: u64 = u64::MAX;
+static mut SET_SIZE_OK65: bool = false;
+static mut SET_LENGTH_EP65: u64 = u64::MAX;
+static mut SET_LENGTH_OK65: bool = false;
+static mut SET_EMPTY_EP65: u64 = u64::MAX;
+static mut SET_EMPTY_OK65: bool = false;
+
+unsafe fn rubun_init_set_fast65() {
+    let cs = rubun_shim_cSet();
+    if !nil_p(cs) {
+        RUBUN_C_SET65 = cs;
+        rubun_gc_pin_class(cs);
+        rubun_aot_id_add(rubun_id_include_p);
+        rubun_aot_id_add(rubun_id_size);
+        rubun_aot_id_add(rubun_id_length);
+        rubun_aot_id_add(rubun_id_empty_p);
+    }
+}
+
+#[inline]
+unsafe fn exact_set_p65(v: VALUE) -> bool {
+    !special_const_p(v) && !nil_p(RUBUN_C_SET65) && rbasic_class(v) == RUBUN_C_SET65
+}
+
+#[inline]
+unsafe fn set_c_method_stock65(mid: ID, ep_slot: *mut u64, ok_slot: *mut bool) -> bool {
+    let ep = rubun_epoch_for_id(mid).wrapping_add(rubun_mixin_epoch);
+    if *ep_slot == ep {
+        return *ok_slot;
+    }
+    let sym = id2sym(mid);
+    let um = rb_funcallv(RUBUN_C_SET65, id_imeth, 1, &sym);
+    let ok = rb_funcallv(um, id_owner, 0, ptr::null()) == RUBUN_C_SET65
+        && nil_p(crate::patch_rt::rubun_raw_source_location(um));
+    *ep_slot = ep;
+    *ok_slot = ok;
+    ok
+}
+
+#[inline]
+fn bytes_contains_memchr65(hay: &[u8], ndl: &[u8]) -> bool {
+    let m = ndl.len();
+    if m == 0 {
+        return true;
+    }
+    if m > hay.len() {
+        return false;
+    }
+    if m == 1 {
+        return unsafe {
+            !libc::memchr(hay.as_ptr() as *const c_void, ndl[0] as c_int, hay.len()).is_null()
+        };
+    }
+    let b0 = ndl[0];
+    let last = ndl[m - 1];
+    let limit = hay.len() - m + 1;
+    let mut pos = 0usize;
+    while pos < limit {
+        let p = unsafe {
+            libc::memchr(
+                hay.as_ptr().add(pos) as *const c_void,
+                b0 as c_int,
+                limit - pos,
+            )
+        };
+        if p.is_null() {
+            return false;
+        }
+        let idx = (p as usize) - (hay.as_ptr() as usize);
+        if hay[idx + m - 1] == last && &hay[idx..idx + m] == ndl {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
 #[inline]
 pub unsafe fn rubun_length(v: VALUE) -> VALUE {
     if exact_str_p(v) {
@@ -3905,6 +3987,15 @@ pub unsafe fn rubun_length(v: VALUE) -> VALUE {
     }
     if exact_hash_p(v) {
         return long2fix(rhash_size(v) as i64);
+    }
+    if exact_set_p65(v)
+        && set_c_method_stock65(
+            rubun_id_length,
+            ptr::addr_of_mut!(SET_LENGTH_EP65),
+            ptr::addr_of_mut!(SET_LENGTH_OK65),
+        )
+    {
+        return long2fix(rubun_shim_set_size(v) as i64);
     }
     rb_funcallv(v, rubun_id_length, 0, ptr::null())
 }
@@ -3919,6 +4010,15 @@ pub unsafe fn rubun_size(v: VALUE) -> VALUE {
     }
     if exact_hash_p(v) {
         return long2fix(rhash_size(v) as i64);
+    }
+    if exact_set_p65(v)
+        && set_c_method_stock65(
+            rubun_id_size,
+            ptr::addr_of_mut!(SET_SIZE_EP65),
+            ptr::addr_of_mut!(SET_SIZE_OK65),
+        )
+    {
+        return long2fix(rubun_shim_set_size(v) as i64);
     }
     rb_funcallv(v, rubun_id_size, 0, ptr::null())
 }
@@ -3941,6 +4041,15 @@ pub unsafe fn rubun_empty_p(v: VALUE) -> VALUE {
     }
     if exact_hash_p(v) {
         return if rhash_empty_p(v) { QTRUE } else { QFALSE };
+    }
+    if exact_set_p65(v)
+        && set_c_method_stock65(
+            rubun_id_empty_p,
+            ptr::addr_of_mut!(SET_EMPTY_EP65),
+            ptr::addr_of_mut!(SET_EMPTY_OK65),
+        )
+    {
+        return if rubun_shim_set_size(v) == 0 { QTRUE } else { QFALSE };
     }
     rb_funcallv(v, rubun_id_empty_p, 0, ptr::null())
 }
@@ -4155,6 +4264,18 @@ pub unsafe fn rubun_include_p(recv: VALUE, arg: VALUE) -> VALUE {
     if exact_hash_p(recv) {
         return if rb_hash_lookup2(recv, arg, QUNDEF) != QUNDEF { QTRUE } else { QFALSE };
     }
+    if exact_set_p65(recv)
+        && set_c_method_stock65(
+            rubun_id_include_p,
+            ptr::addr_of_mut!(SET_INCLUDE_EP65),
+            ptr::addr_of_mut!(SET_INCLUDE_OK65),
+        )
+    {
+        let hit = rubun_shim_set_lookup(recv, arg);
+        if hit >= 0 {
+            return if hit != 0 { QTRUE } else { QFALSE };
+        }
+    }
     if exact_str_p(recv) && exact_str_p(arg) {
         let n = rstring_len(recv) as usize;
         let m = rstring_len(arg) as usize;
@@ -4166,10 +4287,7 @@ pub unsafe fn rubun_include_p(recv: VALUE, arg: VALUE) -> VALUE {
         }
         let hay = std::slice::from_raw_parts(rstring_ptr(recv), n);
         let ndl = std::slice::from_raw_parts(rstring_ptr(arg), m);
-        if m == 1 {
-            return if hay.contains(&ndl[0]) { QTRUE } else { QFALSE };
-        }
-        return if hay.windows(m).any(|w| w == ndl) { QTRUE } else { QFALSE };
+        return if bytes_contains_memchr65(hay, ndl) { QTRUE } else { QFALSE };
     }
     rb_funcallv(recv, rubun_id_include_p, 1, &arg)
 }
@@ -5444,7 +5562,19 @@ pub unsafe fn rubun_str_include_cstr<const FROZEN: bool>(recv: VALUE, lit: *cons
         }
         let hay = std::slice::from_raw_parts(rstring_ptr(recv), rlen as usize);
         let ndl = std::slice::from_raw_parts(lit, len as usize);
-        return if hay.windows(ndl.len()).any(|w| w == ndl) { QTRUE } else { QFALSE };
+        return if bytes_contains_memchr65(hay, ndl) { QTRUE } else { QFALSE };
+    }
+    if exact_set_p65(recv)
+        && set_c_method_stock65(
+            rubun_id_include_p,
+            ptr::addr_of_mut!(SET_INCLUDE_EP65),
+            ptr::addr_of_mut!(SET_INCLUDE_OK65),
+        )
+    {
+        let hit = rubun_shim_set_lookup(recv, lit_val);
+        if hit >= 0 {
+            return if hit != 0 { QTRUE } else { QFALSE };
+        }
     }
     let argument = string_literal_arg::<FROZEN>(lit_val);
     rb_funcallv(recv, rubun_id_include_p, 1, &argument)
