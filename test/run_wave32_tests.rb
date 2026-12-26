@@ -7282,6 +7282,153 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W65 subprocess exited 0 (#{w65_sub})")
   assert_true(w65_sub.strip.start_with?("OK:"), "W65 checks passed (got: #{w65_sub.strip})")
+
+  # ── Wave 66: v65 @qc_write_epoch interop + Db.own_qcache/read_snapshot_* + ActiveSupport._rh_pure_memo_{get,put} ──
+  w66_sub = IO.popen({ "W65_BUNDLE" => w65_bundle }, [RbConfig.ruby, "-e", "eval(STDIN.read)"], "r+") do |io|
+    io.write(<<~'RUBY')
+      # frozen_string_literal: true
+      module Rails; class AppPath; end; end
+      module SQLite3; end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/active_support_time_parsing.rb", 1)
+        module ActiveSupport
+          RH_PURE_MEMO_MISS = ::Object.new.freeze
+          RH_PURE_MEMO_CAP = 4
+          RH_PURE_MEMO_MAX_ARGS = 4
+          RH_PURE_MEMO_MAX_TOTAL_BYTES = 256
+          RH_PURE_MEMO_EMPTY_MAX_BYTES = 16
+
+          def self._rh_pure_memo_get(memo, tag, args)
+            @fb_pmg = (@fb_pmg || 0) + 1
+            RH_PURE_MEMO_MISS
+          end
+
+          def self._rh_pure_memo_put(memo, tag, args, val)
+            @fb_pmp = (@fb_pmp || 0) + 1
+            val
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/fake/runtime/db.rb", 1)
+        module Db
+          class FakeConn
+            attr_reader :executed
+            def initialize; @executed = []; end
+            def execute(sql); @executed << sql; end
+          end
+          @conn = FakeConn.new
+          @qc_write_epoch = nil
+          def self.current_dbh; @conn; end
+          def self.bump_epoch!; @qc_write_epoch = Object.new; end
+          def self.qc_generation; gen = Fiber[:rh_qc_gen]; gen ? gen[0] : nil; end
+          def self.release_open_statement(_entry); end
+          def self.own_qcache
+            @fb_oq = (@fb_oq || 0) + 1
+            qc = Fiber[:rh_qcache]
+            return nil if qc.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
+            if qc.equal?(:lazy)
+              h = {}
+              Fiber[:rh_qcache] = h
+              h
+            else
+              qc
+            end
+          end
+          def self.read_snapshot_begin
+            @fb_rsb = (@fb_rsb || 0) + 1
+            conn = current_dbh
+            d = conn.instance_variable_get(:@rh_snapshot_depth).to_i
+            conn.instance_variable_set(:@rh_snapshot, :wanted) if d == 0
+            conn.instance_variable_set(:@rh_snapshot_depth, d + 1)
+          end
+          def self.read_snapshot_end
+            @fb_rse = (@fb_rse || 0) + 1
+            conn = current_dbh
+            d = conn.instance_variable_get(:@rh_snapshot_depth).to_i - 1
+            conn.instance_variable_set(:@rh_snapshot_depth, d)
+            return if d > 0
+            st = conn.instance_variable_get(:@rh_snapshot)
+            conn.instance_variable_set(:@rh_snapshot, nil)
+            conn.execute("COMMIT") if st == :open
+          end
+          def self.finalize(_entry)
+            @fb_fin = (@fb_fin || 0) + 1
+          end
+        end
+      SRC
+
+      require ENV["W65_BUNDLE"]
+      Rubun.activate_aot!
+
+      checks = []
+      checks << [:w66_hooks_active,
+        ActiveSupport.method(:_rh_pure_memo_get).source_location.nil? &&
+        ActiveSupport.method(:_rh_pure_memo_put).source_location.nil? &&
+        Db.method(:own_qcache).source_location.nil? &&
+        Db.method(:read_snapshot_begin).source_location.nil? &&
+        Db.method(:read_snapshot_end).source_location.nil?]
+
+      # 1. Pure memo get/put with lazy `true` sentinel, scalar 1-arg, multi-arg, empty-array skip, cap, mutation safety
+      Fiber[:__rh_pure_memo] = true
+      miss1 = ActiveSupport._rh_pure_memo_get(true, :t1, "hello")
+      # Empty array on >16B input MUST NOT materialize Hash!
+      v_skip = ActiveSupport._rh_pure_memo_put(true, :t1, "x" * 20, [])
+      still_lazy = Fiber[:__rh_pure_memo].equal?(true)
+      # Empty array on multi-arg MUST NOT materialize Hash!
+      ActiveSupport._rh_pure_memo_put(true, :t2, ["a", "b"], [])
+      still_lazy2 = Fiber[:__rh_pure_memo].equal?(true)
+      # Non-empty 1-arg stores & materializes Hash
+      mut_k = +"abc"
+      mut_v = [1, 2]
+      ActiveSupport._rh_pure_memo_put(true, :t1, [mut_k], mut_v)
+      mut_k << "!"
+      mut_v << 99
+      memo = Fiber[:__rh_pure_memo]
+      got1 = ActiveSupport._rh_pure_memo_get(memo, :t1, ["abc"])
+      got1_scalar = ActiveSupport._rh_pure_memo_get(memo, :t1, "abc")
+      got1 << 777
+      got1_again = ActiveSupport._rh_pure_memo_get(memo, :t1, "abc")
+      # Multi-arg non-empty stores & retrieves
+      ActiveSupport._rh_pure_memo_put(memo, :t2, [+"k1", nil, +"k2"], [:ok])
+      got2 = ActiveSupport._rh_pure_memo_get(memo, :t2, ["k1", nil, "k2"])
+      checks << [:w66_pure_memo_ops,
+        miss1.equal?(ActiveSupport::RH_PURE_MEMO_MISS) &&
+        v_skip == [] && still_lazy && still_lazy2 &&
+        memo.is_a?(Hash) && got1_scalar == [1, 2] && got1_again == [1, 2] &&
+        got2 == [:ok] &&
+        ActiveSupport.instance_variable_get(:@fb_pmg).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_pmp).nil?]
+
+      # 2. Db.own_qcache fast path + :lazy materialization + read_snapshot_begin/end nested & COMMIT
+      Fiber[:rh_qcache_owner] = Fiber.current
+      Fiber[:rh_qcache] = :lazy
+      mat = Db.own_qcache # should call fallback once to materialize :lazy -> Hash
+      hit_qc = Db.own_qcache # should hit C fastpath with ZERO fallback!
+      Db.read_snapshot_begin
+      Db.read_snapshot_begin
+      d2 = Db.current_dbh.instance_variable_get(:@rh_snapshot_depth)
+      st2 = Db.current_dbh.instance_variable_get(:@rh_snapshot)
+      Db.current_dbh.instance_variable_set(:@rh_snapshot, :open)
+      Db.read_snapshot_end # depth 2 -> 1, no COMMIT yet
+      c_mid = Db.current_dbh.executed.dup
+      Db.read_snapshot_end # depth 1 -> 0, executes COMMIT!
+      c_end = Db.current_dbh.executed.dup
+      checks << [:w66_db_qc_snap,
+        mat.is_a?(Hash) && hit_qc.equal?(mat) &&
+        Db.instance_variable_get(:@fb_oq) == 1 &&
+        d2 == 2 && st2 == :wanted && c_mid == [] && c_end == ["COMMIT"] &&
+        Db.instance_variable_get(:@fb_rsb).nil? &&
+        Db.instance_variable_get(:@fb_rse).nil?]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W66 subprocess exited 0 (#{w66_sub})")
+  assert_true(w66_sub.strip.start_with?("OK:"), "W66 checks passed (got: #{w66_sub.strip})")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
