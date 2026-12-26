@@ -11647,6 +11647,7 @@ struct SelectedPlanCacheEntry {
     after_init: bool,
     proto: VALUE,
     proto_unloaded: VALUE,
+    proto_unloaded_mask: VALUE,
     proto_sid: u32,
     slot_raw_row: i32,
     slot_raw_cols: i32,
@@ -12446,7 +12447,7 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
             if !symbol_p(sym) { return None; }
             let id = rb_sym2id(sym);
             if id == IV_PERSISTED || id == IV_DESTROYED || id == IV_RH_RAW_ROW || id == IV_RH_RAW_COLS
-                || id == IV_UNLOADED_COLS || id == IV_LAST_SAVED_ATTRS46 || id == IV_TOUCHED_UPD_AT46
+                || id == IV_UNLOADED_COLS || id == IV_UNLOADED_MASK69 || id == IV_LAST_SAVED_ATTRS46 || id == IV_TOUCHED_UPD_AT46
                 || id == IV_UNLOADED_WRITES46
                 || matched_ivs.contains(&id)
                 || seen_extra.contains(&id)
@@ -13467,6 +13468,9 @@ unsafe fn pin_selected_plan_values59(model_cls: VALUE, plan_v: VALUE, sp: &Selec
     if !special_const_p(sp.plans_hash) {
         rubun_gc_pin(sp.plans_hash);
     }
+    if !special_const_p(sp.proto_unloaded_mask) {
+        rubun_gc_pin(sp.proto_unloaded_mask);
+    }
     for &(_, name_v, _) in &sp.alias_ops {
         if !special_const_p(name_v) {
             rubun_gc_pin(name_v);
@@ -13649,6 +13653,7 @@ unsafe fn build_selected_plan(
     // + `@__rh_alias0_val`) and multi-alias `@__selected_aliases` for CoW lazy-dirty models!
     let mut proto = QNIL;
     let mut proto_unloaded = QNIL;
+    let mut proto_unloaded_mask = QNIL;
     let mut proto_sid: u32 = 0;
     let mut slot_raw_row: i32 = -1;
     let mut slot_raw_cols: i32 = -1;
@@ -13662,12 +13667,19 @@ unsafe fn build_selected_plan(
     let multi_aliases = !alias_ops.is_empty() && !single_alias;
     let single_alias_key = if single_alias { alias_ops[0].1 } else { QNIL };
     if (cow_dirty || lazy_dirty) && stock_kernel_clone_copy(model_cls) {
+        if IV_UNLOADED_MASK69 == 0 {
+            IV_UNLOADED_MASK69 = rb_intern(c"@__unloaded_mask".as_ptr());
+        }
         let unl = rarray_aref(plan_v, 2);
-        let init_sel = |obj: VALUE, ops_ref: &[HydrateOp], unl_v: VALUE| {
+        let unl_mask = plan_unloaded_mask70(plan_v);
+        let init_sel = |obj: VALUE, ops_ref: &[HydrateOp], unl_v: VALUE, unl_mask_v: VALUE| {
             rb_ivar_set(obj, IV_PERSISTED, QTRUE);
             rb_ivar_set(obj, IV_DESTROYED, QFALSE);
             if !nil_p(unl_v) {
                 rb_ivar_set(obj, IV_UNLOADED_COLS, unl_v);
+            }
+            if !nil_p(unl_mask_v) {
+                rb_ivar_set(obj, IV_UNLOADED_MASK69, unl_mask_v);
             }
             if let Some(pk_iv) = missing_pk_ivar {
                 rb_ivar_set(obj, pk_iv, QNIL);
@@ -13695,10 +13707,11 @@ unsafe fn build_selected_plan(
             0
         };
         if !special_const_p(p) && rb_type_p(p, RUBY_T_OBJECT) {
-            init_sel(p, &ops, unl);
+            init_sel(p, &ops, unl, unl_mask);
             let expected_n = ops.len()
                 + if cow_dirty { 3 } else { 4 }
                 + if nil_p(unl) { 0 } else { 1 }
+                + if nil_p(unl_mask) { 0 } else { 1 }
                 + if missing_pk_ivar.is_some() { 1 } else { 0 }
                 + if single_alias { 2 } else if multi_aliases { 1 } else { 0 };
             for _ in 0..4 {
@@ -13708,7 +13721,7 @@ unsafe fn build_selected_plan(
                 let p2 = rb_obj_alloc(model_cls);
                 if !special_const_p(p2) && rb_type_p(p2, RUBY_T_OBJECT) {
                     let r2 = rubun_obj_shape_id(p2);
-                    init_sel(p2, &ops, unl);
+                    init_sel(p2, &ops, unl, unl_mask);
                     if (rbasic_flags(p2) & ROBJECT_HEAP) == 0 {
                         p = p2;
                         root_sid = r2;
@@ -13748,11 +13761,15 @@ unsafe fn build_selected_plan(
                         if !nil_p(unl) {
                             rubun_gc_pin(unl);
                         }
+                        if !special_const_p(unl_mask) {
+                            rubun_gc_pin(unl_mask);
+                        }
                         if single_alias {
                             rubun_gc_pin(single_alias_key);
                         }
                         proto = p;
                         proto_unloaded = unl;
+                        proto_unloaded_mask = unl_mask;
                         proto_sid = sid;
                         slot_raw_row = s_raw;
                         slot_raw_cols = s_cols;
@@ -13767,6 +13784,7 @@ unsafe fn build_selected_plan(
                             let s_pers = rubun_ivar_probe_shape_idx(p, IV_PERSISTED);
                             let s_dest = rubun_ivar_probe_shape_idx(p, IV_DESTROYED);
                             let s_unl = if nil_p(unl) { -1 } else { rubun_ivar_probe_shape_idx(p, IV_UNLOADED_COLS) };
+                            let s_mask = if nil_p(unl_mask) { -1 } else { rubun_ivar_probe_shape_idx(p, IV_UNLOADED_MASK69) };
                             let s_mpk = match missing_pk_ivar {
                                 Some(pk_iv) => rubun_ivar_probe_shape_idx(p, pk_iv),
                                 None => -1,
@@ -13778,6 +13796,7 @@ unsafe fn build_selected_plan(
                                 && (!multi_aliases || (s_aliases as usize) < expected_n)
                                 && (!single_alias || ((s_a0k as usize) < expected_n && (s_a0v as usize) < expected_n))
                                 && (nil_p(unl) || (s_unl >= 0 && (s_unl as usize) < expected_n))
+                                && (nil_p(unl_mask) || (s_mask >= 0 && (s_mask as usize) < expected_n))
                                 && (missing_pk_ivar.is_none() || (s_mpk >= 0 && (s_mpk as usize) < expected_n))
                                 && ops.iter().all(|op| (op.slot as usize) < expected_n)
                             {
@@ -13798,6 +13817,9 @@ unsafe fn build_selected_plan(
                                 if !nil_p(unl) {
                                     seen[s_unl as usize] = true;
                                 }
+                                if !nil_p(unl_mask) {
+                                    seen[s_mask as usize] = true;
+                                }
                                 if missing_pk_ivar.is_some() {
                                     seen[s_mpk as usize] = true;
                                 }
@@ -13813,6 +13835,9 @@ unsafe fn build_selected_plan(
                                     }
                                     if !nil_p(unl) {
                                         tmpl[s_unl as usize] = unl;
+                                    }
+                                    if !nil_p(unl_mask) {
+                                        tmpl[s_mask as usize] = unl_mask;
                                     }
                                     if single_alias {
                                         tmpl[s_a0k as usize] = single_alias_key;
@@ -13830,6 +13855,7 @@ unsafe fn build_selected_plan(
                                         && rb_ivar_get(probe_st, IV_PERSISTED) == QTRUE
                                         && rb_ivar_get(probe_st, IV_DESTROYED) == QFALSE
                                         && (nil_p(unl) || rb_ivar_get(probe_st, IV_UNLOADED_COLS) == unl)
+                                        && (nil_p(unl_mask) || rb_ivar_get(probe_st, IV_UNLOADED_MASK69) == unl_mask)
                                         && (!multi_aliases || rtest(rb_ivar_defined(probe_st, IV_SELECTED_ALIASES32)))
                                         && (!single_alias
                                             || (rb_ivar_get(probe_st, IV_RH_ALIAS0_KEY63) == single_alias_key
@@ -13861,6 +13887,7 @@ unsafe fn build_selected_plan(
         after_init,
         proto,
         proto_unloaded,
+        proto_unloaded_mask,
         proto_sid,
         slot_raw_row,
         slot_raw_cols,
@@ -13883,10 +13910,20 @@ unsafe fn coerce_alias_row_value(v: VALUE, is_blob: bool) -> VALUE {
 }
 
 #[inline]
+unsafe fn plan_unloaded_mask70(plan_v: VALUE) -> VALUE {
+    if exact_ary_p(plan_v) && rarray_len(plan_v) >= 10 {
+        rarray_aref(plan_v, 9)
+    } else {
+        QNIL
+    }
+}
+
+#[inline]
 unsafe fn hydrate_selected_row_native(
     model_cls: VALUE,
     sp: &SelectedPlanCacheEntry,
     unloaded: VALUE,
+    unloaded_mask: VALUE,
     raw: VALUE,
     cols: VALUE,
     track_dirty: bool,
@@ -13895,8 +13932,12 @@ unsafe fn hydrate_selected_row_native(
 ) -> VALUE {
     let rptr = rarray_const_ptr(raw);
     let rlen = rarray_len(raw);
-    // Wave 38+43: Zero-shape-walk embedded shape stamping (+ VWA pool promotion detection) + direct slot writes!
-    if track_dirty && !nil_p(sp.proto) && sp.proto_unloaded == unloaded {
+    // Wave 38+43+70: Zero-shape-walk embedded shape stamping (+ VWA pool promotion detection) + direct slot writes!
+    if track_dirty
+        && !nil_p(sp.proto)
+        && sp.proto_unloaded == unloaded
+        && sp.proto_unloaded_mask == unloaded_mask
+    {
         let rec = if *try_stamp {
             let obj = rb_obj_alloc(model_cls);
             if rubun_shim_stamp_embedded_shape(
@@ -13977,6 +14018,12 @@ unsafe fn hydrate_selected_row_native(
     if !nil_p(unloaded) {
         rb_ivar_set(rec, IV_UNLOADED_COLS, unloaded);
     }
+    if !nil_p(unloaded_mask) {
+        if IV_UNLOADED_MASK69 == 0 {
+            IV_UNLOADED_MASK69 = rb_intern(c"@__unloaded_mask".as_ptr());
+        }
+        rb_ivar_set(rec, IV_UNLOADED_MASK69, unloaded_mask);
+    }
     if let Some(pk_iv) = sp.missing_pk_ivar {
         rb_ivar_set(rec, pk_iv, QNIL);
     }
@@ -14032,6 +14079,7 @@ unsafe fn hydrate_selected_direct_cow56(
     model_cls: VALUE,
     sp: &SelectedPlanCacheEntry,
     unloaded: VALUE,
+    unloaded_mask: VALUE,
     ds: DirectStmt,
     ncols: usize,
     try_stamp: &mut bool,
@@ -14113,6 +14161,12 @@ unsafe fn hydrate_selected_direct_cow56(
     if !nil_p(unloaded) {
         rb_ivar_set(rec2, IV_UNLOADED_COLS, unloaded);
     }
+    if !nil_p(unloaded_mask) {
+        if IV_UNLOADED_MASK69 == 0 {
+            IV_UNLOADED_MASK69 = rb_intern(c"@__unloaded_mask".as_ptr());
+        }
+        rb_ivar_set(rec2, IV_UNLOADED_MASK69, unloaded_mask);
+    }
     if let Some(pk_iv) = sp.missing_pk_ivar {
         rb_ivar_set(rec2, pk_iv, QNIL);
     }
@@ -14163,9 +14217,10 @@ unsafe extern "C" fn rubun_rh_hyd_sel_inst(
     if exact_ary_p(raw_v) {
         if let Some(sp) = get_selected_plan(self_val, plan_v) {
             let unloaded = rarray_aref(plan_v, 2);
+            let unloaded_mask = plan_unloaded_mask70(plan_v);
             let mut try_stamp = sp.stamp_enabled;
             let mut rearm_needed = false;
-            let res = hydrate_selected_row_native(self_val, &sp, unloaded, raw_v, cols_v, rtest(track_dirty_v), &mut try_stamp, &mut rearm_needed);
+            let res = hydrate_selected_row_native(self_val, &sp, unloaded, unloaded_mask, raw_v, cols_v, rtest(track_dirty_v), &mut try_stamp, &mut rearm_needed);
             if rearm_needed {
                 let _ = rearm_selected_plan44(self_val, plan_v);
             }
@@ -14204,12 +14259,13 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                     let plan_v = rb_funcallv(ctx.model_cls, ID_RH_SELECTED_PLAN, 2, av.as_ptr());
                     if let Some(mut sp) = get_selected_plan(ctx.model_cls, plan_v) {
                         let unloaded = rarray_aref(plan_v, 2);
+                        let unloaded_mask = plan_unloaded_mask70(plan_v);
                         let mut try_stamp = sp.stamp_enabled;
                         let mut rearmed_once = false;
                         for ri in 0..n {
                             let raw = rarray_aref(rows_v, ri);
                             let mut rearm_needed = false;
-                            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                            rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, unloaded_mask, raw, cols, true, &mut try_stamp, &mut rearm_needed));
                             if rearm_needed && !rearmed_once {
                                 rearmed_once = true;
                                 if let Some(sp2) = rearm_selected_plan44(ctx.model_cls, plan_v) {
@@ -14283,11 +14339,16 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
         };
         let mut sp_opt = get_selected_plan(ctx.model_cls, plan_v);
         let unloaded = rarray_aref(plan_v, 2);
+        let unloaded_mask = plan_unloaded_mask70(plan_v);
         let mut try_stamp = sp_opt.as_ref().map(|s| s.stamp_enabled).unwrap_or(false);
         let mut rearmed_once = false;
         let use_direct_cow0 = nil_p(cap)
             && sp_opt.as_deref().map_or(false, |s| {
-                s.cow_dirty && !s.has_dup_col_idx && !nil_p(s.proto) && s.proto_unloaded == unloaded
+                s.cow_dirty
+                    && !s.has_dup_col_idx
+                    && !nil_p(s.proto)
+                    && s.proto_unloaded == unloaded
+                    && s.proto_unloaded_mask == unloaded_mask
             });
         if use_direct_cow0 {
             let mut rearm_needed = false;
@@ -14295,7 +14356,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 let sp = sp_opt.as_deref().unwrap();
                 rb_ary_push(
                     ctx.results,
-                    hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
+                    hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, unloaded_mask, ds, ncols, &mut try_stamp, &mut rearm_needed),
                 );
             }
             if rearm_needed && !rearmed_once {
@@ -14314,7 +14375,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 let mut rearm_needed = false;
                 {
                     let sp = sp_opt.as_deref().unwrap();
-                    rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
+                    rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, unloaded_mask, raw0, cols, true, &mut try_stamp, &mut rearm_needed));
                 }
                 if rearm_needed && !rearmed_once {
                     rearmed_once = true;
@@ -14341,7 +14402,11 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             }
             if nil_p(cap) {
                 let can_direct_cow = sp_opt.as_deref().map_or(false, |sp| {
-                    sp.cow_dirty && !sp.has_dup_col_idx && !nil_p(sp.proto) && sp.proto_unloaded == unloaded
+                    sp.cow_dirty
+                        && !sp.has_dup_col_idx
+                        && !nil_p(sp.proto)
+                        && sp.proto_unloaded == unloaded
+                        && sp.proto_unloaded_mask == unloaded_mask
                 });
                 if can_direct_cow {
                     let mut rearm_needed = false;
@@ -14349,7 +14414,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                         let sp = sp_opt.as_deref().unwrap();
                         rb_ary_push(
                             ctx.results,
-                            hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, ds, ncols, &mut try_stamp, &mut rearm_needed),
+                            hydrate_selected_direct_cow56(ctx.model_cls, sp, unloaded, unloaded_mask, ds, ncols, &mut try_stamp, &mut rearm_needed),
                         );
                     }
                     if rearm_needed && !rearmed_once {
@@ -14374,7 +14439,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
                 let mut rearm_needed = false;
                 {
                     let sp = sp_opt.as_deref().unwrap();
-                    rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed));
+                    rb_ary_push(ctx.results, hydrate_selected_row_native(ctx.model_cls, sp, unloaded, unloaded_mask, raw, cols, true, &mut try_stamp, &mut rearm_needed));
                 }
                 if rearm_needed && !rearmed_once {
                     rearmed_once = true;
@@ -14411,12 +14476,13 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
     let plan_v = rb_funcallv(ctx.model_cls, ID_RH_SELECTED_PLAN, 2, av.as_ptr());
     if let Some(mut sp) = get_selected_plan(ctx.model_cls, plan_v) {
         let unloaded = rarray_aref(plan_v, 2);
+        let unloaded_mask = plan_unloaded_mask70(plan_v);
         let mut try_stamp = sp.stamp_enabled;
         let mut rearmed_once = false;
         let mut rearm_needed = false;
         rb_ary_push(
             ctx.results,
-            hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, raw0, cols, true, &mut try_stamp, &mut rearm_needed),
+            hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, unloaded_mask, raw0, cols, true, &mut try_stamp, &mut rearm_needed),
         );
         if rearm_needed && !rearmed_once {
             rearmed_once = true;
@@ -14430,7 +14496,7 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             let mut rearm_needed2 = false;
             rb_ary_push(
                 ctx.results,
-                hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, raw, cols, true, &mut try_stamp, &mut rearm_needed2),
+                hydrate_selected_row_native(ctx.model_cls, &sp, unloaded, unloaded_mask, raw, cols, true, &mut try_stamp, &mut rearm_needed2),
             );
             if rearm_needed2 && !rearmed_once {
                 rearmed_once = true;
@@ -19689,6 +19755,7 @@ struct ModelColSet45 {
     api_names: std::collections::HashSet<Vec<u8>>,
     col_syms: std::collections::HashSet<VALUE>,
     api_syms: std::collections::HashSet<VALUE>,
+    has_col_bits: bool,
 }
 
 static mut MODEL_COLS_EPOCH45: u64 = u64::MAX;
@@ -19765,7 +19832,11 @@ unsafe fn get_model_col_set45(cls: VALUE) -> Option<Arc<ModelColSet45>> {
             }
         }
     }
-    let arc = Arc::new(ModelColSet45 { cols, api_names, col_syms, api_syms });
+    if ID_RH_SCHEMA_COL_BITS70 == 0 {
+        ID_RH_SCHEMA_COL_BITS70 = rb_intern(c"_rh_schema_column_bits".as_ptr());
+    }
+    let has_col_bits = rb_respond_to(cls, ID_RH_SCHEMA_COL_BITS70) != 0;
+    let arc = Arc::new(ModelColSet45 { cols, api_names, col_syms, api_syms, has_col_bits });
     let ep_after = rubun_const_epoch
         .wrapping_add(rubun_mixin_epoch)
         .wrapping_add(rubun_epoch_for_id(ID_SCHEMA_COLUMNS));
@@ -19869,6 +19940,27 @@ unsafe fn eval_has_attribute_with_mset45(
     }
     if exact_str_p(name_v) {
         if check_aliases {
+            if mset.has_col_bits {
+                let nb = std::slice::from_raw_parts(rstring_ptr(name_v), rstring_len(name_v) as usize);
+                if mset.api_names.contains(nb) {
+                    return Some(true);
+                }
+                if mset.cols.contains(nb) {
+                    let unloaded = rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS);
+                    if nil_p(unloaded) {
+                        return Some(true);
+                    }
+                    // Safe to intern: `nb` is guaranteed to be a static schema column name.
+                    let col_sym = id2sym(rb_intern2(nb.as_ptr() as *const c_char, nb.len() as c_long));
+                    if let Some(allowed) = unloaded_ary_allows_sym44(unloaded, col_sym) {
+                        if allowed {
+                            return Some(true);
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+            }
             return match lookup_selected_alias63(self_val, name_v) {
                 Some(v) => Some(v != QUNDEF),
                 None => None,
@@ -23582,6 +23674,7 @@ pub unsafe fn install() {
     install_wave67_fastpaths();
     install_wave68_fastpaths();
     install_wave69_fastpaths();
+    install_wave70_fastpaths();
 
     rubun_installing = prev;
 }
@@ -26918,15 +27011,23 @@ struct AssocSlot48 {
     cache_iv: ID,
     loaded_sym: VALUE,
     cache_sym: VALUE,
+    reader_id: ID,
     reader_str: VALUE,
     name_str: VALUE,
+    lazy_cache_id: ID,
+    lazy_cache_sym: VALUE,
 }
 
 static mut ASSOC_SLOTS48: Option<HashMap<(VALUE, ID), AssocSlot48>> = None;
 static mut ASSOC_SLOTS_EPOCH48: u64 = u64::MAX;
+static mut IV_AP_LAZY_READER70: ID = 0;
+static mut ID_PRIV_METHOD_DEFINED_P70: ID = 0;
 
 #[inline]
 unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
+    if ID_PRIV_METHOD_DEFINED_P70 == 0 {
+        ID_PRIV_METHOD_DEFINED_P70 = rb_intern(c"private_method_defined?".as_ptr());
+    }
     let ep = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
     if ASSOC_SLOTS_EPOCH48 != ep {
         ASSOC_SLOTS_EPOCH48 = ep;
@@ -26942,7 +27043,7 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
     let ns = rb_sym2str(id2sym(name_id));
     let nb = std::slice::from_raw_parts(rstring_ptr(ns), rstring_len(ns) as usize).to_vec();
 
-    let (loaded_iv, cache_iv, reader_bytes): (ID, ID, Vec<u8>) = if nb.starts_with(b"rich_text_") {
+    let (loaded_iv, cache_iv, reader_bytes, is_rich_text): (ID, ID, Vec<u8>, bool) = if nb.starts_with(b"rich_text_") {
         let mut pred = Vec::with_capacity(nb.len() + 9);
         pred.extend_from_slice(&nb);
         pred.extend_from_slice(b"_loaded?\0");
@@ -26961,6 +27062,7 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
                 nb.clone(),
+                true,
             )
         } else {
             let mut l = Vec::with_capacity(nb.len() + 9);
@@ -26975,6 +27077,7 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
                 nb.clone(),
+                false,
             )
         }
     } else {
@@ -26999,6 +27102,7 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
                 r,
+                true,
             )
         } else {
             let mut l = Vec::with_capacity(nb.len() + 9);
@@ -27013,10 +27117,30 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
                 rb_intern(l.as_ptr() as *const c_char),
                 rb_intern(c.as_ptr() as *const c_char),
                 nb.clone(),
+                false,
             )
         }
     };
 
+    let (lazy_cache_id, lazy_cache_sym) = if is_rich_text {
+        (0, QNIL)
+    } else {
+        let mut lazy_nm = Vec::with_capacity(nb.len() + 9);
+        lazy_nm.extend_from_slice(b"__");
+        lazy_nm.extend_from_slice(&nb);
+        lazy_nm.extend_from_slice(b"_cache\0");
+        let lid = rb_intern(lazy_nm.as_ptr() as *const c_char);
+        let lsym = id2sym(lid);
+        if rtest(rb_funcallv(owner_cls, ID_METHOD_DEFINED_P48, 1, &lsym))
+            || rtest(rb_funcallv(owner_cls, ID_PRIV_METHOD_DEFINED_P70, 1, &lsym))
+        {
+            (lid, lsym)
+        } else {
+            (0, QNIL)
+        }
+    };
+
+    let reader_id = rb_intern2(reader_bytes.as_ptr() as *const c_char, reader_bytes.len() as c_long);
     let reader_str = pin_fstr(&reader_bytes);
     let name_str = pin_fstr(&nb);
     let slot = AssocSlot48 {
@@ -27024,8 +27148,11 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
         cache_iv,
         loaded_sym: id2sym(loaded_iv),
         cache_sym: id2sym(cache_iv),
+        reader_id,
         reader_str,
         name_str,
+        lazy_cache_id,
+        lazy_cache_sym,
     };
     let ep_after = rubun_const_epoch.wrapping_add(rubun_mixin_epoch);
     if ep_after == ep && rubun_is_permanent_class(owner_cls) {
@@ -27084,6 +27211,10 @@ unsafe extern "C" fn rubun_ap_init48(self_val: VALUE, owner: VALUE, name: VALUE)
         rb_ivar_set(self_val, IV_AP_LOADED_IV48, slot.loaded_sym);
         rb_ivar_set(self_val, IV_AP_CACHE_IV48, slot.cache_sym);
         rb_ivar_set(self_val, IV_AP_READER48, slot.reader_str);
+        if IV_AP_LAZY_READER70 == 0 {
+            IV_AP_LAZY_READER70 = rb_intern(c"@lazy_cache_reader".as_ptr());
+        }
+        rb_ivar_set(self_val, IV_AP_LAZY_READER70, slot.lazy_cache_sym);
         return self_val;
     }
     call_orig_um2(UM_ORIG_AP_INIT48, self_val, owner, name)
@@ -27103,11 +27234,17 @@ unsafe extern "C" fn rubun_ap_target48(self_val: VALUE) -> VALUE {
     let liv = rubun_ivar_get_shape_fast(self_val, IV_AP_LOADED_IV48);
     let civ = rubun_ivar_get_shape_fast(self_val, IV_AP_CACHE_IV48);
     if !special_const_p(owner) && symbol_p(liv) && symbol_p(civ) {
-        return if rtest(rubun_ivar_get_shape_fast(owner, rb_sym2id(liv))) {
-            rubun_ivar_get_shape_fast(owner, rb_sym2id(civ))
-        } else {
-            QNIL
-        };
+        if !rtest(rubun_ivar_get_shape_fast(owner, rb_sym2id(liv))) {
+            return QNIL;
+        }
+        let val = rubun_ivar_get_shape_fast(owner, rb_sym2id(civ));
+        if nil_p(val) && IV_AP_LAZY_READER70 != 0 {
+            let lazy = rubun_ivar_get_shape_fast(self_val, IV_AP_LAZY_READER70);
+            if symbol_p(lazy) {
+                return rb_funcallv(owner, rb_sym2id(lazy), 0, ptr::null());
+            }
+        }
+        return val;
     }
     call_orig_um0(UM_ORIG_AP_TARGET48, self_val)
 }
@@ -32688,6 +32825,140 @@ unsafe fn install_wave69_fastpaths() {
                 1,
                 ptr::addr_of_mut!(UM_ORIG_AS_RH_PARSE_ISO8601_69),
             );
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 70:
+ *   - W70-1: Direct C hooks for `ActiveRecord::Base#_rh_assoc_{loaded?,target,
+ *            set_target,reset,reader}` with `@lazy_cache_reader` support
+ *   - W70-2: Partial-SELECT `plan[9]` `@__unloaded_mask` hydration & `has_attribute?`
+ *            String parity
+ * ============================================================================ */
+
+static mut UM_ORIG_RH_ASSOC_LOADED70: VALUE = QNIL;
+static mut UM_ORIG_RH_ASSOC_TARGET70: VALUE = QNIL;
+static mut UM_ORIG_RH_ASSOC_SET_TARGET70: VALUE = QNIL;
+static mut UM_ORIG_RH_ASSOC_RESET70: VALUE = QNIL;
+static mut UM_ORIG_RH_ASSOC_READER70: VALUE = QNIL;
+static mut ID_RH_SCHEMA_COL_BITS70: ID = 0;
+
+#[inline]
+unsafe fn name_to_id70(name: VALUE) -> Option<ID> {
+    if symbol_p(name) {
+        Some(rb_sym2id(name))
+    } else if exact_str_p(name) {
+        let ptr = rstring_ptr(name) as *const c_char;
+        let len = rstring_len(name) as c_long;
+        Some(rb_intern2(ptr, len))
+    } else {
+        None
+    }
+}
+
+unsafe extern "C" fn rubun_ar_rh_assoc_loaded_p70(self_val: VALUE, name: VALUE) -> VALUE {
+    if !special_const_p(self_val) {
+        if let Some(nid) = name_to_id70(name) {
+            let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
+            return if rtest(rubun_ivar_get_shape_fast(self_val, slot.loaded_iv)) {
+                QTRUE
+            } else {
+                QFALSE
+            };
+        }
+    }
+    call_orig_um1(UM_ORIG_RH_ASSOC_LOADED70, self_val, name)
+}
+
+unsafe extern "C" fn rubun_ar_rh_assoc_target70(self_val: VALUE, name: VALUE) -> VALUE {
+    if !special_const_p(self_val) {
+        if let Some(nid) = name_to_id70(name) {
+            let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
+            if !rtest(rubun_ivar_get_shape_fast(self_val, slot.loaded_iv)) {
+                return QNIL;
+            }
+            let val = rubun_ivar_get_shape_fast(self_val, slot.cache_iv);
+            if nil_p(val) && slot.lazy_cache_id != 0 {
+                return rb_funcallv(self_val, slot.lazy_cache_id, 0, ptr::null());
+            }
+            return val;
+        }
+    }
+    call_orig_um1(UM_ORIG_RH_ASSOC_TARGET70, self_val, name)
+}
+
+unsafe extern "C" fn rubun_ar_rh_assoc_set_target70(
+    self_val: VALUE,
+    name: VALUE,
+    value: VALUE,
+) -> VALUE {
+    if !special_const_p(self_val) {
+        if let Some(nid) = name_to_id70(name) {
+            let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
+            rb_ivar_set(self_val, slot.cache_iv, value);
+            rb_ivar_set(self_val, slot.loaded_iv, QTRUE);
+            return value;
+        }
+    }
+    call_orig_um2(UM_ORIG_RH_ASSOC_SET_TARGET70, self_val, name, value)
+}
+
+unsafe extern "C" fn rubun_ar_rh_assoc_reset70(self_val: VALUE, name: VALUE) -> VALUE {
+    if !special_const_p(self_val) {
+        if let Some(nid) = name_to_id70(name) {
+            let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
+            rb_ivar_set(self_val, slot.loaded_iv, QFALSE);
+            rb_ivar_set(self_val, slot.cache_iv, QNIL);
+            return QNIL;
+        }
+    }
+    call_orig_um1(UM_ORIG_RH_ASSOC_RESET70, self_val, name)
+}
+
+unsafe extern "C" fn rubun_ar_rh_assoc_reader70(self_val: VALUE, name: VALUE) -> VALUE {
+    if !special_const_p(self_val) {
+        if let Some(nid) = name_to_id70(name) {
+            let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
+            return rb_funcallv_public(self_val, slot.reader_id, 0, ptr::null());
+        }
+    }
+    call_orig_um1(UM_ORIG_RH_ASSOC_READER70, self_val, name)
+}
+
+unsafe fn install_wave70_fastpaths() {
+    if IV_AP_LAZY_READER70 == 0 {
+        IV_AP_LAZY_READER70 = rb_intern(c"@lazy_cache_reader".as_ptr());
+        ID_PRIV_METHOD_DEFINED_P70 = rb_intern(c"private_method_defined?".as_ptr());
+        ID_RH_SCHEMA_COL_BITS70 = rb_intern(c"_rh_schema_column_bits".as_ptr());
+    }
+
+    // W70-1: ActiveRecord::Base#_rh_assoc_{loaded?,target,set_target,reset,reader}
+    if !fast_skipped("w70_rh_assoc") && !fast_skipped("w48_assoc_proxy") && !nil_p(C_AR_BASE44) {
+        if nil_p(UM_ORIG_RH_ASSOC_LOADED70)
+            && stock_method(C_AR_BASE44, rb_intern(c"_rh_assoc_loaded?".as_ptr()), b"active_record_bang.rb")
+        {
+            install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"_rh_assoc_loaded?\0", rubun_ar_rh_assoc_loaded_p70 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_ASSOC_LOADED70));
+        }
+        if nil_p(UM_ORIG_RH_ASSOC_TARGET70)
+            && stock_method(C_AR_BASE44, rb_intern(c"_rh_assoc_target".as_ptr()), b"active_record_bang.rb")
+        {
+            install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"_rh_assoc_target\0", rubun_ar_rh_assoc_target70 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_ASSOC_TARGET70));
+        }
+        if nil_p(UM_ORIG_RH_ASSOC_SET_TARGET70)
+            && stock_method(C_AR_BASE44, rb_intern(c"_rh_assoc_set_target".as_ptr()), b"active_record_bang.rb")
+        {
+            install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"_rh_assoc_set_target\0", rubun_ar_rh_assoc_set_target70 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RH_ASSOC_SET_TARGET70));
+        }
+        if nil_p(UM_ORIG_RH_ASSOC_RESET70)
+            && stock_method(C_AR_BASE44, rb_intern(c"_rh_assoc_reset".as_ptr()), b"active_record_bang.rb")
+        {
+            install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"_rh_assoc_reset\0", rubun_ar_rh_assoc_reset70 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_ASSOC_RESET70));
+        }
+        if nil_p(UM_ORIG_RH_ASSOC_READER70)
+            && stock_method(C_AR_BASE44, rb_intern(c"_rh_assoc_reader".as_ptr()), b"active_record_bang.rb")
+        {
+            install_own_hook_fast(C_AR_BASE44, C_AR_BASE44, false, false, b"_rh_assoc_reader\0", rubun_ar_rh_assoc_reader70 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_ASSOC_READER70));
         }
     }
 }
