@@ -12061,6 +12061,57 @@ static mut ID_DB_FINALIZE: ID = 0;
 static mut ID_DB_CURRENT_ROW: ID = 0;
 static mut ID_DB_STMT_COLUMNS: ID = 0;
 static mut ID_DB_STMT_TYPES: ID = 0;
+static mut DB_HAS_STMT_COLUMNS78: bool = false;
+static mut ID_DB_COLUMN_COUNT78: ID = 0;
+static mut ID_DB_COLUMN_NAME78: ID = 0;
+
+/// Reads statement column names across both newer runtimes exposing `Db._stmt_columns`
+/// and older runtimes exposing `Db.column_count` / `Db.column_name` (or direct SQLite3 handle).
+#[inline]
+unsafe fn db_stmt_columns_rb(stmt: VALUE) -> VALUE {
+    if DB_HAS_STMT_COLUMNS78 {
+        return rb_funcallv(M_DB32, ID_DB_STMT_COLUMNS, 1, &stmt);
+    }
+    if !nil_p(M_DB32) && rb_respond_to(M_DB32, ID_DB_STMT_COLUMNS) != 0 {
+        return rb_funcallv(M_DB32, ID_DB_STMT_COLUMNS, 1, &stmt);
+    }
+    if db_handle_is_valid49(stmt) {
+        let hit = db_handle_get49(stmt, SYM_DB_REPLAY, IV_DB_REPLAY);
+        if exact_hash_p(hit) && !nil_p(SYM_C_NAMES) {
+            let names = rb_hash_lookup2(hit, SYM_C_NAMES, QNIL);
+            if exact_ary_p(names) {
+                return names;
+            }
+        }
+        let stmt_rb = db_handle_get49(stmt, SYM_DB_STMT, IV_DB_STMT);
+        if !nil_p(stmt_rb) {
+            if let Some(ds) = direct_sqlite_stmt(stmt_rb) {
+                return ds.column_names_rb();
+            }
+        }
+    }
+    if !nil_p(M_DB32)
+        && ID_DB_COLUMN_COUNT78 != 0
+        && ID_DB_COLUMN_NAME78 != 0
+        && rb_respond_to(M_DB32, ID_DB_COLUMN_COUNT78) != 0
+        && rb_respond_to(M_DB32, ID_DB_COLUMN_NAME78) != 0
+    {
+        let ncols_v = rb_funcallv(M_DB32, ID_DB_COLUMN_COUNT78, 1, &stmt);
+        if fixnum_p(ncols_v) {
+            let ncols = fix2long(ncols_v);
+            if ncols >= 0 {
+                let ary = rb_ary_new_capa(ncols);
+                for i in 0..ncols {
+                    let av = [stmt, long2fix(i as i64)];
+                    let name = rb_funcallv(M_DB32, ID_DB_COLUMN_NAME78, 2, av.as_ptr());
+                    rb_ary_push(ary, name);
+                }
+                return ary;
+            }
+        }
+    }
+    QNIL
+}
 static mut ID_DB_ROW_INT: ID = 0;
 static mut ID_DB_ROW_INT_OPT: ID = 0;
 static mut ID_DB_ROW_TEXT: ID = 0;
@@ -14510,7 +14561,11 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
             if exact_ary_p(rows_v) && fixnum_p(pos_v) && fix2long(pos_v) == 0 && rtest(rb_hash_lookup2(hit, SYM_DB_EOF, QNIL)) {
                 let n = rarray_len(rows_v);
                 if n > 0 {
-                    let cols = rb_funcallv(M_DB32, ID_DB_STMT_COLUMNS, 1, &ctx.stmt);
+                    let cols = db_stmt_columns_rb(ctx.stmt);
+                    if !exact_ary_p(cols) {
+                        ctx.bounced = true;
+                        return QNIL;
+                    }
                     let types = if rb_respond_to(M_DB32, ID_DB_STMT_TYPES) != 0 {
                         rb_funcallv(M_DB32, ID_DB_STMT_TYPES, 1, &ctx.stmt)
                     } else {
@@ -14727,7 +14782,11 @@ unsafe extern "C" fn hydrate_sel_all_body_cb(arg: VALUE) -> VALUE {
         ctx.bounced = true;
         return QNIL;
     }
-    let cols = rb_funcallv(M_DB32, ID_DB_STMT_COLUMNS, 1, &ctx.stmt);
+    let cols = db_stmt_columns_rb(ctx.stmt);
+    if !exact_ary_p(cols) {
+        ctx.bounced = true;
+        return QNIL;
+    }
     let types = if rb_respond_to(M_DB32, ID_DB_STMT_TYPES) != 0 {
         rb_funcallv(M_DB32, ID_DB_STMT_TYPES, 1, &ctx.stmt)
     } else {
@@ -15985,7 +16044,7 @@ unsafe extern "C" fn rubun_sa_each_row(self_val: VALUE, sql_v: VALUE) -> VALUE {
         let sb = std::slice::from_raw_parts(rstring_ptr(sql_v), rstring_len(sql_v) as usize);
         if is_plain_select_sql(sb) {
             let stmt = db_prepare_fast57(sql_v);
-            let names = rb_funcallv(M_DB32, ID_DB_STMT_COLUMNS, 1, &stmt);
+            let names = db_stmt_columns_rb(stmt);
             if exact_ary_p(names) {
                 let mut ectx = EachRowCtx {
                     stmt,
@@ -16126,7 +16185,7 @@ unsafe extern "C" fn rubun_sa_select_rows(self_val: VALUE, sql_v: VALUE) -> VALU
         let sb = std::slice::from_raw_parts(rstring_ptr(sql_v), rstring_len(sql_v) as usize);
         if is_plain_select_sql(sb) {
             let stmt = db_prepare_fast57(sql_v);
-            let names = rb_funcallv(M_DB32, ID_DB_STMT_COLUMNS, 1, &stmt);
+            let names = db_stmt_columns_rb(stmt);
             if exact_ary_p(names) {
                 let out = rb_ary_new();
                 let mut sctx = SelectRowsCtx {
@@ -22352,6 +22411,8 @@ pub unsafe fn install() {
         ID_DB_CURRENT_ROW = rb_intern(c"_current_row".as_ptr());
         ID_DB_STMT_COLUMNS = rb_intern(c"_stmt_columns".as_ptr());
         ID_DB_STMT_TYPES = rb_intern(c"_stmt_types".as_ptr());
+        ID_DB_COLUMN_COUNT78 = rb_intern(c"column_count".as_ptr());
+        ID_DB_COLUMN_NAME78 = rb_intern(c"column_name".as_ptr());
         ID_DB_ROW_INT = rb_intern(c"_row_int".as_ptr());
         ID_DB_ROW_INT_OPT = rb_intern(c"_row_int_opt".as_ptr());
         ID_DB_ROW_TEXT = rb_intern(c"_row_text".as_ptr());
@@ -23049,6 +23110,9 @@ pub unsafe fn install() {
     if const_ready(rb_cObject, id_db) && nil_p(M_DB32) {
         M_DB32 = rb_const_get_at(rb_cObject, id_db);
         rubun_gc_pin(M_DB32);
+    }
+    if !nil_p(M_DB32) {
+        DB_HAS_STMT_COLUMNS78 = rb_method_boundp(rb_singleton_class(M_DB32), ID_DB_STMT_COLUMNS, 0) != 0;
     }
     if const_ready(rb_cObject, id_db) && const_ready(rb_cObject, id_sq) {
         let m_db = rb_const_get_at(rb_cObject, id_db);
