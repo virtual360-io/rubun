@@ -8943,6 +8943,342 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W72 subprocess exited 0 (#{w72_sub})")
   assert_true(w72_sub.strip.start_with?("OK:"), "W72 checks passed (got: #{w72_sub.strip})")
+
+  # ── 27. Wave 76: Relative AppPath root/public_path + 2-arg join cache (zero pin leaks),
+  #        flat tagged-key IsolatedExecutionState, CgiIo.parse_request POST JSON + deep_munge,
+  #        Db prepare/step/cols without own_qcache/flush_statement_timing, and RUBUN_SKIP_FAST=wave32 ──
+  w76_sub = IO.popen({ "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "json"
+      require "stringio"
+      require "tmpdir"
+
+      # 1. Relative AppPath ("." / "public") matching standalone runtimes
+      eval(<<~'RAILS_MOD', TOPLEVEL_BINDING, "runtime/rails.rb", 1)
+        module Rails
+          class AppPath
+            def initialize(base); @base = base; end
+            def to_s; @base; end
+            def join(*parts)
+              return self if parts.empty?
+              b = @base
+              parts.each do |p|
+                t = p.to_s
+                if t.start_with?("/")
+                  b = t
+                else
+                  b = b.chomp("/") while b.end_with?("/")
+                  b = "#{b}/#{t}"
+                end
+              end
+              AppPath.new(b)
+            end
+          end
+          def self.root
+            @root_calls = (@root_calls || 0) + 1
+            AppPath.new(".")
+          end
+          def self.public_path
+            @pub_calls = (@pub_calls || 0) + 1
+            AppPath.new("public")
+          end
+        end
+      RAILS_MOD
+
+      # 2. Flat tagged-key ActiveSupport::IsolatedExecutionState
+      eval(<<~'IES_MOD', TOPLEVEL_BINDING, "runtime/active_support_isolated_execution_state.rb", 1)
+        module ActiveSupport
+          module IsolatedExecutionState
+            def self.normalize_key(key)
+              key.is_a?(Symbol) ? ":#{key}" : "s:#{key}"
+            end
+            def self.[](key)
+              @fb_get = (@fb_get || 0) + 1
+              state[normalize_key(key)]
+            end
+            def self.[]=(key, value)
+              @fb_set = (@fb_set || 0) + 1
+              state[normalize_key(key)] = value
+            end
+            def self.state
+              cur = Thread.current[:active_support_isolated_execution_state]
+              return cur unless cur.nil?
+              fresh = {}
+              Thread.current[:active_support_isolated_execution_state] = fresh
+              fresh
+            end
+          end
+        end
+      IES_MOD
+
+      # 3. CgiIo (older schema without ParamBuilder)
+      eval(<<~'CGI_MOD', TOPLEVEL_BINDING, "runtime/cgi_io.rb", 1)
+        module CgiIo
+          def self.parse_cookies(_h); {}; end
+          def self.parse_form_into(qs, dst)
+            qs.split("&").each do |pair|
+              k, v = pair.split("=", 2)
+              dst[k] = v || "" if k && !k.empty?
+            end
+          end
+          def self.json_munge(v)
+            if v.is_a?(Array)
+              v.compact.map { |e| json_munge(e) }
+            elsif v.is_a?(Hash)
+              v.each_with_object({}) { |(k, e), h| h[k.to_s] = json_munge(e) }
+            else
+              v
+            end
+          end
+          def self.parse_request(env, stdin)
+            @fb_parse = (@fb_parse || 0) + 1
+            { method: "FALLBACK", path: env["PATH_INFO"], params: {}, body_params: {}, cookies: {}, accept: "", bad_request: false, raw_body: "" }
+          end
+        end
+      CGI_MOD
+
+      require ENV.fetch("W76_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+
+      # W76-1: Relative Rails.root / Rails.public_path cached in single GC-rooted pool + 2-arg join cached
+      r1 = Rails.root
+      r2 = Rails.root
+      p1 = Rails.public_path
+      p2 = Rails.public_path
+      j1 = r1.join("cli", "install.sh")
+      j2 = r1.join("cli", "install.sh")
+      GC.compact
+      r3 = Rails.root
+      p3 = Rails.public_path
+      j3 = r3.join("cli", "install.sh")
+      checks << [:w76_root_rel_cached, r1.to_s == "." && r1.equal?(r2) && r1.equal?(r3) && Rails.instance_variable_get(:@root_calls) == 1]
+      checks << [:w76_pub_rel_cached, p1.to_s == "public" && p1.equal?(p2) && p1.equal?(p3) && Rails.instance_variable_get(:@pub_calls) == 1]
+      checks << [:w76_join2_cached, j1.to_s == "./cli/install.sh" && j1.equal?(j2) && j1.equal?(j3)]
+      # Dir.chdir invalidates cleanly without leaking or returning stale objects
+      Dir.mktmpdir do |td|
+        Dir.chdir(td) do
+          checks << [:w76_root_after_chdir, Rails.root.to_s == "." && Rails.public_path.to_s == "public"]
+        end
+      end
+
+      # W76-2: Flat tagged-key IES (Symbol & String distinct, zero fallback after init, GC.compact safe)
+      ActiveSupport::IsolatedExecutionState[:req_id] = "sym_val"
+      ActiveSupport::IsolatedExecutionState["req_id"] = "str_val"
+      fb_get0 = ActiveSupport::IsolatedExecutionState.instance_variable_get(:@fb_get).to_i
+      fb_set0 = ActiveSupport::IsolatedExecutionState.instance_variable_get(:@fb_set).to_i
+      50.times do |i|
+        ActiveSupport::IsolatedExecutionState[:req_id] = "s#{i}"
+        ActiveSupport::IsolatedExecutionState["req_id"] = "t#{i}"
+      end
+      GC.compact
+      v_sym = ActiveSupport::IsolatedExecutionState[:req_id]
+      v_str = ActiveSupport::IsolatedExecutionState["req_id"]
+      checks << [:w76_ies_flat_parity, v_sym == "s49" && v_str == "t49" &&
+        Thread.current[:active_support_isolated_execution_state][":req_id"] == "s49" &&
+        Thread.current[:active_support_isolated_execution_state]["s:req_id"] == "t49"]
+      checks << [:w76_ies_flat_no_fallback,
+        ActiveSupport::IsolatedExecutionState.instance_variable_get(:@fb_get).to_i == fb_get0 &&
+        ActiveSupport::IsolatedExecutionState.instance_variable_get(:@fb_set).to_i == fb_set0]
+
+      # W76-5: CgiIo.parse_request POST application/json fastpath + deep_munge + unicode + malformed + _method
+      body1 = '{"a":1,"b":[1,null,{"x":null,"y":[null,"ok"]}],"flag":true,"flt":1.5,"esc":"a\\nb\\"c"}'
+      env1 = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/api/test", "QUERY_STRING" => "a=from_q&q=1",
+               "CONTENT_TYPE" => "application/json; charset=utf-8", "CONTENT_LENGTH" => body1.bytesize.to_s,
+               "HTTP_COOKIE" => "k=v", "HTTP_ACCEPT" => "application/json" }
+      res1 = CgiIo.parse_request(env1, StringIO.new(body1))
+      checks << [:w76_cgi_post_json,
+        res1[:method] == "POST" && res1[:bad_request] == false && res1[:raw_body] == body1 &&
+        res1[:body_params] == { "a" => 1, "b" => [1, { "x" => nil, "y" => ["ok"] }], "flag" => true, "flt" => 1.5, "esc" => "a\nb\"c" } &&
+        res1[:params]["a"] == 1 && res1[:params]["q"] == "1" && res1[:cookies] == { k: "v" } &&
+        CgiIo.instance_variable_get(:@fb_parse).nil?]
+
+      # Non-object JSON lands under "_json" with deep_munge
+      body2 = '[1, null, 2]'
+      env2 = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/api/arr", "QUERY_STRING" => "",
+               "CONTENT_TYPE" => "application/json", "CONTENT_LENGTH" => body2.bytesize.to_s }
+      res2 = CgiIo.parse_request(env2, StringIO.new(body2))
+      checks << [:w76_cgi_post_json_array, res2[:body_params] == { "_json" => [1, 2] } && res2[:bad_request] == false]
+
+      # Unicode \uXXXX escape handled cleanly via protected JSON.parse fallback (stdin NOT double-read!)
+      body3 = '{"msg":"caf\\u00e9","arr":[null,7]}'
+      env3 = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/api/uni", "QUERY_STRING" => "",
+               "CONTENT_TYPE" => "application/json", "CONTENT_LENGTH" => body3.bytesize.to_s }
+      res3 = CgiIo.parse_request(env3, StringIO.new(body3))
+      checks << [:w76_cgi_post_json_unicode, res3[:body_params] == { "msg" => "café", "arr" => [7] } && res3[:bad_request] == false]
+
+      # Malformed JSON -> bad_request: true (no exception, stdin NOT double-read)
+      body4 = '{"broken": '
+      env4 = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/api/bad", "QUERY_STRING" => "",
+               "CONTENT_TYPE" => "application/json", "CONTENT_LENGTH" => body4.bytesize.to_s }
+      res4 = CgiIo.parse_request(env4, StringIO.new(body4))
+      checks << [:w76_cgi_post_json_malformed, res4[:bad_request] == true && res4[:body_params] == {} && res4[:raw_body] == body4]
+
+      # _method override on older CgiIo (without ParamBuilder)
+      body5 = '{"_method":"delete","id":9}'
+      env5 = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/items/9", "QUERY_STRING" => "",
+               "CONTENT_TYPE" => "application/json", "CONTENT_LENGTH" => body5.bytesize.to_s }
+      res5 = CgiIo.parse_request(env5, StringIO.new(body5))
+      checks << [:w76_cgi_post_method_override, res5[:method] == "DELETE" && !res5[:params].key?("_method") && res5[:params]["id"] == 9]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W76 subprocess exited 0 (#{w76_sub})")
+  assert_true(w76_sub.strip.start_with?("OK:"), "W76 checks passed (got: #{w76_sub.strip})")
+
+  # W76-8: Generic Rails 8.1 fastpaths (Hash#stringify_keys, Utils.check_param_encoding,
+  #        ParamEncoder.normalize_encode_params, TagHelper#ensure_valid_html5_tag_name)
+  w76_rails = IO.popen({ "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/active_support/core_ext/hash/keys.rb", 1)
+        class Hash
+          def stringify_keys
+            @fb_sk = true
+            transform_keys { |k| Symbol === k ? k.name : k.to_s }
+          end
+        end
+      SRC
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/active_support/hash_with_indifferent_access.rb", 1)
+        module ActiveSupport
+          class HashWithIndifferentAccess < Hash
+            def convert_key(k); Symbol === k ? k.name : k; end
+            def convert_value(v, conversion: nil); v; end
+            def []=(k, v); super(convert_key(k), convert_value(v)); end
+            def [](k); super(convert_key(k)); end
+          end
+        end
+      SRC
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/action_dispatch/request/utils.rb", 1)
+        module Rack
+          module Utils
+            class InvalidParameterError < StandardError; end
+          end
+        end
+        module ActionDispatch
+          class Request
+            class Utils
+              def self.check_param_encoding(params)
+                @fb_cpe = (@fb_cpe || 0) + 1
+                case params
+                when Array then params.each { |e| check_param_encoding(e) }
+                when Hash then params.each_value { |v| check_param_encoding(v) }
+                when String
+                  raise Rack::Utils::InvalidParameterError, "Invalid encoding" unless params.valid_encoding?
+                end
+              end
+              class ParamEncoder
+                def self.normalize_encode_params(params)
+                  @fb_nep = (@fb_nep || 0) + 1
+                  case params
+                  when Array then handle_array(params)
+                  when Hash
+                    if params.has_key?(:tempfile)
+                      [:uploaded_file, params]
+                    else
+                      hwia = ActiveSupport::HashWithIndifferentAccess.new
+                      params.each_pair { |k, v| hwia[k] = normalize_encode_params(v) }
+                      hwia
+                    end
+                  else
+                    params
+                  end
+                end
+                def self.handle_array(params)
+                  params.map! { |el| normalize_encode_params(el) }
+                end
+              end
+            end
+          end
+        end
+      SRC
+      eval(<<~'SRC', TOPLEVEL_BINDING, "/action_view/helpers/tag_helper.rb", 1)
+        module ActionView
+          module Helpers
+            module TagHelper
+              def ensure_valid_html5_tag_name(name)
+                @fb_tag = (@fb_tag || 0) + 1
+                raise ArgumentError, "Invalid HTML5 tag name: #{name.inspect}" unless /\A[a-zA-Z][^\s\/>]*\z/.match?(name)
+              end
+              module_function :ensure_valid_html5_tag_name
+            end
+          end
+        end
+      SRC
+
+      require ENV.fetch("W76_BUNDLE")
+      Rubun.activate_aot!
+
+      checks = []
+      # 1. Hash#stringify_keys
+      h_in = { a: 1, "b" => 2, c: [3] }
+      h_out = h_in.stringify_keys
+      checks << [:w76_sk_ok, h_out == { "a" => 1, "b" => 2, "c" => [3] } && h_out.class == Hash && h_in.instance_variable_get(:@fb_sk).nil?]
+      checks << [:w76_sk_non_sym_fb, { 1 => :x }.stringify_keys == { "1" => :x }]
+
+      # 2. Utils.check_param_encoding
+      p_ok = { "a" => "hello", "b" => ["utf8 café", 42, nil, true, { "k" => "v" }] }
+      ret_ok = ActionDispatch::Request::Utils.check_param_encoding(p_ok)
+      checks << [:w76_cpe_valid, ret_ok.equal?(p_ok) && ActionDispatch::Request::Utils.instance_variable_get(:@fb_cpe).nil?]
+      bad_s = (+ "\xff\xfe").force_encoding("UTF-8")
+      raised_cpe = false
+      begin
+        ActionDispatch::Request::Utils.check_param_encoding({ "x" => [bad_s] })
+      rescue Rack::Utils::InvalidParameterError
+        raised_cpe = true
+      end
+      checks << [:w76_cpe_invalid_raises, raised_cpe]
+
+      # 3. ParamEncoder.normalize_encode_params
+      raw_p = { a: 1, "nested" => { x: "ok", arr: [{ inner: 2 }, "plain"] } }
+      norm_p = ActionDispatch::Request::Utils::ParamEncoder.normalize_encode_params(raw_p)
+      checks << [:w76_nep_hwia,
+        norm_p.is_a?(ActiveSupport::HashWithIndifferentAccess) &&
+        norm_p["a"] == 1 && norm_p[:a] == 1 &&
+        norm_p[:nested].is_a?(ActiveSupport::HashWithIndifferentAccess) &&
+        norm_p[:nested][:arr][0].is_a?(ActiveSupport::HashWithIndifferentAccess) &&
+        norm_p[:nested][:arr][0][:inner] == 2 &&
+        ActionDispatch::Request::Utils::ParamEncoder.instance_variable_get(:@fb_nep).nil?]
+      tf_res = ActionDispatch::Request::Utils::ParamEncoder.normalize_encode_params({ tempfile: "io" })
+      checks << [:w76_nep_tempfile_fb, tf_res == [:uploaded_file, { tempfile: "io" }]]
+
+      # 4. TagHelper#ensure_valid_html5_tag_name
+      class TagTester76; include ActionView::Helpers::TagHelper; def check(n); ensure_valid_html5_tag_name(n); end; end
+      tt = TagTester76.new
+      checks << [:w76_tag_valid, tt.check("div").nil? && tt.check(:section).nil? && ActionView::Helpers::TagHelper.ensure_valid_html5_tag_name("custom-el").nil? && tt.instance_variable_get(:@fb_tag).nil?]
+      bad_tag_raised = false
+      begin
+        tt.check("bad tag>")
+      rescue ArgumentError
+        bad_tag_raised = true
+      end
+      checks << [:w76_tag_invalid_raises, bad_tag_raised]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W76 Rails subprocess exited 0 (#{w76_rails})")
+  assert_true(w76_rails.strip.start_with?("OK:"), "W76 Rails checks passed (got: #{w76_rails.strip})")
+
+  # W76-7: RUBUN_SKIP_FAST=wave32 must not segfault when invoking AOT methods
+  w76_skip = IO.popen({ "RUBUN_SKIP_FAST" => "wave32", "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require ENV.fetch("W76_BUNDLE")
+      Rubun.activate_aot!
+      puts "SKIP_W32_OK"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W76 RUBUN_SKIP_FAST=wave32 exited 0 (#{w76_skip})")
+  assert_eq("SKIP_W32_OK", w76_skip.strip, "W76 RUBUN_SKIP_FAST=wave32 clean boot")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

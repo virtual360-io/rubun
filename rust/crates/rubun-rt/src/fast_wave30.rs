@@ -292,6 +292,19 @@ static mut FSTR_GET: VALUE = QNIL;
 static mut FSTR_HEAD: VALUE = QNIL;
 static mut FSTR_DELETE: VALUE = QNIL;
 static mut FSTR_OPTIONS: VALUE = QNIL;
+static mut FSTR_POST76: VALUE = QNIL;
+static mut FSTR_PATCH76: VALUE = QNIL;
+static mut FSTR_PUT76: VALUE = QNIL;
+static mut FSTR_CONTENT_LENGTH76: VALUE = QNIL;
+static mut FSTR_CONTENT_TYPE76: VALUE = QNIL;
+static mut FSTR_UNDERSCORE_JSON76: VALUE = QNIL;
+static mut FSTR_UNDERSCORE_METHOD76: VALUE = QNIL;
+static mut ID_READ76: ID = 0;
+static mut ID_TO_S76: ID = 0;
+static mut ID_JSON_PARSE76: ID = 0;
+static mut ID_CGI_JSON_MUNGE76: ID = 0;
+static mut M_JSON76: VALUE = QNIL;
+static mut C_JSON_PARSER_ERROR76: VALUE = QNIL;
 static mut FSTR_FLASH: VALUE = QNIL;
 
 static mut SYM_NO_BODY: VALUE = QNIL;
@@ -1970,6 +1983,363 @@ unsafe extern "C" fn rubun_pb_from_query_string60(self_val: VALUE, s: VALUE) -> 
     call_orig_um1(UM_ORIG_PB_FROM_QS60, self_val, s)
 }
 
+// Wave 76: Strict single-pass RFC 8259 JSON parser with optional Rails deep_munge
+// (drops `null` elements inside Arrays). Returns `None` on `\uXXXX`, Bignum ints,
+// control chars, depth > 64, or any syntax error so caller falls back cleanly to CRuby JSON.parse.
+struct FastJsonParser76<'a> {
+    src: &'a [u8],
+    pos: usize,
+    deep_munge: bool,
+}
+
+impl<'a> FastJsonParser76<'a> {
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    unsafe fn parse_string(&mut self) -> Option<VALUE> {
+        if self.pos >= self.src.len() || self.src[self.pos] != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut has_esc = false;
+        let mut non_ascii = false;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b'"' {
+                let raw = &self.src[start..self.pos];
+                self.pos += 1;
+                if !has_esc {
+                    if non_ascii && std::str::from_utf8(raw).is_err() {
+                        return None;
+                    }
+                    let s = rb_utf8_str_new(raw.as_ptr() as *const c_char, raw.len() as c_long);
+                    if !non_ascii {
+                        rb_enc_coderange_set(s, RUBY_ENC_CODERANGE_7BIT);
+                    }
+                    return Some(s);
+                }
+                let mut out = Vec::with_capacity(raw.len());
+                let mut i = 0usize;
+                while i < raw.len() {
+                    let c = raw[i];
+                    if c == b'\\' {
+                        i += 1;
+                        if i >= raw.len() {
+                            return None;
+                        }
+                        match raw[i] {
+                            b'"' => out.push(b'"'),
+                            b'\\' => out.push(b'\\'),
+                            b'/' => out.push(b'/'),
+                            b'b' => out.push(0x08),
+                            b'f' => out.push(0x0c),
+                            b'n' => out.push(b'\n'),
+                            b'r' => out.push(b'\r'),
+                            b't' => out.push(b'\t'),
+                            _ => return None, // \uXXXX or invalid escape -> CRuby JSON.parse
+                        }
+                        i += 1;
+                    } else {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+                if non_ascii && std::str::from_utf8(&out).is_err() {
+                    return None;
+                }
+                let s = rb_utf8_str_new(out.as_ptr() as *const c_char, out.len() as c_long);
+                if !non_ascii {
+                    rb_enc_coderange_set(s, RUBY_ENC_CODERANGE_7BIT);
+                }
+                return Some(s);
+            } else if b == b'\\' {
+                has_esc = true;
+                self.pos += 1;
+                if self.pos >= self.src.len() || self.src[self.pos] == b'u' {
+                    return None;
+                }
+                self.pos += 1;
+            } else if b < 0x20 {
+                return None;
+            } else {
+                if b >= 0x80 {
+                    non_ascii = true;
+                }
+                self.pos += 1;
+            }
+        }
+        None
+    }
+
+    unsafe fn parse_number(&mut self) -> Option<VALUE> {
+        let start = self.pos;
+        let neg = if self.pos < self.src.len() && self.src[self.pos] == b'-' {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        if self.pos >= self.src.len() {
+            return None;
+        }
+        let d0 = self.src[self.pos];
+        if d0 == b'0' {
+            self.pos += 1;
+            if self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                return None; // leading zero invalid in JSON
+            }
+        } else if d0.is_ascii_digit() {
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        } else {
+            return None;
+        }
+        let mut is_float = false;
+        if self.pos < self.src.len() && self.src[self.pos] == b'.' {
+            is_float = true;
+            self.pos += 1;
+            let fstart = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == fstart {
+                return None;
+            }
+        }
+        if self.pos < self.src.len() && (self.src[self.pos] == b'e' || self.src[self.pos] == b'E') {
+            is_float = true;
+            self.pos += 1;
+            if self.pos < self.src.len() && (self.src[self.pos] == b'+' || self.src[self.pos] == b'-') {
+                self.pos += 1;
+            }
+            let estart = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == estart {
+                return None;
+            }
+        }
+        let slice = &self.src[start..self.pos];
+        let s = std::str::from_utf8(slice).ok()?;
+        if is_float {
+            let f: f64 = s.parse().ok()?;
+            if !f.is_finite() {
+                return None;
+            }
+            Some(rb_float_new(f))
+        } else {
+            let n: i64 = s.parse().ok()?;
+            // Keep strictly within CRuby Fixnum range (62-bit signed)
+            if !(-4_611_686_018_427_387_904..=4_611_686_018_427_387_903).contains(&n) {
+                return None;
+            }
+            let _ = neg;
+            Some(long2fix(n))
+        }
+    }
+
+    unsafe fn parse_value(&mut self, depth: u32) -> Option<VALUE> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        if self.pos >= self.src.len() {
+            return None;
+        }
+        match self.src[self.pos] {
+            b'"' => self.parse_string(),
+            b'{' => {
+                self.pos += 1;
+                let h = rb_hash_new();
+                self.skip_ws();
+                if self.pos < self.src.len() && self.src[self.pos] == b'}' {
+                    self.pos += 1;
+                    return Some(h);
+                }
+                loop {
+                    self.skip_ws();
+                    let k = self.parse_string()?;
+                    self.skip_ws();
+                    if self.pos >= self.src.len() || self.src[self.pos] != b':' {
+                        return None;
+                    }
+                    self.pos += 1;
+                    let v = self.parse_value(depth + 1)?;
+                    rb_hash_aset(h, k, v);
+                    self.skip_ws();
+                    if self.pos >= self.src.len() {
+                        return None;
+                    }
+                    match self.src[self.pos] {
+                        b',' => {
+                            self.pos += 1;
+                        }
+                        b'}' => {
+                            self.pos += 1;
+                            return Some(h);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let a = rb_ary_new();
+                self.skip_ws();
+                if self.pos < self.src.len() && self.src[self.pos] == b']' {
+                    self.pos += 1;
+                    return Some(a);
+                }
+                loop {
+                    let v = self.parse_value(depth + 1)?;
+                    if !self.deep_munge || !nil_p(v) {
+                        rb_ary_push(a, v);
+                    }
+                    self.skip_ws();
+                    if self.pos >= self.src.len() {
+                        return None;
+                    }
+                    match self.src[self.pos] {
+                        b',' => {
+                            self.pos += 1;
+                        }
+                        b']' => {
+                            self.pos += 1;
+                            return Some(a);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b't' => {
+                if self.src[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Some(QTRUE)
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.src[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Some(QFALSE)
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.src[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Some(QNIL)
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+}
+
+unsafe fn try_parse_json_munge76(raw_body: VALUE) -> Option<VALUE> {
+    if !exact_str_p(raw_body) {
+        return None;
+    }
+    let blen = rstring_len(raw_body) as usize;
+    if blen == 0 {
+        return None;
+    }
+    // Copy bytes before any Ruby allocation (GC.compact safety)
+    let mut stack_buf = [0u8; 4096];
+    let heap_buf: Vec<u8>;
+    let src: &[u8] = {
+        let raw = std::slice::from_raw_parts(rstring_ptr(raw_body), blen);
+        if blen <= stack_buf.len() {
+            stack_buf[..blen].copy_from_slice(raw);
+            &stack_buf[..blen]
+        } else {
+            heap_buf = raw.to_vec();
+            heap_buf.as_slice()
+        }
+    };
+    let mut p = FastJsonParser76 {
+        src,
+        pos: 0,
+        deep_munge: true,
+    };
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.src.len() {
+        return None;
+    }
+    Some(val)
+}
+
+unsafe extern "C" fn hash_copy_into_cb76(k: VALUE, v: VALUE, dst: VALUE) -> c_int {
+    rb_hash_aset(dst, k, v);
+    ST_CONTINUE
+}
+
+struct MungeHashCtx76 {
+    cgi_mod: VALUE,
+    dst: VALUE,
+}
+
+unsafe extern "C" fn hash_munge_into_cb76(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &*(arg as *const MungeHashCtx76);
+    let ks = if exact_str_p(k) {
+        k
+    } else {
+        rb_funcallv(k, ID_TO_S76, 0, ptr::null())
+    };
+    let mv = rb_funcallv(ctx.cgi_mod, ID_CGI_JSON_MUNGE76, 1, &v);
+    rb_hash_aset(ctx.dst, ks, mv);
+    ST_CONTINUE
+}
+
+unsafe extern "C" fn json_parse_protected_cb76(raw_body: VALUE) -> VALUE {
+    rb_funcallv(M_JSON76, ID_JSON_PARSE76, 1, &raw_body)
+}
+
+#[inline]
+fn parse_pos_content_length76(b: &[u8]) -> Option<usize> {
+    let t = ascii_trim(b);
+    if t.is_empty() || t.len() > 8 {
+        return None;
+    }
+    let mut acc: usize = 0;
+    for &c in t {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + (c - b'0') as usize;
+    }
+    if acc > 0 && acc <= 4 * 1024 * 1024 {
+        Some(acc)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_json_content_type76(b: &[u8]) -> bool {
+    let media = match b.iter().position(|&c| c == b';') {
+        Some(i) => &b[..i],
+        None => b,
+    };
+    ascii_trim(media).eq_ignore_ascii_case(b"application/json")
+}
+
 unsafe extern "C" fn rubun_cgi_parse_request(
     self_val: VALUE,
     env: VALUE,
@@ -1977,6 +2347,7 @@ unsafe extern "C" fn rubun_cgi_parse_request(
 ) -> VALUE {
     if exact_hash_p(env) {
         let m_raw = rb_hash_lookup2(env, FSTR_REQUEST_METHOD, QNIL);
+        let mut is_post = false;
         let method_v = if nil_p(m_raw) {
             FSTR_GET
         } else if exact_str_p(m_raw) {
@@ -1986,6 +2357,10 @@ unsafe extern "C" fn rubun_cgi_parse_request(
                 b"HEAD" | b"head" => FSTR_HEAD,
                 b"DELETE" | b"delete" => FSTR_DELETE,
                 b"OPTIONS" | b"options" => FSTR_OPTIONS,
+                b"POST" | b"post" => {
+                    is_post = true;
+                    FSTR_POST76
+                }
                 _ => QNIL,
             }
         } else {
@@ -1993,42 +2368,161 @@ unsafe extern "C" fn rubun_cgi_parse_request(
         };
 
         if !nil_p(method_v) {
-            let path_raw = rb_hash_lookup2(env, FSTR_PATH_INFO, QNIL);
-            let path_v = if nil_p(path_raw) { FSTR_SLASH } else { path_raw };
-            let qs_raw = rb_hash_lookup2(env, FSTR_QUERY_STRING, QNIL);
-            let qs_v = if nil_p(qs_raw) { FSTR_EMPTY } else { qs_raw };
-            let ck_raw = rb_hash_lookup2(env, FSTR_HTTP_COOKIE, QNIL);
-            let acc_raw = rb_hash_lookup2(env, FSTR_HTTP_ACCEPT, QNIL);
-
-            if exact_str_p(path_v)
-                && exact_str_p(qs_v)
-                && (nil_p(acc_raw) || exact_str_p(acc_raw))
-            {
-                let (qs_ok, params, bad_req) = if rstring_len(qs_v) == 0 {
-                    (true, rb_hash_new(), QFALSE)
-                } else if HAS_PARAM_BUILDER60 {
-                    match try_pb_from_query_string_fast60(qs_v) {
-                        Some(res) if nil_p(res) => (true, rb_hash_new(), QTRUE),
-                        Some(res) => (true, res, QFALSE),
-                        None => (false, QNIL, QFALSE),
-                    }
+            // For POST, verify JSON Content-Type + positive Content-Length + readable stdin
+            // BEFORE consuming stdin so any non-JSON request falls back cleanly unread!
+            let post_clen = if is_post {
+                if nil_p(M_JSON76) || nil_p(C_JSON_PARSER_ERROR76) || rb_respond_to(stdin, ID_READ76) == 0 {
+                    0
                 } else {
-                    let p = rb_hash_new();
-                    (try_parse_form_into_fast(qs_v, p), p, QFALSE)
-                };
-                if qs_ok {
-                    if let Some(cookies) = try_parse_cookies_fast(ck_raw) {
-                        let accept = if exact_str_p(acc_raw) { acc_raw } else { FSTR_EMPTY };
-                        let out = rb_hash_new_capa(8);
-                        rb_hash_aset(out, SYM_METHOD, method_v);
-                        rb_hash_aset(out, SYM_PATH, path_v);
-                        rb_hash_aset(out, SYM_PARAMS, params);
-                        rb_hash_aset(out, SYM_BODY_PARAMS, rb_hash_new());
-                        rb_hash_aset(out, SYM_COOKIES, cookies);
-                        rb_hash_aset(out, SYM_ACCEPT, accept);
-                        rb_hash_aset(out, SYM_BAD_REQUEST, bad_req);
-                        rb_hash_aset(out, SYM_RAW_BODY, FSTR_EMPTY);
-                        return out;
+                    let cl_v = rb_hash_lookup2(env, FSTR_CONTENT_LENGTH76, QNIL);
+                    let ct_v = rb_hash_lookup2(env, FSTR_CONTENT_TYPE76, QNIL);
+                    if exact_str_p(cl_v) && exact_str_p(ct_v) {
+                        let cl_b = std::slice::from_raw_parts(rstring_ptr(cl_v), rstring_len(cl_v) as usize);
+                        let ct_b = std::slice::from_raw_parts(rstring_ptr(ct_v), rstring_len(ct_v) as usize);
+                        if is_json_content_type76(ct_b) {
+                            parse_pos_content_length76(cl_b).unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+
+            if !is_post || post_clen > 0 {
+                let path_raw = rb_hash_lookup2(env, FSTR_PATH_INFO, QNIL);
+                let path_v = if nil_p(path_raw) { FSTR_SLASH } else { path_raw };
+                let qs_raw = rb_hash_lookup2(env, FSTR_QUERY_STRING, QNIL);
+                let qs_v = if nil_p(qs_raw) { FSTR_EMPTY } else { qs_raw };
+                let ck_raw = rb_hash_lookup2(env, FSTR_HTTP_COOKIE, QNIL);
+                let acc_raw = rb_hash_lookup2(env, FSTR_HTTP_ACCEPT, QNIL);
+
+                if exact_str_p(path_v)
+                    && exact_str_p(qs_v)
+                    && (nil_p(acc_raw) || exact_str_p(acc_raw))
+                {
+                    let (qs_ok, query_params, mut bad_req) = if rstring_len(qs_v) == 0 {
+                        (true, rb_hash_new(), QFALSE)
+                    } else if HAS_PARAM_BUILDER60 {
+                        match try_pb_from_query_string_fast60(qs_v) {
+                            Some(res) if nil_p(res) => (true, rb_hash_new(), QTRUE),
+                            Some(res) => (true, res, QFALSE),
+                            None => (false, QNIL, QFALSE),
+                        }
+                    } else {
+                        let p = rb_hash_new();
+                        (try_parse_form_into_fast(qs_v, p), p, QFALSE)
+                    };
+                    if qs_ok {
+                        if let Some(cookies) = try_parse_cookies_fast(ck_raw) {
+                            let accept = if exact_str_p(acc_raw) { acc_raw } else { FSTR_EMPTY };
+                            if !is_post {
+                                let out = rb_hash_new_capa(8);
+                                rb_hash_aset(out, SYM_METHOD, method_v);
+                                rb_hash_aset(out, SYM_PATH, path_v);
+                                rb_hash_aset(out, SYM_PARAMS, query_params);
+                                rb_hash_aset(out, SYM_BODY_PARAMS, rb_hash_new());
+                                rb_hash_aset(out, SYM_COOKIES, cookies);
+                                rb_hash_aset(out, SYM_ACCEPT, accept);
+                                rb_hash_aset(out, SYM_BAD_REQUEST, bad_req);
+                                rb_hash_aset(out, SYM_RAW_BODY, FSTR_EMPTY);
+                                return out;
+                            }
+
+                            // Safe point of no return: read POST body once and complete fully in C
+                            let clen_v = long2fix(post_clen as i64);
+                            let raw_v = rb_funcallv(stdin, ID_READ76, 1, &clen_v);
+                            let raw_body = if nil_p(raw_v) {
+                                FSTR_EMPTY
+                            } else if exact_str_p(raw_v) {
+                                raw_v
+                            } else {
+                                rb_funcallv(raw_v, ID_TO_S76, 0, ptr::null())
+                            };
+
+                            let body_params = if exact_str_p(raw_body) && rstring_len(raw_body) > 0 {
+                                if let Some(parsed) = try_parse_json_munge76(raw_body) {
+                                    if exact_hash_p(parsed) {
+                                        parsed
+                                    } else {
+                                        let h = rb_hash_new_capa(1);
+                                        rb_hash_aset(h, FSTR_UNDERSCORE_JSON76, parsed);
+                                        h
+                                    }
+                                } else {
+                                    // Fallback to CRuby JSON.parse + CgiIo.json_munge (already consumed stdin!)
+                                    let mut state: c_int = 0;
+                                    let parsed = rb_protect(json_parse_protected_cb76, raw_body, &mut state);
+                                    if state != 0 {
+                                        let err = rb_errinfo();
+                                        if rb_obj_is_kind_of(err, C_JSON_PARSER_ERROR76) == QTRUE {
+                                            rb_set_errinfo(QNIL);
+                                            bad_req = QTRUE;
+                                            rb_hash_new()
+                                        } else {
+                                            rb_jump_tag(state);
+                                        }
+                                    } else {
+                                        let bp = rb_hash_new();
+                                        if exact_hash_p(parsed) {
+                                            let ctx = MungeHashCtx76 { cgi_mod: self_val, dst: bp };
+                                            rb_hash_foreach(parsed, hash_munge_into_cb76, &ctx as *const MungeHashCtx76 as VALUE);
+                                        } else {
+                                            let mv = rb_funcallv(self_val, ID_CGI_JSON_MUNGE76, 1, &parsed);
+                                            rb_hash_aset(bp, FSTR_UNDERSCORE_JSON76, mv);
+                                        }
+                                        bp
+                                    }
+                                }
+                            } else {
+                                rb_hash_new()
+                            };
+
+                            let params = if rhash_size(query_params) == 0 {
+                                rb_hash_dup(body_params)
+                            } else if HAS_PARAM_BUILDER60 {
+                                // Newer Roundhouse: `body_params.merge(query_params)` (query wins)
+                                let merged = rb_hash_dup(body_params);
+                                rb_hash_foreach(query_params, hash_copy_into_cb76, merged);
+                                merged
+                            } else {
+                                // Older Roundhouse: `body_params.each { |k, v| params[k] = v }` (body wins)
+                                rb_hash_foreach(body_params, hash_copy_into_cb76, query_params);
+                                query_params
+                            };
+
+                            let mut final_method = method_v;
+                            if !HAS_PARAM_BUILDER60 && rb_hash_lookup2(params, FSTR_UNDERSCORE_METHOD76, QUNDEF) != QUNDEF {
+                                let ov = rb_hash_delete(params, FSTR_UNDERSCORE_METHOD76);
+                                if !nil_p(ov) {
+                                    let os = if exact_str_p(ov) { ov } else { rb_funcallv(ov, ID_TO_S76, 0, ptr::null()) };
+                                    if exact_str_p(os) {
+                                        let ob = std::slice::from_raw_parts(rstring_ptr(os), rstring_len(os) as usize);
+                                        if ob.eq_ignore_ascii_case(b"PATCH") {
+                                            final_method = FSTR_PATCH76;
+                                        } else if ob.eq_ignore_ascii_case(b"PUT") {
+                                            final_method = FSTR_PUT76;
+                                        } else if ob.eq_ignore_ascii_case(b"DELETE") {
+                                            final_method = FSTR_DELETE;
+                                        }
+                                    }
+                                }
+                            }
+
+                            let out = rb_hash_new_capa(8);
+                            rb_hash_aset(out, SYM_METHOD, final_method);
+                            rb_hash_aset(out, SYM_PATH, path_v);
+                            rb_hash_aset(out, SYM_PARAMS, params);
+                            rb_hash_aset(out, SYM_BODY_PARAMS, body_params);
+                            rb_hash_aset(out, SYM_COOKIES, cookies);
+                            rb_hash_aset(out, SYM_ACCEPT, accept);
+                            rb_hash_aset(out, SYM_BAD_REQUEST, bad_req);
+                            rb_hash_aset(out, SYM_RAW_BODY, raw_body);
+                            return out;
+                        }
                     }
                 }
             }
@@ -2223,6 +2717,7 @@ pub(crate) static mut DB_QC_CAPTURE_ROWS: isize = 16;
 pub(crate) static mut DB_QC_MAX_ENTRY_BYTES49: isize = 0;
 static mut ID_STMT_STEP: ID = 0;
 pub(crate) static mut ID_DB_FLUSH_TIMING: ID = 0;
+pub(crate) static mut DB_HAS_FLUSH_TIMING76: bool = false;
 static mut ID_DB_STMT_FAILED: ID = 0;
 static mut FSTR_STEP_OP: VALUE = QNIL;
 pub(crate) static mut SYM_DB_REPLAY: VALUE = QNIL;
@@ -2503,7 +2998,7 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
                     let dt = monotonic_secs() - t0_f;
                     db_handle_set49(handle, SYM_DB_SQL_SPENT, IV_DB_SQL_SPENT, rb_float_new(rfloat_value(spent_v) + dt));
                 }
-                if nil_p(row) {
+                if nil_p(row) && DB_HAS_FLUSH_TIMING76 {
                     rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
                 }
             }
@@ -2544,7 +3039,7 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
                 }
                 rb_jump_tag(state);
             }
-            if nil_p(r) {
+            if nil_p(r) && DB_HAS_FLUSH_TIMING76 {
                 rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
             }
             r
@@ -2563,7 +3058,7 @@ pub(crate) unsafe extern "C" fn rubun_db_step_p(self_val: VALUE, handle: VALUE) 
                 }
                 rb_jump_tag(state);
             }
-            if nil_p(r) {
+            if nil_p(r) && DB_HAS_FLUSH_TIMING76 {
                 rb_funcallv(self_val, ID_DB_FLUSH_TIMING, 1, &handle);
             }
             r
@@ -3791,6 +4286,17 @@ pub unsafe fn install() {
         FSTR_HEAD = pin_fstr(b"HEAD");
         FSTR_DELETE = pin_fstr(b"DELETE");
         FSTR_OPTIONS = pin_fstr(b"OPTIONS");
+        FSTR_POST76 = pin_fstr(b"POST");
+        FSTR_PATCH76 = pin_fstr(b"PATCH");
+        FSTR_PUT76 = pin_fstr(b"PUT");
+        FSTR_CONTENT_LENGTH76 = pin_fstr(b"CONTENT_LENGTH");
+        FSTR_CONTENT_TYPE76 = pin_fstr(b"CONTENT_TYPE");
+        FSTR_UNDERSCORE_JSON76 = pin_fstr(b"_json");
+        FSTR_UNDERSCORE_METHOD76 = pin_fstr(b"_method");
+        ID_READ76 = rb_intern(c"read".as_ptr());
+        ID_TO_S76 = rb_intern(c"to_s".as_ptr());
+        ID_JSON_PARSE76 = rb_intern(c"parse".as_ptr());
+        ID_CGI_JSON_MUNGE76 = rb_intern(c"json_munge".as_ptr());
         FSTR_FLASH = pin_fstr(b"flash");
 
         SYM_NO_BODY = id2sym(rb_intern(c"no_body".as_ptr()));
@@ -4149,6 +4655,19 @@ pub unsafe fn install() {
     // 8. CgiIo fastpaths
     let id_cgi = rb_intern(c"CgiIo".as_ptr());
     if const_ready(rb_cObject, id_cgi) {
+        if nil_p(M_JSON76) {
+            let id_json = rb_intern(c"JSON".as_ptr());
+            if const_ready(rb_cObject, id_json) {
+                let m_json = rb_const_get_at(rb_cObject, id_json);
+                let id_pe = rb_intern(c"ParserError".as_ptr());
+                if const_ready(m_json, id_pe) {
+                    M_JSON76 = m_json;
+                    C_JSON_PARSER_ERROR76 = rb_const_get_at(m_json, id_pe);
+                    rubun_gc_pin(M_JSON76);
+                    rubun_gc_pin(C_JSON_PARSER_ERROR76);
+                }
+            }
+        }
         let m_cgi = rb_const_get_at(rb_cObject, id_cgi);
         let sc = rb_singleton_class(m_cgi);
         for (nm, fptr, arity, slot) in [
@@ -4175,8 +4694,8 @@ pub unsafe fn install() {
                 }
             }
             let sc = rb_singleton_class(m_db);
-            if rb_method_boundp(sc, ID_DB_FLUSH_TIMING, 0) != 0
-                && rb_method_boundp(sc, ID_DB_STMT_FAILED, 0) != 0
+            DB_HAS_FLUSH_TIMING76 = rb_method_boundp(sc, ID_DB_FLUSH_TIMING, 0) != 0;
+            if rb_method_boundp(sc, ID_DB_STMT_FAILED, 0) != 0
             {
                 if !fast_skipped("db_step") {
                     let id_cap = rb_intern(c"QC_CAPTURE_ROWS".as_ptr());

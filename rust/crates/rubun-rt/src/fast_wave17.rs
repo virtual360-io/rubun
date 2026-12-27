@@ -2560,26 +2560,34 @@ unsafe fn tc_cached_hdr_key_val73(k: &[u8]) -> VALUE {
 }
 
 enum TcKeyBuf73 {
-    Stack([u8; 384], usize),
+    Stack(core::mem::MaybeUninit<[u8; 384]>, usize),
     Heap(Vec<u8>),
 }
 
 impl TcKeyBuf73 {
     #[inline]
     fn new() -> Self {
-        Self::Stack([0u8; 384], 0)
+        Self::Stack(core::mem::MaybeUninit::uninit(), 0)
     }
 
     #[inline]
     fn push_slice(&mut self, bytes: &[u8]) {
         match self {
             Self::Stack(arr, len) => {
-                if *len + bytes.len() <= arr.len() {
-                    arr[*len..*len + bytes.len()].copy_from_slice(bytes);
+                if *len + bytes.len() <= 384 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            (arr.as_mut_ptr() as *mut u8).add(*len),
+                            bytes.len(),
+                        );
+                    }
                     *len += bytes.len();
                 } else {
                     let mut v = Vec::with_capacity((*len + bytes.len()).max(512));
-                    v.extend_from_slice(&arr[..*len]);
+                    unsafe {
+                        v.extend_from_slice(std::slice::from_raw_parts(arr.as_ptr() as *const u8, *len));
+                    }
                     v.extend_from_slice(bytes);
                     *self = Self::Heap(v);
                 }
@@ -2597,7 +2605,9 @@ impl TcKeyBuf73 {
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Stack(arr, len) => &arr[..*len],
+            Self::Stack(arr, len) => unsafe {
+                std::slice::from_raw_parts(arr.as_ptr() as *const u8, *len)
+            },
             Self::Heap(v) => v.as_slice(),
         }
     }
@@ -2830,7 +2840,11 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         let av = [app, env];
         return rb_funcallv(self_val, ID_ORIG_TC_CALL, 2, av.as_ptr());
     }
-    // 1. Check enabled? and GET/HEAD
+    // 1. Check enabled? first (1 atomic/cached check; avoids env lookup when cache is disabled), then GET/HEAD.
+    if !thruster_cache_enabled_fast() {
+        let resp = rb_funcallv(app, rubun_id_call, 1, &env);
+        return set_x_cache(resp, FSTR_BYPASS);
+    }
     let method_v = rb_hash_lookup2(env, FSTR_REQUEST_METHOD, QNIL);
     let is_get_or_head = if exact_str_p(method_v) {
         let mb = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
@@ -2838,7 +2852,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     } else {
         false
     };
-    if !is_get_or_head || !thruster_cache_enabled_fast() {
+    if !is_get_or_head {
         let resp = rb_funcallv(app, rubun_id_call, 1, &env);
         return set_x_cache(resp, FSTR_BYPASS);
     }
@@ -2891,16 +2905,20 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     }
 
     let is_head = mb == b"HEAD";
+    let cache_nonempty = NATIVE_HTTP_CACHE_NONEMPTY.load(Ordering::Relaxed);
 
-    // Build length-prefixed cache key on stack (zero heap alloc on cache hit!) BEFORE invoking `app.call(env)`.
+    // Wave 76: Avoid constructing base_key before app.call(env) when the cache is completely empty
+    // (zero-overhead fast miss for dynamic/uncached apps). Only materialize it on lookup or cacheable store.
     let mut base_key = TcKeyBuf73::new();
-    base_key.push_len_prefixed(mb);
-    base_key.push_len_prefixed(pb);
-    base_key.push_len_prefixed(qb);
-    base_key.push_len_prefixed(hb);
+    let mut base_key_built = false;
 
     // 2. Fast concurrent read-lock cache lookup (zero heap mallocs & zero body memcpy under read lock!)
-    if NATIVE_HTTP_CACHE_NONEMPTY.load(Ordering::Relaxed) {
+    if cache_nonempty {
+        base_key.push_len_prefixed(mb);
+        base_key.push_len_prefixed(pb);
+        base_key.push_len_prefixed(qb);
+        base_key.push_len_prefixed(hb);
+        base_key_built = true;
         let now = monotonic_secs();
         let inm = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
         let inm_owned: Option<String> = if exact_str_p(inm) && rstring_len(inm) > 0 {
@@ -3108,6 +3126,25 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     let blen = rstring_len(chunk) as usize;
     if blen > (1 << 20) {
         return set_x_cache(resp, FSTR_MISS);
+    }
+
+    if !base_key_built {
+        let mb2 = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
+        let pb2 = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
+        let qb2 = if exact_str_p(qs_v) {
+            std::slice::from_raw_parts(rstring_ptr(qs_v), rstring_len(qs_v) as usize)
+        } else {
+            b""
+        };
+        let hb2 = if exact_str_p(host_v) {
+            std::slice::from_raw_parts(rstring_ptr(host_v), rstring_len(host_v) as usize)
+        } else {
+            b""
+        };
+        base_key.push_len_prefixed(mb2);
+        base_key.push_len_prefixed(pb2);
+        base_key.push_len_prefixed(qb2);
+        base_key.push_len_prefixed(hb2);
     }
 
     let now = monotonic_secs();

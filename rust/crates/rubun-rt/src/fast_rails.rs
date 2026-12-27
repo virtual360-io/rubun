@@ -5152,6 +5152,7 @@ end
     install_fast_yaml();
     install_dom_json();
     install_hwia_update();
+    install_wave76_rails_fastpaths();
     install_hash_deep_merge();
     install_single_column_find_by();
     crate::fast_schema::install();
@@ -5178,6 +5179,7 @@ pub unsafe fn rubun_install_late_fast_rails() {
     install_fast_yaml();
     install_dom_json();
     install_hwia_update();
+    install_wave76_rails_fastpaths();
     install_hash_deep_merge();
     install_single_column_find_by();
     crate::fast_schema::install();
@@ -8925,5 +8927,401 @@ unsafe fn install_single_column_find_by() {
         single_column_find_by as *const c_void,
         -1,
     );
+    rubun_installing = prev;
+}
+
+/* ============================================================================
+ * Wave 76: Generic Rails 8.1 Hotpaths (Active on BOTH YJIT & non-YJIT)
+ *   1. Hash#stringify_keys
+ *   2. ActionDispatch::Request::Utils.check_param_encoding
+ *   3. ActionDispatch::Request::Utils::ParamEncoder.normalize_encode_params
+ *   4. ActionView::Helpers::TagHelper#ensure_valid_html5_tag_name
+ * ============================================================================ */
+
+static mut ID_ORIG_STR_KEYS76: ID = 0;
+static mut ID_TRANSFORM_KEYS76: ID = 0;
+static mut ID_ORIG_CHECK_PARAM_ENC76: ID = 0;
+static mut ID_ORIG_NORM_ENC_PARAMS76: ID = 0;
+static mut ID_HANDLE_ARRAY76: ID = 0;
+static mut ID_ORIG_ENSURE_TAG_NAME76: ID = 0;
+static mut ID_ORIG_ENSURE_TAG_NAME_SC76: ID = 0;
+static mut C_HWIA76: VALUE = QNIL;
+static mut SC_PARAM_ENCODER76: VALUE = QNIL;
+static mut SYM_TEMPFILE76: VALUE = QNIL;
+static mut HWIA_ASET_INIT_EP76: u64 = u64::MAX;
+static mut PE_HANDLE_ARY_EP76: u64 = u64::MAX;
+static mut PE_HANDLE_ARY_OK76: bool = false;
+
+struct StringifyKeysCtx76 {
+    out: VALUE,
+    ok: bool,
+}
+
+unsafe extern "C" fn stringify_keys_cb76(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut StringifyKeysCtx76);
+    if symbol_p(k) {
+        rb_hash_aset(ctx.out, rb_sym2str(k), v);
+        ST_CONTINUE
+    } else if exact_str_p(k) {
+        rb_hash_aset(ctx.out, k, v);
+        ST_CONTINUE
+    } else {
+        ctx.ok = false;
+        ST_STOP
+    }
+}
+
+unsafe extern "C" fn rubun_hash_stringify_keys76(self_val: VALUE) -> VALUE {
+    if exact_hash_p(self_val) && rb_method_basic_definition_p(rb_cHash, ID_TRANSFORM_KEYS76) != 0 {
+        let sz = rhash_size(self_val);
+        if sz == 0 {
+            return rb_hash_new();
+        }
+        let mut ctx = StringifyKeysCtx76 {
+            out: rb_hash_new_capa(sz as c_long),
+            ok: true,
+        };
+        rb_hash_foreach(self_val, stringify_keys_cb76, &mut ctx as *mut StringifyKeysCtx76 as VALUE);
+        if ctx.ok {
+            return ctx.out;
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_STR_KEYS76, 0, ptr::null())
+}
+
+struct CheckEncCtx76 {
+    depth: u32,
+    ok: bool,
+}
+
+unsafe extern "C" fn check_param_enc_hash_cb76(_k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut CheckEncCtx76);
+    if !check_param_encoding_ok76(v, ctx.depth + 1) {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    ST_CONTINUE
+}
+
+unsafe fn check_param_encoding_ok76(val: VALUE, depth: u32) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if exact_str_p(val) {
+        let cr = rb_enc_coderange(val);
+        if cr == RUBY_ENC_CODERANGE_7BIT || cr == RUBY_ENC_CODERANGE_VALID {
+            return true;
+        }
+        if cr == RUBY_ENC_CODERANGE_BROKEN {
+            return false;
+        }
+        return (rb_enc_str_coderange(val) as usize) != RUBY_ENC_CODERANGE_BROKEN;
+    }
+    if exact_ary_p(val) {
+        let n = rarray_len(val);
+        for i in 0..n {
+            if !check_param_encoding_ok76(rarray_aref(val, i), depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if exact_hash_p(val) || (!nil_p(C_HWIA76) && !special_const_p(val) && rbasic_class(val) == C_HWIA76) {
+        let mut ctx = CheckEncCtx76 { depth, ok: true };
+        rb_hash_foreach(val, check_param_enc_hash_cb76, &mut ctx as *mut CheckEncCtx76 as VALUE);
+        return ctx.ok;
+    }
+    if special_const_p(val) || rb_float_type_p(val) || rb_type_p(val, RUBY_T_BIGNUM) {
+        return true;
+    }
+    false
+}
+
+unsafe extern "C" fn rubun_check_param_encoding76(self_val: VALUE, params: VALUE) -> VALUE {
+    if check_param_encoding_ok76(params, 0) {
+        if exact_ary_p(params)
+            || exact_hash_p(params)
+            || (!nil_p(C_HWIA76) && !special_const_p(params) && rbasic_class(params) == C_HWIA76)
+        {
+            return params;
+        }
+        return QNIL;
+    }
+    rb_funcallv(self_val, ID_ORIG_CHECK_PARAM_ENC76, 1, &params)
+}
+
+#[inline]
+unsafe fn hwia_norm_stock_active76() -> bool {
+    if nil_p(C_HWIA76) || nil_p(SC_PARAM_ENCODER76) || !hwia_converters_current() {
+        return false;
+    }
+    if HWIA_ASET_INIT_EP76 == u64::MAX || rubun_epoch_for_id(rubun_id_aset) != HWIA_ASET_INIT_EP76 {
+        return false;
+    }
+    let ha_ep = rubun_epoch_for_id(ID_HANDLE_ARRAY76);
+    if ha_ep != PE_HANDLE_ARY_EP76 {
+        PE_HANDLE_ARY_OK76 = stock_method(
+            SC_PARAM_ENCODER76,
+            ID_HANDLE_ARRAY76,
+            b"/action_dispatch/request/utils.rb",
+        );
+        PE_HANDLE_ARY_EP76 = ha_ep;
+    }
+    PE_HANDLE_ARY_OK76
+}
+
+struct CanNormCtx76 {
+    depth: u32,
+    ok: bool,
+}
+
+unsafe extern "C" fn can_norm_hash_cb76(k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut CanNormCtx76);
+    if !(symbol_p(k) || exact_str_p(k)) || !can_fast_normalize76(v, ctx.depth + 1) {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    ST_CONTINUE
+}
+
+unsafe fn can_fast_normalize76(val: VALUE, depth: u32) -> bool {
+    if depth > 48 {
+        return false;
+    }
+    if special_const_p(val) || exact_str_p(val) || rb_float_type_p(val) || rb_type_p(val, RUBY_T_BIGNUM) {
+        return true;
+    }
+    if exact_hash_p(val) {
+        if rb_hash_lookup2(val, SYM_TEMPFILE76, QUNDEF) != QUNDEF {
+            return false;
+        }
+        let mut ctx = CanNormCtx76 { depth, ok: true };
+        rb_hash_foreach(val, can_norm_hash_cb76, &mut ctx as *mut CanNormCtx76 as VALUE);
+        return ctx.ok;
+    }
+    if exact_ary_p(val) && !obj_frozen(val) {
+        let n = rarray_len(val);
+        for i in 0..n {
+            if !can_fast_normalize76(rarray_aref(val, i), depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+unsafe extern "C" fn norm_hash_fill_cb76(k: VALUE, v: VALUE, dst: VALUE) -> c_int {
+    let ck = if symbol_p(k) { rb_sym2str(k) } else { k };
+    let cv = fast_normalize_checked76(v);
+    rb_hash_aset(dst, ck, cv);
+    ST_CONTINUE
+}
+
+unsafe fn fast_normalize_checked76(val: VALUE) -> VALUE {
+    if exact_hash_p(val) {
+        let hwia = rb_obj_alloc(C_HWIA76);
+        rb_hash_foreach(val, norm_hash_fill_cb76, hwia);
+        return hwia;
+    }
+    if exact_ary_p(val) {
+        let n = rarray_len(val);
+        for i in 0..n {
+            let el = rarray_aref(val, i);
+            if !special_const_p(el) && !exact_str_p(el) {
+                let nv = fast_normalize_checked76(el);
+                rb_ary_store(val, i as c_long, nv);
+            }
+        }
+        return val;
+    }
+    val
+}
+
+unsafe extern "C" fn rubun_normalize_encode_params76(self_val: VALUE, params: VALUE) -> VALUE {
+    if hwia_norm_stock_active76() && can_fast_normalize76(params, 0) {
+        return fast_normalize_checked76(params);
+    }
+    rb_funcallv(self_val, ID_ORIG_NORM_ENC_PARAMS76, 1, &params)
+}
+
+#[inline]
+unsafe fn valid_html5_tag_name_ascii76(name: VALUE) -> bool {
+    let s = if exact_str_p(name) {
+        name
+    } else if symbol_p(name) {
+        rb_sym2str(name)
+    } else {
+        return false;
+    };
+    let len = rstring_len(s) as usize;
+    if len == 0 {
+        return false;
+    }
+    let b = std::slice::from_raw_parts(rstring_ptr(s), len);
+    if !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    for &c in &b[1..] {
+        if c < 0x20 || c >= 0x80 || matches!(c, b' ' | b'/' | b'>') {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn rubun_ensure_valid_html5_tag_name76(self_val: VALUE, name: VALUE) -> VALUE {
+    if valid_html5_tag_name_ascii76(name) {
+        return QNIL;
+    }
+    rb_funcallv(self_val, ID_ORIG_ENSURE_TAG_NAME76, 1, &name)
+}
+
+unsafe extern "C" fn rubun_ensure_valid_html5_tag_name_sc76(self_val: VALUE, name: VALUE) -> VALUE {
+    if valid_html5_tag_name_ascii76(name) {
+        return QNIL;
+    }
+    rb_funcallv(self_val, ID_ORIG_ENSURE_TAG_NAME_SC76, 1, &name)
+}
+
+#[cold]
+unsafe fn install_wave76_rails_fastpaths() {
+    if fast_skipped("w76_rails") {
+        return;
+    }
+    let prev = rubun_installing;
+    rubun_installing = 1;
+
+    // 1. Hash#stringify_keys
+    if ID_ORIG_STR_KEYS76 == 0 {
+        let mid = rb_intern(c"stringify_keys".as_ptr());
+        if stock_method(rb_cHash, mid, b"/active_support/core_ext/hash/keys.rb") {
+            ID_TRANSFORM_KEYS76 = rb_intern(c"transform_keys".as_ptr());
+            ID_ORIG_STR_KEYS76 = rb_intern(c"_rubun_orig_stringify_keys76".as_ptr());
+            rubun_alias_once(rb_cHash, ID_ORIG_STR_KEYS76, mid);
+            rb_define_method(
+                rb_cHash,
+                c"stringify_keys".as_ptr(),
+                rubun_hash_stringify_keys76 as *const c_void,
+                0,
+            );
+        }
+    }
+
+    // Track HWIA stock converters even under YJIT
+    if nil_p(C_HWIA76) {
+        let owner = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::HashWithIndifferentAccess".as_ptr(),
+        );
+        if !nil_p(owner) && rb_type_p(owner, RUBY_T_CLASS) {
+            C_HWIA76 = owner;
+            rubun_pin_static(ptr::addr_of_mut!(C_HWIA76));
+            if nil_p(hwia_owner) {
+                hwia_owner = owner;
+                rubun_pin_static(ptr::addr_of_mut!(hwia_owner));
+            }
+            if id_hwia_convert_key == 0 {
+                id_hwia_convert_key = rb_intern(c"convert_key".as_ptr());
+                id_hwia_convert_value = rb_intern(c"convert_value".as_ptr());
+                rubun_aot_id_add(id_hwia_convert_key);
+                rubun_aot_id_add(id_hwia_convert_value);
+                hwia_converters_epoch = u64::MAX;
+            }
+            rubun_aot_id_add(rubun_id_aset);
+        }
+    }
+
+    // 2. ActionDispatch::Request::Utils.check_param_encoding
+    if ID_ORIG_CHECK_PARAM_ENC76 == 0 {
+        let m_utils = crate::patch_rt::rubun_lookup_const_path(
+            c"ActionDispatch::Request::Utils".as_ptr(),
+        );
+        if !nil_p(m_utils) && (rb_type_p(m_utils, RUBY_T_CLASS) || rb_type_p(m_utils, RUBY_T_MODULE)) {
+            let sc = rb_singleton_class(m_utils);
+            let mid = rb_intern(c"check_param_encoding".as_ptr());
+            if stock_method(sc, mid, b"/action_dispatch/request/utils.rb") {
+                ID_ORIG_CHECK_PARAM_ENC76 = rb_intern(c"_rubun_orig_check_param_encoding76".as_ptr());
+                rubun_alias_once(sc, ID_ORIG_CHECK_PARAM_ENC76, mid);
+                rb_define_singleton_method(
+                    m_utils,
+                    c"check_param_encoding".as_ptr(),
+                    rubun_check_param_encoding76 as *const c_void,
+                    1,
+                );
+            }
+        }
+    }
+
+    // 3. ActionDispatch::Request::Utils::ParamEncoder.normalize_encode_params
+    if ID_ORIG_NORM_ENC_PARAMS76 == 0 && !nil_p(C_HWIA76) {
+        let c_pe = crate::patch_rt::rubun_lookup_const_path(
+            c"ActionDispatch::Request::Utils::ParamEncoder".as_ptr(),
+        );
+        if !nil_p(c_pe) && rb_type_p(c_pe, RUBY_T_CLASS) {
+            let sc = rb_singleton_class(c_pe);
+            let mid = rb_intern(c"normalize_encode_params".as_ptr());
+            if stock_method(sc, mid, b"/action_dispatch/request/utils.rb") {
+                SC_PARAM_ENCODER76 = sc;
+                rubun_pin_static(ptr::addr_of_mut!(SC_PARAM_ENCODER76));
+                SYM_TEMPFILE76 = id2sym(rb_intern(c"tempfile".as_ptr()));
+                ID_HANDLE_ARRAY76 = rb_intern(c"handle_array".as_ptr());
+                rubun_aot_id_add(ID_HANDLE_ARRAY76);
+                let id_orig_ha = rb_intern(c"_rubun_orig_hwia_aset".as_ptr());
+                let hwia_aset_stock = stock_method(
+                    C_HWIA76,
+                    rubun_id_aset,
+                    b"/active_support/hash_with_indifferent_access.rb",
+                ) || stock_method(
+                    C_HWIA76,
+                    id_orig_ha,
+                    b"/active_support/hash_with_indifferent_access.rb",
+                );
+                if hwia_aset_stock {
+                    HWIA_ASET_INIT_EP76 = rubun_epoch_for_id(rubun_id_aset);
+                }
+                PE_HANDLE_ARY_EP76 = u64::MAX;
+                ID_ORIG_NORM_ENC_PARAMS76 = rb_intern(c"_rubun_orig_norm_enc_params76".as_ptr());
+                rubun_alias_once(sc, ID_ORIG_NORM_ENC_PARAMS76, mid);
+                rb_define_singleton_method(
+                    c_pe,
+                    c"normalize_encode_params".as_ptr(),
+                    rubun_normalize_encode_params76 as *const c_void,
+                    1,
+                );
+            }
+        }
+    }
+
+    // 4. ActionView::Helpers::TagHelper#ensure_valid_html5_tag_name (module_function: instance + singleton)
+    if ID_ORIG_ENSURE_TAG_NAME76 == 0 {
+        let m_th = crate::patch_rt::rubun_lookup_const_path(
+            c"ActionView::Helpers::TagHelper".as_ptr(),
+        );
+        if !nil_p(m_th) && rb_type_p(m_th, RUBY_T_MODULE) {
+            let mid = rb_intern(c"ensure_valid_html5_tag_name".as_ptr());
+            if stock_method(m_th, mid, b"/action_view/helpers/tag_helper.rb") {
+                ID_ORIG_ENSURE_TAG_NAME76 = rb_intern(c"_rubun_orig_ensure_tag_name76".as_ptr());
+                rubun_alias_once(m_th, ID_ORIG_ENSURE_TAG_NAME76, mid);
+                rb_define_private_method(
+                    m_th,
+                    c"ensure_valid_html5_tag_name".as_ptr(),
+                    rubun_ensure_valid_html5_tag_name76 as *const c_void,
+                    1,
+                );
+            }
+            let sc = rb_singleton_class(m_th);
+            if stock_method(sc, mid, b"/action_view/helpers/tag_helper.rb") {
+                ID_ORIG_ENSURE_TAG_NAME_SC76 = rb_intern(c"_rubun_orig_ensure_tag_name_sc76".as_ptr());
+                rubun_alias_once(sc, ID_ORIG_ENSURE_TAG_NAME_SC76, mid);
+                rb_define_singleton_method(
+                    m_th,
+                    c"ensure_valid_html5_tag_name".as_ptr(),
+                    rubun_ensure_valid_html5_tag_name_sc76 as *const c_void,
+                    1,
+                );
+            }
+        }
+    }
+
     rubun_installing = prev;
 }
