@@ -47,7 +47,7 @@ module Rubun
     # Installs the pinned prebuilt Linux/amd64 toolchain from GitHub Releases
     # (verifying SHA-256) or builds locally from the bundled rust/ workspace when on macOS/other OS.
     def install!(force: false)
-      if !force && File.executable?(installed_binary)
+      if !force && File.executable?(installed_binary) && installed_ruby_version_matches?
         return installed_binary
       end
 
@@ -59,6 +59,16 @@ module Rubun
     end
 
     private
+
+    def installed_ruby_version_matches?
+      ver_file = File.join(dest_dir, "VERSION")
+      return true unless File.file?(ver_file)
+
+      line = File.read(ver_file).lines.find { |l| l.start_with?("ruby=") }
+      return true unless line
+
+      line.split("=", 2).last.to_s.strip == RUBY_VERSION
+    end
 
     def prebuilt_linux_amd64?
       host_os = RbConfig::CONFIG["host_os"].to_s.downcase

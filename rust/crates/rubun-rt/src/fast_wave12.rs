@@ -2593,7 +2593,15 @@ pub(crate) unsafe fn rubun_wave12_truncate_opt(
             return Some(out);
         }
         let total_len = stop_byte + 3;
-        let out_enc_idx = if enc_idx == usascii_idx { utf8_idx } else { enc_idx };
+        const TRUNC_INTERP_UTF8: bool =
+            RUBY_API_VER_MAJOR > 4 || (RUBY_API_VER_MAJOR == 4 && RUBY_API_VER_MINOR >= 1);
+        let out_enc_idx = if enc_idx == usascii_idx
+            || (TRUNC_INTERP_UTF8 && enc_idx == bin_idx && !prefix_non_ascii)
+        {
+            utf8_idx
+        } else {
+            enc_idx
+        };
         let out = if total_len <= 4096 {
             let mut sbuf = MaybeUninit::<[u8; 4096]>::uninit();
             let dptr = sbuf.as_mut_ptr() as *mut u8;
@@ -2775,17 +2783,6 @@ unsafe extern "C" fn rubun_str_truncate(argc: c_int, argv: *const VALUE, self_va
                     }
                 }
 
-                // Determine target output encoding if truncated (must match Ruby interpolation semantics)
-                let out_enc_opt: Option<c_int> = if enc_idx == utf8_idx {
-                    Some(utf8_idx)
-                } else if enc_idx == usascii_idx {
-                    Some(if om_enc_idx == utf8_idx { utf8_idx } else { usascii_idx })
-                } else if enc_idx == bin_idx && om_is_7bit {
-                    Some(bin_idx)
-                } else {
-                    None
-                };
-
                 if enc_ok {
                     // Fast O(1) non-truncating check:
                     // For single-byte OR UTF-8 (char_len <= byte_len), if byte_len <= truncate_to, return dup!
@@ -2877,6 +2874,19 @@ unsafe extern "C" fn rubun_str_truncate(argc: c_int, argv: *const VALUE, self_va
                         }
                         return out;
                     }
+
+                    // Determine target output encoding if truncated (must match Ruby interpolation semantics)
+                    const TRUNC_INTERP_UTF8: bool =
+                        RUBY_API_VER_MAJOR > 4 || (RUBY_API_VER_MAJOR == 4 && RUBY_API_VER_MINOR >= 1);
+                    let out_enc_opt: Option<c_int> = if enc_idx == utf8_idx {
+                        Some(utf8_idx)
+                    } else if enc_idx == usascii_idx {
+                        Some(if TRUNC_INTERP_UTF8 || om_enc_idx == utf8_idx { utf8_idx } else { usascii_idx })
+                    } else if enc_idx == bin_idx && om_is_7bit {
+                        Some(if TRUNC_INTERP_UTF8 && !prefix_non_ascii { utf8_idx } else { bin_idx })
+                    } else {
+                        None
+                    };
 
                     if let Some(out_enc_idx) = out_enc_opt {
                         let total_len = stop_byte + om_byte_len;

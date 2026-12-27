@@ -81,7 +81,8 @@ module Rubun
       @toolchain_repo = env_present("RUBUN_REPO") || DEFAULT_TOOLCHAIN_REPO
       @toolchain_tag = env_present("RUBUN_TAG") || DEFAULT_TOOLCHAIN_TAG
       @toolchain_asset = env_present("RUBUN_ASSET") || DEFAULT_TOOLCHAIN_ASSET
-      @toolchain_sha256 = env_present("RUBUN_SHA256") || DEFAULT_TOOLCHAIN_SHA256
+      @toolchain_sha256 = env_present("RUBUN_SHA256") ||
+                          ((@toolchain_tag == DEFAULT_TOOLCHAIN_TAG && @toolchain_asset == DEFAULT_TOOLCHAIN_ASSET) ? DEFAULT_TOOLCHAIN_SHA256 : "")
       @rubun_bin = env_present("RUBUN_BIN")
       @compile_gems = env_compile_gems("RUBUN_COMPILE_GEMS", default: :auto)
       @exclude_gems = []

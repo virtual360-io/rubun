@@ -44,6 +44,19 @@ int rubun_shim_ruby_api_version(void) {
     return RUBY_API_VERSION_MAJOR * 10000 + RUBY_API_VERSION_MINOR * 100 + RUBY_API_VERSION_TEENY;
 }
 
+/* Verifies that runtime RUBY_VERSION major.minor matches the compiled <ruby.h> ABI. */
+int rubun_shim_verify_runtime_ruby_version(void) {
+    VALUE ver = rb_const_get(rb_cObject, rb_intern("RUBY_VERSION"));
+    if (RB_SPECIAL_CONST_P(ver) || !RB_TYPE_P(ver, T_STRING)) return 0;
+    const char *p = RSTRING_PTR(ver);
+    long len = RSTRING_LEN(ver);
+    char expected[32];
+    int n = snprintf(expected, sizeof(expected), "%d.%d.",
+                     (int)RUBY_API_VERSION_MAJOR, (int)RUBY_API_VERSION_MINOR);
+    if (n <= 0 || len < n) return 0;
+    return memcmp(p, expected, (size_t)n) == 0 ? 1 : 0;
+}
+
 VALUE rubun_shim_obj_write(VALUE owner, VALUE *slot, VALUE val) {
     return RB_OBJ_WRITE(owner, slot, val);
 }
@@ -52,8 +65,84 @@ void rubun_shim_rarray_aset(VALUE ary, long idx, VALUE val) {
     RARRAY_ASET(ary, idx, val);
 }
 
+/* Ruby 4.1+ shape_id bit layout (from CRuby 4.1 shape.h, self-verified at startup). */
+#define RUBUN_R41_SHAPE_OFFSET_MASK     0x0007FFFFU
+#define RUBUN_R41_SHAPE_CAPA_SHIFT      19U
+#define RUBUN_R41_SHAPE_CAPA_MASK       (0x7FU << RUBUN_R41_SHAPE_CAPA_SHIFT)
+#define RUBUN_R41_SHAPE_FL_COMPLEX      (1U << 26)
+#define RUBUN_R41_SHAPE_LAYOUT_ROBJECT  0U
+#define RUBUN_R41_SHAPE_LAYOUT_EXTENDED (1U << 30)
+#define RUBUN_R41_SHAPE_LAYOUT_MASK     (3U << 29)
+
+static inline uint32_t rubun_read_shape_id(VALUE obj) {
+#if defined(RBASIC_SHAPE_ID_FIELD) && RBASIC_SHAPE_ID_FIELD
+    return (uint32_t)RBASIC(obj)->shape_id;
+#else
+    return (uint32_t)((uint64_t)RBASIC(obj)->flags >> 32);
+#endif
+}
+
 VALUE *rubun_shim_robject_fields(VALUE obj) {
+#if defined(ROBJECT_HEAP)
     return ROBJECT_FIELDS(obj);
+#else
+    uint32_t sid = rubun_read_shape_id(obj);
+    uint32_t lay = sid & (RUBUN_R41_SHAPE_LAYOUT_MASK | RUBUN_R41_SHAPE_FL_COMPLEX);
+    if (lay == RUBUN_R41_SHAPE_LAYOUT_ROBJECT) {
+        return ROBJECT(obj)->as.ary;
+    }
+    if (lay == RUBUN_R41_SHAPE_LAYOUT_EXTENDED) {
+        VALUE fields_obj = ROBJECT(obj)->as.extended;
+        return (VALUE *)((uint8_t *)fields_obj + offsetof(struct RObject, as.ary));
+    }
+    return NULL;
+#endif
+}
+
+/* Self-verifying startup probe for Ruby 4.1+ RObject/imemo_fields layout.
+ * Returns 1 when verified safe, 0 if an unknown Ruby layout changed internal bits. */
+int rubun_shim_verify_robject_layout(void) {
+#if defined(ROBJECT_HEAP)
+    return 1;
+#else
+    /* 1. Embedded T_OBJECT check (+ frozen preserves non-complex embedded layout) */
+    VALUE emb = rb_obj_alloc(rb_cObject);
+    if (RB_SPECIAL_CONST_P(emb) || RB_BUILTIN_TYPE(emb) != RUBY_T_OBJECT) return 0;
+    ID id0 = rb_intern("@__rubun_r41_probe_0");
+    VALUE v0 = INT2FIX(13579);
+    rb_ivar_set(emb, id0, v0);
+    uint32_t sid_e = rubun_read_shape_id(emb);
+    if ((sid_e & (RUBUN_R41_SHAPE_LAYOUT_MASK | RUBUN_R41_SHAPE_FL_COMPLEX)) != RUBUN_R41_SHAPE_LAYOUT_ROBJECT) {
+        return 0;
+    }
+    if ((sid_e & RUBUN_R41_SHAPE_OFFSET_MASK) == 0) return 0;
+    if (ROBJECT(emb)->as.ary[0] != v0) return 0;
+    rb_obj_freeze(emb);
+    uint32_t sid_ef = rubun_read_shape_id(emb);
+    if ((sid_ef & (RUBUN_R41_SHAPE_LAYOUT_MASK | RUBUN_R41_SHAPE_FL_COMPLEX)) != RUBUN_R41_SHAPE_LAYOUT_ROBJECT) {
+        return 0;
+    }
+    if ((sid_ef & RUBUN_R41_SHAPE_OFFSET_MASK) == 0) return 0;
+
+    /* 2. Extended T_OBJECT (imemo_fields) check */
+    VALUE ext = rb_obj_alloc(rb_cObject);
+    if (RB_SPECIAL_CONST_P(ext) || RB_BUILTIN_TYPE(ext) != RUBY_T_OBJECT) return 0;
+    char namebuf[40];
+    for (int i = 0; i < 40; i++) {
+        snprintf(namebuf, sizeof(namebuf), "@__rubun_r41_ext_%d", i);
+        rb_ivar_set(ext, rb_intern(namebuf), INT2FIX(20000 + i));
+    }
+    uint32_t sid_x = rubun_read_shape_id(ext);
+    if ((sid_x & (RUBUN_R41_SHAPE_LAYOUT_MASK | RUBUN_R41_SHAPE_FL_COMPLEX)) != RUBUN_R41_SHAPE_LAYOUT_EXTENDED) {
+        return 0;
+    }
+    if ((sid_x & RUBUN_R41_SHAPE_OFFSET_MASK) == 0) return 0;
+    VALUE fobj = ROBJECT(ext)->as.extended;
+    if (RB_SPECIAL_CONST_P(fobj) || fobj == 0 || RB_BUILTIN_TYPE(fobj) != RUBY_T_IMEMO) return 0;
+    VALUE *flds = (VALUE *)((uint8_t *)fobj + offsetof(struct RObject, as.ary));
+    if (flds[0] != INT2FIX(20000) || flds[39] != INT2FIX(20039)) return 0;
+    return 1;
+#endif
 }
 
 long rubun_shim_rstring_len(VALUE s) {
@@ -840,18 +929,31 @@ int rubun_shim_stamp_embedded_shape(
     rubun_ensure_slot_size_fn();
     if (!rubun_resolved_slot_size_fn) return 0;
     if (RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != RUBY_T_OBJECT) return 0;
-    if (RB_FL_TEST_RAW(obj, ROBJECT_HEAP)) return 0;
     if (num_fields < 0) return 0;
-    size_t ssz = rubun_resolved_slot_size_fn(obj);
-    if (ssz < sizeof(struct RBasic) + (size_t)num_fields * sizeof(VALUE)) return 0;
-    uint32_t cur_sid;
-#if defined(RBASIC_SHAPE_ID_FIELD) && RBASIC_SHAPE_ID_FIELD
-    cur_sid = (uint32_t)RBASIC(obj)->shape_id;
+    uint32_t cur_sid = rubun_read_shape_id(obj);
+#if defined(ROBJECT_HEAP)
+    if (RB_FL_TEST_RAW(obj, ROBJECT_HEAP)) return 0;
 #else
-    cur_sid = (uint32_t)((uint64_t)RBASIC(obj)->flags >> 32);
+    if ((cur_sid & (RUBUN_R41_SHAPE_LAYOUT_MASK | RUBUN_R41_SHAPE_FL_COMPLEX)) != RUBUN_R41_SHAPE_LAYOUT_ROBJECT) {
+        return 0;
+    }
+    if ((proto_sid & (RUBUN_R41_SHAPE_LAYOUT_MASK | RUBUN_R41_SHAPE_FL_COMPLEX)) != RUBUN_R41_SHAPE_LAYOUT_ROBJECT) {
+        return 0;
+    }
+    if ((cur_sid & RUBUN_R41_SHAPE_CAPA_MASK) != (proto_sid & RUBUN_R41_SHAPE_CAPA_MASK)) {
+        return 0;
+    }
+    uint32_t emb_cap = (cur_sid & RUBUN_R41_SHAPE_CAPA_MASK) >> RUBUN_R41_SHAPE_CAPA_SHIFT;
+    if ((uint64_t)num_fields > (uint64_t)emb_cap) return 0;
 #endif
+    size_t ssz = rubun_resolved_slot_size_fn(obj);
+    if (ssz < offsetof(struct RObject, as.ary) + (size_t)num_fields * sizeof(VALUE)) return 0;
     if (cur_sid != expected_root_sid) return 0;
+#if defined(ROBJECT_HEAP)
     VALUE *fields = ROBJECT_FIELDS(obj);
+#else
+    VALUE *fields = ROBJECT(obj)->as.ary;
+#endif
     for (long i = 0; i < num_fields; i++) {
         VALUE v = template_vals[i];
         fields[i] = v;

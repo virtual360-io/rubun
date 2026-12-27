@@ -1061,7 +1061,7 @@ unsafe fn rubun_ivar_try_cache_shape(ic: *mut RubunIvarCache, obj: VALUE, ivar_i
         return -2;
     }
     let sid = rubun_obj_shape_id(obj);
-    if sid == 0 || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+    if !robject_shape_cacheable(sid) {
         return -2;
     }
     let slot = shape_cache_slot(sid, ivar_id);
@@ -1132,7 +1132,7 @@ unsafe fn rubun_ivar_get_shape_slow(obj: VALUE, ivar_id: ID) -> VALUE {
 pub(crate) unsafe fn rubun_ivar_get_shape_fast(obj: VALUE, ivar_id: ID) -> VALUE {
     if !special_const_p(obj) && rb_type_p(obj, RUBY_T_OBJECT) {
         let sid = rubun_obj_shape_id(obj);
-        if sid != 0 && (sid & 0x0800_0000) == 0 && (sid & 0x001F_FFFF) != 0 {
+        if robject_shape_cacheable(sid) {
             let sc = &shape_ivar_cache[shape_cache_slot(sid, ivar_id)];
             if sc.sid == sid && sc.ivar_id == ivar_id {
                 if sc.idx >= 0 {
@@ -1253,11 +1253,11 @@ pub unsafe fn rubun_ivar_set_ic(ic: *mut RubunIvarCache, obj: VALUE, ivar_id: ID
     if !special_const_p(obj) && rb_type_p(obj, RUBY_T_OBJECT) && !obj_frozen(obj) {
         let sid = rubun_obj_shape_id(obj);
         if sid == (*ic).sid1 && sid != 0 && (*ic).idx1 >= 0 {
-            rb_obj_write(obj, robject_fields(obj).offset((*ic).idx1 as isize), val);
+            robject_field_write(obj, (*ic).idx1 as isize, val);
             return val;
         }
         if sid == (*ic).sid2 && sid != 0 && (*ic).idx2 >= 0 {
-            rb_obj_write(obj, robject_fields(obj).offset((*ic).idx2 as isize), val);
+            robject_field_write(obj, (*ic).idx2 as isize, val);
             return val;
         }
     }
@@ -3337,15 +3337,19 @@ unsafe fn rubun_init_common(disallow_eval: c_int, sealed_builtins: c_int) {
     rb_obj_freeze(rubun_fstr_true);
     rubun_gc_pin(rubun_fstr_true);
 
-    // Startup ABI self-check against compiled <ruby.h> C shim
+    // Startup ABI self-check against compiled <ruby.h> C shim and runtime RUBY_VERSION
     let expected_api = RUBY_API_VER_MAJOR * 10000 + RUBY_API_VER_MINOR * 100 + RUBY_API_VER_TEENY;
     let shim_api = rubun_shim_ruby_api_version();
-    if shim_api != expected_api || rubun_shim_rstring_len(rubun_fstr_true) as isize != rstring_len(rubun_fstr_true) {
+    if shim_api != expected_api
+        || rubun_shim_verify_runtime_ruby_version() == 0
+        || rubun_shim_rstring_len(rubun_fstr_true) as isize != rstring_len(rubun_fstr_true)
+    {
         rb_raise(
             rb_eRuntimeError,
             c"rubun-rt ABI mismatch between compiled headers and linked libruby".as_ptr(),
         );
     }
+    RUBUN_ROBJECT_LAYOUT_OK = rubun_shim_verify_robject_layout() != 0;
 
     rubun_fstr_false = rb_utf8_str_new(c"false".as_ptr(), 5);
     rb_obj_freeze(rubun_fstr_false);
@@ -3757,6 +3761,9 @@ pub unsafe fn rubun_interpolation_part(value: VALUE) -> VALUE {
     rb_obj_as_string(value)
 }
 
+const RUBUN_INTERP_DEFAULT_UTF8: bool =
+    RUBY_API_VER_MAJOR > 4 || (RUBY_API_VER_MAJOR == 4 && RUBY_API_VER_MINOR >= 1);
+
 pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
     let mut small = std::mem::MaybeUninit::<[u8; 512]>::uninit();
     let sptr = small.as_mut_ptr() as *mut u8;
@@ -3787,7 +3794,7 @@ pub unsafe fn rubun_interpolate(parts: &[VALUE]) -> VALUE {
         ptr::copy_nonoverlapping(bytes.as_ptr(), sptr.add(used), blen);
         used += blen;
     }
-    if has_utf8 {
+    if RUBUN_INTERP_DEFAULT_UTF8 || has_utf8 {
         rb_utf8_str_new(sptr.cast(), used as c_long)
     } else {
         rb_usascii_str_new(sptr.cast(), used as c_long)
@@ -3822,7 +3829,7 @@ unsafe fn interpolate_long_or_mixed(parts: &[VALUE]) -> VALUE {
     }
     if all_fast {
         let out = rb_str_buf_new(total as c_long);
-        rb_enc_associate_index(out, if has_utf8 { utf8 } else { ascii });
+        rb_enc_associate_index(out, if RUBUN_INTERP_DEFAULT_UTF8 || has_utf8 { utf8 } else { ascii });
         for &part in parts {
             if fixnum_p(part) {
                 let mut digits = [0u8; 24];
@@ -3834,6 +3841,24 @@ unsafe fn interpolate_long_or_mixed(parts: &[VALUE]) -> VALUE {
                     rb_str_buf_cat(out, rstring_ptr(part).cast(), len);
                 }
             }
+        }
+        return out;
+    }
+
+    if RUBUN_INTERP_DEFAULT_UTF8 {
+        // CRuby 4.1+ prepends an empty source-encoding (UTF-8) string literal
+        // before concatenating interpolation parts.
+        let out = rb_str_buf_new(128);
+        rb_enc_associate_index(out, utf8);
+        for &part in parts {
+            let string = if fixnum_p(part) {
+                let mut digits = [0; 24];
+                let bytes = fmt_i64_bytes(fix2long(part), &mut digits);
+                rb_usascii_str_new(bytes.as_ptr().cast(), bytes.len() as c_long)
+            } else {
+                part
+            };
+            rb_str_buf_append(out, string);
         }
         return out;
     }

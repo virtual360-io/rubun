@@ -43,6 +43,15 @@ check("defaults_tests_true", cfg.tests? == true, "tests=#{cfg.tests.inspect}")
 check("defaults_server_false", cfg.server? == false, "server=#{cfg.server.inspect}")
 check("defaults_yjit_in_tests_false", cfg.yjit_in_tests? == false, "yjit_in_tests=#{cfg.yjit_in_tests.inspect}")
 check("defaults_opt_level_3", cfg.opt_level.to_s == "3", "opt_level=#{cfg.opt_level.inspect}")
+tc_40 = Rubun.default_toolchain_for("4.0.10")
+tc_41 = Rubun.default_toolchain_for("4.1.0")
+check("toolchain_defaults_multi_ruby",
+      tc_40[:tag] == "v#{Rubun::VERSION}-ruby4.0.10" &&
+      tc_40[:asset] == "rubun-linux-amd64-ruby4.0.10.tar.gz" &&
+      tc_41[:tag] == "v#{Rubun::VERSION}-ruby4.1.0" &&
+      tc_41[:asset] == "rubun-linux-amd64-ruby4.1.0.tar.gz" &&
+      cfg.toolchain_tag == "v#{Rubun::VERSION}-ruby#{RUBY_VERSION}",
+      "4.0=#{tc_40.inspect} 4.1=#{tc_41.inspect} active=#{cfg.toolchain_tag.inspect}")
 
 Rubun.configure do |c|
   c.enable_in_server = true

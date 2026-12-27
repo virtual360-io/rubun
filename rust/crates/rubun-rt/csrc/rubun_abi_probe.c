@@ -63,9 +63,11 @@ int main(void) {
     printf("pub const RARRAY_EMBED_LEN_MASK: usize = 0x%zx;\n", (size_t)RARRAY_EMBED_LEN_MASK);
     printf("pub const RARRAY_EMBED_LEN_SHIFT: u32  = %u;\n", (unsigned)RARRAY_EMBED_LEN_SHIFT);
 #ifdef ROBJECT_HEAP
-    printf("pub const ROBJECT_HEAP: usize          = 0x%zx;\n", (size_t)ROBJECT_HEAP);
+    printf("pub const ROBJECT_USES_EXTENDED_IMEMO: bool = false;\n");
+    printf("pub const ROBJECT_HEAP: usize               = 0x%zx;\n", (size_t)ROBJECT_HEAP);
 #else
-    printf("pub const ROBJECT_HEAP: usize          = 0x%zx;\n", (size_t)RUBY_FL_USER4);
+    printf("pub const ROBJECT_USES_EXTENDED_IMEMO: bool = true;\n");
+    printf("pub const ROBJECT_HEAP: usize               = 0;\n");
 #endif
 
     printf("pub const RB_NO_KEYWORDS: c_int   = %d;\n", (int)RB_NO_KEYWORDS);
@@ -92,7 +94,13 @@ int main(void) {
     printf("pub const OFFSETOF_RARRAY_HEAP_PTR: usize   = %zu;\n", offsetof(struct RArray, as.heap.ptr));
     printf("pub const OFFSETOF_RARRAY_EMBED_ARY: usize  = %zu;\n", offsetof(struct RArray, as.ary));
 
+#ifdef ROBJECT_HEAP
     printf("pub const OFFSETOF_ROBJECT_HEAP_FIELDS: usize = %zu;\n", offsetof(struct RObject, as.heap.fields));
+    printf("pub const OFFSETOF_ROBJECT_EXTENDED: usize    = 0;\n");
+#else
+    printf("pub const OFFSETOF_ROBJECT_HEAP_FIELDS: usize = 0;\n");
+    printf("pub const OFFSETOF_ROBJECT_EXTENDED: usize    = %zu;\n", offsetof(struct RObject, as.extended));
+#endif
     printf("pub const OFFSETOF_ROBJECT_EMBED_ARY: usize   = %zu;\n", offsetof(struct RObject, as.ary));
 
     printf("pub const RUBY_API_VER_MAJOR: c_int = %d;\n", (int)RUBY_API_VERSION_MAJOR);

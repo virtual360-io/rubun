@@ -184,8 +184,11 @@ TESTS = {
     raw = binary("\xff".b)
     raise unless raw.bytes == [255] && raw.encoding == Encoding::BINARY
     raise unless mutate_during_interpolation(+"abc") == "preXXpost"
-    raise unless join_parts(12, 34).encoding == Encoding::US_ASCII
-    raise unless join_parts("a".b, "b".b).encoding == Encoding::BINARY
+    expected_num_enc = RUBY_VERSION >= "4.1" ? Encoding::UTF_8 : Encoding::US_ASCII
+    expected_bin_ascii_enc = RUBY_VERSION >= "4.1" ? Encoding::UTF_8 : Encoding::BINARY
+    raise unless join_parts(12, 34).encoding == expected_num_enc
+    raise unless join_parts("a".b, "b".b).encoding == expected_bin_ascii_enc
+    raise unless join_parts("a".b, "\xff".b).encoding == Encoding::BINARY
     begin
       join_parts(3, "x".encode("UTF-16LE"))
       raise "incompatible encodings accepted"
@@ -1910,6 +1913,105 @@ Dir.mktmpdir("rubun_test_") do |dir|
       passed += 1
     else
       warn "[FAIL] regression_backref_guard_frame_isolation\n#{br_out}#{br_err}#{br_run_err}"
+      failed += 1
+    end
+
+    # 7. Ruby 4.1+ RObject extended imemo_fields (> 30 ivars), frozen shape cache, GC.compact & 4.1 syntax
+    r41_file = File.join(inc_dir, "ruby41_compat.rb")
+    r41_bundle = File.join(inc_dir, "ruby41_compat.#{RbConfig::CONFIG.fetch('DLEXT')}")
+    r41_syntax = if RUBY_VERSION >= "4.1"
+      <<~'RUBY'
+        def self.trailing_comma_sum(a, b,)
+          i = 0
+          acc = 0
+          while i < 3
+            acc += a + b
+            i += 1
+          end
+          acc
+        end
+
+        def self.no_block_method(x, &nil)
+          x * 2
+        end
+      RUBY
+    else
+      ""
+    end
+    File.write(r41_file, <<~RUBY)
+      class R41BigIvarBox
+        def initialize
+          @v01 = 1; @v02 = 2; @v03 = 3; @v04 = 4; @v05 = 5
+          @v06 = 6; @v07 = 7; @v08 = 8; @v09 = 9; @v10 = 10
+          @v11 = 11; @v12 = 12; @v13 = 13; @v14 = 14; @v15 = 15
+          @v16 = 16; @v17 = 17; @v18 = 18; @v19 = 19; @v20 = 20
+          @v21 = 21; @v22 = 22; @v23 = 23; @v24 = 24; @v25 = 25
+          @v26 = 26; @v27 = 27; @v28 = 28; @v29 = 29; @v30 = 30
+          @v31 = 31; @v32 = 32; @v33 = 33; @v34 = 34; @v35 = 35
+          @v36 = 36
+        end
+
+        def sum_and_bump(delta)
+          i = 0
+          s = 0
+          while i < 2
+            s += @v01 + @v18 + @v36
+            @v01 = @v01 + delta
+            @v36 = @v36 + delta
+            i += 1
+          end
+          s
+        end
+
+        def read_ends
+          i = 0
+          r = 0
+          while i < 2
+            r = @v01 + @v36
+            i += 1
+          end
+          r
+        end
+
+        #{r41_syntax}
+      end
+    RUBY
+    r41_out, r41_err, r41_st = run_compile(["--patch-bundle", "--root", inc_dir, r41_file, "-o", r41_bundle])
+    r41_script = <<~RUBY
+      require #{r41_file.inspect}
+      require #{r41_bundle.inspect}
+      Rubun.activate_aot!
+      abort "sum_and_bump not AOT" unless RubyVM::InstructionSequence.of(R41BigIvarBox.instance_method(:sum_and_bump)).nil?
+      abort "read_ends not AOT" unless RubyVM::InstructionSequence.of(R41BigIvarBox.instance_method(:read_ends)).nil?
+      box = R41BigIvarBox.new
+      # Warm shape cache on extended imemo_fields RObject, then write young Strings under GC.compact
+      first_sum = box.sum_and_bump(1)
+      abort "bad first_sum=\#{first_sum}" unless first_sum == (1 + 18 + 36) + (2 + 18 + 37)
+      GC.verify_compaction_references(expand_heap: true, toward: :empty)
+      abort "bad post-compact read_ends=\#{box.read_ends}" unless box.read_ends == (3 + 38)
+      # Frozen extended RObject must still read ivars through shape cache cleanly
+      fbox = R41BigIvarBox.new.freeze
+      abort "bad frozen read_ends=\#{fbox.read_ends}" unless fbox.read_ends == 37
+      abort "bad frozen read_ends 2=\#{fbox.read_ends}" unless fbox.read_ends == 37
+      if RUBY_VERSION >= "4.1"
+        abort "trailing_comma_sum not AOT" unless RubyVM::InstructionSequence.of(R41BigIvarBox.method(:trailing_comma_sum)).nil?
+        abort "trailing_comma_sum wrong" unless R41BigIvarBox.trailing_comma_sum(3, 4) == 21
+        abort "no_block_method wrong" unless R41BigIvarBox.no_block_method(5) == 10
+        rejected = false
+        begin
+          R41BigIvarBox.no_block_method(5) { :nope }
+        rescue ArgumentError
+          rejected = true
+        end
+        abort "no_block_method failed to reject block" unless rejected
+      end
+    RUBY
+    _, r41_run_err, r41_run_st = Open3.capture3(RUBY_BIN, "--disable-yjit", "-e", r41_script)
+    if r41_st.success? && r41_run_st.success?
+      puts "[PASS] regression_ruby41_robject_imemo_frozen_and_syntax"
+      passed += 1
+    else
+      warn "[FAIL] regression_ruby41_robject_imemo_frozen_and_syntax\n#{r41_out}#{r41_err}#{r41_run_err}"
       failed += 1
     end
   end

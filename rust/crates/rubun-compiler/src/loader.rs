@@ -229,7 +229,7 @@ fn read_file_source(id: usize, abs_path: &str, root_dir: &str) -> Result<FileSou
         .to_string();
     let options = Options::default()
         .filepath(abs_path)
-        .version(Version::CRuby3_5)
+        .version(Version::Latest)
         .build();
     Ok(FileSource {
         id,

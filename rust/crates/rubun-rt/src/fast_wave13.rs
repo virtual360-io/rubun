@@ -2768,7 +2768,7 @@ unsafe fn ensure_las_fast_shape(las: VALUE) {
         return;
     }
     let sid = rubun_obj_shape_id(las);
-    if sid == 0 || sid == LAS_FAST_S1.sid || sid == LAS_FAST_S2.sid || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+    if !robject_shape_cacheable(sid) || sid == LAS_FAST_S1.sid || sid == LAS_FAST_S2.sid {
         return;
     }
     if LAS_FAST_S1.sid != 0 && LAS_FAST_S2.sid != 0 {
@@ -2802,7 +2802,7 @@ unsafe fn ensure_ir_fast_shape(ir: VALUE) {
         return;
     }
     let sid = rubun_obj_shape_id(ir);
-    if sid == 0 || sid == IR_FAST_S1.sid || sid == IR_FAST_S2.sid || (sid & 0x0800_0000) != 0 || (sid & 0x001F_FFFF) == 0 {
+    if !robject_shape_cacheable(sid) || sid == IR_FAST_S1.sid || sid == IR_FAST_S2.sid {
         return;
     }
     if IR_FAST_S1.sid != 0 && IR_FAST_S2.sid != 0 {
