@@ -1904,6 +1904,13 @@ fn analyze_method_body<'a>(info: &mut MethodInfo<'a>, exotic_receiver: bool, abi
             info.fallback_reason = Some("destructured_param".to_string());
             return;
         }
+        if let Some(blk) = p.block() {
+            if blk.as_block_parameter_node().is_none() {
+                info.arity_kind = ArityKind::YarvFallback;
+                info.fallback_reason = Some("no_block_param".to_string());
+                return;
+            }
+        }
         if let Some(kwr) = p.keyword_rest() {
             if kwr.as_forwarding_parameter_node().is_some()
                 || kwr.as_no_keywords_parameter_node().is_some()

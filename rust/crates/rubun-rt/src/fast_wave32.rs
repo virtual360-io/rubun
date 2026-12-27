@@ -12387,14 +12387,14 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
             init_proto(p, &ops);
             // Try up to 4 VWA size-pool promotions so models starting at 40B reach their embedded pool (up to 640B).
             for _ in 0..4 {
-                if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || ops.len() + 3 > 76 {
+                if robject_embedded_p(p) || ops.len() + 3 > 76 {
                     break;
                 }
                 let p2 = rb_obj_alloc(model_cls);
                 if !special_const_p(p2) && rb_type_p(p2, RUBY_T_OBJECT) {
                     let r2 = rubun_obj_shape_id(p2);
                     init_proto(p2, &ops);
-                    if (rbasic_flags(p2) & ROBJECT_HEAP) == 0 {
+                    if robject_embedded_p(p2) {
                         p = p2;
                         root_sid = r2;
                         break;
@@ -12428,7 +12428,7 @@ unsafe fn build_full_model_plan(model_cls: VALUE) -> Option<FullModelPlan> {
                         // Self-verify zero-shape-walk embedded stamping when prototype is embedded
                         // Note: ROOT_SHAPE_ID is 0 in Ruby 4.0, so never reject root_sid == 0!
                         let expected_n = ops.len() + 3;
-                        if (rbasic_flags(p) & ROBJECT_HEAP) == 0
+                        if robject_embedded_p(p)
                             && root_sid != sid
                             && rb_ivar_count(p) == expected_n
                         {
@@ -12787,14 +12787,14 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
         };
         init_proto(p, &ops);
         for _ in 0..4 {
-            if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || ops.len() + 3 > 76 {
+            if robject_embedded_p(p) || ops.len() + 3 > 76 {
                 break;
             }
             let p2 = rb_obj_alloc(model_cls);
             if !special_const_p(p2) && rb_type_p(p2, RUBY_T_OBJECT) {
                 let r2 = rubun_obj_shape_id(p2);
                 init_proto(p2, &ops);
-                if (rbasic_flags(p2) & ROBJECT_HEAP) == 0 {
+                if robject_embedded_p(p2) {
                     p = p2;
                     root_sid = r2;
                     break;
@@ -12823,7 +12823,7 @@ unsafe fn build_probed_full_model_plan46(model_cls: VALUE) -> Option<FullModelPl
                     slot_raw_row = s_raw;
 
                     let expected_n = ops.len() + 3;
-                    if (rbasic_flags(p) & ROBJECT_HEAP) == 0
+                    if robject_embedded_p(p)
                         && root_sid != sid
                         && rb_ivar_count(p) == expected_n
                     {
@@ -12911,19 +12911,18 @@ unsafe fn hydrate_single_full_row46(model_cls: VALUE, plan: &FullModelPlan, raw:
             rb_obj_clone(plan.proto)
         };
         if rubun_obj_shape_id(r) == plan.proto_sid {
-            let fields = robject_fields(r);
             for op in &plan.ops {
                 let val = coerce_hydrate_val(op.kind, *rptr.add(op.idx as usize));
                 if !nil_p(val) {
-                    rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                    robject_field_write(r, op.slot as isize, val);
                 }
             }
             if set_raw_row {
                 if !plan.cow_dirty {
-                    rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                    robject_field_write(r, plan.slot_raw_row as isize, raw);
                 }
             } else if plan.cow_dirty {
-                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), QNIL);
+                robject_field_write(r, plan.slot_raw_row as isize, QNIL);
             }
             return r;
         }
@@ -13114,7 +13113,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                             } else if !rearmed_once
                                 && !special_const_p(obj)
                                 && rb_type_p(obj, RUBY_T_OBJECT)
-                                && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                                && robject_embedded_p(obj)
                                 && rubun_obj_shape_id(obj) != ctx.plan.stamp_root_sid
                             {
                                 rearmed_once = true;
@@ -13146,16 +13145,15 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                         };
                         let plan = &ctx.plan;
                         if rubun_obj_shape_id(r) == plan.proto_sid {
-                            let fields = robject_fields(r);
                             for op in &plan.ops {
                                 let rv = *rptr.add(op.idx as usize);
                                 let val = coerce_hydrate_val(op.kind, rv);
                                 if !nil_p(val) {
-                                    rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                                    robject_field_write(r, op.slot as isize, val);
                                 }
                             }
                             if !plan.cow_dirty {
-                                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                                robject_field_write(r, plan.slot_raw_row as isize, raw);
                             }
                             r
                         } else {
@@ -13229,7 +13227,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     } else if !rearmed_once
                         && !special_const_p(obj)
                         && rb_type_p(obj, RUBY_T_OBJECT)
-                        && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                        && robject_embedded_p(obj)
                         && rubun_obj_shape_id(obj) != ctx.plan.stamp_root_sid
                     {
                         rearmed_once = true;
@@ -13262,7 +13260,6 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 let plan = &ctx.plan;
                 let mut coerced = false;
                 let rec = if rubun_obj_shape_id(r) == plan.proto_sid {
-                    let fields = robject_fields(r);
                     for op in &plan.ops {
                         let rv = ds.column_value_rb(op.idx as c_int);
                         if !coerced {
@@ -13282,13 +13279,13 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                         }
                         let val = coerce_hydrate_val(op.kind, rv);
                         if !nil_p(val) {
-                            rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                            robject_field_write(r, op.slot as isize, val);
                         }
                     }
                     if coerced {
                         let raw = ds.read_row_frozen_rb(plan.ncols);
                         if plan.slot_raw_row >= 0 {
-                            rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                            robject_field_write(r, plan.slot_raw_row as isize, raw);
                         } else {
                             rb_ivar_set(r, IV_RH_RAW_ROW, raw);
                         }
@@ -13345,7 +13342,7 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                     } else if !rearmed_once
                         && !special_const_p(obj)
                         && rb_type_p(obj, RUBY_T_OBJECT)
-                        && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                        && robject_embedded_p(obj)
                         && rubun_obj_shape_id(obj) != ctx.plan.stamp_root_sid
                     {
                         rearmed_once = true;
@@ -13377,16 +13374,15 @@ unsafe extern "C" fn hydrate_all_body_cb(arg: VALUE) -> VALUE {
                 };
                 let plan = &ctx.plan;
                 if rubun_obj_shape_id(r) == plan.proto_sid {
-                    let fields = robject_fields(r);
                     for op in &plan.ops {
                         let rv = *rptr.add(op.idx as usize);
                         let val = coerce_hydrate_val(op.kind, rv);
                         if !nil_p(val) {
-                            rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                            robject_field_write(r, op.slot as isize, val);
                         }
                     }
                     if !plan.cow_dirty {
-                        rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                        robject_field_write(r, plan.slot_raw_row as isize, raw);
                     }
                     r
                 } else {
@@ -13982,14 +13978,14 @@ unsafe fn build_selected_plan(
                 + if missing_pk_ivar.is_some() { 1 } else { 0 }
                 + if single_alias { 2 } else if multi_aliases { 1 } else { 0 };
             for _ in 0..4 {
-                if (rbasic_flags(p) & ROBJECT_HEAP) == 0 || expected_n > 76 {
+                if robject_embedded_p(p) || expected_n > 76 {
                     break;
                 }
                 let p2 = rb_obj_alloc(model_cls);
                 if !special_const_p(p2) && rb_type_p(p2, RUBY_T_OBJECT) {
                     let r2 = rubun_obj_shape_id(p2);
                     init_sel(p2, &ops, unl, unl_mask);
-                    if (rbasic_flags(p2) & ROBJECT_HEAP) == 0 {
+                    if robject_embedded_p(p2) {
                         p = p2;
                         root_sid = r2;
                         break;
@@ -14044,7 +14040,7 @@ unsafe fn build_selected_plan(
                         slot_alias0_key = s_a0k;
                         slot_alias0_val = s_a0v;
 
-                        if (rbasic_flags(p) & ROBJECT_HEAP) == 0
+                        if robject_embedded_p(p)
                             && root_sid != sid
                             && rb_ivar_count(p) == expected_n
                         {
@@ -14218,7 +14214,7 @@ unsafe fn hydrate_selected_row_native(
             } else {
                 if !special_const_p(obj)
                     && rb_type_p(obj, RUBY_T_OBJECT)
-                    && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                    && robject_embedded_p(obj)
                     && rubun_obj_shape_id(obj) != sp.stamp_root_sid
                 {
                     *rearm_needed = true;
@@ -14234,7 +14230,6 @@ unsafe fn hydrate_selected_row_native(
             c
         };
         if rubun_obj_shape_id(rec) == sp.proto_sid {
-            let fields = robject_fields(rec);
             for op in &sp.ops {
                 let v = if op.idx >= 0 && op.idx < rlen {
                     *rptr.add(op.idx as usize)
@@ -14243,7 +14238,7 @@ unsafe fn hydrate_selected_row_native(
                 };
                 let val = coerce_hydrate_val(op.kind, v);
                 if !nil_p(val) {
-                    rubun_shim_obj_write(rec, fields.offset(op.slot as isize), val);
+                    robject_field_write(rec, op.slot as isize, val);
                 }
             }
             if sp.single_alias && sp.slot_alias0_val >= 0 {
@@ -14255,7 +14250,7 @@ unsafe fn hydrate_selected_row_native(
                 };
                 let aval = coerce_alias_row_value(v, is_blob);
                 if !nil_p(aval) {
-                    rubun_shim_obj_write(rec, fields.offset(sp.slot_alias0_val as isize), aval);
+                    robject_field_write(rec, sp.slot_alias0_val as isize, aval);
                 }
             } else if !sp.alias_ops.is_empty() && sp.slot_selected_aliases >= 0 {
                 let aliases = rb_hash_new_capa(sp.alias_ops.len() as c_long);
@@ -14267,11 +14262,11 @@ unsafe fn hydrate_selected_row_native(
                     };
                     rb_hash_aset(aliases, aname, coerce_alias_row_value(v, is_blob));
                 }
-                rubun_shim_obj_write(rec, fields.offset(sp.slot_selected_aliases as isize), aliases);
+                robject_field_write(rec, sp.slot_selected_aliases as isize, aliases);
             }
             if !sp.cow_dirty {
-                rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_row as isize), raw);
-                rubun_shim_obj_write(rec, fields.offset(sp.slot_raw_cols as isize), cols);
+                robject_field_write(rec, sp.slot_raw_row as isize, raw);
+                robject_field_write(rec, sp.slot_raw_cols as isize, cols);
             }
             if sp.after_init {
                 rb_funcallv(rec, ID_AFTER_INITIALIZE, 0, ptr::null());
@@ -14365,7 +14360,7 @@ unsafe fn hydrate_selected_direct_cow56(
         } else {
             if !special_const_p(obj)
                 && rb_type_p(obj, RUBY_T_OBJECT)
-                && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                && robject_embedded_p(obj)
                 && rubun_obj_shape_id(obj) != sp.stamp_root_sid
             {
                 *rearm_needed = true;
@@ -14381,7 +14376,6 @@ unsafe fn hydrate_selected_direct_cow56(
         c
     };
     if rubun_obj_shape_id(rec) == sp.proto_sid {
-        let fields = robject_fields(rec);
         for op in &sp.ops {
             let v = if op.idx >= 0 && (op.idx as usize) < ncols {
                 ds.column_value_rb(op.idx as c_int)
@@ -14390,7 +14384,7 @@ unsafe fn hydrate_selected_direct_cow56(
             };
             let val = coerce_hydrate_val(op.kind, v);
             if !nil_p(val) {
-                rubun_shim_obj_write(rec, fields.offset(op.slot as isize), val);
+                robject_field_write(rec, op.slot as isize, val);
             }
         }
         if sp.single_alias && sp.slot_alias0_val >= 0 {
@@ -14402,7 +14396,7 @@ unsafe fn hydrate_selected_direct_cow56(
             };
             let aval = coerce_alias_row_value(v, is_blob);
             if !nil_p(aval) {
-                rubun_shim_obj_write(rec, fields.offset(sp.slot_alias0_val as isize), aval);
+                robject_field_write(rec, sp.slot_alias0_val as isize, aval);
             }
         } else if !sp.alias_ops.is_empty() && sp.slot_selected_aliases >= 0 {
             let aliases = rb_hash_new_capa(sp.alias_ops.len() as c_long);
@@ -14414,7 +14408,7 @@ unsafe fn hydrate_selected_direct_cow56(
                 };
                 rb_hash_aset(aliases, aname, coerce_alias_row_value(v, is_blob));
             }
-            rubun_shim_obj_write(rec, fields.offset(sp.slot_selected_aliases as isize), aliases);
+            robject_field_write(rec, sp.slot_selected_aliases as isize, aliases);
         }
         std::hint::black_box(rec);
         if sp.after_init {
@@ -14835,7 +14829,7 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                             } else {
                                 if !special_const_p(obj)
                                     && rb_type_p(obj, RUBY_T_OBJECT)
-                                    && (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+                                    && robject_embedded_p(obj)
                                     && rubun_obj_shape_id(obj) != plan.stamp_root_sid
                                 {
                                     rearm_plan = true;
@@ -14854,13 +14848,11 @@ unsafe extern "C" fn rubun_model_instantiate40(self_val: VALUE, row_v: VALUE) ->
                                 let rv = if plan.cow_dirty { raw_buf[i] } else { rarray_aref(raw, op.idx) };
                                 let val = coerce_hydrate_val(op.kind, rv);
                                 if !nil_p(val) {
-                                    let fields = robject_fields(r);
-                                    rubun_shim_obj_write(r, fields.offset(op.slot as isize), val);
+                                    robject_field_write(r, op.slot as isize, val);
                                 }
                             }
                             if !plan.cow_dirty {
-                                let fields = robject_fields(r);
-                                rubun_shim_obj_write(r, fields.offset(plan.slot_raw_row as isize), raw);
+                                robject_field_write(r, plan.slot_raw_row as isize, raw);
                             }
                             r
                         } else {
@@ -17532,10 +17524,10 @@ unsafe fn rel_spawn_clone_fast57(self_val: VALUE, unload_records: bool) -> (VALU
         return (rb_obj_clone(self_val), false);
     }
     let src_sid = rubun_obj_shape_id(self_val);
-    if src_sid == 0 {
+    if !robject_shape_cacheable(src_sid) {
         return (rb_obj_clone(self_val), false);
     }
-    let src_heap = (rbasic_flags(self_val) & ROBJECT_HEAP) != 0;
+    let src_heap = !robject_embedded_p(self_val);
     let len = REL_SPAWN_CACHE_LEN57;
     for i in 0..len {
         let e = &REL_SPAWN_CACHE57[i];
@@ -17602,7 +17594,7 @@ unsafe fn rel_spawn_clone_fast57(self_val: VALUE, unload_records: bool) -> (VALU
     if !special_const_p(cl)
         && rb_type_p(cl, RUBY_T_OBJECT)
         && rbasic_class(cl) == C_AR_RELATION41
-        && (rbasic_flags(cl) & ROBJECT_HEAP) == 0
+        && robject_embedded_p(cl)
         && src_n > 0
         && src_n <= 76
     {
@@ -17651,7 +17643,7 @@ unsafe fn rel_spawn_clone_fast57(self_val: VALUE, unload_records: bool) -> (VALU
                     let probe = rb_obj_alloc(C_AR_RELATION41);
                     if !special_const_p(probe)
                         && rb_type_p(probe, RUBY_T_OBJECT)
-                        && (rbasic_flags(probe) & ROBJECT_HEAP) == 0
+                        && robject_embedded_p(probe)
                     {
                         let root_sid = rubun_obj_shape_id(probe);
                         let mut buf = [QNIL; 80];
@@ -23054,12 +23046,12 @@ pub unsafe fn install() {
     // 6. Db.prepare_plain & Db.escape_int & SqliteAdapter
     let id_db = rb_intern(c"Db".as_ptr());
     let id_sq = rb_intern(c"SQLite3".as_ptr());
+    if const_ready(rb_cObject, id_db) && nil_p(M_DB32) {
+        M_DB32 = rb_const_get_at(rb_cObject, id_db);
+        rubun_gc_pin(M_DB32);
+    }
     if const_ready(rb_cObject, id_db) && const_ready(rb_cObject, id_sq) {
         let m_db = rb_const_get_at(rb_cObject, id_db);
-        if nil_p(M_DB32) {
-            M_DB32 = m_db;
-            rubun_gc_pin(M_DB32);
-        }
         let sc = rb_singleton_class(m_db);
         if nil_p(SC_DB57) {
             SC_DB57 = sc;

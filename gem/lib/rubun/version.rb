@@ -3,7 +3,20 @@
 module Rubun
   VERSION = "0.4.51"
   DEFAULT_TOOLCHAIN_REPO = "virtual360-io/rubun"
-  DEFAULT_TOOLCHAIN_TAG = "v0.4.51-ruby4.0.10"
-  DEFAULT_TOOLCHAIN_ASSET = "rubun-linux-amd64-ruby4.0.10.tar.gz"
-  DEFAULT_TOOLCHAIN_SHA256 = "db991435115e46d3e939c95e4711d4f082673b170da76aa06287cd18f99c405b"
+  TOOLCHAIN_SHA256_BY_RUBY = {
+    "4.0.10" => "db991435115e46d3e939c95e4711d4f082673b170da76aa06287cd18f99c405b"
+  }.freeze
+
+  def self.default_toolchain_for(ruby_version = RUBY_VERSION)
+    {
+      tag: "v#{VERSION}-ruby#{ruby_version}",
+      asset: "rubun-linux-amd64-ruby#{ruby_version}.tar.gz",
+      sha256: TOOLCHAIN_SHA256_BY_RUBY.fetch(ruby_version, "")
+    }
+  end
+
+  _default_toolchain = default_toolchain_for(RUBY_VERSION)
+  DEFAULT_TOOLCHAIN_TAG = _default_toolchain[:tag].freeze
+  DEFAULT_TOOLCHAIN_ASSET = _default_toolchain[:asset].freeze
+  DEFAULT_TOOLCHAIN_SHA256 = _default_toolchain[:sha256].freeze
 end

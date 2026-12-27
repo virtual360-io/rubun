@@ -204,7 +204,7 @@ pub fn discover_and_tokenize_ex(
             .into_bytes();
             let options = Options::default()
                 .filepath(&abs)
-                .version(Version::CRuby3_5)
+                .version(Version::Latest)
                 .build();
             Some(ErbSource {
                 rel_path: rel,

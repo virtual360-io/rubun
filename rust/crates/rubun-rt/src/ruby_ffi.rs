@@ -33,6 +33,8 @@ include!(concat!(env!("OUT_DIR"), "/ruby_abi.rs"));
 /* ── Portable C Shim Symbols (compiled directly against target <ruby.h>) ── */
 extern "C" {
     pub fn rubun_shim_ruby_api_version() -> c_int;
+    pub fn rubun_shim_verify_runtime_ruby_version() -> c_int;
+    pub fn rubun_shim_verify_robject_layout() -> c_int;
     pub fn rubun_shim_obj_write(owner: VALUE, slot: *mut VALUE, val: VALUE) -> VALUE;
     pub fn rubun_shim_rarray_aset(ary: VALUE, idx: c_long, val: VALUE);
     pub fn rubun_shim_robject_fields(obj: VALUE) -> *mut VALUE;
@@ -353,6 +355,15 @@ pub unsafe fn rarray_aset(a: VALUE, idx: isize, val: VALUE) {
     }
 }
 
+/* Ruby 4.1+ shape_id layout bits (self-verified at startup by rubun_shim_verify_robject_layout). */
+pub const R41_SHAPE_OFFSET_MASK: u32 = 0x0007_FFFF;
+pub const R41_SHAPE_FL_COMPLEX: u32 = 1 << 26;
+pub const R41_SHAPE_LAYOUT_ROBJECT: u32 = 0;
+pub const R41_SHAPE_LAYOUT_EXTENDED: u32 = 1 << 30;
+pub const R41_SHAPE_LAYOUT_MASK: u32 = 3 << 29;
+
+pub static mut RUBUN_ROBJECT_LAYOUT_OK: bool = !ROBJECT_USES_EXTENDED_IMEMO;
+
 #[inline(always)]
 pub unsafe fn rubun_obj_shape_id(obj: VALUE) -> u32 {
     if RBASIC_HAS_SHAPE_ID_FIELD {
@@ -363,13 +374,78 @@ pub unsafe fn rubun_obj_shape_id(obj: VALUE) -> u32 {
 }
 
 #[inline(always)]
+pub unsafe fn robject_shape_cacheable(sid: u32) -> bool {
+    if ROBJECT_USES_EXTENDED_IMEMO {
+        if !RUBUN_ROBJECT_LAYOUT_OK || sid == 0 {
+            return false;
+        }
+        if (sid & R41_SHAPE_FL_COMPLEX) != 0 || (sid & R41_SHAPE_OFFSET_MASK) == 0 {
+            return false;
+        }
+        let lay = sid & R41_SHAPE_LAYOUT_MASK;
+        lay == R41_SHAPE_LAYOUT_ROBJECT || lay == R41_SHAPE_LAYOUT_EXTENDED
+    } else {
+        sid != 0 && (sid & 0x0800_0000) == 0 && (sid & 0x001F_FFFF) != 0
+    }
+}
+
+#[inline(always)]
+pub unsafe fn robject_embedded_p(obj: VALUE) -> bool {
+    if ROBJECT_USES_EXTENDED_IMEMO {
+        RUBUN_ROBJECT_LAYOUT_OK
+            && (rubun_obj_shape_id(obj) & (R41_SHAPE_LAYOUT_MASK | R41_SHAPE_FL_COMPLEX))
+                == R41_SHAPE_LAYOUT_ROBJECT
+    } else {
+        (rbasic_flags(obj) & ROBJECT_HEAP) == 0
+    }
+}
+
+#[inline(always)]
 pub unsafe fn robject_fields(obj: VALUE) -> *mut VALUE {
     let base = obj as *mut u8;
-    if (rbasic_flags(obj) & ROBJECT_HEAP) != 0 {
+    if ROBJECT_USES_EXTENDED_IMEMO {
+        let sid = rubun_obj_shape_id(obj);
+        if (sid & R41_SHAPE_LAYOUT_MASK) == R41_SHAPE_LAYOUT_EXTENDED {
+            let fields_obj = *(base.add(OFFSETOF_ROBJECT_EXTENDED) as *const VALUE);
+            return (fields_obj as *mut u8).add(OFFSETOF_ROBJECT_EMBED_ARY) as *mut VALUE;
+        }
+        base.add(OFFSETOF_ROBJECT_EMBED_ARY) as *mut VALUE
+    } else if (rbasic_flags(obj) & ROBJECT_HEAP) != 0 {
         *(base.add(OFFSETOF_ROBJECT_HEAP_FIELDS) as *const *mut VALUE)
     } else {
         base.add(OFFSETOF_ROBJECT_EMBED_ARY) as *mut VALUE
     }
+}
+
+/// Returns `(fields_ptr, write_barrier_owner)` for a non-complex `T_OBJECT`.
+/// On Ruby 4.1+ extended objects, fields live inside `as.extended` (`T_IMEMO`), which is the
+/// GC write-barrier owner rather than `obj`.
+#[inline(always)]
+pub unsafe fn robject_fields_and_owner(obj: VALUE) -> (*mut VALUE, VALUE) {
+    let base = obj as *mut u8;
+    if ROBJECT_USES_EXTENDED_IMEMO {
+        let sid = rubun_obj_shape_id(obj);
+        if (sid & R41_SHAPE_LAYOUT_MASK) == R41_SHAPE_LAYOUT_EXTENDED {
+            let fields_obj = *(base.add(OFFSETOF_ROBJECT_EXTENDED) as *const VALUE);
+            return (
+                (fields_obj as *mut u8).add(OFFSETOF_ROBJECT_EMBED_ARY) as *mut VALUE,
+                fields_obj,
+            );
+        }
+        (base.add(OFFSETOF_ROBJECT_EMBED_ARY) as *mut VALUE, obj)
+    } else if (rbasic_flags(obj) & ROBJECT_HEAP) != 0 {
+        (*(base.add(OFFSETOF_ROBJECT_HEAP_FIELDS) as *const *mut VALUE), obj)
+    } else {
+        (base.add(OFFSETOF_ROBJECT_EMBED_ARY) as *mut VALUE, obj)
+    }
+}
+
+/// Writes `val` to field slot `slot` of a non-complex `T_OBJECT` with the exact GC write-barrier
+/// owner (safe across Ruby 4.0 and Ruby 4.1+ embedded/extended `imemo_fields` and `GC.compact`).
+#[inline(always)]
+pub unsafe fn robject_field_write(obj: VALUE, slot: isize, val: VALUE) {
+    let (fields, owner) = robject_fields_and_owner(obj);
+    rb_obj_write(owner, fields.offset(slot), val);
 }
 
 #[inline(always)]
