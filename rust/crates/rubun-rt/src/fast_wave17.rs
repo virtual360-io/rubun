@@ -1458,6 +1458,71 @@ static mut ID_ORIG_MAIN_RACK_RESP67: ID = 0;
 static mut FSTR_LOCATION_LOWER67: VALUE = QNIL;
 static mut ID_RACK_HEADER_NAME67: ID = 0;
 static mut RACK_HEADER_NAME_EP67: u64 = 0;
+static mut RACK_HEADER_NAME_OK67: bool = false;
+static mut SC_AC_W17: VALUE = QNIL;
+static mut ID_INST_METHOD_W17: ID = 0;
+static mut ID_OWNER_W17: ID = 0;
+static mut M_TC79: VALUE = QNIL;
+static mut SC_TC79: VALUE = QNIL;
+static mut C_TC_MW79: VALUE = QNIL;
+static mut IV_TC_MW_APP79: ID = 0;
+static mut ID_TC_CALL79: ID = 0;
+static mut ID_ORIG_TC_MW_CALL79: ID = 0;
+static mut TC_CALL_EP79: u64 = u64::MAX;
+static mut TC_CALL_OK79: bool = false;
+
+#[inline]
+unsafe fn c_hook_still_active_w17(
+    cls: VALUE,
+    id: ID,
+    last_ep: *mut u64,
+    cached_ok: *mut bool,
+) -> bool {
+    let ep = rubun_epoch_for_id(id);
+    if *last_ep == ep {
+        return *cached_ok;
+    }
+    if nil_p(cls) || ID_INST_METHOD_W17 == 0 {
+        *last_ep = ep;
+        *cached_ok = false;
+        return false;
+    }
+    let sym = id2sym(id);
+    let um = rb_funcallv(cls, ID_INST_METHOD_W17, 1, &sym);
+    let ok = rb_funcallv(um, ID_OWNER_W17, 0, ptr::null()) == cls
+        && nil_p(crate::patch_rt::rubun_raw_source_location(um));
+    *last_ep = ep;
+    *cached_ok = ok;
+    ok
+}
+
+#[inline]
+unsafe fn stock_ruby_or_aot_active_w17(
+    cls: VALUE,
+    id: ID,
+    suffix: &[u8],
+    last_ep: *mut u64,
+    cached_ok: *mut bool,
+) -> bool {
+    let ep = rubun_epoch_for_id(id);
+    if *last_ep == ep {
+        return *cached_ok;
+    }
+    if nil_p(cls) || ID_INST_METHOD_W17 == 0 {
+        *last_ep = ep;
+        *cached_ok = false;
+        return false;
+    }
+    let ok = crate::fast_rails::stock_method(cls, id, suffix) || {
+        let sym = id2sym(id);
+        let um = rb_funcallv(cls, ID_INST_METHOD_W17, 1, &sym);
+        rb_funcallv(um, ID_OWNER_W17, 0, ptr::null()) == cls
+            && nil_p(crate::patch_rt::rubun_raw_source_location(um))
+    };
+    *last_ep = ep;
+    *cached_ok = ok;
+    ok
+}
 static mut IV_AC_HEADERS: ID = 0;
 static mut IV_AC_STATUS: ID = 0;
 static mut IV_AC_BODY: ID = 0;
@@ -1648,7 +1713,12 @@ unsafe extern "C" fn rubun_main_rack_response67(
 ) -> VALUE {
     if exact_ary_p(answer)
         && rarray_len(answer) >= 6
-        && rubun_epoch_for_id(ID_RACK_HEADER_NAME67) == RACK_HEADER_NAME_EP67
+        && c_hook_still_active_w17(
+            SC_AC_W17,
+            ID_RACK_HEADER_NAME67,
+            ptr::addr_of_mut!(RACK_HEADER_NAME_EP67),
+            ptr::addr_of_mut!(RACK_HEADER_NAME_OK67),
+        )
     {
         let status = rarray_aref(answer, 0);
         let body = rarray_aref(answer, 1);
@@ -2835,6 +2905,23 @@ unsafe fn lookup_env_str_by_name(env: VALUE, env_key: &str) -> VALUE {
     rb_hash_lookup2(env, k, QNIL)
 }
 
+unsafe extern "C" fn rubun_tc_mw_call79(self_val: VALUE, env: VALUE) -> VALUE {
+    if !special_const_p(self_val)
+        && rbasic_class(self_val) == C_TC_MW79
+        && !nil_p(M_TC79)
+        && c_hook_still_active_w17(
+            SC_TC79,
+            ID_TC_CALL79,
+            ptr::addr_of_mut!(TC_CALL_EP79),
+            ptr::addr_of_mut!(TC_CALL_OK79),
+        )
+    {
+        let app = rb_ivar_get(self_val, IV_TC_MW_APP79);
+        return rubun_thruster_cache_call(M_TC79, app, env);
+    }
+    rb_funcallv(self_val, ID_ORIG_TC_MW_CALL79, 1, &env)
+}
+
 unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env: VALUE) -> VALUE {
     if !exact_hash_p(env) {
         let av = [app, env];
@@ -2842,7 +2929,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     }
     // 1. Check enabled? first (1 atomic/cached check; avoids env lookup when cache is disabled), then GET/HEAD.
     if !thruster_cache_enabled_fast() {
-        let resp = rb_funcallv(app, rubun_id_call, 1, &env);
+        let resp = crate::fast_rails::rubun_dispatch_mw_call(app, env);
         return set_x_cache(resp, FSTR_BYPASS);
     }
     let method_v = rb_hash_lookup2(env, FSTR_REQUEST_METHOD, QNIL);
@@ -2853,7 +2940,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         false
     };
     if !is_get_or_head {
-        let resp = rb_funcallv(app, rubun_id_call, 1, &env);
+        let resp = crate::fast_rails::rubun_dispatch_mw_call(app, env);
         return set_x_cache(resp, FSTR_BYPASS);
     }
     // Bypass WebSocket upgrade or Range requests
@@ -2861,7 +2948,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     if exact_str_p(upg) {
         let b = std::slice::from_raw_parts(rstring_ptr(upg), rstring_len(upg) as usize);
         if b.eq_ignore_ascii_case(b"websocket") {
-            let resp = rb_funcallv(app, rubun_id_call, 1, &env);
+            let resp = crate::fast_rails::rubun_dispatch_mw_call(app, env);
             return set_x_cache(resp, FSTR_BYPASS);
         }
     }
@@ -2869,7 +2956,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     if exact_str_p(conn) {
         let b = std::slice::from_raw_parts(rstring_ptr(conn), rstring_len(conn) as usize);
         if b == b"Upgrade" {
-            let resp = rb_funcallv(app, rubun_id_call, 1, &env);
+            let resp = crate::fast_rails::rubun_dispatch_mw_call(app, env);
             return set_x_cache(resp, FSTR_BYPASS);
         }
     }
@@ -3674,9 +3761,13 @@ unsafe extern "C" fn rubun_me_encrypt(
 static mut M_AT_W17: VALUE = QNIL;
 static mut SC_AT_W17: VALUE = QNIL;
 static mut AT_MASKED_FOR_EP57: u64 = u64::MAX;
+static mut AT_MASKED_FOR_OK57: bool = false;
 static mut AT_MASKED_EP57: u64 = u64::MAX;
+static mut AT_MASKED_OK57: bool = false;
 static mut AT_SECRET_BYTES_EP57: u64 = u64::MAX;
+static mut AT_SECRET_BYTES_OK57: bool = false;
 static mut AT_ACTION_PATH_EP57: u64 = u64::MAX;
+static mut AT_ACTION_PATH_OK57: bool = false;
 static mut ID_AT_MASKED57: ID = 0;
 static mut ID_AT_MASKED_FOR57: ID = 0;
 
@@ -3722,7 +3813,13 @@ unsafe fn at_secret_bytes_32_fast57(self_val: VALUE, raw_b64: VALUE) -> Option<[
     let blen = rstring_len(raw_b64) as usize;
     let sb_stock = !nil_p(SC_AT_W17)
         && AT_SECRET_BYTES_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_AT_SECRET_BYTES) == AT_SECRET_BYTES_EP57;
+        && stock_ruby_or_aot_active_w17(
+            SC_AT_W17,
+            ID_AT_SECRET_BYTES,
+            b"authenticity_token.rb",
+            ptr::addr_of_mut!(AT_SECRET_BYTES_EP57),
+            ptr::addr_of_mut!(AT_SECRET_BYTES_OK57),
+        );
     if sb_stock && blen > 0 && blen <= 64 {
         let b = std::slice::from_raw_parts(rstring_ptr(raw_b64), blen);
         let hit = TL_CSRF_SECRET.with(|cell| {
@@ -3760,7 +3857,13 @@ unsafe fn at_secret_bytes_32_fast57(self_val: VALUE, raw_b64: VALUE) -> Option<[
 unsafe fn at_action_path_slice_fast57<'a>(action_bytes: &'a [u8]) -> Option<&'a [u8]> {
     if nil_p(SC_AT_W17)
         || AT_ACTION_PATH_EP57 == u64::MAX
-        || rubun_epoch_for_id(ID_AT_ACTION_PATH) != AT_ACTION_PATH_EP57
+        || !stock_ruby_or_aot_active_w17(
+            SC_AT_W17,
+            ID_AT_ACTION_PATH,
+            b"authenticity_token.rb",
+            ptr::addr_of_mut!(AT_ACTION_PATH_EP57),
+            ptr::addr_of_mut!(AT_ACTION_PATH_OK57),
+        )
     {
         return None;
     }
@@ -3868,7 +3971,12 @@ unsafe extern "C" fn rubun_at_masked_for(self_val: VALUE, action_v: VALUE, metho
 pub(crate) unsafe fn rubun_at_masked_for_direct57(action_v: VALUE, method_v: VALUE) -> Option<VALUE> {
     if !nil_p(M_AT_W17)
         && AT_MASKED_FOR_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_AT_MASKED_FOR57) == AT_MASKED_FOR_EP57
+        && c_hook_still_active_w17(
+            SC_AT_W17,
+            ID_AT_MASKED_FOR57,
+            ptr::addr_of_mut!(AT_MASKED_FOR_EP57),
+            ptr::addr_of_mut!(AT_MASKED_FOR_OK57),
+        )
     {
         return Some(rubun_at_masked_for(M_AT_W17, action_v, method_v));
     }
@@ -3879,6 +3987,7 @@ pub(crate) unsafe fn rubun_at_masked_for_direct57(action_v: VALUE, method_v: VAL
 pub(crate) unsafe fn refresh_at_action_path_epoch57() {
     if AT_ACTION_PATH_EP57 != u64::MAX && ID_AT_ACTION_PATH != 0 {
         AT_ACTION_PATH_EP57 = rubun_epoch_for_id(ID_AT_ACTION_PATH);
+        AT_ACTION_PATH_OK57 = true;
     }
 }
 
@@ -3886,7 +3995,12 @@ pub(crate) unsafe fn refresh_at_action_path_epoch57() {
 pub(crate) unsafe fn rubun_at_masked_direct57() -> Option<VALUE> {
     if !nil_p(M_AT_W17)
         && AT_MASKED_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_AT_MASKED57) == AT_MASKED_EP57
+        && c_hook_still_active_w17(
+            SC_AT_W17,
+            ID_AT_MASKED57,
+            ptr::addr_of_mut!(AT_MASKED_EP57),
+            ptr::addr_of_mut!(AT_MASKED_OK57),
+        )
     {
         return Some(rubun_at_masked(M_AT_W17));
     }
@@ -4238,11 +4352,20 @@ pub unsafe fn install() {
         }
     }
 
+    if ID_INST_METHOD_W17 == 0 {
+        ID_INST_METHOD_W17 = rb_intern(c"instance_method".as_ptr());
+        ID_OWNER_W17 = rb_intern(c"owner".as_ptr());
+    }
+
     // 3c & 5. ActionController::Base, HeaderStore, JsonRender, rack_header_name
     let id_ac = rb_intern(c"ActionController".as_ptr());
     if const_ready(rb_cObject, id_ac) {
         let m_ac = rb_const_get_at(rb_cObject, id_ac);
         let sc_ac = rb_singleton_class(m_ac);
+        if nil_p(SC_AC_W17) {
+            SC_AC_W17 = sc_ac;
+            rubun_gc_pin(SC_AC_W17);
+        }
         let id_rhn = rb_intern(c"rack_header_name".as_ptr());
         ID_RACK_HEADER_NAME67 = id_rhn;
         ID_ORIG_RACK_HEADER_NAME = rb_intern(c"_rubun_orig_rack_header_name".as_ptr());
@@ -4251,6 +4374,7 @@ pub unsafe fn install() {
             rb_define_singleton_method(m_ac, c"rack_header_name".as_ptr(), rubun_rack_header_name as *const c_void, 1);
             rubun_rt_protect_method(sc_ac, id_rhn);
             RACK_HEADER_NAME_EP67 = rubun_epoch_for_id(id_rhn);
+            RACK_HEADER_NAME_OK67 = true;
         }
 
         let id_jr = rb_intern(c"JsonRender".as_ptr());
@@ -4415,9 +4539,11 @@ pub unsafe fn install() {
             };
             if at_method_from_auth_rb(ID_AT_SECRET_BYTES) {
                 AT_SECRET_BYTES_EP57 = rubun_epoch_for_id(ID_AT_SECRET_BYTES);
+                AT_SECRET_BYTES_OK57 = true;
             }
             if at_method_from_auth_rb(ID_AT_ACTION_PATH) {
                 AT_ACTION_PATH_EP57 = rubun_epoch_for_id(ID_AT_ACTION_PATH);
+                AT_ACTION_PATH_OK57 = true;
             }
             if nil_p(UM_ORIG_AT_MASKED)
                 && rb_method_boundp(sc_at, id_m, 0) != 0
@@ -4430,6 +4556,7 @@ pub unsafe fn install() {
                     rb_define_singleton_method(m_at, c"masked".as_ptr(), rubun_at_masked as *const c_void, 0);
                     rubun_rt_protect_method(sc_at, id_m);
                     AT_MASKED_EP57 = rubun_epoch_for_id(id_m);
+                    AT_MASKED_OK57 = true;
                 }
             }
             if nil_p(UM_ORIG_AT_MASKED_FOR)
@@ -4443,6 +4570,7 @@ pub unsafe fn install() {
                     rb_define_singleton_method(m_at, c"masked_for".as_ptr(), rubun_at_masked_for as *const c_void, 2);
                     rubun_rt_protect_method(sc_at, id_mf);
                     AT_MASKED_FOR_EP57 = rubun_epoch_for_id(id_mf);
+                    AT_MASKED_FOR_OK57 = true;
                 }
             }
         }
@@ -4648,7 +4776,7 @@ pub unsafe fn install() {
         }
     }
 
-    // 7b. ThrusterCache.call
+    // 7b. ThrusterCache.call & ThrusterCache::Middleware#call
     let id_tc = rb_intern(c"ThrusterCache".as_ptr());
     if const_ready(rb_cObject, id_tc) {
         let m_tc = rb_const_get_at(rb_cObject, id_tc);
@@ -4664,6 +4792,32 @@ pub unsafe fn install() {
             rubun_alias_once(sc, ID_ORIG_TC_CALL, id_call);
             rb_define_singleton_method(m_tc, c"call".as_ptr(), rubun_thruster_cache_call as *const c_void, 2);
             rubun_rt_protect_method(sc, id_call);
+            M_TC79 = m_tc;
+            SC_TC79 = sc;
+            rubun_gc_pin(M_TC79);
+            rubun_gc_pin(SC_TC79);
+            ID_TC_CALL79 = id_call;
+            TC_CALL_EP79 = rubun_epoch_for_id(id_call);
+            TC_CALL_OK79 = true;
+        }
+        let id_mw = rb_intern(c"Middleware".as_ptr());
+        if !fast_skipped("w79_tc_mw")
+            && !nil_p(M_TC79)
+            && nil_p(C_TC_MW79)
+            && const_ready(m_tc, id_mw)
+        {
+            let c_mw = rb_const_get_at(m_tc, id_mw);
+            if rb_type_p(c_mw, RUBY_T_CLASS)
+                && crate::fast_rails::stock_method(c_mw, id_call, b"thruster_cache.rb")
+            {
+                C_TC_MW79 = c_mw;
+                rubun_gc_pin(C_TC_MW79);
+                IV_TC_MW_APP79 = rb_intern(c"@app".as_ptr());
+                ID_ORIG_TC_MW_CALL79 = rb_intern(c"_rubun_orig_tc_mw_call79".as_ptr());
+                rubun_alias_once(c_mw, ID_ORIG_TC_MW_CALL79, id_call);
+                rb_define_method(c_mw, c"call".as_ptr(), rubun_tc_mw_call79 as *const c_void, 1);
+                rubun_rt_protect_method(c_mw, id_call);
+            }
         }
     }
 
