@@ -2637,13 +2637,15 @@ unsafe extern "C" fn rubun_gzip_cache_call(self_val: VALUE, app: VALUE, env: VAL
     rb_funcallv(self_val, ID_ORIG_GZIP_CALL, 2, av.as_ptr())
 }
 
-// Native concurrent HTTP public cache for ThrusterCache.call (pure Rust Arc bytes — zero immortal GC pins, zero per-hit clones!)
+// Native concurrent HTTP public cache for ThrusterCache.call.
+// Wave 75: Bounded GC-rooted Ruby Array slot pool (TC_RB_POOL, pinned ONCE at boot —
+// zero per-entry immortal GC pins, 100% GC.compact safe, zero locks across Ruby allocs,
+// and 1 rb_hash_dup + zero body memcpy on normal GET hits!).
 struct CachedHttpItem {
     status: i64,
-    headers: Arc<[(Box<[u8]>, Box<[u8]>)]>, // normalized lowercase header pairs (no set-cookie, no x-cache)
+    headers: Arc<[(Box<[u8]>, Box<[u8]>)]>, // normalized lowercase header pairs (used on cold 304)
     etag: Option<Box<str>>,
-    body: Arc<[u8]>,
-    body_enc_idx: c_int,
+    rb_slot: u32, // TC_RB_POOL[2*rb_slot] = frozen hdrs Hash (incl. x-cache=hit), [2*rb_slot+1] = frozen body String or QNIL
     variant: Box<[(Box<str>, Box<[u8]>, bool)]>, // (Rack HTTP_* env key name, expected value bytes, is_accept_encoding)
     expires_at: f64,
     size: usize,
@@ -2651,12 +2653,46 @@ struct CachedHttpItem {
 
 struct NativeHttpCache {
     entries: HashMap<Box<[u8]>, CachedHttpItem>,
+    free_slots: Vec<u32>,
+    next_slot: u32,
     total_size: usize,
     max_bytes: usize,
 }
 
 static NATIVE_HTTP_CACHE: RwLock<Option<NativeHttpCache>> = RwLock::new(None);
 static NATIVE_HTTP_CACHE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static mut TC_RB_POOL: VALUE = QNIL;
+
+#[inline]
+unsafe fn tc_ensure_rb_pool() {
+    if nil_p(TC_RB_POOL) {
+        TC_RB_POOL = rb_ary_new();
+        rubun_gc_pin(TC_RB_POOL);
+    }
+}
+
+#[inline]
+unsafe fn tc_rb_pool_read(slot: u32) -> (VALUE, VALUE) {
+    if !nil_p(TC_RB_POOL) && exact_ary_p(TC_RB_POOL) {
+        let base = (slot as isize) * 2;
+        if base + 1 < rarray_len(TC_RB_POOL) {
+            return (rarray_aref(TC_RB_POOL, base), rarray_aref(TC_RB_POOL, base + 1));
+        }
+    }
+    (QNIL, QNIL)
+}
+
+#[inline]
+unsafe fn tc_rb_pool_clear_slots(slots: &[u32]) {
+    if slots.is_empty() || nil_p(TC_RB_POOL) {
+        return;
+    }
+    for &s in slots {
+        let base = (s as c_long) * 2;
+        rb_ary_store(TC_RB_POOL, base, QNIL);
+        rb_ary_store(TC_RB_POOL, base + 1, QNIL);
+    }
+}
 
 #[inline]
 unsafe fn thruster_cache_enabled_fast() -> bool {
@@ -2875,7 +2911,11 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         };
 
         let mut expired_key: Option<Box<[u8]>> = None;
-        let hit_data: Option<(i64, Arc<[(Box<[u8]>, Box<[u8]>)]>, Arc<[u8]>, c_int, bool)> = {
+        enum TcHit75 {
+            Normal(i64, VALUE, VALUE),
+            NotModified(Arc<[(Box<[u8]>, Box<[u8]>)]>),
+        }
+        let hit_data: Option<TcHit75> = {
             let guard = NATIVE_HTTP_CACHE.read().unwrap();
             if let Some(cache) = guard.as_ref() {
                 if let Some(item) = cache.entries.get(base_key.as_slice()) {
@@ -2905,7 +2945,16 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
                                 (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
                                 _ => false,
                             };
-                            Some((item.status, Arc::clone(&item.headers), Arc::clone(&item.body), item.body_enc_idx, is_304))
+                            if is_304 {
+                                Some(TcHit75::NotModified(Arc::clone(&item.headers)))
+                            } else {
+                                let (hdr_tpl, body_s) = tc_rb_pool_read(item.rb_slot);
+                                if exact_hash_p(hdr_tpl) {
+                                    Some(TcHit75::Normal(item.status, hdr_tpl, body_s))
+                                } else {
+                                    None
+                                }
+                            }
                         } else {
                             let mut vkey = TcKeyBuf73::new();
                             vkey.push_slice(base_key.as_slice());
@@ -2928,7 +2977,16 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
                                         (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
                                         _ => false,
                                     };
-                                    Some((vitem.status, Arc::clone(&vitem.headers), Arc::clone(&vitem.body), vitem.body_enc_idx, is_304))
+                                    if is_304 {
+                                        Some(TcHit75::NotModified(Arc::clone(&vitem.headers)))
+                                    } else {
+                                        let (hdr_tpl, body_s) = tc_rb_pool_read(vitem.rb_slot);
+                                        if exact_hash_p(hdr_tpl) {
+                                            Some(TcHit75::Normal(vitem.status, hdr_tpl, body_s))
+                                        } else {
+                                            None
+                                        }
+                                    }
                                 } else {
                                     expired_key = Some(vkey.to_boxed());
                                     None
@@ -2947,41 +3005,56 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         };
 
         if let Some(ek) = expired_key {
-            let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
-            if let Some(cache) = guard.as_mut() {
-                if let Some(old) = cache.entries.remove(ek.as_ref()) {
-                    cache.total_size = cache.total_size.saturating_sub(old.size);
+            let mut freed_slot: Option<u32> = None;
+            {
+                let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+                if let Some(cache) = guard.as_mut() {
+                    if let Some(old) = cache.entries.remove(ek.as_ref()) {
+                        cache.total_size = cache.total_size.saturating_sub(old.size);
+                        freed_slot = Some(old.rb_slot);
+                    }
+                    if cache.entries.is_empty() {
+                        NATIVE_HTTP_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
+                    }
                 }
-                if cache.entries.is_empty() {
-                    NATIVE_HTTP_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
+            }
+            if let Some(fs) = freed_slot {
+                tc_rb_pool_clear_slots(&[fs]);
+                let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+                if let Some(cache) = guard.as_mut() {
+                    cache.free_slots.push(fs);
                 }
             }
         }
 
-        if let Some((status, hdr_pairs, body_bytes, body_enc_idx, is_304)) = hit_data {
-            let mut out_status = status;
-            let out_hdrs = rb_hash_new_capa((hdr_pairs.len() + 1) as c_long);
-            for (k, v) in hdr_pairs.iter() {
-                if is_304 && (k.as_ref() == b"content-type" || k.as_ref() == b"content-length") {
-                    continue;
+        if let Some(hit) = hit_data {
+            match hit {
+                TcHit75::Normal(status, hdr_tpl, body_s) => {
+                    let out_hdrs = rb_hash_dup(hdr_tpl);
+                    let out_body = if is_head || nil_p(body_s) {
+                        rb_ary_new()
+                    } else {
+                        rb_ary_new_from_values(1, &body_s)
+                    };
+                    let elts = [long2fix(status), out_hdrs, out_body];
+                    return rb_ary_new_from_values(3, elts.as_ptr());
                 }
-                let ks = tc_cached_hdr_key_val73(k.as_ref());
-                let vs = tc_cached_hdr_val74(v.as_ref());
-                rb_hash_aset(out_hdrs, ks, vs);
+                TcHit75::NotModified(hdr_pairs) => {
+                    let out_hdrs = rb_hash_new_capa((hdr_pairs.len() + 1) as c_long);
+                    for (k, v) in hdr_pairs.iter() {
+                        if k.as_ref() == b"content-type" || k.as_ref() == b"content-length" {
+                            continue;
+                        }
+                        let ks = tc_cached_hdr_key_val73(k.as_ref());
+                        let vs = tc_cached_hdr_val74(v.as_ref());
+                        rb_hash_aset(out_hdrs, ks, vs);
+                    }
+                    rb_hash_aset(out_hdrs, FSTR_X_CACHE, FSTR_HIT);
+                    let out_body = rb_ary_new();
+                    let elts = [long2fix(304), out_hdrs, out_body];
+                    return rb_ary_new_from_values(3, elts.as_ptr());
+                }
             }
-            rb_hash_aset(out_hdrs, FSTR_X_CACHE, FSTR_HIT);
-            let out_body = if is_304 || is_head || body_bytes.is_empty() {
-                if is_304 {
-                    out_status = 304;
-                }
-                rb_ary_new()
-            } else {
-                let enc = rb_enc_from_index(body_enc_idx);
-                let bs = rb_enc_str_new(body_bytes.as_ptr() as *const c_char, body_bytes.len() as c_long, enc);
-                rb_ary_new_from_values(1, &bs)
-            };
-            let elts = [long2fix(out_status), out_hdrs, out_body];
-            return rb_ary_new_from_values(3, elts.as_ptr());
         }
     }
 
@@ -3083,18 +3156,34 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     }
     let variant: Box<[(Box<str>, Box<[u8]>, bool)]> = variant_vec.into_boxed_slice();
 
-    // Re-read chunk bytes into owned Arc<[u8]> (zero immortal GC pinning, zero per-hit memcpy!)
-    let body_bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(rstring_ptr(chunk), blen));
+    // Wave 75: Build isolated frozen Ruby body & frozen hit-header template outside any lock!
+    tc_ensure_rb_pool();
     let body_enc_idx = string_encoding_index(chunk);
+    let cached_body_str = if blen == 0 {
+        QNIL
+    } else {
+        let enc = rb_enc_from_index(body_enc_idx);
+        let bs = rb_enc_str_new(rstring_ptr(chunk) as *const c_char, blen as c_long, enc);
+        rb_obj_freeze(bs);
+        bs
+    };
 
-    // Build response headers for THIS miss with "x-cache" => "miss"
+    // Build response headers for THIS miss ("x-cache" => "miss") and frozen hit template ("x-cache" => "hit")
     let resp_hdrs = rb_hash_new_capa((cctx.pairs.len() + 1) as c_long);
+    let hit_hdrs_tpl = rb_hash_new_capa((cctx.pairs.len() + 1) as c_long);
     for (k, v) in &cctx.pairs {
         let ks = tc_cached_hdr_key_val73(k.as_slice());
-        let vs = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
-        rb_hash_aset(resp_hdrs, ks, vs);
+        let vs_miss = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
+        let vs_hit = tc_cached_hdr_val74(v.as_slice());
+        if !obj_frozen(vs_hit) {
+            rb_obj_freeze(vs_hit);
+        }
+        rb_hash_aset(resp_hdrs, ks, vs_miss);
+        rb_hash_aset(hit_hdrs_tpl, ks, vs_hit);
     }
     rb_hash_aset(resp_hdrs, FSTR_X_CACHE, FSTR_MISS);
+    rb_hash_aset(hit_hdrs_tpl, FSTR_X_CACHE, FSTR_HIT);
+    rb_obj_freeze(hit_hdrs_tpl);
 
     let cached_headers: Arc<[(Box<[u8]>, Box<[u8]>)]> = cctx
         .pairs
@@ -3103,15 +3192,45 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         .collect::<Vec<_>>()
         .into();
 
+    // Step A (write lock): reserve a free slot in TC_RB_POOL
+    let slot: u32 = {
+        let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+        let cache = guard.get_or_insert_with(|| NativeHttpCache {
+            entries: HashMap::new(),
+            free_slots: Vec::new(),
+            next_slot: 0,
+            total_size: 0,
+            max_bytes: 64 << 20,
+        });
+        if let Some(s) = cache.free_slots.pop() {
+            s
+        } else {
+            let s = cache.next_slot;
+            cache.next_slot = cache.next_slot.wrapping_add(1);
+            s
+        }
+    };
+
+    // Step B (NO lock held): publish frozen Ruby values into reserved TC_RB_POOL slot
+    rb_ary_store(TC_RB_POOL, (slot as c_long) * 2, hit_hdrs_tpl);
+    rb_ary_store(TC_RB_POOL, (slot as c_long) * 2 + 1, cached_body_str);
+
+    // Step C (write lock): insert cache item and collect any evicted/overwritten slots
+    let mut evicted_slots: Vec<u32> = Vec::new();
     {
         let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
         let cache = guard.get_or_insert_with(|| NativeHttpCache {
             entries: HashMap::new(),
+            free_slots: Vec::new(),
+            next_slot: 0,
             total_size: 0,
             max_bytes: 64 << 20,
         });
         if cache.total_size + cctx.size_acc > cache.max_bytes {
-            cache.entries.clear();
+            evicted_slots.reserve(cache.entries.len());
+            for (_, old_item) in cache.entries.drain() {
+                evicted_slots.push(old_item.rb_slot);
+            }
             cache.total_size = 0;
         }
         let store_key: Box<[u8]> = if let Some(existing) = cache.entries.get(base_key.as_slice()) {
@@ -3130,6 +3249,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         };
         if let Some(old) = cache.entries.remove(store_key.as_ref()) {
             cache.total_size = cache.total_size.saturating_sub(old.size);
+            evicted_slots.push(old.rb_slot);
         }
         cache.total_size += cctx.size_acc;
         cache.entries.insert(
@@ -3138,14 +3258,22 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
                 status,
                 headers: cached_headers,
                 etag: cctx.etag.map(|s| s.into_boxed_str()),
-                body: body_bytes,
-                body_enc_idx,
+                rb_slot: slot,
                 variant,
                 expires_at: now + (lifetime as f64),
                 size: cctx.size_acc,
             },
         );
         NATIVE_HTTP_CACHE_NONEMPTY.store(true, Ordering::Relaxed);
+    }
+
+    // Step D (NO lock held): nil out evicted TC_RB_POOL slots so CRuby GC reclaims them immediately, then recycle slots
+    if !evicted_slots.is_empty() {
+        tc_rb_pool_clear_slots(&evicted_slots);
+        let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+        if let Some(cache) = guard.as_mut() {
+            cache.free_slots.extend_from_slice(&evicted_slots);
+        }
     }
 
     let out_elts = [st_v, resp_hdrs, body_v];

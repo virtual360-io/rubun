@@ -393,6 +393,30 @@ VALUE rubun_shim_qualified_constant(VALUE namespace, ID id, int *defined) {
     return rb_ary_entry(pair, 1);
 }
 
+__attribute__((cold, noinline))
+static VALUE rubun_make_constant_defined_checker(ID id) {
+    VALUE name = rb_id2str(id);
+    VALUE code = rb_sprintf("->(owner) { defined?(owner::%"PRIsVALUE") }", name);
+    VALUE top = rb_const_get_at(rb_cObject, rb_intern("TOPLEVEL_BINDING"));
+    return rb_funcallv(top, rb_intern("eval"), 1, &code);
+}
+
+int rubun_shim_qualified_defined(VALUE namespace, ID id) {
+    static VALUE checkers = Qnil;
+    if (NIL_P(checkers)) {
+        rb_global_variable(&checkers);
+        checkers = rb_hash_new();
+    }
+    VALUE key = ID2SYM(id);
+    VALUE checker = rb_hash_lookup2(checkers, key, Qundef);
+    if (checker == Qundef) {
+        checker = rubun_make_constant_defined_checker(id);
+        rb_hash_aset(checkers, key, checker);
+    }
+    VALUE res = rb_proc_call_with_block(checker, 1, &namespace, Qnil);
+    return RTEST(res) ? 1 : 0;
+}
+
 /* File.stat includes birth time on statx-enabled Ruby builds. Use the same
  * result representation and leave unsupported filesystems to the original. */
 VALUE rubun_shim_file_stat_if_exists(VALUE path) {

@@ -732,6 +732,20 @@ File.write(FIXTURE_RB, <<~'RUBY')
       h = obj.to_h
       [a, h]
     end
+
+    def self.w75_defined_checks
+      [
+        defined?(W75Mod::Sub::PUB),
+        defined?(::W75Mod::Sub::PUB),
+        defined?(W75Mod::Sub::PRIV),
+        defined?(W75Mod::Sub::DYN),
+        defined?(W75Mod::AutoSub),
+        defined?(W75Mod::AutoSub::Deep),
+        defined?(W75Mod::NON_MOD::Deep),
+        defined?(W75Mod::Sub::W75_TOP_ONLY),
+        defined?(W75Child::INH),
+      ]
+    end
   end
 RUBY
 
@@ -1103,6 +1117,58 @@ assert_eq("SAMEORIGIN", th2[1]["x-frame-options"], "W74 ThrusterCache x-frame-op
 assert_eq("nosniff", th2[1]["x-content-type-options"], "W74 ThrusterCache x-content-type-options parity")
 assert_eq("Accept-Encoding", th2[1]["vary"], "W74 ThrusterCache vary parity")
 assert_eq(["<h1>ok</h1>"], th2[2], "W74 ThrusterCache body parity")
+
+# 21. Wave 75: Native epoch-cached defined?(A::B::C) parity & dynamic constant invalidation
+W75_TOP_ONLY = 123
+module W75Mod
+  NON_MOD = 42
+  autoload :AutoSub, "/nonexistent_w75_autoload_must_never_load.rb"
+  module Sub
+    PUB = 1
+    PRIV = 2
+    private_constant :PRIV
+  end
+end
+class W75Parent
+  INH = 7
+end
+class W75Child < W75Parent
+end
+
+assert_eq(["constant", "constant", nil, nil, "constant", nil, nil, nil, "constant"], SecAot.w75_defined_checks, "W75 initial defined?(A::B::C) parity (cold)")
+assert_eq(["constant", "constant", nil, nil, "constant", nil, nil, nil, "constant"], SecAot.w75_defined_checks, "W75 cached defined?(A::B::C) parity (warm)")
+W75Mod::Sub.send(:public_constant, :PRIV)
+W75Mod::Sub.const_set(:DYN, 99)
+assert_eq(["constant", "constant", "constant", "constant", "constant", nil, nil, nil, "constant"], SecAot.w75_defined_checks, "W75 public_constant + const_set invalidates defined? cache")
+W75Mod::Sub.send(:private_constant, :PRIV)
+W75Mod::Sub.send(:remove_const, :DYN)
+assert_eq(["constant", "constant", nil, nil, "constant", nil, nil, nil, "constant"], SecAot.w75_defined_checks, "W75 private_constant + remove_const invalidates defined? cache")
+
+# 22. Wave 75: ThrusterCache TC_RB_POOL mutation isolation, HEAD, 304 & GC.compact
+th2[1]["x-mutated"] = "evil"
+th2[2] << "injected"
+GC.compact
+th3 = ThrusterCache.call(tc_hdr_app, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/w74_hdrs", "QUERY_STRING" => "", "HTTP_HOST" => "h.test" })
+assert_eq(nil, th3[1]["x-mutated"], "W75 ThrusterCache hit header Hash is mutation-isolated from previous caller")
+assert_eq(["<h1>ok</h1>"], th3[2], "W75 ThrusterCache hit body Array is mutation-isolated from previous caller")
+assert_true(th3[2][0].frozen?, "W75 ThrusterCache cached body string is frozen")
+th_head_miss = ThrusterCache.call(tc_hdr_app, { "REQUEST_METHOD" => "HEAD", "PATH_INFO" => "/w74_hdrs", "QUERY_STRING" => "", "HTTP_HOST" => "h.test" })
+th_head = ThrusterCache.call(tc_hdr_app, { "REQUEST_METHOD" => "HEAD", "PATH_INFO" => "/w74_hdrs", "QUERY_STRING" => "", "HTTP_HOST" => "h.test" })
+assert_eq(200, th_head_miss[0], "W75 ThrusterCache HEAD miss status")
+assert_eq(200, th_head[0], "W75 ThrusterCache HEAD hit status")
+assert_eq("hit", th_head[1]["x-cache"], "W75 ThrusterCache HEAD x-cache=hit")
+assert_eq([], th_head[2], "W75 ThrusterCache HEAD hit empty body")
+tc_etag_app = ->(_env) do
+  [200, { "content-type" => "text/html; charset=utf-8", "content-length" => "11", "cache-control" => "public, max-age=60", "etag" => '"w75-v1"' }, ["<h1>ok</h1>"]]
+end
+ThrusterCache.call(tc_etag_app, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/w75_etag", "QUERY_STRING" => "", "HTTP_HOST" => "h.test" })
+GC.compact
+th304 = ThrusterCache.call(tc_etag_app, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/w75_etag", "QUERY_STRING" => "", "HTTP_HOST" => "h.test", "HTTP_IF_NONE_MATCH" => '"w75-v1"' })
+assert_eq(304, th304[0], "W75 ThrusterCache 304 status")
+assert_eq("hit", th304[1]["x-cache"], "W75 ThrusterCache 304 x-cache=hit")
+assert_eq(nil, th304[1]["content-type"], "W75 ThrusterCache 304 strips content-type")
+assert_eq(nil, th304[1]["content-length"], "W75 ThrusterCache 304 strips content-length")
+assert_eq([], th304[2], "W75 ThrusterCache 304 empty body")
 
 puts ""
 puts "Security & Thread-Safety Suite: #{$passed} passed, #{$failed} failed"
