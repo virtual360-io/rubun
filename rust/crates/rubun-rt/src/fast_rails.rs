@@ -5154,6 +5154,7 @@ end
     install_hwia_update();
     install_hash_deep_merge();
     install_single_column_find_by();
+    install_fast_check_param_encoding();
     crate::fast_schema::install();
     crate::fast_attributes::install();
     crate::fast_inflector::install();
@@ -5180,6 +5181,7 @@ pub unsafe fn rubun_install_late_fast_rails() {
     install_hwia_update();
     install_hash_deep_merge();
     install_single_column_find_by();
+    install_fast_check_param_encoding();
     crate::fast_schema::install();
     crate::fast_attributes::install();
     crate::fast_inflector::install();
@@ -8926,4 +8928,118 @@ unsafe fn install_single_column_find_by() {
         -1,
     );
     rubun_installing = prev;
+}
+
+/* ============================================================================
+ * ActionDispatch::Request::Utils.check_param_encoding C fastpath
+ *
+ * Pure zero-alloc coderange traversal over Hash/HWIA/Array/String params;
+ * delegates invalid encodings, unknown types, or deep trees to stock Ruby.
+ * ============================================================================ */
+
+static mut C_HWIA_CPE: VALUE = QNIL;
+static mut ID_ORIG_CHECK_PARAM_ENC: ID = 0;
+
+struct CheckEncCtx {
+    depth: u32,
+    ok: bool,
+}
+
+unsafe extern "C" fn check_param_enc_hash_cb(_k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    let ctx = &mut *(arg as *mut CheckEncCtx);
+    if !check_param_encoding_ok(v, ctx.depth + 1) {
+        ctx.ok = false;
+        return ST_STOP;
+    }
+    ST_CONTINUE
+}
+
+unsafe fn check_param_encoding_ok(val: VALUE, depth: u32) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if exact_str_p(val) {
+        let cr = rb_enc_coderange(val);
+        if cr == RUBY_ENC_CODERANGE_7BIT || cr == RUBY_ENC_CODERANGE_VALID {
+            return true;
+        }
+        if cr == RUBY_ENC_CODERANGE_BROKEN {
+            return false;
+        }
+        return (rb_enc_str_coderange(val) as usize) != RUBY_ENC_CODERANGE_BROKEN;
+    }
+    if exact_ary_p(val) {
+        let n = rarray_len(val);
+        for i in 0..n {
+            if !check_param_encoding_ok(rarray_aref(val, i), depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if exact_hash_p(val)
+        || (!nil_p(C_HWIA_CPE) && !special_const_p(val) && rbasic_class(val) == C_HWIA_CPE)
+    {
+        let mut ctx = CheckEncCtx { depth, ok: true };
+        rb_hash_foreach(
+            val,
+            check_param_enc_hash_cb,
+            &mut ctx as *mut CheckEncCtx as VALUE,
+        );
+        return ctx.ok;
+    }
+    if special_const_p(val) || rb_float_type_p(val) || rb_type_p(val, RUBY_T_BIGNUM) {
+        return true;
+    }
+    false
+}
+
+unsafe extern "C" fn rubun_check_param_encoding(self_val: VALUE, params: VALUE) -> VALUE {
+    if check_param_encoding_ok(params, 0) {
+        if exact_ary_p(params)
+            || exact_hash_p(params)
+            || (!nil_p(C_HWIA_CPE) && !special_const_p(params) && rbasic_class(params) == C_HWIA_CPE)
+        {
+            return params;
+        }
+        return QNIL;
+    }
+    rb_funcallv(self_val, ID_ORIG_CHECK_PARAM_ENC, 1, &params)
+}
+
+#[cold]
+unsafe fn install_fast_check_param_encoding() {
+    if fast_skipped("w76_check_param_enc") || ID_ORIG_CHECK_PARAM_ENC != 0 {
+        return;
+    }
+    if nil_p(C_HWIA_CPE) {
+        let owner = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::HashWithIndifferentAccess".as_ptr(),
+        );
+        if !nil_p(owner) && rb_type_p(owner, RUBY_T_CLASS) {
+            C_HWIA_CPE = owner;
+            rubun_pin_static(ptr::addr_of_mut!(C_HWIA_CPE));
+        }
+    }
+    let m_utils = crate::patch_rt::rubun_lookup_const_path(
+        c"ActionDispatch::Request::Utils".as_ptr(),
+    );
+    if !nil_p(m_utils) && (rb_type_p(m_utils, RUBY_T_CLASS) || rb_type_p(m_utils, RUBY_T_MODULE)) {
+        let sc = rb_singleton_class(m_utils);
+        let mid = rb_intern(c"check_param_encoding".as_ptr());
+        if stock_method(sc, mid, b"/action_dispatch/request/utils.rb") {
+            let prev = rubun_installing;
+            rubun_installing = 1;
+            ID_ORIG_CHECK_PARAM_ENC = rb_intern(c"_rubun_orig_check_param_encoding".as_ptr());
+            rubun_alias_once(sc, ID_ORIG_CHECK_PARAM_ENC, mid);
+            rb_define_singleton_method(
+                m_utils,
+                c"check_param_encoding".as_ptr(),
+                rubun_check_param_encoding as *const c_void,
+                1,
+            );
+            rubun_rt_protect_method(sc, mid);
+            rubun_installing = prev;
+        }
+    }
 }
