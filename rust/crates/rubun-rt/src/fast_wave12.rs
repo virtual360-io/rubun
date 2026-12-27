@@ -562,7 +562,6 @@ unsafe extern "C" fn rubun_ad_static_call(self_val: VALUE, env: VALUE) -> VALUE 
             if rtest(found) {
                 return found;
             }
-            rb_thread_check_ints();
             let app = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_app), self_val, id_ivar_mw_app);
             return rubun_dispatch_mw_call(app, env);
         }

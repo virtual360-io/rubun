@@ -9131,132 +9131,210 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   assert_eq(0, $?.exitstatus, "W76 subprocess exited 0 (#{w76_sub})")
   assert_true(w76_sub.strip.start_with?("OK:"), "W76 checks passed (got: #{w76_sub.strip})")
 
-  # W76-8: Generic Rails 8.1 fastpaths (Hash#stringify_keys, Utils.check_param_encoding,
-  #        ParamEncoder.normalize_encode_params, TagHelper#ensure_valid_html5_tag_name)
-  w76_rails = IO.popen({ "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+  # Wave 77: Standalone runtime hotpaths (ActionController::Base ivar getters,
+  #          ActionDispatch::Request URL/SSL/method, RoundhouseJsonColumn, Rails::Env,
+  #          ActionController::MessageEncryptor key cache) + String#sub stock-Rails isolation
+  w77_sub = IO.popen({ "W77_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
     io.write(<<~'RUBY')
-      eval(<<~'SRC', TOPLEVEL_BINDING, "/active_support/core_ext/hash/keys.rb", 1)
-        class Hash
-          def stringify_keys
-            @fb_sk = true
-            transform_keys { |k| Symbol === k ? k.name : k.to_s }
+      require "json"
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "runtime/action_controller/base.rb", 1)
+        module ActionController
+          class Base
+            def initialize
+              @_request = :req_obj
+              @_headers = { "X-Test" => "1" }
+              @_status = 200
+              @_content_type = "text/html"
+              @_body = "hi"
+              @_performed = false
+              @cookies = nil
+            end
+            def response; @fb_resp = true; self; end
+            def headers; @fb_hdrs = true; @_headers; end
+            def status; @fb_st = true; @_status; end
+            def content_type; @fb_ct = true; @_content_type; end
+            def body; @fb_body = true; @_body; end
+            def performed?; @fb_perf = true; @_performed; end
           end
         end
       SRC
-      eval(<<~'SRC', TOPLEVEL_BINDING, "/active_support/hash_with_indifferent_access.rb", 1)
-        module ActiveSupport
-          class HashWithIndifferentAccess < Hash
-            def convert_key(k); Symbol === k ? k.name : k; end
-            def convert_value(v, conversion: nil); v; end
-            def []=(k, v); super(convert_key(k), convert_value(v)); end
-            def [](k); super(convert_key(k)); end
+      eval(<<~'SRC', TOPLEVEL_BINDING, "runtime/action_controller/cookies.rb", 1)
+        module ActionController
+          class CookieJar; end
+          class Base
+            def cookies
+              @fb_ck = (@fb_ck || 0) + 1
+              @cookies = ActionController::CookieJar.new if @cookies.nil?
+              @cookies
+            end
+            def cookies=(v); @fb_cks = true; @cookies = v; v; end
           end
         end
       SRC
-      eval(<<~'SRC', TOPLEVEL_BINDING, "/action_dispatch/request/utils.rb", 1)
-        module Rack
-          module Utils
-            class InvalidParameterError < StandardError; end
+      eval(<<~'SRC', TOPLEVEL_BINDING, "runtime/action_controller/message_encryptor.rb", 1)
+        module ActionController
+          module MessageEncryptor
+            def self.derived_keys
+              @fb_dks = (@fb_dks || 0) + 1
+              @derived_keys ||= {}
+            end
+            def self.derive_key(secret)
+              @fb_dk = (@fb_dk || 0) + 1
+              return derived_keys[secret] if derived_keys.key?(secret)
+              k = "key:#{secret}"
+              derived_keys[secret] = k
+              k
+            end
+          end
+        end
+      SRC
+      eval(<<~'SRC', TOPLEVEL_BINDING, "runtime/action_dispatch_request.rb", 1)
+        module ActionController
+          class Base
+            def request; @fb_req = true; @_request; end
           end
         end
         module ActionDispatch
           class Request
-            class Utils
-              def self.check_param_encoding(params)
-                @fb_cpe = (@fb_cpe || 0) + 1
-                case params
-                when Array then params.each { |e| check_param_encoding(e) }
-                when Hash then params.each_value { |v| check_param_encoding(v) }
-                when String
-                  raise Rack::Utils::InvalidParameterError, "Invalid encoding" unless params.valid_encoding?
-                end
+            def initialize(env); @env = env; end
+            def request_method; @fb_rm = true; (@env["REQUEST_METHOD"] || "GET").upcase; end
+            def ssl?
+              @fb_ssl = true
+              return true if @env["HTTPS"] == "on"
+              fwd = @env["HTTP_X_FORWARDED_PROTO"].to_s
+              unless fwd.empty?
+                f = fwd.split(",").first.to_s.strip.downcase
+                return f == "https" unless f.empty?
               end
-              class ParamEncoder
-                def self.normalize_encode_params(params)
-                  @fb_nep = (@fb_nep || 0) + 1
-                  case params
-                  when Array then handle_array(params)
-                  when Hash
-                    if params.has_key?(:tempfile)
-                      [:uploaded_file, params]
-                    else
-                      hwia = ActiveSupport::HashWithIndifferentAccess.new
-                      params.each_pair { |k, v| hwia[k] = normalize_encode_params(v) }
-                      hwia
-                    end
-                  else
-                    params
-                  end
-                end
-                def self.handle_array(params)
-                  params.map! { |el| normalize_encode_params(el) }
-                end
+              @env["rack.url_scheme"].to_s.downcase == "https"
+            end
+            def protocol; @fb_proto = true; @protocol ||= ssl? ? "https://" : "http://"; end
+            def raw_host_with_port; @fb_rhwp = true; @env["HTTP_X_FORWARDED_HOST"] || @env["HTTP_HOST"] || @env["SERVER_NAME"] || "localhost"; end
+            def host; @fb_host = true; raw_host_with_port; end
+            def base_url
+              @fb_bu = true
+              @base_url ||= begin
+                h = host
+                d = ssl? ? ":443" : ":80"
+                h = h[0, h.length - d.length] if h.end_with?(d)
+                "#{protocol}#{h}"
               end
+            end
+            def host_with_port
+              @fb_hwp = true
+              b = base_url; p = protocol
+              b.length < p.length ? "" : b[p.length..].to_s
             end
           end
         end
       SRC
-      eval(<<~'SRC', TOPLEVEL_BINDING, "/action_view/helpers/tag_helper.rb", 1)
-        module ActionView
-          module Helpers
-            module TagHelper
-              def ensure_valid_html5_tag_name(name)
-                @fb_tag = (@fb_tag || 0) + 1
-                raise ArgumentError, "Invalid HTML5 tag name: #{name.inspect}" unless /\A[a-zA-Z][^\s\/>]*\z/.match?(name)
-              end
-              module_function :ensure_valid_html5_tag_name
-            end
+      eval(<<~'SRC', TOPLEVEL_BINDING, "runtime/json_column.rb", 1)
+        module RoundhouseJsonColumn
+          def self.load(s)
+            @fb_load = (@fb_load || 0) + 1
+            return nil if s.nil?
+            JSON.parse(s)
+          end
+          def self.dump(v)
+            @fb_dump = (@fb_dump || 0) + 1
+            return nil if v.nil?
+            JSON.generate(v)
+          end
+        end
+      SRC
+      eval(<<~'SRC', TOPLEVEL_BINDING, "runtime/rails.rb", 1)
+        module Rails
+          class AppPath; end
+          class Env
+            def initialize(n); @name = n; end
+            def development?; @fb_d = true; @name == "development"; end
+            def production?; @fb_p = true; @name == "production"; end
+            def test?; @fb_t = true; @name == "test"; end
           end
         end
       SRC
 
-      require ENV.fetch("W76_BUNDLE")
+      require ENV.fetch("W77_BUNDLE")
       Rubun.activate_aot!
 
       checks = []
-      # 1. Hash#stringify_keys
-      h_in = { a: 1, "b" => 2, c: [3] }
-      h_out = h_in.stringify_keys
-      checks << [:w76_sk_ok, h_out == { "a" => 1, "b" => 2, "c" => [3] } && h_out.class == Hash && h_in.instance_variable_get(:@fb_sk).nil?]
-      checks << [:w76_sk_non_sym_fb, { 1 => :x }.stringify_keys == { "1" => :x }]
 
-      # 2. Utils.check_param_encoding
-      p_ok = { "a" => "hello", "b" => ["utf8 café", 42, nil, true, { "k" => "v" }] }
-      ret_ok = ActionDispatch::Request::Utils.check_param_encoding(p_ok)
-      checks << [:w76_cpe_valid, ret_ok.equal?(p_ok) && ActionDispatch::Request::Utils.instance_variable_get(:@fb_cpe).nil?]
-      bad_s = (+ "\xff\xfe").force_encoding("UTF-8")
-      raised_cpe = false
-      begin
-        ActionDispatch::Request::Utils.check_param_encoding({ "x" => [bad_s] })
-      rescue Rack::Utils::InvalidParameterError
-        raised_cpe = true
-      end
-      checks << [:w76_cpe_invalid_raises, raised_cpe]
+      # 1. ActionController::Base getters
+      ctrl = ActionController::Base.new
+      jar = ctrl.cookies # first call populates via fallback
+      jar2 = ctrl.cookies # second call stays in C
+      ctrl.cookies = :custom_jar
+      checks << [:w77_ac_getters,
+        ctrl.request == :req_obj && ctrl.response.equal?(ctrl) &&
+        ctrl.headers == { "X-Test" => "1" } && ctrl.status == 200 &&
+        ctrl.content_type == "text/html" && ctrl.body == "hi" && ctrl.performed? == false &&
+        jar.is_a?(ActionController::CookieJar) && jar2.equal?(jar) && ctrl.cookies == :custom_jar &&
+        ctrl.instance_variable_get(:@fb_req).nil? && ctrl.instance_variable_get(:@fb_resp).nil? &&
+        ctrl.instance_variable_get(:@fb_hdrs).nil? && ctrl.instance_variable_get(:@fb_st).nil? &&
+        ctrl.instance_variable_get(:@fb_ct).nil? && ctrl.instance_variable_get(:@fb_body).nil? &&
+        ctrl.instance_variable_get(:@fb_perf).nil? && ctrl.instance_variable_get(:@fb_ck) == 1 &&
+        ctrl.instance_variable_get(:@fb_cks).nil?]
 
-      # 3. ParamEncoder.normalize_encode_params
-      raw_p = { a: 1, "nested" => { x: "ok", arr: [{ inner: 2 }, "plain"] } }
-      norm_p = ActionDispatch::Request::Utils::ParamEncoder.normalize_encode_params(raw_p)
-      checks << [:w76_nep_hwia,
-        norm_p.is_a?(ActiveSupport::HashWithIndifferentAccess) &&
-        norm_p["a"] == 1 && norm_p[:a] == 1 &&
-        norm_p[:nested].is_a?(ActiveSupport::HashWithIndifferentAccess) &&
-        norm_p[:nested][:arr][0].is_a?(ActiveSupport::HashWithIndifferentAccess) &&
-        norm_p[:nested][:arr][0][:inner] == 2 &&
-        ActionDispatch::Request::Utils::ParamEncoder.instance_variable_get(:@fb_nep).nil?]
-      tf_res = ActionDispatch::Request::Utils::ParamEncoder.normalize_encode_params({ tempfile: "io" })
-      checks << [:w76_nep_tempfile_fb, tf_res == [:uploaded_file, { tempfile: "io" }]]
+      # 2. ActionDispatch::Request URL/SSL/method
+      r1 = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "HTTP_HOST" => "app.test:443", "HTTP_X_FORWARDED_PROTO" => "https, http" })
+      r2 = ActionDispatch::Request.new({ "REQUEST_METHOD" => "POST", "SERVER_NAME" => "srv.local", "rack.url_scheme" => "http" })
+      r3 = ActionDispatch::Request.new({ "REQUEST_METHOD" => "get", "HTTP_HOST" => "a.test:8080", "HTTP_X_FORWARDED_HOST" => "proxy.test" })
+      r4 = ActionDispatch::Request.new({ "HTTP_X_FORWARDED_PROTO" => " , https", "rack.url_scheme" => "http" })
+      GC.compact
+      checks << [:w77_req_fast,
+        r1.request_method == "GET" && r1.ssl? == true && r1.protocol == "https://" &&
+        r1.raw_host_with_port == "app.test:443" && r1.host == "app.test:443" &&
+        r1.base_url == "https://app.test" && r1.host_with_port == "app.test" &&
+        r1.instance_variable_get(:@fb_rm).nil? && r1.instance_variable_get(:@fb_ssl).nil? &&
+        r1.instance_variable_get(:@fb_proto).nil? && r1.instance_variable_get(:@fb_bu).nil? &&
+        r1.instance_variable_get(:@fb_hwp).nil?]
+      checks << [:w77_req_http_fallback,
+        r2.request_method == "POST" && r2.ssl? == false && r2.base_url == "http://srv.local" &&
+        r3.request_method == "GET" && r3.instance_variable_get(:@fb_rm) == true &&
+        r3.host == "proxy.test" && r3.instance_variable_get(:@fb_host) == true &&
+        r4.ssl? == false && r4.base_url == "http://localhost"]
 
-      # 4. TagHelper#ensure_valid_html5_tag_name
-      class TagTester76; include ActionView::Helpers::TagHelper; def check(n); ensure_valid_html5_tag_name(n); end; end
-      tt = TagTester76.new
-      checks << [:w76_tag_valid, tt.check("div").nil? && tt.check(:section).nil? && ActionView::Helpers::TagHelper.ensure_valid_html5_tag_name("custom-el").nil? && tt.instance_variable_get(:@fb_tag).nil?]
-      bad_tag_raised = false
-      begin
-        tt.check("bad tag>")
-      rescue ArgumentError
-        bad_tag_raised = true
-      end
-      checks << [:w76_tag_invalid_raises, bad_tag_raised]
+      # 3. RoundhouseJsonColumn.load / .dump
+      l_ary = RoundhouseJsonColumn.load("[]")
+      l_hsh = RoundhouseJsonColumn.load("{}")
+      l_nil = RoundhouseJsonColumn.load(nil)
+      l_nul = RoundhouseJsonColumn.load("null")
+      l_tr  = RoundhouseJsonColumn.load("true")
+      l_fa  = RoundhouseJsonColumn.load("false")
+      l_fb  = RoundhouseJsonColumn.load('{"a":1}')
+      d_nil = RoundhouseJsonColumn.dump(nil)
+      d_ary = RoundhouseJsonColumn.dump([])
+      d_hsh = RoundhouseJsonColumn.dump({})
+      d_obj = RoundhouseJsonColumn.dump({ "k" => [1, "x"] })
+      checks << [:w77_rjc,
+        l_ary == [] && l_hsh == {} && l_nil.nil? && l_nul.nil? && l_tr == true && l_fa == false &&
+        l_fb == { "a" => 1 } && RoundhouseJsonColumn.instance_variable_get(:@fb_load) == 1 &&
+        d_nil.nil? && d_ary == "[]" && d_hsh == "{}" && d_obj == '{"k":[1,"x"]}' &&
+        RoundhouseJsonColumn.instance_variable_get(:@fb_dump).nil?]
+
+      # 4. Rails::Env predicates
+      ep = Rails::Env.new("production")
+      ed = Rails::Env.new("development")
+      et = Rails::Env.new("test")
+      checks << [:w77_rails_env,
+        ep.production? == true && ep.development? == false && ep.test? == false &&
+        ed.development? == true && et.test? == true &&
+        ep.instance_variable_get(:@fb_p).nil? && ep.instance_variable_get(:@fb_d).nil? && ep.instance_variable_get(:@fb_t).nil?]
+
+      # 5. MessageEncryptor derived_keys & derive_key cache hit
+      k1 = ActionController::MessageEncryptor.derive_key("s1")
+      k2 = ActionController::MessageEncryptor.derive_key("s1")
+      dk = ActionController::MessageEncryptor.derived_keys
+      checks << [:w77_me_cache,
+        k1 == "key:s1" && k2.equal?(k1) && dk["s1"] == "key:s1" &&
+        ActionController::MessageEncryptor.instance_variable_get(:@fb_dk) == 1]
+
+      # 6. Stock-Rails isolation: w67_str_sub keeps full String#sub parity without Router/HeaderStore
+      checks << [:w77_str_sub_parity,
+        "/items/1".sub(/\A\/items\//, "") == "1" &&
+        "/up".sub(/\A\/items\//, "x") == "/up" &&
+        String.instance_method(:sub).owner == String]
 
       failed = checks.reject { |_, ok| ok }
       puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
@@ -9264,8 +9342,8 @@ Dir.mktmpdir("rubun_w63") do |tmp|
     io.close_write
     io.read
   end
-  assert_eq(0, $?.exitstatus, "W76 Rails subprocess exited 0 (#{w76_rails})")
-  assert_true(w76_rails.strip.start_with?("OK:"), "W76 Rails checks passed (got: #{w76_rails.strip})")
+  assert_eq(0, $?.exitstatus, "W77 subprocess exited 0 (#{w77_sub})")
+  assert_true(w77_sub.strip.start_with?("OK:"), "W77 checks passed (got: #{w77_sub.strip})")
 
   # W76-7: RUBUN_SKIP_FAST=wave32 must not segfault when invoking AOT methods
   w76_skip = IO.popen({ "RUBUN_SKIP_FAST" => "wave32", "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|

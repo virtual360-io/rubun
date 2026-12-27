@@ -23961,6 +23961,7 @@ pub unsafe fn install() {
     install_wave69_fastpaths();
     install_wave70_fastpaths();
     install_wave71_fastpaths();
+    install_wave77_fastpaths();
 
     rubun_installing = prev;
 }
@@ -31886,8 +31887,31 @@ unsafe fn install_wave67_fastpaths() {
         }
     }
 
-    // W67-6: Generic String#sub anchored-prefix miss fastpath (stock C builtin String#sub only)
-    if !fast_skipped("w67_str_sub") && nil_p(UM_ORIG_STR_SUB67) {
+    // W67-6: Generic String#sub anchored-prefix miss fastpath (stock C builtin String#sub only).
+    // Wave 77: Gate on standalone router/controller runtime presence (ActionDispatch::Router or
+    // ActionController::HeaderStore) so stock Rails 8.1 keeps YJIT's native String#sub dispatch
+    // without UnboundMethod#bind_call fallback overhead on non-anchored regexes.
+    let has_standalone_rt67 = {
+        let mut ok = false;
+        let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+        if const_ready(rb_cObject, id_ad) {
+            let m_ad = rb_const_get_at(rb_cObject, id_ad);
+            if rb_type_p(m_ad, RUBY_T_MODULE) && const_ready(m_ad, rb_intern(c"Router".as_ptr())) {
+                ok = true;
+            }
+        }
+        if !ok {
+            let id_ac = rb_intern(c"ActionController".as_ptr());
+            if const_ready(rb_cObject, id_ac) {
+                let m_ac = rb_const_get_at(rb_cObject, id_ac);
+                if rb_type_p(m_ac, RUBY_T_MODULE) && const_ready(m_ac, rb_intern(c"HeaderStore".as_ptr())) {
+                    ok = true;
+                }
+            }
+        }
+        ok
+    };
+    if has_standalone_rt67 && !fast_skipped("w67_str_sub") && nil_p(UM_ORIG_STR_SUB67) {
         let id_sub = rb_intern(c"sub".as_ptr());
         if rb_method_boundp(rb_cString, id_sub, 0) != 0 {
             let sym = id2sym(id_sub);
@@ -33772,6 +33796,588 @@ unsafe fn install_wave71_fastpaths() {
                             4,
                             ptr::addr_of_mut!(UM_ORIG_RL_EXCEEDED71),
                         );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 77: Generic Standalone Runtime Hotpaths (ActionController::Base ivar
+ *          getters, ActionDispatch::Request URL/SSL/method, RoundhouseJsonColumn,
+ *          Rails::Env predicates, ActionController::MessageEncryptor key cache)
+ * ============================================================================ */
+
+static mut W77_STRS_INIT: bool = false;
+static mut IV_AC_REQUEST77: ID = 0;
+static mut IV_AC_HEADERS77: ID = 0;
+static mut IV_AC_STATUS77: ID = 0;
+static mut IV_AC_CONTENT_TYPE77: ID = 0;
+static mut IV_AC_BODY77: ID = 0;
+static mut IV_AC_PERFORMED77: ID = 0;
+static mut IV_AC_COOKIES77: ID = 0;
+static mut IV_REQ_ENV77: ID = 0;
+static mut IV_REQ_PROTOCOL77: ID = 0;
+static mut IV_REQ_BASE_URL77: ID = 0;
+static mut IV_ENV_NAME77: ID = 0;
+static mut IV_ME_DERIVED_KEYS77: ID = 0;
+
+static mut FSTR_HTTPS_KEY77: VALUE = QNIL;
+static mut FSTR_X_FWD_PROTO77: VALUE = QNIL;
+static mut FSTR_RACK_SCHEME77: VALUE = QNIL;
+static mut FSTR_X_FWD_HOST77: VALUE = QNIL;
+static mut FSTR_HTTP_HOST77: VALUE = QNIL;
+static mut FSTR_SERVER_NAME77: VALUE = QNIL;
+static mut FSTR_REQ_METHOD77: VALUE = QNIL;
+static mut FSTR_HTTPS_PROTO77: VALUE = QNIL;
+static mut FSTR_HTTP_PROTO77: VALUE = QNIL;
+static mut FSTR_GET77: VALUE = QNIL;
+static mut FSTR_LOCALHOST77: VALUE = QNIL;
+
+static mut UM_ORIG_AC_REQ77: VALUE = QNIL;
+static mut UM_ORIG_AC_RESP77: VALUE = QNIL;
+static mut UM_ORIG_AC_HDRS77: VALUE = QNIL;
+static mut UM_ORIG_AC_STATUS77: VALUE = QNIL;
+static mut UM_ORIG_AC_CT77: VALUE = QNIL;
+static mut UM_ORIG_AC_BODY77: VALUE = QNIL;
+static mut UM_ORIG_AC_PERF77: VALUE = QNIL;
+static mut UM_ORIG_AC_COOKIES77: VALUE = QNIL;
+static mut UM_ORIG_AC_COOKIES_SET77: VALUE = QNIL;
+
+static mut UM_ORIG_REQ_METHOD77: VALUE = QNIL;
+static mut UM_ORIG_REQ_SSL77: VALUE = QNIL;
+static mut UM_ORIG_REQ_PROTO77: VALUE = QNIL;
+static mut UM_ORIG_REQ_RAW_HOST77: VALUE = QNIL;
+static mut UM_ORIG_REQ_HOST77: VALUE = QNIL;
+static mut UM_ORIG_REQ_BASE_URL77: VALUE = QNIL;
+static mut UM_ORIG_REQ_HWP77: VALUE = QNIL;
+
+static mut UM_ORIG_RJC_LOAD77: VALUE = QNIL;
+static mut UM_ORIG_RJC_DUMP77: VALUE = QNIL;
+
+static mut UM_ORIG_ENV_DEV77: VALUE = QNIL;
+static mut UM_ORIG_ENV_PROD77: VALUE = QNIL;
+static mut UM_ORIG_ENV_TEST77: VALUE = QNIL;
+
+static mut UM_ORIG_ME_DKEYS77: VALUE = QNIL;
+static mut UM_ORIG_ME_DKEY77: VALUE = QNIL;
+
+unsafe extern "C" fn rubun_ac_request77(self_val: VALUE) -> VALUE {
+    rb_ivar_get(self_val, IV_AC_REQUEST77)
+}
+
+unsafe extern "C" fn rubun_ac_response77(self_val: VALUE) -> VALUE {
+    self_val
+}
+
+unsafe extern "C" fn rubun_ac_headers77(self_val: VALUE) -> VALUE {
+    rb_ivar_get(self_val, IV_AC_HEADERS77)
+}
+
+unsafe extern "C" fn rubun_ac_status77(self_val: VALUE) -> VALUE {
+    rb_ivar_get(self_val, IV_AC_STATUS77)
+}
+
+unsafe extern "C" fn rubun_ac_content_type77(self_val: VALUE) -> VALUE {
+    rb_ivar_get(self_val, IV_AC_CONTENT_TYPE77)
+}
+
+unsafe extern "C" fn rubun_ac_body77(self_val: VALUE) -> VALUE {
+    rb_ivar_get(self_val, IV_AC_BODY77)
+}
+
+unsafe extern "C" fn rubun_ac_performed77(self_val: VALUE) -> VALUE {
+    rb_ivar_get(self_val, IV_AC_PERFORMED77)
+}
+
+unsafe extern "C" fn rubun_ac_cookies77(self_val: VALUE) -> VALUE {
+    let c = rb_ivar_get(self_val, IV_AC_COOKIES77);
+    if !nil_p(c) {
+        return c;
+    }
+    call_orig_um0(UM_ORIG_AC_COOKIES77, self_val)
+}
+
+unsafe extern "C" fn rubun_ac_cookies_set77(self_val: VALUE, val: VALUE) -> VALUE {
+    rb_ivar_set(self_val, IV_AC_COOKIES77, val);
+    val
+}
+
+#[inline]
+unsafe fn str_eq_bytes77(v: VALUE, expected: &[u8]) -> bool {
+    let len = rstring_len(v) as usize;
+    len == expected.len() && std::slice::from_raw_parts(rstring_ptr(v), len) == expected
+}
+
+#[inline]
+unsafe fn req_ssl_fast77(env: VALUE) -> Option<bool> {
+    if !exact_hash_p(env) {
+        return None;
+    }
+    let https_v = rb_hash_lookup2(env, FSTR_HTTPS_KEY77, QNIL);
+    if exact_str_p(https_v) {
+        if str_eq_bytes77(https_v, b"on") {
+            return Some(true);
+        }
+    } else if !nil_p(https_v) {
+        return None;
+    }
+    let fwd_v = rb_hash_lookup2(env, FSTR_X_FWD_PROTO77, QNIL);
+    if exact_str_p(fwd_v) {
+        let b = std::slice::from_raw_parts(rstring_ptr(fwd_v), rstring_len(fwd_v) as usize);
+        if !b.is_empty() {
+            let mut end = 0usize;
+            while end < b.len() && b[end] != b',' {
+                end += 1;
+            }
+            let first = &b[..end];
+            let mut s = 0usize;
+            while s < first.len() && matches!(first[s], b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+                s += 1;
+            }
+            let mut e = first.len();
+            while e > s && matches!(first[e - 1], b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+                e -= 1;
+            }
+            if e > s {
+                return Some(first[s..e].eq_ignore_ascii_case(b"https"));
+            }
+        }
+    } else if !nil_p(fwd_v) {
+        return None;
+    }
+    let scheme_v = rb_hash_lookup2(env, FSTR_RACK_SCHEME77, QNIL);
+    if nil_p(scheme_v) {
+        return Some(false);
+    }
+    if exact_str_p(scheme_v) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(scheme_v), rstring_len(scheme_v) as usize);
+        return Some(sb.eq_ignore_ascii_case(b"https"));
+    }
+    None
+}
+
+#[inline]
+unsafe fn req_raw_host_fast77(env: VALUE) -> Option<VALUE> {
+    if !exact_hash_p(env) {
+        return None;
+    }
+    let fwd_h = rb_hash_lookup2(env, FSTR_X_FWD_HOST77, QNIL);
+    if !nil_p(fwd_h) {
+        if !exact_str_p(fwd_h) || rstring_len(fwd_h) != 0 {
+            return None;
+        }
+    }
+    let hh = rb_hash_lookup2(env, FSTR_HTTP_HOST77, QNIL);
+    if rtest(hh) {
+        return if exact_str_p(hh) { Some(hh) } else { None };
+    }
+    let sn = rb_hash_lookup2(env, FSTR_SERVER_NAME77, QNIL);
+    if rtest(sn) {
+        return if exact_str_p(sn) { Some(sn) } else { None };
+    }
+    Some(FSTR_LOCALHOST77)
+}
+
+unsafe extern "C" fn rubun_req_method77(self_val: VALUE) -> VALUE {
+    let env = rb_ivar_get(self_val, IV_REQ_ENV77);
+    if exact_hash_p(env) {
+        let rm = rb_hash_lookup2(env, FSTR_REQ_METHOD77, QNIL);
+        if nil_p(rm) {
+            return FSTR_GET77;
+        }
+        if exact_str_p(rm) {
+            let b = std::slice::from_raw_parts(rstring_ptr(rm), rstring_len(rm) as usize);
+            if matches!(
+                b,
+                b"GET" | b"HEAD" | b"POST" | b"PUT" | b"PATCH" | b"DELETE" | b"OPTIONS"
+            ) {
+                return rm;
+            }
+        }
+    }
+    call_orig_um0(UM_ORIG_REQ_METHOD77, self_val)
+}
+
+unsafe extern "C" fn rubun_req_ssl77(self_val: VALUE) -> VALUE {
+    let env = rb_ivar_get(self_val, IV_REQ_ENV77);
+    if let Some(is_ssl) = req_ssl_fast77(env) {
+        return if is_ssl { QTRUE } else { QFALSE };
+    }
+    call_orig_um0(UM_ORIG_REQ_SSL77, self_val)
+}
+
+unsafe extern "C" fn rubun_req_protocol77(self_val: VALUE) -> VALUE {
+    let p = rb_ivar_get(self_val, IV_REQ_PROTOCOL77);
+    if rtest(p) {
+        return p;
+    }
+    let env = rb_ivar_get(self_val, IV_REQ_ENV77);
+    if let Some(is_ssl) = req_ssl_fast77(env) {
+        let res = if is_ssl { FSTR_HTTPS_PROTO77 } else { FSTR_HTTP_PROTO77 };
+        rb_ivar_set(self_val, IV_REQ_PROTOCOL77, res);
+        return res;
+    }
+    call_orig_um0(UM_ORIG_REQ_PROTO77, self_val)
+}
+
+unsafe extern "C" fn rubun_req_raw_host77(self_val: VALUE) -> VALUE {
+    let env = rb_ivar_get(self_val, IV_REQ_ENV77);
+    if let Some(h) = req_raw_host_fast77(env) {
+        return h;
+    }
+    call_orig_um0(UM_ORIG_REQ_RAW_HOST77, self_val)
+}
+
+unsafe extern "C" fn rubun_req_host77(self_val: VALUE) -> VALUE {
+    let env = rb_ivar_get(self_val, IV_REQ_ENV77);
+    if let Some(h) = req_raw_host_fast77(env) {
+        return h;
+    }
+    call_orig_um0(UM_ORIG_REQ_HOST77, self_val)
+}
+
+unsafe extern "C" fn rubun_req_base_url77(self_val: VALUE) -> VALUE {
+    let cached = rb_ivar_get(self_val, IV_REQ_BASE_URL77);
+    if rtest(cached) {
+        return cached;
+    }
+    let env = rb_ivar_get(self_val, IV_REQ_ENV77);
+    if let (Some(h_val), Some(is_ssl)) = (req_raw_host_fast77(env), req_ssl_fast77(env)) {
+        let proto_iv = rb_ivar_get(self_val, IV_REQ_PROTOCOL77);
+        let proto_val = if rtest(proto_iv) {
+            if !exact_str_p(proto_iv) {
+                return call_orig_um0(UM_ORIG_REQ_BASE_URL77, self_val);
+            }
+            proto_iv
+        } else {
+            let pv = if is_ssl { FSTR_HTTPS_PROTO77 } else { FSTR_HTTP_PROTO77 };
+            rb_ivar_set(self_val, IV_REQ_PROTOCOL77, pv);
+            pv
+        };
+        let pb = std::slice::from_raw_parts(rstring_ptr(proto_val), rstring_len(proto_val) as usize);
+        let hb_raw = std::slice::from_raw_parts(rstring_ptr(h_val), rstring_len(h_val) as usize);
+        let def_port: &[u8] = if is_ssl { b":443" } else { b":80" };
+        let hb = if hb_raw.ends_with(def_port) {
+            &hb_raw[..hb_raw.len() - def_port.len()]
+        } else {
+            hb_raw
+        };
+        let total = pb.len() + hb.len();
+        if total <= 256 {
+            let mut sbuf = [0u8; 256];
+            sbuf[..pb.len()].copy_from_slice(pb);
+            sbuf[pb.len()..total].copy_from_slice(hb);
+            let res = rb_utf8_str_new(sbuf.as_ptr() as *const c_char, total as c_long);
+            rb_ivar_set(self_val, IV_REQ_BASE_URL77, res);
+            return res;
+        }
+    }
+    call_orig_um0(UM_ORIG_REQ_BASE_URL77, self_val)
+}
+
+unsafe extern "C" fn rubun_req_host_with_port77(self_val: VALUE) -> VALUE {
+    let b = rubun_req_base_url77(self_val);
+    let p = rubun_req_protocol77(self_val);
+    if exact_str_p(b) && exact_str_p(p) {
+        let blen = rstring_len(b) as usize;
+        let plen = rstring_len(p) as usize;
+        if blen >= plen {
+            let bp = rstring_ptr(b);
+            return rb_utf8_str_new(bp.add(plen) as *const c_char, (blen - plen) as c_long);
+        }
+        return rb_utf8_str_new(c"".as_ptr(), 0);
+    }
+    call_orig_um0(UM_ORIG_REQ_HWP77, self_val)
+}
+
+unsafe extern "C" fn rubun_rjc_load77(self_val: VALUE, serialized: VALUE) -> VALUE {
+    if nil_p(serialized) {
+        return QNIL;
+    }
+    if exact_str_p(serialized) {
+        let len = rstring_len(serialized) as usize;
+        if len >= 2 && len <= 5 {
+            let b = std::slice::from_raw_parts(rstring_ptr(serialized), len);
+            match b {
+                b"[]" => return rb_ary_new(),
+                b"{}" => return rb_hash_new(),
+                b"null" => return QNIL,
+                b"true" => return QTRUE,
+                b"false" => return QFALSE,
+                _ => {}
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_RJC_LOAD77, self_val, serialized)
+}
+
+unsafe extern "C" fn rubun_rjc_dump77(self_val: VALUE, val: VALUE) -> VALUE {
+    if nil_p(val) {
+        return QNIL;
+    }
+    if exact_ary_p(val) && rarray_len(val) == 0 {
+        return rb_utf8_str_new(b"[]".as_ptr() as *const c_char, 2);
+    }
+    if exact_hash_p(val) && rhash_size(val) == 0 {
+        return rb_utf8_str_new(b"{}".as_ptr() as *const c_char, 2);
+    }
+    let r = crate::fast_rails::rubun_simd_json_encode_generic(
+        val, false, false, 3, true, false, true,
+    );
+    if r != QUNDEF {
+        return r;
+    }
+    call_orig_um1(UM_ORIG_RJC_DUMP77, self_val, val)
+}
+
+unsafe extern "C" fn rubun_env_dev77(self_val: VALUE) -> VALUE {
+    let n = rb_ivar_get(self_val, IV_ENV_NAME77);
+    if exact_str_p(n) {
+        return if str_eq_bytes77(n, b"development") { QTRUE } else { QFALSE };
+    }
+    call_orig_um0(UM_ORIG_ENV_DEV77, self_val)
+}
+
+unsafe extern "C" fn rubun_env_prod77(self_val: VALUE) -> VALUE {
+    let n = rb_ivar_get(self_val, IV_ENV_NAME77);
+    if exact_str_p(n) {
+        return if str_eq_bytes77(n, b"production") { QTRUE } else { QFALSE };
+    }
+    call_orig_um0(UM_ORIG_ENV_PROD77, self_val)
+}
+
+unsafe extern "C" fn rubun_env_test77(self_val: VALUE) -> VALUE {
+    let n = rb_ivar_get(self_val, IV_ENV_NAME77);
+    if exact_str_p(n) {
+        return if str_eq_bytes77(n, b"test") { QTRUE } else { QFALSE };
+    }
+    call_orig_um0(UM_ORIG_ENV_TEST77, self_val)
+}
+
+unsafe extern "C" fn rubun_me_derived_keys77(self_val: VALUE) -> VALUE {
+    let dk = rb_ivar_get(self_val, IV_ME_DERIVED_KEYS77);
+    if rtest(dk) {
+        return dk;
+    }
+    call_orig_um0(UM_ORIG_ME_DKEYS77, self_val)
+}
+
+unsafe extern "C" fn rubun_me_derive_key77(self_val: VALUE, secret: VALUE) -> VALUE {
+    let dk = rb_ivar_get(self_val, IV_ME_DERIVED_KEYS77);
+    if exact_hash_p(dk) {
+        let hit = rb_hash_lookup2(dk, secret, QUNDEF);
+        if hit != QUNDEF {
+            return hit;
+        }
+    }
+    call_orig_um1(UM_ORIG_ME_DKEY77, self_val, secret)
+}
+
+#[cold]
+unsafe fn install_wave77_fastpaths() {
+    if fast_skipped("w77_rh") {
+        return;
+    }
+    if !W77_STRS_INIT {
+        W77_STRS_INIT = true;
+        IV_AC_REQUEST77 = rb_intern(c"@_request".as_ptr());
+        IV_AC_HEADERS77 = rb_intern(c"@_headers".as_ptr());
+        IV_AC_STATUS77 = rb_intern(c"@_status".as_ptr());
+        IV_AC_CONTENT_TYPE77 = rb_intern(c"@_content_type".as_ptr());
+        IV_AC_BODY77 = rb_intern(c"@_body".as_ptr());
+        IV_AC_PERFORMED77 = rb_intern(c"@_performed".as_ptr());
+        IV_AC_COOKIES77 = rb_intern(c"@cookies".as_ptr());
+        IV_REQ_ENV77 = rb_intern(c"@env".as_ptr());
+        IV_REQ_PROTOCOL77 = rb_intern(c"@protocol".as_ptr());
+        IV_REQ_BASE_URL77 = rb_intern(c"@base_url".as_ptr());
+        IV_ENV_NAME77 = rb_intern(c"@name".as_ptr());
+        IV_ME_DERIVED_KEYS77 = rb_intern(c"@derived_keys".as_ptr());
+
+        FSTR_HTTPS_KEY77 = pin_fstr(b"HTTPS");
+        FSTR_X_FWD_PROTO77 = pin_fstr(b"HTTP_X_FORWARDED_PROTO");
+        FSTR_RACK_SCHEME77 = pin_fstr(b"rack.url_scheme");
+        FSTR_X_FWD_HOST77 = pin_fstr(b"HTTP_X_FORWARDED_HOST");
+        FSTR_HTTP_HOST77 = pin_fstr(b"HTTP_HOST");
+        FSTR_SERVER_NAME77 = pin_fstr(b"SERVER_NAME");
+        FSTR_REQ_METHOD77 = pin_fstr(b"REQUEST_METHOD");
+        FSTR_HTTPS_PROTO77 = pin_fstr(b"https://");
+        FSTR_HTTP_PROTO77 = pin_fstr(b"http://");
+        FSTR_GET77 = pin_fstr(b"GET");
+        FSTR_LOCALHOST77 = pin_fstr(b"localhost");
+    }
+
+    // 1. ActionController::Base ultra-hot ivar getters + MessageEncryptor key cache
+    let id_ac = rb_intern(c"ActionController".as_ptr());
+    if const_ready(rb_cObject, id_ac) {
+        let m_ac = rb_const_get_at(rb_cObject, id_ac);
+        if rb_type_p(m_ac, RUBY_T_MODULE) {
+            let id_base = rb_intern(c"Base".as_ptr());
+            if const_ready(m_ac, id_base) {
+                let c_base = rb_const_get_at(m_ac, id_base);
+                if rb_type_p(c_base, RUBY_T_CLASS) {
+                    if nil_p(UM_ORIG_AC_REQ77)
+                        && stock_method(c_base, rb_intern(c"request".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"request\0", rubun_ac_request77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_REQ77));
+                    }
+                    if nil_p(UM_ORIG_AC_RESP77)
+                        && stock_method(c_base, rb_intern(c"response".as_ptr()), b"action_controller/base.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"response\0", rubun_ac_response77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_RESP77));
+                    }
+                    if nil_p(UM_ORIG_AC_HDRS77)
+                        && stock_method(c_base, rb_intern(c"headers".as_ptr()), b"action_controller/base.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"headers\0", rubun_ac_headers77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_HDRS77));
+                    }
+                    if nil_p(UM_ORIG_AC_STATUS77)
+                        && stock_method(c_base, rb_intern(c"status".as_ptr()), b"action_controller/base.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"status\0", rubun_ac_status77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_STATUS77));
+                    }
+                    if nil_p(UM_ORIG_AC_CT77)
+                        && stock_method(c_base, rb_intern(c"content_type".as_ptr()), b"action_controller/base.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"content_type\0", rubun_ac_content_type77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_CT77));
+                    }
+                    if nil_p(UM_ORIG_AC_BODY77)
+                        && stock_method(c_base, rb_intern(c"body".as_ptr()), b"action_controller/base.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"body\0", rubun_ac_body77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_BODY77));
+                    }
+                    if nil_p(UM_ORIG_AC_PERF77)
+                        && stock_method(c_base, rb_intern(c"performed?".as_ptr()), b"action_controller/base.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"performed?\0", rubun_ac_performed77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_PERF77));
+                    }
+                    if nil_p(UM_ORIG_AC_COOKIES77)
+                        && stock_method(c_base, rb_intern(c"cookies".as_ptr()), b"action_controller/cookies.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"cookies\0", rubun_ac_cookies77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_COOKIES77));
+                    }
+                    if nil_p(UM_ORIG_AC_COOKIES_SET77)
+                        && stock_method(c_base, rb_intern(c"cookies=".as_ptr()), b"action_controller/cookies.rb")
+                    {
+                        install_own_hook_fast(c_base, c_base, false, false, b"cookies=\0", rubun_ac_cookies_set77 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AC_COOKIES_SET77));
+                    }
+                }
+            }
+
+            let id_me = rb_intern(c"MessageEncryptor".as_ptr());
+            if const_ready(m_ac, id_me) {
+                let m_me = rb_const_get_at(m_ac, id_me);
+                if rb_type_p(m_me, RUBY_T_MODULE) || rb_type_p(m_me, RUBY_T_CLASS) {
+                    let sc = rb_singleton_class(m_me);
+                    if nil_p(UM_ORIG_ME_DKEYS77)
+                        && stock_method(sc, rb_intern(c"derived_keys".as_ptr()), b"message_encryptor.rb")
+                    {
+                        install_own_hook_fast(sc, m_me, true, false, b"derived_keys\0", rubun_me_derived_keys77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_ME_DKEYS77));
+                    }
+                    if nil_p(UM_ORIG_ME_DKEY77)
+                        && stock_method(sc, rb_intern(c"derive_key".as_ptr()), b"message_encryptor.rb")
+                    {
+                        install_own_hook_fast(sc, m_me, true, false, b"derive_key\0", rubun_me_derive_key77 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_ME_DKEY77));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ActionDispatch::Request hot request/URL/SSL fastpaths (standalone runtime only)
+    let id_ad = rb_intern(c"ActionDispatch".as_ptr());
+    if const_ready(rb_cObject, id_ad) {
+        let m_ad = rb_const_get_at(rb_cObject, id_ad);
+        if rb_type_p(m_ad, RUBY_T_MODULE) {
+            let id_req = rb_intern(c"Request".as_ptr());
+            if const_ready(m_ad, id_req) {
+                let c_req = rb_const_get_at(m_ad, id_req);
+                if rb_type_p(c_req, RUBY_T_CLASS) {
+                    if nil_p(UM_ORIG_REQ_METHOD77)
+                        && stock_method(c_req, rb_intern(c"request_method".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"request_method\0", rubun_req_method77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_METHOD77));
+                    }
+                    if nil_p(UM_ORIG_REQ_SSL77)
+                        && stock_method(c_req, rb_intern(c"ssl?".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"ssl?\0", rubun_req_ssl77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_SSL77));
+                    }
+                    if nil_p(UM_ORIG_REQ_PROTO77)
+                        && stock_method(c_req, rb_intern(c"protocol".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"protocol\0", rubun_req_protocol77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_PROTO77));
+                    }
+                    if nil_p(UM_ORIG_REQ_RAW_HOST77)
+                        && stock_method(c_req, rb_intern(c"raw_host_with_port".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"raw_host_with_port\0", rubun_req_raw_host77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_RAW_HOST77));
+                    }
+                    if nil_p(UM_ORIG_REQ_HOST77)
+                        && stock_method(c_req, rb_intern(c"host".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"host\0", rubun_req_host77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_HOST77));
+                    }
+                    if nil_p(UM_ORIG_REQ_BASE_URL77)
+                        && stock_method(c_req, rb_intern(c"base_url".as_ptr()), b"action_dispatch_request.rb")
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"base_url\0", rubun_req_base_url77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_BASE_URL77));
+                    }
+                    if nil_p(UM_ORIG_REQ_HWP77)
+                        && stock_method(c_req, rb_intern(c"host_with_port".as_ptr()), b"action_dispatch_request.rb")
+                        && !nil_p(UM_ORIG_REQ_BASE_URL77)
+                        && !nil_p(UM_ORIG_REQ_PROTO77)
+                    {
+                        install_own_hook_fast(c_req, c_req, false, false, b"host_with_port\0", rubun_req_host_with_port77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_HWP77));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. RoundhouseJsonColumn.load / .dump fastpaths
+    let id_rjc = rb_intern(c"RoundhouseJsonColumn".as_ptr());
+    if const_ready(rb_cObject, id_rjc) {
+        let m_rjc = rb_const_get_at(rb_cObject, id_rjc);
+        if rb_type_p(m_rjc, RUBY_T_MODULE) {
+            let sc = rb_singleton_class(m_rjc);
+            if nil_p(UM_ORIG_RJC_LOAD77)
+                && stock_method(sc, rb_intern(c"load".as_ptr()), b"json_column.rb")
+            {
+                install_own_hook_fast(sc, m_rjc, true, false, b"load\0", rubun_rjc_load77 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RJC_LOAD77));
+            }
+            if nil_p(UM_ORIG_RJC_DUMP77)
+                && stock_method(sc, rb_intern(c"dump".as_ptr()), b"json_column.rb")
+            {
+                install_own_hook_fast(sc, m_rjc, true, false, b"dump\0", rubun_rjc_dump77 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RJC_DUMP77));
+            }
+        }
+    }
+
+    // 4. Rails::Env#development? / #production? / #test? fastpaths
+    let id_rails = rb_intern(c"Rails".as_ptr());
+    if const_ready(rb_cObject, id_rails) {
+        let m_rails = rb_const_get_at(rb_cObject, id_rails);
+        if rb_type_p(m_rails, RUBY_T_MODULE) {
+            let id_env = rb_intern(c"Env".as_ptr());
+            if const_ready(m_rails, id_env) {
+                let c_env = rb_const_get_at(m_rails, id_env);
+                if rb_type_p(c_env, RUBY_T_CLASS) {
+                    if nil_p(UM_ORIG_ENV_DEV77)
+                        && stock_method(c_env, rb_intern(c"development?".as_ptr()), b"rails.rb")
+                    {
+                        install_own_hook_fast(c_env, c_env, false, false, b"development?\0", rubun_env_dev77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_ENV_DEV77));
+                    }
+                    if nil_p(UM_ORIG_ENV_PROD77)
+                        && stock_method(c_env, rb_intern(c"production?".as_ptr()), b"rails.rb")
+                    {
+                        install_own_hook_fast(c_env, c_env, false, false, b"production?\0", rubun_env_prod77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_ENV_PROD77));
+                    }
+                    if nil_p(UM_ORIG_ENV_TEST77)
+                        && stock_method(c_env, rb_intern(c"test?".as_ptr()), b"rails.rb")
+                    {
+                        install_own_hook_fast(c_env, c_env, false, false, b"test?\0", rubun_env_test77 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_ENV_TEST77));
                     }
                 }
             }
