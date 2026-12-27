@@ -5155,6 +5155,7 @@ end
     install_hash_deep_merge();
     install_single_column_find_by();
     install_fast_check_param_encoding();
+    install_wave78_rails_fastpaths();
     crate::fast_schema::install();
     crate::fast_attributes::install();
     crate::fast_inflector::install();
@@ -5182,6 +5183,7 @@ pub unsafe fn rubun_install_late_fast_rails() {
     install_hash_deep_merge();
     install_single_column_find_by();
     install_fast_check_param_encoding();
+    install_wave78_rails_fastpaths();
     crate::fast_schema::install();
     crate::fast_attributes::install();
     crate::fast_inflector::install();
@@ -9042,4 +9044,476 @@ unsafe fn install_fast_check_param_encoding() {
             rubun_installing = prev;
         }
     }
+}
+
+/* ============================================================================
+ * Wave 78: Stock Rails 8.1 Per-Request Hotpaths
+ *   1. ActiveSupport::Inflector::Inflections.instance_or_fallback & #inflections
+ *   2. ActionDispatch::Response#parse_content_type & #parsed_content_type_header
+ *   3. ActionDispatch::Http::Parameters#path_parameters
+ *   4. ActiveSupport::ExecutionWrapper#hook_state
+ *   5. ActiveSupport::Callbacks::Filters::Before#call (zero-Proc rb_catch_obj)
+ * ============================================================================ */
+
+static mut C_INFLECTIONS78: VALUE = QNIL;
+static mut SYM_EN78: VALUE = QNIL;
+static mut IV_EN_INSTANCE78: ID = 0;
+static mut ID_ORIG_INFLECTIONS_INST78: ID = 0;
+static mut ID_ORIG_INFLECTOR_INFLECTIONS78: ID = 0;
+
+static mut C_CT_HEADER78: VALUE = QNIL;
+static mut V_NULL_CT_HEADER78: VALUE = QNIL;
+static mut FSTR_CONTENT_TYPE_LOWER78: VALUE = QNIL;
+static mut FSTR_CONTENT_TYPE_HDR78: VALUE = QNIL;
+static mut IV_RESP_HEADERS78: ID = 0;
+static mut ID_ORIG_PARSE_CT78: ID = 0;
+static mut ID_ORIG_PARSED_CT_HDR78: ID = 0;
+
+static mut FSTR_PARAMETERS_KEY78: VALUE = QNIL;
+static mut IV_REQ_ENV78: ID = 0;
+static mut ID_ORIG_PATH_PARAMS78: ID = 0;
+
+static mut IV_HOOK_STATE78: ID = 0;
+static mut ID_ORIG_HOOK_STATE78: ID = 0;
+
+static mut C_CB_BEFORE78: VALUE = QNIL;
+static mut C_CB_ENV78: VALUE = QNIL;
+static mut V_DEFAULT_TERMINATOR78: VALUE = QNIL;
+static mut SYM_ABORT78: VALUE = QNIL;
+static mut IV_CB_USER_CB78: ID = 0;
+static mut IV_CB_USER_COND78: ID = 0;
+static mut IV_CB_HALTED_LAMBDA78: ID = 0;
+static mut IV_CB_FILTER78: ID = 0;
+static mut IV_CB_NAME78: ID = 0;
+static mut ID_CALL78: ID = 0;
+static mut ID_HALTED_CB_HOOK78: ID = 0;
+static mut ID_ORIG_BEFORE_CALL78: ID = 0;
+
+unsafe extern "C" fn rubun_inflections_instance_or_fallback78(
+    self_val: VALUE,
+    locale: VALUE,
+) -> VALUE {
+    if self_val == C_INFLECTIONS78 && locale == SYM_EN78 {
+        let inst = rb_ivar_get(self_val, IV_EN_INSTANCE78);
+        if rtest(inst) {
+            return inst;
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_INFLECTIONS_INST78, 1, &locale)
+}
+
+unsafe extern "C" fn rubun_inflector_inflections78(
+    argc: c_int,
+    argv: *const VALUE,
+    self_val: VALUE,
+) -> VALUE {
+    if rb_block_given_p() == 0
+        && !nil_p(C_INFLECTIONS78)
+        && (argc == 0 || (argc == 1 && *argv == SYM_EN78))
+    {
+        let inst = rb_ivar_get(C_INFLECTIONS78, IV_EN_INSTANCE78);
+        if rtest(inst) {
+            return inst;
+        }
+    }
+    rubun_fcall_passing_block_kw(
+        self_val,
+        ID_ORIG_INFLECTOR_INFLECTIONS78,
+        argc,
+        argv,
+        rb_pass_called_keywords(),
+    )
+}
+
+#[inline]
+fn ct_is_plain_token_byte78(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && b != b';' && b != b'"'
+}
+
+#[inline]
+unsafe fn fast_parse_content_type78(ct: VALUE) -> Option<VALUE> {
+    if !rtest(ct) {
+        return Some(V_NULL_CT_HEADER78);
+    }
+    if !exact_str_p(ct) {
+        return None;
+    }
+    let len = rstring_len(ct) as usize;
+    if len == 0 || len > 128 {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(rstring_ptr(ct), len);
+    // Scan mime_type (plain ASCII non-space, non-semicolon, non-quote)
+    let mut i = 0usize;
+    while i < len && ct_is_plain_token_byte78(bytes[i]) {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    if i == len {
+        let mut mbuf = [0u8; 128];
+        mbuf[..len].copy_from_slice(bytes);
+        let mime_v = rb_utf8_str_new(mbuf.as_ptr() as *const c_char, len as c_long);
+        return Some(rb_struct_new(C_CT_HEADER78, mime_v, QNIL));
+    }
+    let mime_end = i;
+    if bytes[i] != b';' {
+        return None;
+    }
+    i += 1;
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    // Check literal "charset="
+    if len - i < 9 || &bytes[i..i + 8] != b"charset=" {
+        return None;
+    }
+    i += 8;
+    let cs_start = i;
+    while i < len && ct_is_plain_token_byte78(bytes[i]) {
+        i += 1;
+    }
+    if i != len || i == cs_start {
+        return None;
+    }
+    let mut mbuf = [0u8; 128];
+    let mut cbuf = [0u8; 128];
+    mbuf[..mime_end].copy_from_slice(&bytes[..mime_end]);
+    let cs_len = len - cs_start;
+    cbuf[..cs_len].copy_from_slice(&bytes[cs_start..len]);
+    let mime_v = rb_utf8_str_new(mbuf.as_ptr() as *const c_char, mime_end as c_long);
+    let cs_v = rb_utf8_str_new(cbuf.as_ptr() as *const c_char, cs_len as c_long);
+    Some(rb_struct_new(C_CT_HEADER78, mime_v, cs_v))
+}
+
+unsafe extern "C" fn rubun_resp_parse_content_type78(self_val: VALUE, ct: VALUE) -> VALUE {
+    if let Some(res) = fast_parse_content_type78(ct) {
+        return res;
+    }
+    rb_funcallv(self_val, ID_ORIG_PARSE_CT78, 1, &ct)
+}
+
+unsafe extern "C" fn rubun_resp_parsed_ct_hdr78(self_val: VALUE) -> VALUE {
+    static mut IVC_HDRS: RubunIvarCache = RubunIvarCache::new();
+    let hdrs = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_HDRS), self_val, IV_RESP_HEADERS78);
+    if !special_const_p(hdrs)
+        && (exact_hash_p(hdrs)
+            || (!nil_p(rubun_cRackHeaders) && rbasic_class(hdrs) == rubun_cRackHeaders))
+    {
+        let mut ct = rb_hash_lookup2(hdrs, FSTR_CONTENT_TYPE_LOWER78, QUNDEF);
+        if ct == QUNDEF {
+            ct = rb_hash_lookup2(hdrs, FSTR_CONTENT_TYPE_HDR78, QNIL);
+        }
+        if let Some(res) = fast_parse_content_type78(ct) {
+            return res;
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_PARSED_CT_HDR78, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_req_path_parameters78(self_val: VALUE) -> VALUE {
+    static mut IVC_ENV: RubunIvarCache = RubunIvarCache::new();
+    let env = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_ENV), self_val, IV_REQ_ENV78);
+    if exact_hash_p(env) {
+        let cur = rb_hash_lookup2(env, FSTR_PARAMETERS_KEY78, QNIL);
+        if rtest(cur) {
+            return cur;
+        }
+        let h = rb_hash_new();
+        rb_hash_aset(env, FSTR_PARAMETERS_KEY78, h);
+        return h;
+    }
+    rb_funcallv(self_val, ID_ORIG_PATH_PARAMS78, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_exec_wrapper_hook_state78(self_val: VALUE) -> VALUE {
+    let cur = rb_ivar_get(self_val, IV_HOOK_STATE78);
+    if rtest(cur) {
+        return cur;
+    }
+    let h = rb_hash_new();
+    rb_ivar_set(self_val, IV_HOOK_STATE78, h);
+    h
+}
+
+struct BeforeCatchCtx78 {
+    user_cb: VALUE,
+    target: VALUE,
+    value: VALUE,
+    completed: bool,
+}
+
+unsafe extern "C" fn rubun_before_catch_cb78(
+    _yielded_arg: VALUE,
+    data: VALUE,
+    _argc: c_int,
+    _argv: *const VALUE,
+    _blockarg: VALUE,
+) -> VALUE {
+    let ctx = &mut *(data as *mut BeforeCatchCtx78);
+    let av = [ctx.target, ctx.value];
+    let _ = rb_funcallv(ctx.user_cb, ID_CALL78, 2, av.as_ptr());
+    ctx.completed = true;
+    QNIL
+}
+
+unsafe extern "C" fn rubun_cb_before_call78(self_val: VALUE, env: VALUE) -> VALUE {
+    static mut IVC_UCB: RubunIvarCache = RubunIvarCache::new();
+    static mut IVC_UCOND: RubunIvarCache = RubunIvarCache::new();
+    static mut IVC_HLAM: RubunIvarCache = RubunIvarCache::new();
+    static mut IVC_FLT: RubunIvarCache = RubunIvarCache::new();
+    static mut IVC_NAME: RubunIvarCache = RubunIvarCache::new();
+
+    if !special_const_p(self_val)
+        && rbasic_class(self_val) == C_CB_BEFORE78
+        && !special_const_p(env)
+        && rbasic_class(env) == C_CB_ENV78
+    {
+        let halted = rstruct_get(env, 1);
+        if rtest(halted) {
+            return env;
+        }
+        let hlam = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_HLAM), self_val, IV_CB_HALTED_LAMBDA78);
+        if hlam == V_DEFAULT_TERMINATOR78 {
+            let conds = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_UCOND), self_val, IV_CB_USER_COND78);
+            if exact_ary_p(conds) {
+                let target = rstruct_get(env, 0);
+                let value = rstruct_get(env, 2);
+                let clen = rarray_len(conds);
+                let mut conds_ok = true;
+                if clen > 0 {
+                    let av = [target, value];
+                    for i in 0..clen {
+                        let c = rarray_aref(conds, i);
+                        if !rtest(rb_funcallv(c, ID_CALL78, 2, av.as_ptr())) {
+                            conds_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if conds_ok {
+                    let ucb = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_UCB), self_val, IV_CB_USER_CB78);
+                    let mut ctx = BeforeCatchCtx78 {
+                        user_cb: ucb,
+                        target,
+                        value,
+                        completed: false,
+                    };
+                    let _ = rb_catch_obj(
+                        SYM_ABORT78,
+                        rubun_before_catch_cb78,
+                        &mut ctx as *mut BeforeCatchCtx78 as VALUE,
+                    );
+                    if ctx.completed {
+                        rb_struct_aset(env, int2fix(1), QFALSE);
+                    } else {
+                        rb_struct_aset(env, int2fix(1), QTRUE);
+                        let flt = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_FLT), self_val, IV_CB_FILTER78);
+                        let nm = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_NAME), self_val, IV_CB_NAME78);
+                        let hav = [flt, nm];
+                        let _ = rb_funcallv(target, ID_HALTED_CB_HOOK78, 2, hav.as_ptr());
+                    }
+                }
+                return env;
+            }
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_BEFORE_CALL78, 1, &env)
+}
+
+#[cold]
+unsafe fn install_wave78_rails_fastpaths() {
+    if fast_skipped("w78_rails") {
+        return;
+    }
+    let prev = rubun_installing;
+    rubun_installing = 1;
+
+    // 1. ActiveSupport::Inflector::Inflections.instance_or_fallback & #inflections
+    if ID_ORIG_INFLECTIONS_INST78 == 0 && !fast_skipped("w78_inflector") {
+        let c_inf = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::Inflector::Inflections".as_ptr(),
+        );
+        if !nil_p(c_inf) && rb_type_p(c_inf, RUBY_T_CLASS) {
+            let sc = rb_singleton_class(c_inf);
+            let mid = rb_intern(c"instance_or_fallback".as_ptr());
+            if stock_method(sc, mid, b"/active_support/inflector/inflections.rb") {
+                C_INFLECTIONS78 = c_inf;
+                rubun_pin_static(ptr::addr_of_mut!(C_INFLECTIONS78));
+                SYM_EN78 = id2sym(rb_intern(c"en".as_ptr()));
+                IV_EN_INSTANCE78 = rb_intern(c"@__en_instance__".as_ptr());
+                ID_ORIG_INFLECTIONS_INST78 =
+                    rb_intern(c"_rubun_orig_inflections_inst78".as_ptr());
+                rubun_alias_once(sc, ID_ORIG_INFLECTIONS_INST78, mid);
+                rb_define_singleton_method(
+                    c_inf,
+                    c"instance_or_fallback".as_ptr(),
+                    rubun_inflections_instance_or_fallback78 as *const c_void,
+                    1,
+                );
+                rubun_rt_protect_method(sc, mid);
+
+                let m_inf = crate::patch_rt::rubun_lookup_const_path(
+                    c"ActiveSupport::Inflector".as_ptr(),
+                );
+                if !nil_p(m_inf) && rb_type_p(m_inf, RUBY_T_MODULE) {
+                    let mid2 = rb_intern(c"inflections".as_ptr());
+                    if stock_method(m_inf, mid2, b"/active_support/inflector/inflections.rb") {
+                        ID_ORIG_INFLECTOR_INFLECTIONS78 =
+                            rb_intern(c"_rubun_orig_inflector_inflections78".as_ptr());
+                        rubun_alias_once(m_inf, ID_ORIG_INFLECTOR_INFLECTIONS78, mid2);
+                        rb_define_method(
+                            m_inf,
+                            c"inflections".as_ptr(),
+                            rubun_inflector_inflections78 as *const c_void,
+                            -1,
+                        );
+                        rubun_rt_protect_method(m_inf, mid2);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ActionDispatch::Response#parse_content_type & #parsed_content_type_header
+    if ID_ORIG_PARSE_CT78 == 0 && !fast_skipped("w78_parse_ct") {
+        let c_resp = crate::patch_rt::rubun_lookup_const_path(
+            c"ActionDispatch::Response".as_ptr(),
+        );
+        if !nil_p(c_resp) && rb_type_p(c_resp, RUBY_T_CLASS) {
+            let mid = rb_intern(c"parse_content_type".as_ptr());
+            let id_cth = rb_intern(c"ContentTypeHeader".as_ptr());
+            let id_ncth = rb_intern(c"NullContentTypeHeader".as_ptr());
+            if stock_method(c_resp, mid, b"/action_dispatch/http/response.rb")
+                && const_ready(c_resp, id_cth)
+                && const_ready(c_resp, id_ncth)
+            {
+                C_CT_HEADER78 = rb_const_get_at(c_resp, id_cth);
+                V_NULL_CT_HEADER78 = rb_const_get_at(c_resp, id_ncth);
+                rubun_pin_static(ptr::addr_of_mut!(C_CT_HEADER78));
+                rubun_pin_static(ptr::addr_of_mut!(V_NULL_CT_HEADER78));
+                FSTR_CONTENT_TYPE_LOWER78 = crate::fast_wave30::pin_fstr(b"content-type");
+                FSTR_CONTENT_TYPE_HDR78 = crate::fast_wave30::pin_fstr(b"Content-Type");
+                IV_RESP_HEADERS78 = rb_intern(c"@headers".as_ptr());
+                ID_ORIG_PARSE_CT78 = rb_intern(c"_rubun_orig_parse_ct78".as_ptr());
+                rubun_alias_once(c_resp, ID_ORIG_PARSE_CT78, mid);
+                rb_define_private_method(
+                    c_resp,
+                    c"parse_content_type".as_ptr(),
+                    rubun_resp_parse_content_type78 as *const c_void,
+                    1,
+                );
+                rubun_rt_protect_method(c_resp, mid);
+
+                let mid_p = rb_intern(c"parsed_content_type_header".as_ptr());
+                if stock_method(c_resp, mid_p, b"/action_dispatch/http/response.rb") {
+                    ID_ORIG_PARSED_CT_HDR78 = rb_intern(c"_rubun_orig_parsed_ct_hdr78".as_ptr());
+                    rubun_alias_once(c_resp, ID_ORIG_PARSED_CT_HDR78, mid_p);
+                    rb_define_private_method(
+                        c_resp,
+                        c"parsed_content_type_header".as_ptr(),
+                        rubun_resp_parsed_ct_hdr78 as *const c_void,
+                        0,
+                    );
+                    rubun_rt_protect_method(c_resp, mid_p);
+                }
+            }
+        }
+    }
+
+    // 3. ActionDispatch::Http::Parameters#path_parameters
+    if ID_ORIG_PATH_PARAMS78 == 0 && !fast_skipped("w78_path_params") {
+        let m_p = crate::patch_rt::rubun_lookup_const_path(
+            c"ActionDispatch::Http::Parameters".as_ptr(),
+        );
+        if !nil_p(m_p) && rb_type_p(m_p, RUBY_T_MODULE) {
+            let mid = rb_intern(c"path_parameters".as_ptr());
+            if stock_method(m_p, mid, b"/action_dispatch/http/parameters.rb") {
+                FSTR_PARAMETERS_KEY78 = crate::fast_wave30::pin_fstr(b"action_dispatch.request.path_parameters");
+                IV_REQ_ENV78 = rb_intern(c"@env".as_ptr());
+                ID_ORIG_PATH_PARAMS78 = rb_intern(c"_rubun_orig_path_params78".as_ptr());
+                rubun_alias_once(m_p, ID_ORIG_PATH_PARAMS78, mid);
+                rb_define_method(
+                    m_p,
+                    c"path_parameters".as_ptr(),
+                    rubun_req_path_parameters78 as *const c_void,
+                    0,
+                );
+                rubun_rt_protect_method(m_p, mid);
+            }
+        }
+    }
+
+    // 4. ActiveSupport::ExecutionWrapper#hook_state (private)
+    if ID_ORIG_HOOK_STATE78 == 0 && !fast_skipped("w78_hook_state") {
+        let c_ew = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::ExecutionWrapper".as_ptr(),
+        );
+        if !nil_p(c_ew) && rb_type_p(c_ew, RUBY_T_CLASS) {
+            let mid = rb_intern(c"hook_state".as_ptr());
+            if stock_method(c_ew, mid, b"/active_support/execution_wrapper.rb") {
+                IV_HOOK_STATE78 = rb_intern(c"@_hook_state".as_ptr());
+                ID_ORIG_HOOK_STATE78 = rb_intern(c"_rubun_orig_hook_state78".as_ptr());
+                rubun_alias_once(c_ew, ID_ORIG_HOOK_STATE78, mid);
+                rb_define_private_method(
+                    c_ew,
+                    c"hook_state".as_ptr(),
+                    rubun_exec_wrapper_hook_state78 as *const c_void,
+                    0,
+                );
+                rubun_rt_protect_method(c_ew, mid);
+            }
+        }
+    }
+
+    // 5. ActiveSupport::Callbacks::Filters::Before#call
+    if ID_ORIG_BEFORE_CALL78 == 0 && !fast_skipped("w78_cb_before") {
+        let c_bef = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::Callbacks::Filters::Before".as_ptr(),
+        );
+        let c_env = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::Callbacks::Filters::Environment".as_ptr(),
+        );
+        let c_cc = crate::patch_rt::rubun_lookup_const_path(
+            c"ActiveSupport::Callbacks::CallbackChain".as_ptr(),
+        );
+        let id_dt = rb_intern(c"DEFAULT_TERMINATOR".as_ptr());
+        if !nil_p(c_bef)
+            && rb_type_p(c_bef, RUBY_T_CLASS)
+            && !nil_p(c_env)
+            && rb_type_p(c_env, RUBY_T_CLASS)
+            && !nil_p(c_cc)
+            && const_ready(c_cc, id_dt)
+        {
+            let mid = rb_intern(c"call".as_ptr());
+            if stock_method(c_bef, mid, b"/active_support/callbacks.rb") {
+                C_CB_BEFORE78 = c_bef;
+                C_CB_ENV78 = c_env;
+                V_DEFAULT_TERMINATOR78 = rb_const_get_at(c_cc, id_dt);
+                rubun_pin_static(ptr::addr_of_mut!(C_CB_BEFORE78));
+                rubun_pin_static(ptr::addr_of_mut!(C_CB_ENV78));
+                rubun_pin_static(ptr::addr_of_mut!(V_DEFAULT_TERMINATOR78));
+                SYM_ABORT78 = id2sym(rb_intern(c"abort".as_ptr()));
+                IV_CB_USER_CB78 = rb_intern(c"@user_callback".as_ptr());
+                IV_CB_USER_COND78 = rb_intern(c"@user_conditions".as_ptr());
+                IV_CB_HALTED_LAMBDA78 = rb_intern(c"@halted_lambda".as_ptr());
+                IV_CB_FILTER78 = rb_intern(c"@filter".as_ptr());
+                IV_CB_NAME78 = rb_intern(c"@name".as_ptr());
+                ID_CALL78 = rb_intern(c"call".as_ptr());
+                ID_HALTED_CB_HOOK78 = rb_intern(c"halted_callback_hook".as_ptr());
+                ID_ORIG_BEFORE_CALL78 = rb_intern(c"_rubun_orig_before_call78".as_ptr());
+                rubun_alias_once(c_bef, ID_ORIG_BEFORE_CALL78, mid);
+                rb_define_method(
+                    c_bef,
+                    c"call".as_ptr(),
+                    rubun_cb_before_call78 as *const c_void,
+                    1,
+                );
+                rubun_rt_protect_method(c_bef, mid);
+            }
+        }
+    }
+
+    rubun_installing = prev;
 }

@@ -9345,6 +9345,288 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   assert_eq(0, $?.exitstatus, "W77 subprocess exited 0 (#{w77_sub})")
   assert_true(w77_sub.strip.start_with?("OK:"), "W77 checks passed (got: #{w77_sub.strip})")
 
+  # W78: Generic standalone runtime per-request fastpaths (Db.with_connection, Notifications,
+  #      ActionController::Base setters/cache_store/verified_request? + subclass override,
+  #      Request#adopt_cookie_jar/path_parameters=, CookieJar#pending, ActionDispatch::Http::Headers)
+  w78_sub = IO.popen({ "W78_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "tmpdir"
+      dir = Dir.mktmpdir("rubun_w78_")
+      at_exit { FileUtils.rm_rf(dir) rescue nil }
+      require "fileutils"
+      FileUtils.mkdir_p(File.join(dir, "action_controller"))
+      FileUtils.mkdir_p(File.join(dir, "action_dispatch"))
+      FileUtils.mkdir_p(File.join(dir, "active_record"))
+
+      File.write(File.join(dir, "rails.rb"), <<~'R')
+        module Rails
+          class AppPath; end
+          def self.cache; @cache ||= :rails_default_cache; end
+        end
+      R
+      File.write(File.join(dir, "active_record/connection_pool.rb"), <<~'R')
+        module ActiveRecord
+          module ConnectionAdapters
+            class ConnectionPool
+              def initialize(handles); @free = handles.dup; @size = handles.length; end
+              def checkout; @free.pop; end
+              def checkin(h); @free.push(h); end
+              def available_count; @free.length; end
+            end
+          end
+        end
+      R
+      File.write(File.join(dir, "db.rb"), <<~'R')
+        module Db
+          class FakeConn
+            attr_accessor :closed, :txn
+            def initialize(id); @id = id; @closed = false; @txn = false; @rh_open = nil; @rh_snapshot_depth = 0; end
+            def closed?; @closed; end
+            def transaction_active?; @txn; end
+            attr_reader :id
+          end
+          def self.setup!
+            @mutex = Mutex.new
+            @cv = ConditionVariable.new
+            @pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new([FakeConn.new(1), FakeConn.new(2)])
+            @owner_pid = Process.pid
+            @permit_owner = nil
+            @checkpoint_wanted = false
+            @quarantined = []
+            @fb_wc = 0
+          end
+          def self.in_lease?
+            return false if Fiber[:db_handle].nil?
+            return true if Fiber[:db_owner] == Thread.current
+            Fiber[:db_txn_pin] == true
+          end
+          def self.permit_owned?; @permit_owner.equal?(Fiber.current); end
+          def self.release_permit; @permit_owner = nil; end
+          def self.release_abandoned_write(conn)
+            @fb_raw = (@fb_raw || 0) + 1
+            conn.txn = false
+          end
+          def self.release_open_statements(_conn); end
+          def self.read_snapshot_end; end
+          def self.quarantine_connection(c); @quarantined << c; end
+          def self.complete_partial_replays
+            @fb_cpr = (@fb_cpr || 0) + 1
+            :fallback
+          end
+          def self.with_connection
+            @fb_wc += 1
+            yield
+          end
+        end
+        Db.setup!
+      R
+      File.write(File.join(dir, "active_support_notifications.rb"), <<~'R')
+        module ActiveSupport
+          module Notifications
+            @process_listening = false
+            def self.process_listening?; @fb_pl = true; @process_listening; end
+            def self.set_pl(v); @process_listening = v; end
+          end
+        end
+      R
+      File.write(File.join(dir, "action_controller/base.rb"), <<~'R')
+        module ActionController
+          def self.forgery_flag; @ff.nil? ? true : @ff; end
+          def self.forgery_flag=(v); @ff = v; end
+          class Base
+            def initialize; @_location = "/next"; @request_method = "GET"; end
+            def assign_http_session(v); @fb_as = true; @session = v; end
+            def assign_action_name(n); @fb_an = true; @action_name = n.to_s; end
+            def location; @fb_loc = true; @_location; end
+            def verified_request?; @fb_vr = (@fb_vr || 0) + 1; false; end
+            def verify_authenticity_token
+              @fb_vat = (@fb_vat || 0) + 1
+              @rendered_422 = true unless verified_request?
+            end
+          end
+        end
+      R
+      File.write(File.join(dir, "action_controller_fragment_caching.rb"), <<~'R')
+        module ActionController
+          class Base
+            def self.cache_store
+              @fb_cs = true
+              return @cache_store if @cache_store_assigned
+              return Rails.cache if self == ActionController::Base
+              superclass.cache_store
+            end
+            def self.cache_store=(s); @cache_store = s; @cache_store_assigned = true; end
+          end
+        end
+      R
+      File.write(File.join(dir, "action_controller/cookies.rb"), <<~'R')
+        module ActionController
+          class CookieJar
+            def initialize; @out = { "a" => "1" }; @discard = false; end
+            def discard_writes; @discard = true; self; end
+            def pending; @fb_p = true; @out.clear if @discard; @out; end
+          end
+        end
+        module ActionDispatch
+          class Request
+            def initialize(env); @env = env; end
+            def adopt_cookie_jar(jar)
+              @fb_acj = true
+              found = @env["action_dispatch.cookies"]
+              return found if found.is_a?(ActionController::CookieJar)
+              @env["action_dispatch.cookies"] = jar
+              jar
+            end
+          end
+        end
+      R
+      File.write(File.join(dir, "action_dispatch/request_path_parameters.rb"), <<~'R')
+        module ActionDispatch
+          class RequestPathParameters
+            def initialize(values)
+              @values = {}
+              values.each { |k, v| @values[k.to_s] = v }
+            end
+            def [](k); @values[k.to_s]; end
+          end
+        end
+      R
+      File.write(File.join(dir, "action_dispatch_request.rb"), <<~'R')
+        module ActionController
+          class Base
+            def request=(v); @fb_rs = true; @_request = v; end
+            def request; @_request; end
+          end
+        end
+        module ActionDispatch
+          class Request
+            attr_reader :path_parameters
+            def path_parameters=(values); @fb_pps = true; @path_parameters = RequestPathParameters.new(values); end
+          end
+        end
+      R
+      File.write(File.join(dir, "action_dispatch/headers.rb"), <<~'R')
+        module ActionDispatch
+          module Http
+            class Headers
+              def initialize(env); @env = env; end
+              def [](k); @fb_get = true; @env[Headers.env_name(k)]; end
+              def []=(k, v); @fb_set = true; @env[Headers.env_name(k)] = v; end
+              def key?(k); @fb_kp = true; @env.key?(Headers.env_name(k)); end
+              def include?(k); @fb_inc = true; key?(k); end
+              def self.env_name(k); @fb_en = true; k.to_s; end
+            end
+          end
+        end
+      R
+      %w[
+        rails.rb active_record/connection_pool.rb db.rb active_support_notifications.rb
+        action_controller/base.rb action_controller_fragment_caching.rb
+        action_controller/cookies.rb action_dispatch/request_path_parameters.rb
+        action_dispatch_request.rb action_dispatch/headers.rb
+      ].each { |f| require File.join(dir, f) }
+
+      class CustomVerifyCtrl < ActionController::Base
+        def verified_request?; false; end
+      end
+      class ChildCtrl < ActionController::Base; end
+
+      require ENV.fetch("W78_BUNDLE")
+      Rubun.activate_aot!
+      2.times { GC.compact }
+
+      checks = []
+
+      # 1. Db.with_connection (normal, re-entrant, exception cleanup, pool availability)
+      seen = nil
+      reent = nil
+      Db.with_connection do
+        seen = Fiber[:db_handle]
+        Db.with_connection { reent = Fiber[:db_handle] }
+      end
+      raised = false
+      begin
+        Db.with_connection { raise "boom" }
+      rescue RuntimeError
+        raised = true
+      end
+      checks << [:w78_db_with_conn,
+        !seen.nil? && reent.equal?(seen) && Fiber[:db_handle].nil? &&
+        raised && Db.instance_variable_get(:@pool).available_count == 2 &&
+        Db.instance_variable_get(:@fb_wc) == 0]
+
+      # 2. Db.permit_owned?, release_abandoned_write, complete_partial_replays
+      c_clean = Db::FakeConn.new(9)
+      Db.release_abandoned_write(c_clean)
+      cpr_nil = Db.complete_partial_replays
+      checks << [:w78_db_helpers,
+        Db.permit_owned? == false && cpr_nil.nil? &&
+        Db.instance_variable_get(:@fb_raw).nil? && Db.instance_variable_get(:@fb_cpr).nil?]
+
+      # 3. Notifications.process_listening?
+      p0 = ActiveSupport::Notifications.process_listening?
+      ActiveSupport::Notifications.set_pl(true)
+      p1 = ActiveSupport::Notifications.process_listening?
+      checks << [:w78_notif_pl, p0 == false && p1 == true && ActiveSupport::Notifications.instance_variable_get(:@fb_pl).nil?]
+
+      # 4. ActionController::Base setters, location, cache_store, verified_request? + subclass override
+      ctrl = ChildCtrl.new
+      ctrl.request = :r1
+      ctrl.assign_http_session(:s1)
+      ctrl.assign_action_name(:index)
+      ctrl.verify_authenticity_token # GET -> safe verb fastpath
+      ChildCtrl.cache_store = :child_store
+      custom = CustomVerifyCtrl.new
+      custom.verify_authenticity_token # subclass overrides verified_request? -> MUST render 422!
+      checks << [:w78_ac_base,
+        ctrl.request == :r1 && ctrl.instance_variable_get(:@session) == :s1 &&
+        ctrl.instance_variable_get(:@action_name) == "index" && ctrl.location == "/next" &&
+        ctrl.instance_variable_get(:@rendered_422).nil? &&
+        ActionController::Base.cache_store == :rails_default_cache &&
+        ChildCtrl.cache_store == :child_store &&
+        custom.instance_variable_get(:@rendered_422) == true &&
+        ctrl.instance_variable_get(:@fb_rs).nil? && ctrl.instance_variable_get(:@fb_as).nil? &&
+        ctrl.instance_variable_get(:@fb_an).nil? && ctrl.instance_variable_get(:@fb_loc).nil?]
+
+      # 5. Request#adopt_cookie_jar, path_parameters=, CookieJar#pending
+      env_h = {}
+      req = ActionDispatch::Request.new(env_h)
+      cj1 = ActionController::CookieJar.new
+      cj2 = ActionController::CookieJar.new
+      a1 = req.adopt_cookie_jar(cj1)
+      a2 = req.adopt_cookie_jar(cj2)
+      req.path_parameters = { id: "42", "slug" => "demo" }
+      p_keep = cj1.pending
+      cj2.discard_writes
+      p_disc = cj2.pending
+      checks << [:w78_req_cj,
+        a1.equal?(cj1) && a2.equal?(cj1) &&
+        req.path_parameters["id"] == "42" && req.path_parameters[:slug] == "demo" &&
+        p_keep == { "a" => "1" } && p_disc == {} &&
+        req.instance_variable_get(:@fb_acj).nil? && req.instance_variable_get(:@fb_pps).nil? &&
+        cj1.instance_variable_get(:@fb_p).nil?]
+
+      # 6. ActionDispatch::Http::Headers
+      henv = { "HTTP_ACCEPT_ENCODING" => "gzip", "CONTENT_TYPE" => "application/json", "rack.input" => "io" }
+      hdrs = ActionDispatch::Http::Headers.new(henv)
+      hdrs["X-Custom-Id"] = "99"
+      checks << [:w78_headers,
+        hdrs["Accept-Encoding"] == "gzip" && hdrs["Content-Type"] == "application/json" &&
+        hdrs["rack.input"] == "io" && hdrs["X-Custom-Id"] == "99" && henv["HTTP_X_CUSTOM_ID"] == "99" &&
+        hdrs.key?("Accept-Encoding") == true && hdrs.include?("X-Missing") == false &&
+        ActionDispatch::Http::Headers.env_name("X-Foo-Bar") == "HTTP_X_FOO_BAR" &&
+        ActionDispatch::Http::Headers.env_name("Content-Length") == "CONTENT_LENGTH" &&
+        hdrs.instance_variable_get(:@fb_get).nil? && hdrs.instance_variable_get(:@fb_set).nil?]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W78 subprocess exited 0 (#{w78_sub})")
+  assert_true(w78_sub.strip.start_with?("OK:"), "W78 checks passed (got: #{w78_sub.strip})")
+
   # W76-7: RUBUN_SKIP_FAST=wave32 must not segfault when invoking AOT methods
   w76_skip = IO.popen({ "RUBUN_SKIP_FAST" => "wave32", "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
     io.write(<<~'RUBY')
