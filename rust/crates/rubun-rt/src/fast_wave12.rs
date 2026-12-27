@@ -3546,11 +3546,156 @@ unsafe fn install_fast_file_store() {
 }
 
 /* ============================================================================
+ * Wave 78: Generic Rack::Static#call fast-miss C middleware bypass
+ *
+ * Skips clean_path_info / unescape_path / route_file / overwrite_file_path
+ * Ruby frames when PATH_INFO is a clean ASCII path outside @urls.
+ * ============================================================================ */
+
+static mut C_RACK_STATIC78: VALUE = QNIL;
+static mut FSTR_PATH_INFO78: VALUE = QNIL;
+static mut IV_RS_URLS78: ID = 0;
+static mut IV_RS_APP78: ID = 0;
+static mut ID_ORIG_RACK_STATIC_CALL78: ID = 0;
+
+#[inline]
+unsafe fn rack_static_can_serve_bytes78(urls: VALUE, path: &[u8]) -> Option<bool> {
+    if exact_ary_p(urls) {
+        let n = rarray_len(urls);
+        for i in 0..n {
+            let item = rarray_aref(urls, i);
+            if !exact_ary_p(item) || rarray_len(item) < 2 {
+                return None;
+            }
+            let u0 = rarray_aref(item, 0);
+            let u1 = rarray_aref(item, 1);
+            if !exact_str_p(u0) || !exact_str_p(u1) {
+                return None;
+            }
+            let b0 = std::slice::from_raw_parts(rstring_ptr(u0), rstring_len(u0) as usize);
+            if path == b0 {
+                return Some(true);
+            }
+            let b1 = std::slice::from_raw_parts(rstring_ptr(u1), rstring_len(u1) as usize);
+            if path.starts_with(b1) {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    if exact_hash_p(urls) {
+        // Fallback for Hash @urls so overwrite_file_path semantics remain exact
+        return None;
+    }
+    None
+}
+
+unsafe extern "C" fn rubun_rack_static_call78(self_val: VALUE, env: VALUE) -> VALUE {
+    static mut IVC_URLS: RubunIvarCache = RubunIvarCache::new();
+    static mut IVC_APP: RubunIvarCache = RubunIvarCache::new();
+
+    if !special_const_p(self_val)
+        && rbasic_class(self_val) == C_RACK_STATIC78
+        && exact_hash_p(env)
+    {
+        let path_v = rb_hash_lookup2(env, FSTR_PATH_INFO78, QNIL);
+        if exact_str_p(path_v) {
+            let plen = rstring_len(path_v) as usize;
+            let pb = std::slice::from_raw_parts(rstring_ptr(path_v), plen);
+            let is_ascii = rb_enc_coderange(path_v) == RUBY_ENC_CODERANGE_7BIT
+                || pb.iter().all(|&b| b < 0x80);
+            if is_ascii {
+                let mut clean_ok = true;
+                if plen > 0 && pb[0] == b'.' {
+                    clean_ok = false;
+                } else {
+                    for i in 0..plen {
+                        let b = pb[i];
+                        if b == b'%' || b == b'\\' {
+                            clean_ok = false;
+                            break;
+                        }
+                        if b == b'/' && i + 1 < plen && (pb[i + 1] == b'/' || pb[i + 1] == b'.') {
+                            clean_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if clean_ok {
+                    let urls = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_URLS), self_val, IV_RS_URLS78);
+                    let clean: &[u8] = if plen == 0 || pb == b"/" {
+                        b"/"
+                    } else if pb[plen - 1] == b'/' {
+                        &pb[..plen - 1]
+                    } else {
+                        pb
+                    };
+                    if let Some(false) = rack_static_can_serve_bytes78(urls, clean) {
+                        let second_miss = clean.len() == pb.len()
+                            || matches!(rack_static_can_serve_bytes78(urls, pb), Some(false));
+                        if second_miss {
+                            let app = rubun_ivar_get_ic(ptr::addr_of_mut!(IVC_APP), self_val, IV_RS_APP78);
+                            return rubun_dispatch_mw_call(app, env);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_RACK_STATIC_CALL78, 1, &env)
+}
+
+#[cold]
+unsafe fn install_fast_rack_static() {
+    static mut DONE: bool = false;
+    if DONE || fast_skipped("w78_rack_static") || fast_skipped("middleware_w12") {
+        return;
+    }
+    let c_rs = rubun_lookup_const_path(c"Rack::Static".as_ptr());
+    if nil_p(c_rs) || !rb_type_p(c_rs, RUBY_T_CLASS) {
+        return;
+    }
+    let mid = rb_intern(c"call".as_ptr());
+    // Hook either stock Rack::Static#call or a prepended RackStaticPlainMiss#call
+    let m_plain = rubun_lookup_const_path(c"RackStaticPlainMiss".as_ptr());
+    let target = if !nil_p(m_plain)
+        && rb_type_p(m_plain, RUBY_T_MODULE)
+        && stock_method(m_plain, mid, b"rack_static_cruby.rb")
+    {
+        m_plain
+    } else if stock_method(c_rs, mid, b"/rack/static.rb") {
+        c_rs
+    } else {
+        return;
+    };
+    DONE = true;
+    C_RACK_STATIC78 = c_rs;
+    rubun_gc_pin(C_RACK_STATIC78);
+    FSTR_PATH_INFO78 = pin_fstr(c"PATH_INFO");
+    IV_RS_URLS78 = rb_intern(c"@urls".as_ptr());
+    IV_RS_APP78 = rb_intern(c"@app".as_ptr());
+    ID_ORIG_RACK_STATIC_CALL78 = rb_intern(c"__rubun_orig_rack_static_call78".as_ptr());
+
+    let prev = rubun_installing;
+    rubun_installing = 1;
+    rubun_alias_once(target, ID_ORIG_RACK_STATIC_CALL78, mid);
+    rb_define_method(
+        target,
+        c"call".as_ptr(),
+        rubun_rack_static_call78 as *const c_void,
+        1,
+    );
+    rubun_rt_protect_method(target, mid);
+    rubun_installing = prev;
+}
+
+/* ============================================================================
  * Entrypoint
  * ============================================================================ */
 
 pub unsafe fn install() {
     install_fast_middleware_w12();
+    install_fast_rack_static();
     install_fast_number_helper();
     install_fast_allow_browser();
     install_fast_squish();

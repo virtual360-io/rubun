@@ -220,6 +220,75 @@ SCRIPT = <<~'RUBY'
   _, rh, _ = et_mw.call({})
   check.call("etag_custom_headers_object", rh["etag"].to_s.start_with?('W/"') && !rh["cache-control"].nil?, "etag=#{rh['etag'].inspect}")
 
+  # 9. Wave 78: Rails 8.1 per-request fastpaths + Rack::Static miss/hit parity
+  inf_en = ActiveSupport::Inflector.inflections
+  inf_en2 = ActiveSupport::Inflector::Inflections.instance_or_fallback(:en)
+  check.call("w78_inflector_en_fastpath", inf_en.equal?(inf_en2) && ActiveSupport::Inflector.instance_method(:inflections).source_location.nil?)
+
+  resp = ActionDispatch::Response.new
+  ct_nil = resp.send(:parse_content_type, nil)
+  ct_plain = resp.send(:parse_content_type, "application/json")
+  ct_cs = resp.send(:parse_content_type, "text/html; charset=utf-8")
+  ct_quoted = resp.send(:parse_content_type, 'text/plain; charset="iso-8859-1"')
+  resp.headers["content-type"] = "application/json; charset=utf-8"
+  ct_hdr = resp.send(:parsed_content_type_header)
+  check.call("w78_parse_content_type_parity",
+    ct_nil.mime_type.nil? && ct_nil.charset.nil? &&
+    ct_plain.mime_type == "application/json" && ct_plain.charset.nil? &&
+    ct_cs.mime_type == "text/html" && ct_cs.charset == "utf-8" &&
+    ct_quoted.mime_type == "text/plain" && ct_quoted.charset == "iso-8859-1" &&
+    ct_hdr.mime_type == "application/json" && ct_hdr.charset == "utf-8" &&
+    ActionDispatch::Response.instance_method(:parse_content_type).source_location.nil?)
+
+  req_env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/items/1" }
+  req_obj = ActionDispatch::Request.new(req_env)
+  pp1 = req_obj.path_parameters
+  pp1[:id] = "1"
+  check.call("w78_path_parameters_parity", pp1.equal?(req_obj.path_parameters) && req_env["action_dispatch.request.path_parameters"][:id] == "1")
+
+  ew_inst = ActiveSupport::ExecutionWrapper.new
+  hs1 = ew_inst.send(:hook_state)
+  hs1[:k] = :v
+  check.call("w78_execution_wrapper_hook_state", hs1.equal?(ew_inst.send(:hook_state)) && ew_inst.send(:hook_state)[:k] == :v)
+
+  cb_cls = Class.new do
+    include ActiveSupport::Callbacks
+    define_callbacks :run
+    attr_reader :log, :halted_info
+    def initialize; @log = []; @halted_info = nil; end
+    set_callback :run, :before, :step1
+    set_callback :run, :before, :step2, if: -> { @allow_two }
+    def step1; @log << :s1; throw(:abort) if @abort_s1; end
+    def step2; @log << :s2; end
+    def halted_callback_hook(filter, name); @halted_info = [filter, name]; end
+    def exec_run(abort_s1:, allow_two:)
+      @abort_s1 = abort_s1; @allow_two = allow_two
+      run_callbacks(:run) { @log << :body; :ok }
+    end
+  end
+  2.times { GC.compact }
+  cb_ok = cb_cls.new
+  r_cb_ok = cb_ok.exec_run(abort_s1: false, allow_two: true)
+  cb_skip = cb_cls.new
+  r_cb_skip = cb_skip.exec_run(abort_s1: false, allow_two: false)
+  cb_halt = cb_cls.new
+  r_cb_halt = cb_halt.exec_run(abort_s1: true, allow_two: true)
+  check.call("w78_callbacks_before_normal_cond_abort",
+    r_cb_ok == :ok && cb_ok.log == [:s1, :s2, :body] &&
+    r_cb_skip == :ok && cb_skip.log == [:s1, :body] &&
+    r_cb_halt == false && cb_halt.log == [:s1] && cb_halt.halted_info == [:step1, :run])
+
+  Dir.mktmpdir("rubun_rs_static_") do |pub|
+    FileUtils.mkdir_p(File.join(pub, "assets"))
+    File.write(File.join(pub, "assets", "app.js"), "console.log(1);")
+    rs_inner = ->(e) { [200, { "content-type" => "text/plain" }, ["dyn:#{e['PATH_INFO']}"]] }
+    rs_mw = Rack::Static.new(rs_inner, urls: ["/assets", "/icon.svg"], root: pub)
+    st_m, _, b_m = rs_mw.call({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/up" })
+    st_h, _, b_h = rs_mw.call({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/assets/app.js" })
+    bh_str = +""; b_h.each { |c| bh_str << c }; b_h.close if b_h.respond_to?(:close)
+    check.call("w78_rack_static_miss_and_hit", st_m == 200 && b_m == ["dyn:/up"] && st_h == 200 && bh_str == "console.log(1);")
+  end
+
   puts "Rails-Accel Summary (YJIT=#{defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?}): #{passed} passed, #{failed} failed"
   exit(failed == 0 ? 0 : 1)
 RUBY
