@@ -402,6 +402,108 @@ pub unsafe fn rubun_orig_installed(klass: VALUE, orig_id: ID) -> bool {
     rb_method_boundp(klass, orig_id, 0) != 0
 }
 
+static mut MOD_IMETH_UM: VALUE = QNIL;
+static mut MOD_DEFMETH_UM: VALUE = QNIL;
+static mut ID_ALIAS_BIND_CALL: ID = 0;
+static mut ID_ALIAS_OWNER: ID = 0;
+static mut ID_ALIAS_SUPER_METHOD: ID = 0;
+
+struct AliasProtCall {
+    recv: VALUE,
+    mid: ID,
+    argc: c_int,
+    argv: [VALUE; 3],
+}
+
+unsafe extern "C" fn alias_prot_cb(arg: VALUE) -> VALUE {
+    let ctx = &*(arg as *const AliasProtCall);
+    rb_funcallv(ctx.recv, ctx.mid, ctx.argc, ctx.argv.as_ptr())
+}
+
+// When a module is prepended to `klass` and wraps `old_id` via `super`,
+// `rb_alias(klass, new_id, old_id)` copies the prepended wrapper onto `klass`
+// itself; installing a C replacement on `klass` then creates an infinite loop
+// (`prepend -> super -> C wrapper -> new_id (prepend copy) -> super -> ...`).
+// Unwrap past any prepended ancestors so `new_id` binds the method at or after
+// `klass` in the ancestor chain.
+unsafe fn rubun_alias_bypassing_prepend(klass: VALUE, new_id: ID, old_id: ID) -> bool {
+    let anc = rb_mod_ancestors(klass);
+    if !rb_type_p(anc, RUBY_T_ARRAY) {
+        return false;
+    }
+    let alen = rarray_len(anc);
+    if alen <= 1 || rarray_aref(anc, 0) == klass {
+        return false;
+    }
+    let mut klass_idx: isize = -1;
+    for i in 0..alen {
+        if rarray_aref(anc, i) == klass {
+            klass_idx = i;
+            break;
+        }
+    }
+    if klass_idx <= 0 {
+        return false;
+    }
+    if nil_p(MOD_IMETH_UM) {
+        let id_im = rb_intern(b"instance_method\0".as_ptr() as *const c_char);
+        let id_dm = rb_intern(b"define_method\0".as_ptr() as *const c_char);
+        ID_ALIAS_BIND_CALL = rb_intern(b"bind_call\0".as_ptr() as *const c_char);
+        ID_ALIAS_OWNER = rb_intern(b"owner\0".as_ptr() as *const c_char);
+        ID_ALIAS_SUPER_METHOD = rb_intern(b"super_method\0".as_ptr() as *const c_char);
+        let im_sym = id2sym(id_im);
+        let dm_sym = id2sym(id_dm);
+        MOD_IMETH_UM = rb_funcallv(rb_cModule, id_im, 1, &im_sym);
+        MOD_DEFMETH_UM = rb_funcallv(rb_cModule, id_im, 1, &dm_sym);
+        rubun_gc_pin(MOD_IMETH_UM);
+        rubun_gc_pin(MOD_DEFMETH_UM);
+    }
+    let mut state: c_int = 0;
+    let get_ctx = AliasProtCall {
+        recv: MOD_IMETH_UM,
+        mid: ID_ALIAS_BIND_CALL,
+        argc: 2,
+        argv: [klass, id2sym(old_id), QNIL],
+    };
+    let mut um = rb_protect(alias_prot_cb, &get_ctx as *const AliasProtCall as VALUE, &mut state);
+    if state != 0 {
+        rb_set_errinfo(QNIL);
+        return false;
+    }
+    let mut skipped_prepend = false;
+    while !nil_p(um) {
+        let owner = rb_funcallv(um, ID_ALIAS_OWNER, 0, ptr::null());
+        let mut is_prepended = false;
+        for i in 0..klass_idx {
+            if rarray_aref(anc, i) == owner {
+                is_prepended = true;
+                break;
+            }
+        }
+        if !is_prepended {
+            break;
+        }
+        skipped_prepend = true;
+        um = rb_funcallv(um, ID_ALIAS_SUPER_METHOD, 0, ptr::null());
+    }
+    if !skipped_prepend || nil_p(um) {
+        return false;
+    }
+    state = 0;
+    let def_ctx = AliasProtCall {
+        recv: MOD_DEFMETH_UM,
+        mid: ID_ALIAS_BIND_CALL,
+        argc: 3,
+        argv: [klass, id2sym(new_id), um],
+    };
+    rb_protect(alias_prot_cb, &def_ctx as *const AliasProtCall as VALUE, &mut state);
+    if state != 0 {
+        rb_set_errinfo(QNIL);
+        return false;
+    }
+    true
+}
+
 #[inline]
 pub unsafe fn rubun_alias_once(klass: VALUE, new_id: ID, old_id: ID) {
     rubun_gc_pin(klass);
@@ -409,7 +511,9 @@ pub unsafe fn rubun_alias_once(klass: VALUE, new_id: ID, old_id: ID) {
         .get_or_insert_with(std::collections::HashSet::new)
         .insert((klass, new_id));
     rubun_rt_protect_method(klass, old_id);
-    rb_alias(klass, new_id, old_id);
+    if !rubun_alias_bypassing_prepend(klass, new_id, old_id) {
+        rb_alias(klass, new_id, old_id);
+    }
 }
 
 /* ── Fast O(1) AOT Method ID Set ────────────────────────────────────────── */

@@ -902,6 +902,22 @@ deep_match = Thread.new do
 end.value
 assert_eq(1, deep_match, "H4 LIKE 100-segment matching pattern returns 1")
 assert_eq(1, mem_db.get_first_value("SELECT 'Hello_World' LIKE 'h%w_rld'"), "H4 LIKE basic CI + _ wildcard")
+# Innocuous LIKE must work inside table CHECK constraints, views, and triggers
+mem_db.execute("CREATE TABLE safe_links (id INTEGER PRIMARY KEY, url TEXT NOT NULL CHECK (url LIKE 'http://%' OR url LIKE 'https://%'))")
+mem_db.execute("CREATE VIEW https_links AS SELECT url FROM safe_links WHERE url LIKE 'https://%'")
+mem_db.execute("CREATE TABLE link_audit (url TEXT)")
+mem_db.execute("CREATE TRIGGER trg_https_link AFTER INSERT ON safe_links WHEN NEW.url LIKE 'https://%' BEGIN INSERT INTO link_audit VALUES (NEW.url); END")
+mem_db.execute("INSERT INTO safe_links (url) VALUES (?)", ["https://example.com/docs"])
+mem_db.execute("INSERT INTO safe_links (url) VALUES (?)", ["http://example.com/plain"])
+assert_eq([["https://example.com/docs"]], mem_db.execute("SELECT url FROM https_links"), "H4 SQLITE_INNOCUOUS LIKE works in CHECK and VIEW")
+assert_eq([["https://example.com/docs"]], mem_db.execute("SELECT url FROM link_audit"), "H4 SQLITE_INNOCUOUS LIKE works in TRIGGER")
+check_rejected = false
+begin
+  mem_db.execute("INSERT INTO safe_links (url) VALUES (?)", ["ftp://example.com/bad"])
+rescue SQLite3::ConstraintException
+  check_rejected = true
+end
+assert_true(check_rejected, "H4 SQLITE_INNOCUOUS LIKE enforces CHECK constraint on invalid row")
 mem_db.close
 
 # 9. C3 + M8: SEL_PLANS GC.compact + DirectStmt::step Thread#kill/Timeout::Error

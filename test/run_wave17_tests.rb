@@ -203,6 +203,36 @@ module ::TestTokenRecorderPrepend
 end
 ActionController::AuthenticityToken.singleton_class.prepend(TestTokenRecorderPrepend)
 
+# Prepended singleton wrapper exercising `rubun_alias_once` fallback safety
+module ::Db
+  @query_log = nil
+  def self.prepare_plain(sql) = sql
+end
+
+module ::ActiveRecord
+  class Base
+    def self._read_through_relation? = false
+    def self.find_by(conditions = nil, *args, **kwargs)
+      [:orig_find_by, conditions, args, kwargs]
+    end
+    def self.sum(col, *args, **kwargs)
+      [:orig_sum, col, args, kwargs]
+    end
+  end
+end
+
+$w17_prepend_calls = []
+module ::TestArPrependWrapper
+  %i[find_by sum].each do |m|
+    define_method(m) do |*args, &block|
+      $w17_prepend_calls << m
+      super(*args, &block)
+    end
+    ruby2_keywords(m)
+  end
+end
+ActiveRecord::Base.singleton_class.prepend(TestArPrependWrapper)
+
 # ── Compile a tiny AOT bundle testing Wave 17 compiler intrinsics ────────────
 tmpdir = File.realpath(Dir.mktmpdir("rubun_w17_"))
 at_exit { FileUtils.rm_rf(tmpdir) }
@@ -424,6 +454,25 @@ begin
 ensure
   ActionController::AuthenticityToken.force_fallback = false
 end
+
+# ── 6c. rubun_alias_once with prepended super wrapper (no SystemStackError) ──
+$w17_prepend_calls.clear
+assert_eq(
+  [:orig_find_by, nil, [], { slug: "demo" }],
+  ActiveRecord::Base.find_by(slug: "demo"),
+  "ActiveRecord::Base.find_by fallback under prepended super wrapper preserves kwargs without recursion"
+)
+assert_eq(
+  [:orig_find_by, nil, [], { path: "docs/intro" }],
+  ActiveRecord::Base.find_by(nil, path: "docs/intro"),
+  "ActiveRecord::Base.find_by 2-arg fallback under prepended super wrapper works without recursion"
+)
+assert_eq(
+  [:orig_sum, :amount, [], { scope: :all }],
+  ActiveRecord::Base.sum(:amount, scope: :all),
+  "ActiveRecord::Base.sum fallback under prepended super wrapper preserves kwargs without recursion"
+)
+assert_eq(%i[find_by find_by sum], $w17_prepend_calls, "prepended super wrapper ran once per call without re-entry")
 
 # ── 7. POSIX-Identity-Verified, Fork-Safe SQLite3::Database Recycler ────────
 db_path = File.join(tmpdir, "pool_test.sqlite3")
