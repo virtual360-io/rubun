@@ -11,7 +11,7 @@
  *   - ASCII-only case folding ('A'..'Z' <-> 'a'..'z'; bytes >= 0x80 matched exact)
  *   - UTF-8 character stepping for '_' wildcard (SQLITE_SKIP_UTF8)
  *   - 3-arg ESCAPE validation (must be exactly 1 UTF-8 char)
- *   - SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY
+ *   - SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS
  */
 
 #include <stdint.h>
@@ -40,6 +40,7 @@ typedef int64_t sqlite3_int64;
 #define SQLITE_UTF8           1
 #define SQLITE_DETERMINISTIC  0x000000800
 #define SQLITE_DIRECTONLY     0x000080000
+#define SQLITE_INNOCUOUS      0x000200000
 
 typedef void (*rubun_xFunc)(sqlite3_context *, int, sqlite3_value **);
 typedef void (*rubun_xStep)(sqlite3_context *, int, sqlite3_value **);
@@ -644,7 +645,7 @@ static int rubun_sqlite3_like_conn_init(
     (void)pzErrMsg;
     if (!pApi || !pApi->create_function_v2) return 1;
     g_api = pApi;
-    int flags = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY;
+    int flags = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS;
     int rc = pApi->create_function_v2(db, "like", 2, flags, NULL, rubun_sqlite_like_func, NULL, NULL, NULL);
     if (rc != SQLITE_OK) return rc;
     return pApi->create_function_v2(db, "like", 3, flags, NULL, rubun_sqlite_like_func, NULL, NULL, NULL);
