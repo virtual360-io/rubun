@@ -22939,7 +22939,7 @@ pub unsafe fn install() {
             if fixnum_p(v) && fix2long(v) > 0 { DB_QC_MAX_TOTAL_BYTES50 = fix2long(v) as isize; }
         }
         // Wave 49-2b + Wave 50 (P3/P5) + Wave 57: Direct C Db.prepare + prepare_plain + prepare_marked.
-        if !fast_skipped("w32_db_prep") && rb_method_boundp(sc, ID_DB_OWN_QCACHE, 0) != 0 {
+        if !fast_skipped("wave30") && !fast_skipped("w32_db_prep") && rb_method_boundp(sc, ID_DB_OWN_QCACHE, 0) != 0 {
             install_own_hook_fast(sc, m_db, true, false, b"prepare_plain\0", rubun_db_prepare_plain as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREPARE_PLAIN));
             DB_PREPARE_PLAIN_EP57 = rubun_epoch_for_id(ID_DB_PREPARE_PLAIN57);
             DB_PREPARE_PLAIN_OK57 = true;
@@ -22953,6 +22953,9 @@ pub unsafe fn install() {
                 DB_PREPARE_HOOK_ACTIVE57 = true;
                 DB_PREPARE_HOOK_EPOCH57 = rubun_epoch_for_id(ID_DB_PREPARE);
                 DB_PREPARE_HOOK_OK57 = true;
+            }
+            if ID_DB_FLUSH_TIMING == 0 {
+                ID_DB_FLUSH_TIMING = rb_intern(c"flush_statement_timing".as_ptr());
             }
             if rb_method_boundp(sc, ID_DB_FLUSH_TIMING, 0) != 0 {
                 install_own_hook_fast(sc, m_db, true, false, b"flush_statement_timing\0", rubun_db_flush_statement_timing as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_FLUSH_TIMING));

@@ -86,6 +86,7 @@ extern "C" {
         template_vals: *const VALUE,
     ) -> c_int;
     pub fn rubun_shim_qualified_constant(namespace: VALUE, id: ID, defined: *mut c_int) -> VALUE;
+    pub fn rubun_shim_qualified_defined(namespace: VALUE, id: ID) -> c_int;
     pub fn rubun_shim_file_stat_if_exists(path: VALUE) -> VALUE;
     pub fn rubun_shim_stat_mtime(
         path: *const c_char,
@@ -655,6 +656,7 @@ extern "C" {
     pub fn rb_singleton_class(obj: VALUE) -> VALUE;
     pub fn rb_class_superclass(klass: VALUE) -> VALUE;
     pub fn rb_class_inherited_p(mod1: VALUE, mod2: VALUE) -> VALUE;
+    pub fn rb_mod_ancestors(mod_val: VALUE) -> VALUE;
     pub fn rb_define_class(name: *const c_char, super_cls: VALUE) -> VALUE;
     pub fn rb_define_class_under(outer: VALUE, name: *const c_char, super_cls: VALUE) -> VALUE;
     pub fn rb_define_module(name: *const c_char) -> VALUE;

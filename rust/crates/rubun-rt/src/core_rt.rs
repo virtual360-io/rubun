@@ -2582,6 +2582,144 @@ pub unsafe fn rubun_const_defined_nested(
     rb_const_defined(cls, id) != 0
 }
 
+unsafe fn rubun_const_lookup_no_autoload(container: VALUE, seg: ID) -> Option<VALUE> {
+    let ancs = rb_mod_ancestors(container);
+    if exact_ary_p(ancs) {
+        let alen = rarray_len(ancs);
+        for ai in 0..alen {
+            let a = rarray_aref(ancs, ai);
+            if rb_const_defined_at(a, seg) != 0 {
+                if !nil_p(rb_autoload_p(a, seg)) {
+                    return None;
+                }
+                return Some(rb_const_get_at(a, seg));
+            }
+        }
+    }
+    None
+}
+
+unsafe fn rubun_const_defined_root(
+    nesting: *const VALUE,
+    nlen: c_int,
+    is_cbase: c_int,
+    id0: ID,
+    is_last: bool,
+) -> Option<VALUE> {
+    if is_cbase != 0 {
+        if rubun_shim_qualified_defined(rb_cObject, id0) == 0 {
+            return None;
+        }
+        if is_last {
+            return Some(QTRUE);
+        }
+        return rubun_const_lookup_no_autoload(rb_cObject, id0);
+    }
+    for i in (0..nlen).rev() {
+        let m = *nesting.offset(i as isize);
+        if !nil_p(m) && rb_const_defined_at(m, id0) != 0 {
+            if is_last {
+                return Some(QTRUE);
+            }
+            if !nil_p(rb_autoload_p(m, id0)) {
+                return None;
+            }
+            return Some(rb_const_get_at(m, id0));
+        }
+    }
+    let inner = if nlen > 0 { *nesting.offset((nlen - 1) as isize) } else { QNIL };
+    let cls = if nil_p(inner) { rb_cObject } else { inner };
+    let ancs = rb_mod_ancestors(cls);
+    let mut saw_object = false;
+    if exact_ary_p(ancs) {
+        let alen = rarray_len(ancs);
+        for ai in 0..alen {
+            let a = rarray_aref(ancs, ai);
+            if a == rb_cObject {
+                saw_object = true;
+            }
+            if rb_const_defined_at(a, id0) != 0 {
+                if is_last {
+                    return Some(QTRUE);
+                }
+                if !nil_p(rb_autoload_p(a, id0)) {
+                    return None;
+                }
+                return Some(rb_const_get_at(a, id0));
+            }
+        }
+    }
+    if !saw_object && rb_const_defined_at(rb_cObject, id0) != 0 {
+        if is_last {
+            return Some(QTRUE);
+        }
+        if !nil_p(rb_autoload_p(rb_cObject, id0)) {
+            return None;
+        }
+        return Some(rb_const_get_at(rb_cObject, id0));
+    }
+    None
+}
+
+/// Wave 75: Native epoch-cached `defined?(A::B::C)` / `defined?(::A::B::C)` without `rb_eval_string`.
+/// Preserves exact CRuby semantics (private_constant, unloaded autoloads, non-module parents,
+/// Object non-inheritance on qualified paths, zero const_missing).
+#[inline(never)]
+pub unsafe fn rubun_const_path_defined_cached(
+    cc: *mut RubunConstCache,
+    nesting: *const VALUE,
+    nlen: c_int,
+    is_cbase: c_int,
+    ids: *const ID,
+    id_len: usize,
+    fstr_const: VALUE,
+) -> VALUE {
+    if id_len == 0 {
+        return QNIL;
+    }
+    if !cc.is_null() && (*cc).val != QUNDEF && (*cc).epoch == rubun_const_epoch {
+        return (*cc).val;
+    }
+    let ep = rubun_const_epoch;
+    let mut res = QNIL;
+    if let Some(mut cur) = rubun_const_defined_root(nesting, nlen, is_cbase, *ids, id_len == 1) {
+        if id_len == 1 {
+            res = fstr_const;
+        } else {
+            let mut ok = true;
+            for idx in 1..id_len {
+                if !(rb_type_p(cur, RUBY_T_CLASS) || rb_type_p(cur, RUBY_T_MODULE)) {
+                    ok = false;
+                    break;
+                }
+                let seg = *ids.add(idx);
+                if rubun_shim_qualified_defined(cur, seg) == 0 {
+                    ok = false;
+                    break;
+                }
+                if idx + 1 == id_len {
+                    break;
+                }
+                match rubun_const_lookup_no_autoload(cur, seg) {
+                    Some(v) => cur = v,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                res = fstr_const;
+            }
+        }
+    }
+    if !cc.is_null() && rubun_const_epoch == ep {
+        (*cc).val = res;
+        (*cc).epoch = ep;
+    }
+    res
+}
+
 pub unsafe fn rubun_const_get_path_slow(cc: *mut RubunConstCache, base: VALUE, id: ID) -> VALUE {
     let epoch = rubun_const_epoch;
     let mut defined = 0;
@@ -3128,6 +3266,7 @@ pub unsafe fn rubun_install_watchpoints() {
         rb_define_private_method(m_mod_wp, c"const_added".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
         rb_define_method(m_mod_wp, c"private_constant".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
         rb_define_method(m_mod_wp, c"public_constant".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
+        rb_define_method(m_mod_wp, c"autoload".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
         rb_define_private_method(m_mod_wp, c"remove_const".as_ptr(), rubun_wp_mod_const as *const c_void, -1);
         rb_prepend_module(rb_cModule, m_mod_cb_wp);
         rb_prepend_module(rb_cModule, m_mod_wp);

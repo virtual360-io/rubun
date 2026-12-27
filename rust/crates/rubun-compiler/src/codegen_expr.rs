@@ -1152,6 +1152,43 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    pub fn collect_static_const_path(node: &Node<'_>) -> Option<(bool, Vec<String>)> {
+        let mut segs = Vec::new();
+        let mut cur_is_cbase = false;
+        fn walk(n: &Node<'_>, segs: &mut Vec<String>, is_cbase: &mut bool) -> bool {
+            if let Some(cr) = n.as_constant_read_node() {
+                segs.push(cid_string(cr.name()));
+                true
+            } else if let Some(cp) = n.as_constant_path_node() {
+                let nm = match cp.name() {
+                    Some(c) => cid_string(c),
+                    None => return false,
+                };
+                match cp.parent() {
+                    None => {
+                        *is_cbase = true;
+                        segs.push(nm);
+                        true
+                    }
+                    Some(p) => {
+                        if !walk(&p, segs, is_cbase) {
+                            return false;
+                        }
+                        segs.push(nm);
+                        true
+                    }
+                }
+            } else {
+                false
+            }
+        }
+        if walk(node, &mut segs, &mut cur_is_cbase) && !segs.is_empty() {
+            Some((cur_is_cbase, segs))
+        } else {
+            None
+        }
+    }
+
     fn emit_const_path_uncached(&mut self, ctx: &mut Ctx, node: &Node<'a>, valid: &str) -> String {
         if let Some(cr) = node.as_constant_read_node() {
             self.emit_const_read(ctx, cid_str(&cr.name()), Some(valid))
@@ -9083,15 +9120,53 @@ impl<'a> Codegen<'a> {
                 );
             }
         } else if let Some(cp) = v.as_constant_path_node() {
-            if cp.parent().is_none() {
-                let id = self.intern_id(&cp.name().map(cid_string).unwrap_or_default());
+            if let Some((is_cbase, segs)) = Self::collect_static_const_path(&v) {
                 let fs = self.intern_fstr(b"constant");
-                let _ = writeln!(
-                    ctx.out,
-                    "    let {}: VALUE = if rb_const_defined(rb_cObject, {}) != 0 {{ {} }} else {{ QNIL }};",
-                    t, id, fs
-                );
+                let id_exprs: Vec<String> = segs.iter().map(|s| self.intern_id(s)).collect();
+                let id_len = id_exprs.len();
+                let cbase_i: i32 = if is_cbase { 1 } else { 0 };
+                let can_cache = is_cbase || !ctx.in_sclass;
+                if can_cache {
+                    let cc = self.next_cc();
+                    let _ = writeln!(ctx.out, "    static mut {}: RubunConstCache = RubunConstCache::new();", cc);
+                    let _ = writeln!(
+                        ctx.out,
+                        "    let {}: VALUE = if {}.val != QUNDEF && {}.epoch == rubun_const_epoch {{ {}.val }} else {{",
+                        t, cc, cc, cc
+                    );
+                    let _ = writeln!(ctx.out, "        let ids_{}: [ID; {}] = [{}];", t, id_len, id_exprs.join(", "));
+                    if is_cbase || (ctx.nesting_names.is_empty() && !ctx.in_sclass) {
+                        let _ = writeln!(
+                            ctx.out,
+                            "        rubun_const_path_defined_cached(core::ptr::addr_of_mut!({}), core::ptr::null(), 0, {}, ids_{}.as_ptr(), {}, {})",
+                            cc, cbase_i, t, id_len, fs
+                        );
+                    } else {
+                        let n = ctx.nesting_names.len();
+                        let _ = writeln!(ctx.out, "        let mut nest_{}: [VALUE; {}] = [QNIL; {}];", t, n, n);
+                        self.emit_lexical_scopes(ctx, &t);
+                        let _ = writeln!(
+                            ctx.out,
+                            "        rubun_const_path_defined_cached(core::ptr::addr_of_mut!({}), nest_{}.as_ptr(), {}, {}, ids_{}.as_ptr(), {}, {})",
+                            cc, t, n, cbase_i, t, id_len, fs
+                        );
+                    }
+                    let _ = writeln!(ctx.out, "    }};");
+                } else {
+                    let extra_sclass = if ctx.in_sclass { 1 } else { 0 };
+                    let n = ctx.nesting_names.len() + extra_sclass;
+                    let _ = writeln!(ctx.out, "    let {}: VALUE = {{", t);
+                    let _ = writeln!(ctx.out, "        let ids_{}: [ID; {}] = [{}];", t, id_len, id_exprs.join(", "));
+                    let _ = writeln!(ctx.out, "        let mut nest_{}: [VALUE; {}] = [QNIL; {}];", t, n, n);
+                    self.emit_lexical_scopes(ctx, &t);
+                    let _ = writeln!(
+                        ctx.out,
+                        "        rubun_const_path_defined_cached(core::ptr::null_mut(), nest_{}.as_ptr(), {}, {}, ids_{}.as_ptr(), {}, {})\n    }};",
+                        t, n, cbase_i, t, id_len, fs
+                    );
+                }
             } else {
+                let _ = cp;
                 let sl = String::from_utf8_lossy(v.location().as_slice());
                 let code = format!("defined?({})", sl);
                 let _ = writeln!(

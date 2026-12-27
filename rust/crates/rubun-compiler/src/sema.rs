@@ -8,6 +8,19 @@ use crate::type_hints::{TypeHints, TypeRef};
 use ruby_prism::{BlockNode, CallNode, DefNode, LambdaNode, Node, Visit};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+fn is_static_const_path_for_defined(node: &Node<'_>) -> bool {
+    if node.as_constant_read_node().is_some() {
+        true
+    } else if let Some(cp) = node.as_constant_path_node() {
+        match cp.parent() {
+            None => true,
+            Some(p) => is_static_const_path_for_defined(&p),
+        }
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
     Public = 0,
@@ -2551,6 +2564,33 @@ fn scan_body<'a>(
             }
             ruby_prism::visit_return_node(self, n);
         }
+        fn visit_defined_node(&mut self, n: &ruby_prism::DefinedNode<'pr>) {
+            if self.fallback.is_some() {
+                return;
+            }
+            let dv = n.value();
+            if dv.as_instance_variable_read_node().is_some()
+                || dv.as_local_variable_read_node().is_some()
+                || dv.as_constant_read_node().is_some()
+            {
+                // safe native codegen
+            } else if dv.as_yield_node().is_some() {
+                self.info.uses_yield = true;
+                if self.in_any_block {
+                    self.fallback = Some("yield_in_block".to_string());
+                    return;
+                }
+            } else if dv.as_constant_path_node().is_some() {
+                if !is_static_const_path_for_defined(&dv) {
+                    self.fallback = Some("defined_complex".to_string());
+                    return;
+                }
+            } else {
+                self.fallback = Some("defined_complex".to_string());
+                return;
+            }
+            ruby_prism::visit_defined_node(self, n);
+        }
         fn visit_local_variable_read_node(&mut self, n: &ruby_prism::LocalVariableReadNode<'pr>) {
             self.check_lvar(cid_str(&n.name()), false);
         }
@@ -3209,8 +3249,8 @@ fn scan_block_body<'a>(
                 || dv.as_local_variable_read_node().is_some()
                 || dv.as_constant_read_node().is_some()
             {
-            } else if let Some(cp) = dv.as_constant_path_node() {
-                if cp.parent().is_some() {
+            } else if dv.as_constant_path_node().is_some() {
+                if !is_static_const_path_for_defined(&dv) {
                     self.fallback = Some("defined_complex".to_string());
                     return;
                 }
