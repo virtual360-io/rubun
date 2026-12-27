@@ -6798,6 +6798,18 @@ impl<'a> Codegen<'a> {
                             if ctx.captured_map.contains_key(&nm) {
                                 cap_bl.push(nm);
                             }
+                        } else if let Some(mt) = r.as_multi_target_node() {
+                            for l in mt.lefts().iter() {
+                                let nm = l
+                                    .as_required_parameter_node()
+                                    .map(|rp| cid_string(rp.name()))
+                                    .or_else(|| l.as_local_variable_target_node().map(|lt| cid_string(lt.name())));
+                                if let Some(nm) = nm {
+                                    if ctx.captured_map.contains_key(&nm) {
+                                        cap_bl.push(nm);
+                                    }
+                                }
+                            }
                         }
                     }
                     for op in ps.optionals().iter() {
@@ -7961,7 +7973,11 @@ impl<'a> Codegen<'a> {
             pack_vars.dedup();
             // Wave 59 hardening: sema guarantees outer_inlined_locals are read-only inside
             // non-inlined blocks, so packing a fresh GC-rooted snapshot env with NO post-call
-            // writeback is completely safe across Thread.new, Proc.new, exceptions, and siblings.
+            // writeback is safe across Thread.new, Proc.new, exceptions, and siblings.
+            // However, when `ctx.in_cold_fallback` forces an inlined-eligible iterator call
+            // (where sema permitted mutating outer block locals) onto this general C-block path,
+            // we MUST write back `pack_vars` after the synchronous block call returns.
+            let writeback = ctx.in_cold_fallback && can_inline_block_call(node);
             let saved_env = ctx.env_var.clone();
             let saved_depth = ctx.env_depth;
             let saved_map = ctx.captured_map.clone();
@@ -7986,12 +8002,22 @@ impl<'a> Codegen<'a> {
                 }
                 ctx.env_var = Some(lenv.clone());
                 ctx.env_depth = 0;
-                ctx.captured_map = lazy_map;
+                ctx.captured_map = lazy_map.clone();
                 let res = self.emit_general_block_call_with_recv(ctx, node, recv, bound);
                 ctx.block_locals = saved_bl;
                 ctx.env_var = saved_env;
                 ctx.env_depth = saved_depth;
                 ctx.captured_map = saved_map;
+                if writeback {
+                    for lv in &pack_vars {
+                        let w = self.emit_lvar_write(
+                            ctx,
+                            lv,
+                            &format!("rubun_env_get({lenv}, {})", lazy_map[lv].1),
+                        );
+                        let _ = writeln!(ctx.out, "    {w};");
+                    }
+                }
                 return res;
             } else {
                 let parent_expr = saved_env.as_deref().unwrap_or("QNIL");
@@ -8021,6 +8047,16 @@ impl<'a> Codegen<'a> {
                 ctx.env_var = saved_env;
                 ctx.env_depth = saved_depth;
                 ctx.captured_map = saved_map;
+                if writeback {
+                    for (i, lv) in pack_vars.iter().enumerate() {
+                        let w = self.emit_lvar_write(
+                            ctx,
+                            lv,
+                            &format!("rubun_env_get({lenv}, {})", i + 2),
+                        );
+                        let _ = writeln!(ctx.out, "    {w};");
+                    }
+                }
                 return res;
             }
         }

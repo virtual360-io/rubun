@@ -9458,6 +9458,74 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "Legacy Db without _stmt_columns exited 0 (#{legacy_db_sub})")
   assert_eq("LEGACY_DB_OK", legacy_db_sub.strip, "Legacy Db select_rows/each_row passed")
+
+  # Compiler soundness regressions:
+  # 1) Complex MultiTargetNode block params (splat `|(k, *rest), i|` and nested `|((_, v), _), r|`)
+  # 2) Nested inlined iterator inside cold-fallback C block mutating outer block locals (Hash#to_h + Array#each)
+  comp_fix_rb = File.join(w65_dir, "comp_fix_fixture.rb")
+  comp_fix_so = File.join(w65_dir, "comp_fix_fixture.#{RbConfig::CONFIG['DLEXT']}")
+  File.write(comp_fix_rb, <<~'RUBY')
+    class CompFixFixture
+      def self.splat_destructure(blocks)
+        blocks.each_with_index.map do |(head, *tail), idx|
+          ["##{idx + 1}: #{head}", *tail].join("\n")
+        end.join("\n\n")
+      end
+
+      def self.nested_destructure(pairs)
+        pairs.each_with_index.with_object({}) do |((k, v), i), acc|
+          acc["K#{i}"] = k
+          acc["V#{i}"] = v
+        end
+      end
+
+      def self.deep_nested_rank(items)
+        out = {}
+        items.each_with_index.map { |x, i| [x, i] }.each_with_index { |((_, val), _), rank| out[val] = rank }
+        out
+      end
+
+      def self.cold_fallback_nested_iter_mutation(groups)
+        groups.to_h do |key, events|
+          total = 0
+          since = nil
+          events.each do |_, kind, flag, at|
+            break if at > 100
+            total += (at - since) if since
+            since = (flag && kind != "skip") ? at : nil
+          end
+          total += (100 - since) if since
+          [key, total]
+        end
+      end
+    end
+  RUBY
+  comp_out = `#{COMPILER} compile --patch-bundle --bundle-name comp_fix_fixture -o #{comp_fix_so} #{comp_fix_rb} 2>&1`
+  assert_eq(0, $?.exitstatus, "comp_fix_fixture compiled (#{comp_out})")
+  comp_sub = IO.popen({ "CF_RB" => comp_fix_rb, "CF_SO" => comp_fix_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      load ENV.fetch("CF_RB")
+      require ENV.fetch("CF_SO")
+      Rubun.activate_aot!
+
+      s1 = CompFixFixture.splat_destructure([["Alert", "line1", "line2"], ["Info", "only"]])
+      s2 = CompFixFixture.nested_destructure({ "a" => "1", "b" => "2" })
+      s3 = CompFixFixture.deep_nested_rank([[:x, :first], [:y, :second]])
+      s4 = CompFixFixture.cold_fallback_nested_iter_mutation({
+        1 => [[1, "enter", true, 10], [1, "leave", false, 40], [1, "enter", true, 80]],
+        2 => [[2, "skip", true, 20], [2, "enter", true, 50], [2, "leave", false, 120]]
+      })
+      ok = (s1 == "#1: Alert\nline1\nline2\n\n#2: Info\nonly") &&
+           (s2 == { "K0" => "a", "V0" => "1", "K1" => "b", "V1" => "2" }) &&
+           (s3 == { first: 0, second: 1 }) &&
+           (s4 == { 1 => 50, 2 => 50 })
+      puts ok ? "COMP_FIX_OK" : "FAIL: s1=#{s1.inspect} s2=#{s2.inspect} s3=#{s3.inspect} s4=#{s4.inspect}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "Compiler soundness fixture exited 0 (#{comp_sub})")
+  assert_eq("COMP_FIX_OK", comp_sub.strip, "Compiler soundness regressions passed")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

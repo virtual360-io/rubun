@@ -2938,7 +2938,9 @@ fn scan_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some())
+                || n.rights().iter().any(|r| r.as_multi_target_node().is_some())
+            {
                 self.fallback = Some("nested_multi_target".to_string());
                 return;
             }
@@ -2948,7 +2950,9 @@ fn scan_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some())
+                || n.rights().iter().any(|r| r.as_multi_target_node().is_some())
+            {
                 self.fallback = Some("nested_multi_write".to_string());
                 return;
             }
@@ -3009,11 +3013,20 @@ fn validate_block_params(bp: Option<Node<'_>>) -> Option<String> {
                     return Some("complex_block_params".to_string());
                 }
             }
-            if p.requireds()
-                .iter()
-                .any(|r| r.as_required_parameter_node().is_none() && r.as_multi_target_node().is_none())
-            {
-                return Some("complex_block_params".to_string());
+            for r in p.requireds().iter() {
+                if let Some(mt) = r.as_multi_target_node() {
+                    if mt.rest().is_some()
+                        || !mt.rights().is_empty()
+                        || mt.lefts().iter().any(|l| {
+                            l.as_required_parameter_node().is_none()
+                                && l.as_local_variable_target_node().is_none()
+                        })
+                    {
+                        return Some("complex_multi_target_block_param".to_string());
+                    }
+                } else if r.as_required_parameter_node().is_none() {
+                    return Some("complex_block_params".to_string());
+                }
             }
         }
         None
@@ -3654,7 +3667,9 @@ fn scan_block_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some())
+                || n.rights().iter().any(|r| r.as_multi_target_node().is_some())
+            {
                 self.fallback = Some("nested_multi_target".to_string());
                 return;
             }
@@ -3664,7 +3679,9 @@ fn scan_block_body<'a>(
             if self.fallback.is_some() {
                 return;
             }
-            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some()) {
+            if n.lefts().iter().any(|l| l.as_multi_target_node().is_some())
+                || n.rights().iter().any(|r| r.as_multi_target_node().is_some())
+            {
                 self.fallback = Some("nested_multi_write".to_string());
                 return;
             }
