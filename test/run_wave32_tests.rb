@@ -9357,6 +9357,107 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W76 RUBUN_SKIP_FAST=wave32 exited 0 (#{w76_skip})")
   assert_eq("SKIP_W32_OK", w76_skip.strip, "W76 RUBUN_SKIP_FAST=wave32 clean boot")
+
+  # Legacy Db compatibility: SqliteAdapter.{select_rows, each_row} work when Db defines
+  # column_count/column_name instead of _stmt_columns (both live SQLite3 and query-cache replay).
+  legacy_db_sub = IO.popen({ "W78_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "sqlite3"
+      require ENV.fetch("W78_BUNDLE")
+
+      module Db
+        @db = SQLite3::Database.new(":memory:")
+        @db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        @db.execute("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta')")
+        @replay_cache = {}
+
+        def self.prepare(sql)
+          if (hit = @replay_cache[sql])
+            { stmt: nil, row: nil, replay: hit, pos: 0, sql: sql }
+          else
+            stmt = @db.prepare(sql)
+            { stmt: stmt, row: nil, cached: false, capture: { rows: [], names: stmt.columns, eof: false, sql: sql }, sql: sql }
+          end
+        end
+
+        def self.step?(handle)
+          if (hit = handle[:replay])
+            return false if handle[:pos] >= hit[:rows].length
+            handle[:row] = hit[:rows][handle[:pos]]
+            handle[:pos] += 1
+            return true
+          end
+          row = handle[:stmt].step
+          handle[:row] = row
+          if (cap = handle[:capture])
+            row.nil? ? (cap[:eof] = true) : (cap[:rows] << row)
+          end
+          !row.nil?
+        end
+
+        def self.column_count(handle)
+          return handle[:replay][:names].length if handle[:replay]
+          handle[:stmt].columns.length
+        end
+
+        def self.column_name(handle, i)
+          return handle[:replay][:names][i] if handle[:replay]
+          handle[:stmt].columns[i]
+        end
+
+        def self.column_value(handle, i)
+          handle[:row][i]
+        end
+
+        def self.finalize(handle)
+          if (cap = handle[:capture]) && cap[:eof]
+            @replay_cache[cap[:sql]] = cap
+          end
+          handle[:stmt]&.close
+        end
+      end
+
+      module SqliteAdapter
+        def self.each_row(sql)
+          stmt = Db.prepare(sql)
+          begin
+            ncols = Db.column_count(stmt)
+            names = Array.new(ncols) { |i| Db.column_name(stmt, i) }
+            while Db.step?(stmt)
+              row = {}
+              ncols.times { |i| row[names[i]] = Db.column_value(stmt, i) }
+              yield row
+            end
+          ensure
+            Db.finalize(stmt)
+          end
+          nil
+        end
+
+        def self.select_rows(sql)
+          rows = []
+          each_row(sql) { |r| rows << r }
+          rows
+        end
+      end
+
+      Rubun.activate_aot!
+
+      sql = "SELECT id, name FROM items ORDER BY id"
+      live_rows = SqliteAdapter.select_rows(sql)
+      replay_rows = SqliteAdapter.select_rows(sql)
+      yielded = []
+      SqliteAdapter.each_row(sql) { |r| yielded << r }
+
+      expected = [{ "id" => 1, "name" => "alpha" }, { "id" => 2, "name" => "beta" }]
+      ok = (live_rows == expected) && (replay_rows == expected) && (yielded == expected) && !Db.respond_to?(:_stmt_columns)
+      puts ok ? "LEGACY_DB_OK" : "FAIL:live=#{live_rows.inspect} replay=#{replay_rows.inspect} yielded=#{yielded.inspect}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "Legacy Db without _stmt_columns exited 0 (#{legacy_db_sub})")
+  assert_eq("LEGACY_DB_OK", legacy_db_sub.strip, "Legacy Db select_rows/each_row passed")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
