@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
 module Rubun
-  VERSION = "0.4.55"
+  VERSION = "0.4.56"
   DEFAULT_TOOLCHAIN_REPO = "virtual360-io/rubun"
   TOOLCHAIN_SHA256_BY_RUBY = {
-    "4.0.10" => "29f36dea9acf7d3aec9471f1cd9f559720e4aea6ba60722d1b6b75dee0f799e6",
-    "4.1.0" => "5ca089a581165e9f1eb714ee8895ec417bfff964c66df0feeb5c8b6c05eb54d8"
+    "4.0.10" => "00373f0798a34c46d8da905251fa1535496fc03e4d8f692d55cd9ff112cea8cc",
+    "4.1.0" => "c39d2a4fcbd341a0913d030c0f3aabfd447b73e0108461397771a9a1b52f4bee"
   }.freeze
 
   def self.default_toolchain_for(ruby_version = RUBY_VERSION)
