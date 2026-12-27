@@ -2,10 +2,13 @@
   const ABOARD_RPS_MIXES = [
     {
       id: "prod_c6",
-      rubunMult: 1.46,
-      rpsGain: "1.46×",
-      cpuSpeedup: "1.48×",
-      p95Speedup: "1.52×",
+      rubunMult: 1.43,
+      rhMult: 2.15,
+      comboMult: 3.18,
+      vsRubun: "2.21×",
+      cpuSpeedup: "3.26×",
+      p95Speedup: "2.69×",
+      rpsStr: "25.9 → 82.4 req/s",
       name: {
         en: "Production Mix (c=6)",
         "pt-BR": "Mix Produção (c=6)"
@@ -13,10 +16,13 @@
     },
     {
       id: "prod_c12",
-      rubunMult: 1.45,
-      rpsGain: "1.45×",
-      cpuSpeedup: "1.51×",
-      p95Speedup: "1.17×",
+      rubunMult: 1.55,
+      rhMult: 2.33,
+      comboMult: 3.59,
+      vsRubun: "2.33×",
+      cpuSpeedup: "3.59×",
+      p95Speedup: "3.48×",
+      rpsStr: "24.9 → 89.3 req/s",
       name: {
         en: "Production Mix (c=12)",
         "pt-BR": "Mix Produção (c=12)"
@@ -24,10 +30,13 @@
     },
     {
       id: "html_c6",
-      rubunMult: 1.38,
-      rpsGain: "1.38×",
-      cpuSpeedup: "1.34×",
-      p95Speedup: null,
+      rubunMult: 1.42,
+      rhMult: 2.98,
+      comboMult: 3.61,
+      vsRubun: "2.55×",
+      cpuSpeedup: "3.65×",
+      p95Speedup: "9.82×",
+      rpsStr: "12.8 → 46.4 req/s",
       name: {
         en: "HTML Mix (c=6)",
         "pt-BR": "Mix HTML (c=6)"
@@ -37,80 +46,70 @@
 
   const ABOARD_CATEGORIES = [
     {
-      id: "rest_json",
-      routes: 4,
-      p50Str: "1.35×",
-      p50Mag: 26.1,
-      nonDbStr: "1.49×",
-      nonDbMag: 33.0,
-      viewsStr: null,
-      bestStr: "5.41×",
-      bestCpuStr: "5.21×",
-      sqliteStr: "27.4%",
-      name: {
-        en: "REST JSON API",
-        "pt-BR": "API REST JSON"
-      }
-    },
-    {
-      id: "internal_polling",
-      routes: 4,
-      p50Str: "1.39×",
-      p50Mag: 27.9,
-      nonDbStr: "1.35×",
-      nonDbMag: 25.7,
-      viewsStr: null,
-      bestStr: "1.56×",
-      bestCpuStr: "1.47×",
-      sqliteStr: "19.8%",
-      name: {
-        en: "Internal Polling / API",
-        "pt-BR": "Polling Interno / API"
-      }
-    },
-    {
-      id: "json_rpc",
-      routes: 7,
-      p50Str: "1.26×",
-      p50Mag: 20.6,
-      nonDbStr: "1.32×",
-      nonDbMag: 24.2,
-      viewsStr: null,
-      bestStr: "1.44×",
-      bestCpuStr: "1.47×",
-      sqliteStr: "30.6%",
-      name: {
-        en: "JSON-RPC Endpoints",
-        "pt-BR": "Endpoints JSON-RPC"
-      }
-    },
-    {
       id: "html_erb",
       routes: 20,
-      p50Str: "1.24×",
-      p50Mag: 19.1,
-      nonDbStr: "1.48×",
-      nonDbMag: 32.3,
-      viewsStr: "1.61×",
-      bestStr: "1.58×",
-      bestCpuStr: "1.61×",
-      sqliteStr: "45.5%",
+      rubunVsRails: 1.47,
+      rhVsRails: 3.55,
+      comboVsRails: 4.73,
+      comboVsRubun: 3.22,
+      comboVsRh: 1.33,
+      bestStr: "14.97×",
       name: {
         en: "HTML / ERB Views",
         "pt-BR": "Views HTML / ERB"
       }
     },
     {
+      id: "internal_polling",
+      routes: 4,
+      rubunVsRails: 1.38,
+      rhVsRails: 4.10,
+      comboVsRails: 4.46,
+      comboVsRubun: 3.24,
+      comboVsRh: 1.09,
+      bestStr: "6.81×",
+      name: {
+        en: "Internal Polling / API",
+        "pt-BR": "Polling Interno / API"
+      }
+    },
+    {
+      id: "rest_json",
+      routes: 4,
+      rubunVsRails: 1.69,
+      rhVsRails: 2.36,
+      comboVsRails: 4.18,
+      comboVsRubun: 2.48,
+      comboVsRh: 1.77,
+      bestStr: "6.07×",
+      name: {
+        en: "REST JSON API",
+        "pt-BR": "API REST JSON"
+      }
+    },
+    {
+      id: "json_rpc",
+      routes: 7,
+      rubunVsRails: 1.36,
+      rhVsRails: 2.69,
+      comboVsRails: 3.97,
+      comboVsRubun: 2.92,
+      comboVsRh: 1.47,
+      bestStr: "5.03×",
+      name: {
+        en: "JSON-RPC Endpoints",
+        "pt-BR": "Endpoints JSON-RPC"
+      }
+    },
+    {
       id: "healthcheck",
       routes: 1,
-      p50Str: "1.17× (1.0ms)",
-      p50Mag: 14.6,
-      nonDbStr: "1.20×",
-      nonDbMag: 16.7,
-      viewsStr: null,
-      bestStr: "1.17×",
-      bestCpuStr: "1.11×",
-      sqliteStr: "0.0%",
+      rubunVsRails: 1.21,
+      rhVsRails: 2.51,
+      comboVsRails: 2.73,
+      comboVsRubun: 2.25,
+      comboVsRh: 1.09,
+      bestStr: "1.27→0.47ms",
       name: {
         en: "Healthcheck",
         "pt-BR": "Healthcheck"
@@ -122,195 +121,195 @@
     {
       id: "sql_api",
       status: 200,
-      rubunVsRails: 2.18,
-      rhC0VsRails: 2.37,
-      comboC0VsRails: 5.14,
-      comboC0VsRh: 2.17,
-      rhC1VsRails: 2.34,
-      comboC1VsRails: 5.46,
-      comboC1VsRh: 2.33,
+      rubunVsRails: 1.91,
+      rhC0VsRails: 2.08,
+      comboC0VsRails: 3.72,
+      comboC0VsRh: 1.79,
+      rhC1VsRails: 2.05,
+      comboC1VsRails: 3.79,
+      comboC1VsRh: 1.85,
       name: { en: "Read-Only SQLite Query API", "pt-BR": "API SQLite Somente-Leitura" }
     },
     {
       id: "landing_html",
       status: 200,
-      rubunVsRails: 1.87,
-      rhC0VsRails: 4.66,
-      comboC0VsRails: 6.50,
-      comboC0VsRh: 1.39,
-      rhC1VsRails: 4.50,
-      comboC1VsRails: 6.84,
-      comboC1VsRh: 1.52,
+      rubunVsRails: 1.48,
+      rhC0VsRails: 4.32,
+      comboC0VsRails: 5.77,
+      comboC0VsRh: 1.34,
+      rhC1VsRails: 4.17,
+      comboC1VsRails: 5.83,
+      comboC1VsRh: 1.40,
       name: { en: "Landing HTML / ERB", "pt-BR": "Página Inicial HTML / ERB" }
     },
     {
       id: "landing_cookie",
       status: 200,
-      rubunVsRails: 1.73,
-      rhC0VsRails: 4.24,
-      comboC0VsRails: 6.79,
-      comboC0VsRh: 1.60,
-      rhC1VsRails: 4.53,
-      comboC1VsRails: 6.30,
+      rubunVsRails: 1.51,
+      rhC0VsRails: 4.25,
+      comboC0VsRails: 5.69,
+      comboC0VsRh: 1.34,
+      rhC1VsRails: 4.12,
+      comboC1VsRails: 5.75,
       comboC1VsRh: 1.39,
       name: { en: "Landing HTML (Encrypted Session Cookie)", "pt-BR": "Página Inicial (Cookie Criptografado)" }
     },
     {
       id: "editor_html",
       status: 200,
-      rubunVsRails: 1.50,
-      rhC0VsRails: 2.76,
-      comboC0VsRails: 5.06,
-      comboC0VsRh: 1.84,
-      rhC1VsRails: 2.89,
-      comboC1VsRails: 4.57,
-      comboC1VsRh: 1.58,
+      rubunVsRails: 1.52,
+      rhC0VsRails: 3.20,
+      comboC0VsRails: 5.59,
+      comboC0VsRh: 1.75,
+      rhC1VsRails: 3.26,
+      comboC1VsRails: 5.66,
+      comboC1VsRh: 1.73,
       name: { en: "Dynamic HTML View", "pt-BR": "View HTML Dinâmica" }
     },
     {
       id: "redirect_302",
       status: 302,
-      rubunVsRails: 1.87,
-      rhC0VsRails: 2.82,
-      comboC0VsRails: 4.14,
-      comboC0VsRh: 1.47,
-      rhC1VsRails: 2.72,
-      comboC1VsRails: 4.26,
-      comboC1VsRh: 1.57,
+      rubunVsRails: 1.76,
+      rhC0VsRails: 2.98,
+      comboC0VsRails: 4.57,
+      comboC0VsRh: 1.54,
+      rhC1VsRails: 3.06,
+      comboC1VsRails: 4.45,
+      comboC1VsRh: 1.45,
       name: { en: "Redirect Endpoint (302)", "pt-BR": "Endpoint de Redirecionamento (302)" }
     },
     {
       id: "json_rpc",
       status: 200,
-      rubunVsRails: 1.62,
-      rhC0VsRails: 3.16,
-      comboC0VsRails: 5.07,
-      comboC0VsRh: 1.61,
-      rhC1VsRails: 3.52,
-      comboC1VsRails: 5.55,
-      comboC1VsRh: 1.58,
+      rubunVsRails: 1.51,
+      rhC0VsRails: 3.37,
+      comboC0VsRails: 4.77,
+      comboC0VsRh: 1.41,
+      rhC1VsRails: 3.38,
+      comboC1VsRails: 4.75,
+      comboC1VsRh: 1.41,
       name: { en: "JSON-RPC Endpoint", "pt-BR": "Endpoint JSON-RPC" }
     },
     {
       id: "hosted_a",
       status: 200,
       xSendfile: true,
-      rubunVsRails: 1.61,
-      rhC0VsRails: 1.63,
-      comboC0VsRails: 3.08,
-      comboC0VsRh: 1.88,
-      rhC1VsRails: 13.79,
-      comboC1VsRails: 19.81,
-      comboC1VsRh: 1.44,
+      rubunVsRails: 1.50,
+      rhC0VsRails: 2.06,
+      comboC0VsRails: 2.77,
+      comboC0VsRh: 1.35,
+      rhC1VsRails: 12.76,
+      comboC1VsRails: 16.39,
+      comboC1VsRh: 1.28,
       name: { en: "Static File Route A", "pt-BR": "Rota de Arquivo Estático A" }
     },
     {
       id: "hosted_b",
       status: 200,
       xSendfile: true,
-      rubunVsRails: 1.53,
-      rhC0VsRails: 1.60,
-      comboC0VsRails: 2.93,
-      comboC0VsRh: 1.83,
-      rhC1VsRails: 12.49,
-      comboC1VsRails: 16.87,
-      comboC1VsRh: 1.35,
+      rubunVsRails: 1.48,
+      rhC0VsRails: 1.99,
+      comboC0VsRails: 2.65,
+      comboC0VsRh: 1.33,
+      rhC1VsRails: 12.67,
+      comboC1VsRails: 15.86,
+      comboC1VsRh: 1.25,
       name: { en: "Static File Route B", "pt-BR": "Rota de Arquivo Estático B" }
     },
     {
       id: "hosted_404",
       status: 404,
-      rubunVsRails: 1.25,
-      rhC0VsRails: 1.32,
-      comboC0VsRails: 2.34,
-      comboC0VsRh: 1.78,
-      rhC1VsRails: 1.41,
-      comboC1VsRails: 2.36,
-      comboC1VsRh: 1.67,
+      rubunVsRails: 1.31,
+      rhC0VsRails: 1.73,
+      comboC0VsRails: 2.44,
+      comboC0VsRh: 1.41,
+      rhC1VsRails: 1.74,
+      comboC1VsRails: 2.53,
+      comboC1VsRh: 1.46,
       name: { en: "Static Asset Miss (404)", "pt-BR": "Arquivo Estático Ausente (404)" }
     },
     {
       id: "api_info",
       status: 200,
-      rubunVsRails: 1.80,
-      rhC0VsRails: 3.80,
-      comboC0VsRails: 5.57,
-      comboC0VsRh: 1.46,
-      rhC1VsRails: 3.88,
-      comboC1VsRails: 5.50,
-      comboC1VsRh: 1.42,
+      rubunVsRails: 1.78,
+      rhC0VsRails: 4.33,
+      comboC0VsRails: 5.77,
+      comboC0VsRh: 1.33,
+      rhC1VsRails: 4.23,
+      comboC1VsRails: 5.59,
+      comboC1VsRh: 1.32,
       name: { en: "API Metadata Endpoint", "pt-BR": "Endpoint de Metadados API" }
     },
     {
       id: "health",
       status: 200,
-      rubunVsRails: 1.79,
-      rhC0VsRails: 3.08,
-      comboC0VsRails: 4.09,
-      comboC0VsRh: 1.33,
-      rhC1VsRails: 2.58,
-      comboC1VsRails: 3.83,
-      comboC1VsRh: 1.48,
+      rubunVsRails: 1.74,
+      rhC0VsRails: 3.10,
+      comboC0VsRails: 4.29,
+      comboC0VsRh: 1.38,
+      rhC1VsRails: 3.05,
+      comboC1VsRails: 4.41,
+      comboC1VsRh: 1.44,
       name: { en: "Healthcheck", "pt-BR": "Healthcheck" }
     },
     {
       id: "script_a",
       status: 200,
-      rubunVsRails: 1.12,
-      rhC0VsRails: 1.98,
-      comboC0VsRails: 2.70,
-      comboC0VsRh: 1.36,
-      rhC1VsRails: 2.10,
-      comboC1VsRails: 2.99,
-      comboC1VsRh: 1.42,
+      rubunVsRails: 1.21,
+      rhC0VsRails: 2.49,
+      comboC0VsRails: 2.87,
+      comboC0VsRh: 1.15,
+      rhC1VsRails: 2.40,
+      comboC1VsRails: 2.89,
+      comboC1VsRh: 1.20,
       name: { en: "Text / Script Endpoint A", "pt-BR": "Endpoint Texto / Script A" }
     },
     {
       id: "script_b",
       status: 200,
-      rubunVsRails: 1.08,
-      rhC0VsRails: 2.30,
-      comboC0VsRails: 3.08,
-      comboC0VsRh: 1.34,
-      rhC1VsRails: 2.24,
-      comboC1VsRails: 3.31,
-      comboC1VsRh: 1.48,
+      rubunVsRails: 1.25,
+      rhC0VsRails: 2.84,
+      comboC0VsRails: 3.31,
+      comboC0VsRh: 1.17,
+      rhC1VsRails: 2.67,
+      comboC1VsRails: 3.16,
+      comboC1VsRh: 1.18,
       name: { en: "Text / Script Endpoint B", "pt-BR": "Endpoint Texto / Script B" }
     },
     {
       id: "method_405",
       status: 405,
-      rubunVsRails: 1.97,
-      rhC0VsRails: 4.03,
-      comboC0VsRails: 6.04,
-      comboC0VsRh: 1.50,
-      rhC1VsRails: 4.22,
-      comboC1VsRails: 5.50,
-      comboC1VsRh: 1.30,
+      rubunVsRails: 1.74,
+      rhC0VsRails: 4.36,
+      comboC0VsRails: 6.05,
+      comboC0VsRh: 1.39,
+      rhC1VsRails: 4.26,
+      comboC1VsRails: 5.97,
+      comboC1VsRh: 1.40,
       name: { en: "Method Not Allowed (405)", "pt-BR": "Método Não Permitido (405)" }
     },
     {
       id: "miss_a",
       status: 404,
-      rubunVsRails: 1.83,
-      rhC0VsRails: 2.35,
-      comboC0VsRails: 3.61,
-      comboC0VsRh: 1.54,
-      rhC1VsRails: 2.44,
-      comboC1VsRails: 3.16,
-      comboC1VsRh: 1.30,
+      rubunVsRails: 1.90,
+      rhC0VsRails: 3.01,
+      comboC0VsRails: 3.82,
+      comboC0VsRh: 1.27,
+      rhC1VsRails: 2.87,
+      comboC1VsRails: 3.87,
+      comboC1VsRh: 1.35,
       name: { en: "Route Miss A (404)", "pt-BR": "Rota Inexistente A (404)" }
     },
     {
       id: "miss_b",
       status: 404,
-      rubunVsRails: 1.82,
-      rhC0VsRails: 2.47,
-      comboC0VsRails: 3.66,
-      comboC0VsRh: 1.48,
-      rhC1VsRails: 2.43,
-      comboC1VsRails: 3.43,
-      comboC1VsRh: 1.41,
+      rubunVsRails: 1.70,
+      rhC0VsRails: 3.11,
+      comboC0VsRails: 4.20,
+      comboC0VsRh: 1.35,
+      rhC1VsRails: 3.04,
+      comboC1VsRails: 4.06,
+      comboC1VsRh: 1.33,
       name: { en: "Route Miss B (404)", "pt-BR": "Rota Inexistente B (404)" }
     }
   ];
@@ -473,18 +472,18 @@
       heroCallout:
         "<strong>Full honesty:</strong> I know <strong>NOTHING about compilers</strong>. This is 100% vibecoded and tested only in labs. Clone it, inspect <code>--keep-rs</code>, run the benchmarks — <strong>never put production traffic on it.</strong>",
 
-      // Hero Receipt Card (pure aboard GCP metrics + clearly labeled ci_rails_app CLI workflow)
-      receiptTitle: "rubun v0.4.17 // rails 8.1 receipt",
-      receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
-      receiptParity: "36/36 faster (p < 5e-9) · 0 errors",
-      rStat1Label: "Prod Mix throughput (c=6)",
-      rStat1Sub: "1.48× less CPU · 1.52× faster p95",
-      rStat2Label: "HTML Mix throughput (c=6)",
-      rStat2Sub: "1.34× less CPU · 1.45× steady-state",
-      rStat3Label: "Prod-weighted speed (p50)",
-      rStat3Sub: "36/36 faster · 1.52× less CPU",
-      rStat4Label: "ERB views (20 HTML)",
-      rStat4Sub: "Up to 2.43× faster best route",
+      // Hero Receipt Card (pure aboard 4-way GCP metrics + clearly labeled ci_rails_app CLI workflow)
+      receiptTitle: "rubun v0.4.50 // rails 8.1 + roundhouse receipt",
+      receiptDataset: "aboard · GCP n2-standard-8 · 4-way · 13.4 GB SQLite",
+      receiptParity: "36/36 HTTP 200 · 36/36 faster · 0 errors",
+      rStat1Label: "roundhouse + rubun vs Rails",
+      rStat1Sub: "4.56× less CPU · up to 14.97× ERB",
+      rStat2Label: "vs Rails + rubun (36-route p50)",
+      rStat2Sub: "3.14× less CPU · 36/36 wins",
+      rStat3Label: "Rails + rubun vs Rails + YJIT",
+      rStat3Sub: "1.45× less CPU · 36/36 faster",
+      rStat4Label: "Prod Mix throughput (c=12)",
+      rStat4Sub: "89.3 vs 24.9 req/s · 3.61× HTML Mix",
       termHeader: "# bench/ci_rails_app (reproducible local workflow)",
       termCmd1: "bundle exec rubun build",
       termOut2: "✓ cold -O 3 build in 0.68s → rubun/ci_rails_app_aot.so",
@@ -546,24 +545,24 @@
       benchKicker: "Proof, Not Vibes",
       benchTitle: "Measured against CRuby 4.0.10 + YJIT — on real scale and reproducible CI.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and combined with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (966 Ruby files + 6 gems, 582 ERB views, 7.2 GB SQLite, 36 routes), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 75 Ruby files, 13 ERB views, 133 gems, 16 routes — 6-way stack comparison on <code>rubun v0.4.20</code>), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).",
-      dsAboardPill: "Official GCP · 3w×3t · 36/36 Parity",
+        "Compare <code>rubun v0.4.50 +YJIT</code> against stock <code>CRuby 4.0.10 +YJIT</code> — and stacked with <code>roundhouse --target ruby</code> — across three datasets: <strong><code>aboard</code></strong> (1,054 Ruby files + 6 gems, 626 ERB views, 13.4 GB SQLite, 36 routes — full 4-way stack comparison), <strong><code>roundhouse + rubun</code></strong> (internal Rails 8.1 app: 75 Ruby files, 13 ERB views, 133 gems, 16 routes — 6-way stack comparison), and <strong><code>bench/ci_rails_app</code></strong> (reproducible synthetic CI app).",
+      dsAboardPill: "Official GCP · 4-Way · 36/36 Parity",
       dsViewing: "● Viewing",
       dsInspect: "Click to inspect →",
-      dsAboardSub: "An internal Rails 8.1 application",
-      dsAboardScope: "966 Ruby files (+6 gems) · 582 ERB views · 7.2 GB SQLite DB · rubun v0.4.17 +YJIT",
-      dsAboardC1: "1.46× Prod throughput",
-      dsAboardC2: "1.38× HTML throughput",
-      dsAboardC3: "1.52× weighted p50",
-      dsAboardC4: "1.61× ERB Views",
-      dsAboardC5: "Up to 5.41× API",
-      dsComboPill: "Official GCP · 6-Way · 16/16 Parity",
-      dsComboSub: "An internal Rails 8.1 application · 16 routes · rubun v0.4.20",
+      dsAboardSub: "An internal Rails 8.1 application · rubun v0.4.50",
+      dsAboardScope: "1,054 Ruby files (+6 gems) · 626 ERB views · 13.4 GB SQLite DB · 3w×3t +YJIT",
+      dsAboardC1: "4.41× combo vs Rails",
+      dsAboardC2: "3.04× vs Rails+rubun",
+      dsAboardC3: "1.45× rubun vs Rails",
+      dsAboardC4: "3.59× Prod Mix c=12",
+      dsAboardC5: "Up to 14.97× ERB",
+      dsComboPill: "Official GCP · 6-Way · 96/96 Parity",
+      dsComboSub: "An internal Rails 8.1 application · 16 routes · rubun v0.4.50",
       dsComboScope: "75 Ruby files (~9.4k LOC) · 13 ERB views · 133 gems · Ruby 4.0.10 --enable-shared",
-      dsComboC1: "5.15× combo vs Rails",
-      dsComboC2: "1.50×–1.58× combo vs RH",
-      dsComboC3: "1.63× rubun vs Rails",
-      dsComboC4: "Up to 2.33× SQL API",
+      dsComboC1: "5.10× combo vs Rails",
+      dsComboC2: "1.38×–1.39× combo vs RH",
+      dsComboC3: "1.57× rubun vs Rails",
+      dsComboC4: "Up to 16.39× static",
       comboTabC1: "Prod Default (cache=1)",
       comboTabC0: "Uncached (cache=0)",
       comboLegRails: "Rails 8.1 + YJIT (1.00×)",
@@ -574,28 +573,29 @@
       comboK2Title: "roundhouse + rubun vs RH",
       comboK3Title: "roundhouse only vs Rails",
       comboK4Title: "rubun only (Rails) vs Rails",
-      comboK1SubC1: "16-route geomean · up to 19.81× (6.84× HTML)",
-      comboK1SubC0: "16-route geomean · up to 6.79×",
-      comboK2SubC1: "16/16 faster · 1.30×–2.33× (up to 2.31× less CPU)",
-      comboK2SubC0: "16/16 faster · 1.33×–2.17× (up to 2.14× less CPU)",
+      comboK1SubC1: "16-route geomean · 5.23× less CPU · up to 16.39× (5.83× HTML)",
+      comboK1SubC0: "16-route geomean · up to 6.05×",
+      comboK2SubC1: "16/16 faster · 1.18×–1.85× (1.41× less CPU)",
+      comboK2SubC0: "16/16 faster · 1.15×–1.79× (1.40× less CPU)",
       comboK3SubC1: "16-route geomean (cache=1)",
       comboK3SubC0: "16-route geomean (cache=0)",
-      comboK4Sub: "16/16 faster · up to 2.18× (2.39× less CPU)",
+      comboK4Sub: "16/16 faster · 1.64× less CPU · up to 1.91×",
       comboBadgeVsRh: "vs roundhouse",
       comboBadgeVsRails: "vs Rails",
+      comboBadgeVsRubun: "vs Rails+rubun",
       comboSendfileTag: "Rails: X-Sendfile",
       comboNote:
-        "<strong>Stacking AOT layers (zero app edits, <code>rubun v0.4.20</code>):</strong> <code>rubun v0.4.20</code> accelerates stock <strong>Rails 8.1 + YJIT</strong> by <strong>1.63×</strong> geomean (<strong>16/16 faster</strong>, up to <strong>2.18×</strong> RPS / <strong>2.39×</strong> less CPU on SQLite reads). Combining <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong> beats standalone <code>roundhouse --target ruby</code> on <strong>16/16 routes</strong> — <strong>1.58×</strong> uncached and <strong>1.50×</strong> with response cache on (up to <strong>2.33×</strong> on SQL API and <strong>1.39×–1.60×</strong> with encrypted browser session cookies) — reaching <strong>5.15×</strong> geomean (up to <strong>19.81×</strong> static / <strong>6.84×</strong> HTML) over stock Rails 8.1 + YJIT.",
+        "<strong>Stacking AOT layers (zero app edits, <code>rubun v0.4.50</code>):</strong> <code>rubun v0.4.50</code> accelerates stock <strong>Rails 8.1 + YJIT</strong> by <strong>1.57×</strong> geomean (<strong>16/16 faster</strong>, <strong>1.64×</strong> less CPU, up to <strong>1.91×</strong> RPS / <strong>2.12×</strong> less CPU on SQLite reads). Combining <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong> beats standalone <code>roundhouse --target ruby</code> on <strong>16/16 routes</strong> — <strong>1.38×</strong> uncached (<strong>1.40×</strong> less CPU) and <strong>1.39×</strong> with response cache on (<strong>1.41×</strong> less CPU, up to <strong>1.85×</strong> on SQL API and <strong>1.73×</strong> on Dynamic HTML) — reaching <strong>5.10×</strong> geomean (<strong>5.23×</strong> less CPU, up to <strong>16.39×</strong> static / <strong>5.83×</strong> HTML) over stock Rails 8.1 + YJIT.",
       cbT1Kicker: "Rails + rubun Boot",
-      cbT1Note: "474 Ruby + 98 ERB (app + auto-gems, 10.8 MB .so in 10.3s)",
+      cbT1Note: "474 Ruby + 98 ERB (2,278 AOT, 11.7 MB .so in 12.6s)",
       cbT2Kicker: "roundhouse + rubun Boot",
-      cbT2Note: "+0.07s loading 4,323 AOT methods (12.3 MB .so in 15.4s)",
+      cbT2Note: "+0.02s loading 4,761 AOT methods (12.1 MB .so in 16.3s)",
       cbT3Kicker: "Idle RSS (1w×3t)",
-      cbT3Note: "+13.5 MB over standalone roundhouse (Rails: 129.8 MB)",
+      cbT3Note: "+14.9 MB over standalone roundhouse (Rails: 130.7 MB)",
       cbT4Kicker: "HTTP Parity & Errors",
       cbT4Note: "100% plain + gzip parity (96/96) · 0 errors across 288 runs",
       comboFootnote:
-        "Official isolated GCP dataset (rubun v0.4.20): an internal Rails 8.1 + SQLite application (75 Ruby files / ~9.4k LOC across 21 controllers, 28 services, and 3 models; 13 ERB views / ~1.5k LOC; 133 Bundler gems) benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 --enable-shared +YJIT +jemalloc matching official Docker ruby:4.0.10-slim, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles (16 routes including encrypted session cookies with +/%3D). On the two static file routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 14 dynamic routes are strict body-for-body comparisons (0 errors, 96/96 plain + gzip parity).",
+        "Official isolated GCP dataset (rubun v0.4.50): an internal Rails 8.1 + SQLite application (75 Ruby files / ~9.4k LOC across 21 controllers, 28 services, and 3 models; 13 ERB views / ~1.5k LOC; 133 Bundler gems) benchmarked on n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 --enable-shared +YJIT +jemalloc matching official Docker ruby:4.0.10-slim, Puma 1w/3t pinned to CPUs 0–3, wrk -t4 -c32 pinned to CPUs 4–7) across 3 rotated Latin-square cycles (16 routes including encrypted session cookies with +/%3D). On the two static file routes, stock Rails returns X-Sendfile (0 B body) without a proxy while roundhouse serves full HTML bodies; all 14 dynamic routes are strict body-for-body comparisons (0 errors, 96/96 plain + gzip parity).",
       dsCiPill: "Reproducible CI App · 9 Routes",
       dsCiSub: "Isolated synthetic Rails 8.1 + SQLite app",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Median of 3 A/B rounds",
@@ -603,56 +603,53 @@
       dsCiC2: "0.03s rebuild",
       dsCiC3: "1.17× Minitest",
       dsCiC4: "9/9 routes faster",
-      aboardTopDesc: "An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.17 +YJIT",
-      aboardLegendCpu: "Non-DB Ruby/Views Speedup",
-      aboardLegendInstr: "End-to-End p50 Speedup",
-      rpsSectionTitle: "Multi-Worker Throughput (3 Puma workers × 3 threads · Deterministic Fixed-Queue)",
-      rpsSteadyNote: "Steady-state Prod c=6: 1.48× faster · HTML c=6: 1.45× faster",
-      rpsBaselineLbl: "CRuby+YJIT",
-      rpsRubunLbl: "rubun v0.4.17",
+      aboardTopDesc: "An internal Rails 8.1 application · GCP n2-standard-8 (3w×3t) · 4-way on rubun v0.4.50 +YJIT",
+      rpsSectionTitle: "Multi-Worker Throughput (3 Puma workers × 3 threads · 3 Latin-Square Cycles)",
+      rpsSteadyNote: "Fixed-queue followup: Prod c=6 3.18× · Prod c=12 3.16× · HTML c=6 3.50×",
+      rpsBaselineLbl: "Rails+YJIT",
+      rpsRubunLbl: "Rails+rubun",
+      rpsRhLbl: "roundhouse",
+      rpsComboLbl: "RH + rubun",
       rpsFasterWord: "faster",
+      rpsVsRubunLabel: "vs Rails+rubun:",
       rpsCpuLabel: "CPU/req:",
       rpsLessWord: "less",
       rpsP95Label: "p95:",
-      abK1Kicker: "Prod-Weighted Speed",
-      abK1Val: "1.52× faster",
-      abK1Note: "1.26× median · 1.52× less CPU · 36/36 faster",
-      abK2Kicker: "ERB Views (views_ms)",
-      abK2Val: "1.61× faster",
-      abK2Note: "20 HTML routes · up to 2.43× best route",
-      abK3Kicker: "Non-DB Ruby / Views",
-      abK3Val: "1.48× faster",
-      abK3Note: "HTML median · -14.5% ActiveRecord · up to 8.32× API",
-      abK4Kicker: "HTTP 200 Parity",
+      abK1Kicker: "roundhouse + rubun vs Rails",
+      abK1Val: "4.41× faster",
+      abK1Note: "36-route p50 geomean · 4.56× less CPU · up to 14.97×",
+      abK2Kicker: "vs Rails + rubun (36/36)",
+      abK2Val: "3.04× faster",
+      abK2Note: "36/36 wins · 3.14× less CPU · 1.36× vs roundhouse",
+      abK3Kicker: "Rails + rubun vs Rails",
+      abK3Val: "1.45× faster",
+      abK3Note: "36/36 faster · 1.45× less CPU · up to 2.18×",
+      abK4Kicker: "HTTP 200 Parity & Errors",
       abK4Val: "36 / 36 OK",
-      abK4Note: "36/36 sig faster (p < 5e-9) · 0 errors across 3 Latin-square + 2 fixed-queue cycles",
+      abK4Note: "0 errors across 3 Latin-square + 2 fixed-queue cycles",
       abRouteSingular: "route",
       abRoutePlural: "routes",
-      abBarNonDb: "Non-DB",
-      abBarP50: "Total p50",
-      abViewsLbl: "Views:",
-      abSqliteLbl: "SQLite:",
-      abBestP50Lbl: "Best:",
-      abSummaryTitle: "All Routes (Median · 36 routes)",
-      abSummaryP50: "p50: 1.26× faster (Weighted: 1.52×)",
-      abSummaryNonDb: "Non-DB: 1.41× faster (-14.5% AR)",
-      abSummaryBest: "Best route: 5.41× faster",
+      abBestP50Lbl: "Peak:",
+      abSummaryTitle: "All Routes (36-route p50 geomean)",
+      abSummaryP50: "Combo vs Rails: 4.41× (CPU 4.56×)",
+      abSummaryNonDb: "vs Rails+rubun: 3.04× (36/36)",
+      abSummaryBest: "Best route: 14.97× faster",
       aboardAmdahl:
-        "<strong>Beating Amdahl’s Law on a 7.2 GB SQLite DB:</strong> ~45.5% of median HTML request time sits inside <code>libsqlite3</code> queries. By cutting ActiveRecord SQL overhead by <strong>-14.5%</strong> (fused SQLite3 + QueryCache C path) while accelerating ERB Views by <strong>1.61×</strong> median (up to <strong>2.43×</strong>) and Ruby-bound API endpoints up to <strong>5.41×</strong> end-to-end (<strong>8.32×</strong> non-DB), <code>rubun v0.4.17</code> delivers <strong>1.52×</strong> production-weighted speed (<strong>36/36 statistically significant, p &lt; 5e-9</strong>) and <strong>1.38× to 1.48× throughput</strong> under multi-worker concurrency.",
-      abT1Kicker: "AOT Bundle (v0.4.17, 8 Cores)",
-      abT1Val: "48.8s cold",
-      abT1Note: "966 Ruby + 368 gem files + 582 ERB → 5,241 AOT (44.9%, 37.1 MB .so)",
+        "<strong>Stacking AOT on a 13.4 GB SQLite DB (<code>rubun v0.4.50</code>):</strong> On a real production-sized SQLite database (13.4 GB, 205 boards, 18.4k cards, 159k comments, 3.98M trace spans), <code>rubun v0.4.50</code> accelerates stock <strong>Rails 8.1 + YJIT</strong> by <strong>1.45×</strong> p50 geomean (<strong>36/36 faster</strong>, <strong>1.45×</strong> less CPU). Standalone <code>roundhouse --target ruby</code> reaches <strong>3.24×</strong>, and stacking <strong><code>roundhouse + rubun</code></strong> delivers <strong>4.41×</strong> p50 geomean (<strong>4.56×</strong> less CPU, up to <strong>14.97×</strong> on heavy ERB views) — beating <code>Rails + rubun</code> by <strong>3.04×</strong> (<strong>36/36 wins</strong>) and standalone <code>roundhouse</code> by <strong>1.36×</strong> (<strong>1.43×</strong> less CPU, <strong>35/36 wins</strong>), while lifting multi-worker throughput <strong>3.18× to 3.61×</strong>.",
+      abT1Kicker: "AOT Compile (v0.4.50, 8 Cores)",
+      abT1Val: "85.9s / 228.7s",
+      abT1Note: "Rails: 9,490 AOT (70.5%, 51.7 MB) · RH: 36,063 AOT (77.1%, 130.9 MB)",
       abT2Kicker: "Warmup (108 Reqs / 36 Routes)",
-      abT2Val: "18.09s → 13.32s",
-      abT2Note: "1.36× faster cold route warmup",
+      abT2Val: "13.53s → 5.98s",
+      abT2Note: "2.26× faster warmup (Rails+rubun: 9.83s · RH: 10.15s)",
       abT3Kicker: "Cluster Boot (3w×3t +YJIT)",
-      abT3Val: "5.34s → 5.86s",
-      abT3Note: "+0.52s loading 37.1 MB .so (app + 6 gems)",
-      abT4Kicker: "Cluster RSS (q_prod c=6, 3w)",
-      abT4Val: "2,154 → 2,333 MiB",
-      abT4Note: "+179 MiB (+8.3%) across 3 Puma workers",
+      abT3Val: "5.86s → 4.10s",
+      abT3Note: "1.43× faster boot vs Rails (Rails+rubun: 6.40s · RH: 3.69s)",
+      abT4Kicker: "Cluster RSS (post-warmup, 3w)",
+      abT4Val: "1,823 → 4,690 MiB",
+      abT4Note: "Rails+rubun: 1,962 MiB (+7.6%) · RH+rubun: -218 MiB vs RH (4,908 MiB)",
       aboardFootnote:
-        "Official isolated GCP dataset: aboard is an internal Rails 8.1 application (966 Ruby files + 368 files across 6 bundled gems, 582 ERB views, 7.2 GB SQLite DB) benchmarked on n2-standard-8 (x86_64 Linux, 3 Puma workers × 3 threads, RAILS_ENV=production) comparing CRuby 4.0.10 +YJIT vs rubun v0.4.17 +YJIT across 3 Latin-square cycles + 2 deterministic fixed-queue cycles (0 errors, 36/36 HTTP 200 parity, 36/36 routes statistically significant faster at p < 5e-9).",
+        "Official isolated GCP dataset (rubun v0.4.50): aboard is an internal Rails 8.1 application (1,054 Ruby files + 368 files across 6 bundled gems, 626 ERB views, 13.4 GB SQLite DB) benchmarked on n2-standard-8 (x86_64 Linux, server pinned to CPUs 0–3 / client to CPUs 4–7, 3 Puma workers × 3 threads, RAILS_ENV=production) comparing 4 stacks — Rails 8.1 + YJIT, Rails + rubun, roundhouse --target ruby, and roundhouse + rubun — across 3 rotated Latin-square cycles + 2 deterministic fixed-queue mirror cycles (0 errors, 36/36 HTTP 200 parity, 36/36 wins vs Rails + YJIT and Rails + rubun).",
       tabAll: "All 9 Routes",
       tabErb: "ERB Heavy (4)",
       tabApi: "JSON API & System (5)",
@@ -843,17 +840,17 @@
         "<strong>Transparência total:</strong> eu <strong>NÃO entendo NADA de compiladores</strong>. Isso é 100% vibecodado e testado apenas em laboratório. Clone, inspecione o <code>--keep-rs</code>, rode benchmarks — <strong>jamais coloque tráfego de produção nisso.</strong>",
 
       // Hero Receipt Card
-      receiptTitle: "rubun v0.4.17 // recibo rails 8.1",
-      receiptDataset: "aboard · GCP n2-standard-8 · 3w×3t +YJIT",
-      receiptParity: "36/36 mais rápidas (p < 5e-9) · 0 erros",
-      rStat1Label: "Vazão Mix Prod (c=6)",
-      rStat1Sub: "1.48× menos CPU · p95 1.52× mais rápido",
-      rStat2Label: "Vazão Mix HTML (c=6)",
-      rStat2Sub: "1.34× menos CPU · 1.45× regime permanente",
-      rStat3Label: "Velocidade ponderada (p50)",
-      rStat3Sub: "36/36 mais rápidas · 1.52× menos CPU",
-      rStat4Label: "Views ERB (20 HTML)",
-      rStat4Sub: "Até 2.43× mais rápida na melhor rota",
+      receiptTitle: "rubun v0.4.50 // recibo rails 8.1 + roundhouse",
+      receiptDataset: "aboard · GCP n2-standard-8 · 4-way · SQLite 13.4 GB",
+      receiptParity: "36/36 HTTP 200 · 36/36 mais rápidas · 0 erros",
+      rStat1Label: "roundhouse + rubun vs Rails",
+      rStat1Sub: "4.56× menos CPU · até 14.97× em ERB",
+      rStat2Label: "vs Rails + rubun (p50, 36 rotas)",
+      rStat2Sub: "3.14× menos CPU · 36/36 vitórias",
+      rStat3Label: "Rails + rubun vs Rails + YJIT",
+      rStat3Sub: "1.45× menos CPU · 36/36 mais rápidas",
+      rStat4Label: "Vazão Mix Prod (c=12)",
+      rStat4Sub: "89.3 vs 24.9 req/s · 3.61× Mix HTML",
       termHeader: "# bench/ci_rails_app (fluxo local reproduzível)",
       termCmd1: "bundle exec rubun build",
       termOut2: "✓ build frio -O 3 em 0.68s → rubun/ci_rails_app_aot.so",
@@ -915,24 +912,24 @@
       benchKicker: "Provas, Não Achismo",
       benchTitle: "Medido contra CRuby 4.0.10 + YJIT — em escala real e CI reproduzível.",
       benchLead:
-        "Compare <code>rubun +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> puro — e combinado com <code>roundhouse --target ruby</code> — em três conjuntos: <strong><code>aboard</code></strong> (966 arquivos Ruby + 6 gems, 582 views ERB, SQLite 7.2 GB, 36 rotas), <strong><code>roundhouse + rubun</code></strong> (app Rails 8.1 interno: 75 arquivos Ruby, 13 views ERB, 133 gems, 16 rotas — comparativo 6-way no <code>rubun v0.4.20</code>) e <strong><code>bench/ci_rails_app</code></strong> (app sintético reproduzível do CI).",
-      dsAboardPill: "GCP Oficial · 3w×3t · Paridade 36/36",
+        "Compare <code>rubun v0.4.50 +YJIT</code> contra <code>CRuby 4.0.10 +YJIT</code> puro — e empilhado com <code>roundhouse --target ruby</code> — em três conjuntos: <strong><code>aboard</code></strong> (1.054 arquivos Ruby + 6 gems, 626 views ERB, SQLite 13.4 GB, 36 rotas — comparativo 4-way completo), <strong><code>roundhouse + rubun</code></strong> (app Rails 8.1 interno: 75 arquivos Ruby, 13 views ERB, 133 gems, 16 rotas — comparativo 6-way) e <strong><code>bench/ci_rails_app</code></strong> (app sintético reproduzível do CI).",
+      dsAboardPill: "GCP Oficial · 4-Way · Paridade 36/36",
       dsViewing: "● Visualizando",
       dsInspect: "Clique para ver →",
-      dsAboardSub: "Uma aplicação Rails 8.1 interna",
-      dsAboardScope: "966 arquivos Ruby (+6 gems) · 582 views ERB · banco SQLite 7.2 GB · rubun v0.4.17 +YJIT",
-      dsAboardC1: "1.46× vazão Prod",
-      dsAboardC2: "1.38× vazão HTML",
-      dsAboardC3: "1.52× p50 ponderado",
-      dsAboardC4: "1.61× Views ERB",
-      dsAboardC5: "Até 5.41× API",
-      dsComboPill: "GCP Oficial · 6-Way · Paridade 16/16",
-      dsComboSub: "Uma aplicação Rails 8.1 interna · 16 rotas · rubun v0.4.20",
+      dsAboardSub: "Uma aplicação Rails 8.1 interna · rubun v0.4.50",
+      dsAboardScope: "1.054 arquivos Ruby (+6 gems) · 626 views ERB · banco SQLite 13.4 GB · 3w×3t +YJIT",
+      dsAboardC1: "4.41× combo vs Rails",
+      dsAboardC2: "3.04× vs Rails+rubun",
+      dsAboardC3: "1.45× rubun vs Rails",
+      dsAboardC4: "3.59× Mix Prod c=12",
+      dsAboardC5: "Até 14.97× ERB",
+      dsComboPill: "GCP Oficial · 6-Way · Paridade 96/96",
+      dsComboSub: "Uma aplicação Rails 8.1 interna · 16 rotas · rubun v0.4.50",
       dsComboScope: "75 arquivos Ruby (~9.4k LOC) · 13 views ERB · 133 gems · Ruby 4.0.10 --enable-shared",
-      dsComboC1: "5.15× combo vs Rails",
-      dsComboC2: "1.50×–1.58× combo vs RH",
-      dsComboC3: "1.63× rubun vs Rails",
-      dsComboC4: "Até 2.33× API SQL",
+      dsComboC1: "5.10× combo vs Rails",
+      dsComboC2: "1.38×–1.39× combo vs RH",
+      dsComboC3: "1.57× rubun vs Rails",
+      dsComboC4: "Até 16.39× estático",
       comboTabC1: "Padrão Prod (cache=1)",
       comboTabC0: "Sem Cache (cache=0)",
       comboLegRails: "Rails 8.1 + YJIT (1.00×)",
@@ -943,28 +940,29 @@
       comboK2Title: "roundhouse + rubun vs só RH",
       comboK3Title: "só roundhouse vs Rails",
       comboK4Title: "só rubun (Rails) vs Rails",
-      comboK1SubC1: "Média geométrica (16 rotas) · até 19.81× (6.84× HTML)",
-      comboK1SubC0: "Média geométrica (16 rotas) · até 6.79×",
-      comboK2SubC1: "16/16 mais rápidas · 1.30×–2.33× (até 2.31× menos CPU)",
-      comboK2SubC0: "16/16 mais rápidas · 1.33×–2.17× (até 2.14× menos CPU)",
+      comboK1SubC1: "Média geométrica (16 rotas) · 5.23× menos CPU · até 16.39× (5.83× HTML)",
+      comboK1SubC0: "Média geométrica (16 rotas) · até 6.05×",
+      comboK2SubC1: "16/16 mais rápidas · 1.18×–1.85× (1.41× menos CPU)",
+      comboK2SubC0: "16/16 mais rápidas · 1.15×–1.79× (1.40× menos CPU)",
       comboK3SubC1: "Média geométrica (16 rotas · cache=1)",
       comboK3SubC0: "Média geométrica (16 rotas · cache=0)",
-      comboK4Sub: "16/16 mais rápidas · até 2.18× (2.39× menos CPU)",
+      comboK4Sub: "16/16 mais rápidas · 1.64× menos CPU · até 1.91×",
       comboBadgeVsRh: "vs roundhouse",
       comboBadgeVsRails: "vs Rails",
+      comboBadgeVsRubun: "vs Rails+rubun",
       comboSendfileTag: "Rails: X-Sendfile",
       comboNote:
-        "<strong>Somando camadas AOT (zero alteração no app, <code>rubun v0.4.20</code>):</strong> o <code>rubun v0.4.20</code> acelera o <strong>Rails 8.1 + YJIT</strong> puro em <strong>1.63×</strong> na média geométrica (<strong>16/16 mais rápidas</strong>, até <strong>2.18×</strong> RPS / <strong>2.39×</strong> menos CPU em leituras SQLite). Somando <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong>, o combo vence o <code>roundhouse --target ruby</code> sozinho em <strong>16/16 rotas</strong> — <strong>1.58×</strong> sem cache e <strong>1.50×</strong> com cache ativo (até <strong>2.33×</strong> na API SQL e <strong>1.39×–1.60×</strong> com cookie de sessão criptografado) — atingindo <strong>5.15×</strong> na média geométrica (até <strong>19.81×</strong> estático / <strong>6.84×</strong> HTML) sobre o Rails 8.1 + YJIT puro.",
+        "<strong>Somando camadas AOT (zero alteração no app, <code>rubun v0.4.50</code>):</strong> o <code>rubun v0.4.50</code> acelera o <strong>Rails 8.1 + YJIT</strong> puro em <strong>1.57×</strong> na média geométrica (<strong>16/16 mais rápidas</strong>, <strong>1.64×</strong> menos CPU, até <strong>1.91×</strong> RPS / <strong>2.12×</strong> menos CPU em leituras SQLite). Somando <strong><code>roundhouse --target ruby</code> + <code>rubun</code></strong>, o combo vence o <code>roundhouse --target ruby</code> sozinho em <strong>16/16 rotas</strong> — <strong>1.38×</strong> sem cache (<strong>1.40×</strong> menos CPU) e <strong>1.39×</strong> com cache ativo (<strong>1.41×</strong> menos CPU, até <strong>1.85×</strong> na API SQL e <strong>1.73×</strong> em HTML Dinâmico) — atingindo <strong>5.10×</strong> na média geométrica (<strong>5.23×</strong> menos CPU, até <strong>16.39×</strong> estático / <strong>5.83×</strong> HTML) sobre o Rails 8.1 + YJIT puro.",
       cbT1Kicker: "Boot Rails + rubun",
-      cbT1Note: "474 Ruby + 98 ERB (app + auto-gems, .so de 10.8 MB em 10.3s)",
+      cbT1Note: "474 Ruby + 98 ERB (2.278 AOT, .so de 11.7 MB em 12.6s)",
       cbT2Kicker: "Boot roundhouse + rubun",
-      cbT2Note: "+0.07s carregando 4.323 métodos AOT (.so de 12.3 MB em 15.4s)",
+      cbT2Note: "+0.02s carregando 4.761 métodos AOT (.so de 12.1 MB em 16.3s)",
       cbT3Kicker: "RSS Ocioso (1w×3t)",
-      cbT3Note: "+13.5 MB sobre roundhouse puro (Rails: 129.8 MB)",
+      cbT3Note: "+14.9 MB sobre roundhouse puro (Rails: 130.7 MB)",
       cbT4Kicker: "Paridade HTTP & Erros",
       cbT4Note: "100% paridade plain + gzip (96/96) · 0 erros em 288 rodadas",
       comboFootnote:
-        "Conjunto oficial isolado em GCP (rubun v0.4.20): uma aplicação Rails 8.1 + SQLite interna (75 arquivos Ruby / ~9.4k LOC em 21 controllers, 28 services e 3 models; 13 views ERB / ~1.5k LOC; 133 gems no Bundler) medida em n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 --enable-shared +YJIT +jemalloc igual à imagem Docker oficial ruby:4.0.10-slim, Puma 1w/3t fixado nas CPUs 0–3, wrk -t4 -c32 fixado nas CPUs 4–7) em 3 ciclos quadrado latino rotacionados (16 rotas incluindo cookie de sessão criptografado com +/%3D). Nas 2 rotas de arquivos estáticos, o Rails sem proxy devolve X-Sendfile (0 B de corpo) enquanto o roundhouse entrega o HTML completo; nas 14 rotas dinâmicas a comparação é estritamente corpo-a-corpo (0 erros, 96/96 paridade plain + gzip).",
+        "Conjunto oficial isolado em GCP (rubun v0.4.50): uma aplicação Rails 8.1 + SQLite interna (75 arquivos Ruby / ~9.4k LOC em 21 controllers, 28 services e 3 models; 13 views ERB / ~1.5k LOC; 133 gems no Bundler) medida em n2-standard-8 (Intel Xeon @ 2.80GHz, Linux x86_64, Ruby 4.0.10 --enable-shared +YJIT +jemalloc igual à imagem Docker oficial ruby:4.0.10-slim, Puma 1w/3t fixado nas CPUs 0–3, wrk -t4 -c32 fixado nas CPUs 4–7) em 3 ciclos quadrado latino rotacionados (16 rotas incluindo cookie de sessão criptografado com +/%3D). Nas 2 rotas de arquivos estáticos, o Rails sem proxy devolve X-Sendfile (0 B de corpo) enquanto o roundhouse entrega o HTML completo; nas 14 rotas dinâmicas a comparação é estritamente corpo-a-corpo (0 erros, 96/96 paridade plain + gzip).",
       dsCiPill: "App CI Reproduzível · 9 Rotas",
       dsCiSub: "App Rails 8.1 + SQLite sintético isolado",
       dsCiScope: "Linux x86_64 · Puma 1w/1t · RAILS_ENV=production · Mediana de 3 rodadas A/B",
@@ -972,56 +970,53 @@
       dsCiC2: "rebuild 0.03s",
       dsCiC3: "1.17× Minitest",
       dsCiC4: "9/9 rotas mais rápidas",
-      aboardTopDesc: "Uma aplicação Rails 8.1 interna · GCP n2-standard-8 (3w×3t) · CRuby 4.0.10 +YJIT vs rubun v0.4.17 +YJIT",
-      aboardLegendCpu: "Aceleração Ruby/Views sem DB",
-      aboardLegendInstr: "Aceleração p50 ponta-a-ponta",
-      rpsSectionTitle: "Vazão Multi-Worker (3 Puma workers × 3 threads · Fila Fixa Determinística)",
-      rpsSteadyNote: "Regime permanente Prod c=6: 1.48× mais rápido · HTML c=6: 1.45× mais rápido",
-      rpsBaselineLbl: "CRuby+YJIT",
-      rpsRubunLbl: "rubun v0.4.17",
+      aboardTopDesc: "Uma aplicação Rails 8.1 interna · GCP n2-standard-8 (3w×3t) · 4-way no rubun v0.4.50 +YJIT",
+      rpsSectionTitle: "Vazão Multi-Worker (3 Puma workers × 3 threads · 3 Ciclos Quadrado Latino)",
+      rpsSteadyNote: "Fila fixa determinística: Prod c=6 3.18× · Prod c=12 3.16× · HTML c=6 3.50×",
+      rpsBaselineLbl: "Rails+YJIT",
+      rpsRubunLbl: "Rails+rubun",
+      rpsRhLbl: "roundhouse",
+      rpsComboLbl: "RH + rubun",
       rpsFasterWord: "mais rápido",
+      rpsVsRubunLabel: "vs Rails+rubun:",
       rpsCpuLabel: "CPU/req:",
       rpsLessWord: "menos",
       rpsP95Label: "p95:",
-      abK1Kicker: "Velocidade Ponderada (Prod)",
-      abK1Val: "1.52× mais rápido",
-      abK1Note: "1.26× mediano · 1.52× menos CPU · 36/36 mais rápidas",
-      abK2Kicker: "Views ERB (views_ms)",
-      abK2Val: "1.61× mais rápido",
-      abK2Note: "20 rotas HTML · até 2.43× na melhor rota",
-      abK3Kicker: "Ruby / Views sem DB",
-      abK3Val: "1.48× mais rápido",
-      abK3Note: "Mediana HTML · -14.5% ActiveRecord · até 8.32× em API",
-      abK4Kicker: "Paridade HTTP 200",
+      abK1Kicker: "roundhouse + rubun vs Rails",
+      abK1Val: "4.41× mais rápido",
+      abK1Note: "Média geométrica p50 (36 rotas) · 4.56× menos CPU · até 14.97×",
+      abK2Kicker: "vs Rails + rubun (36/36)",
+      abK2Val: "3.04× mais rápido",
+      abK2Note: "36/36 vitórias · 3.14× menos CPU · 1.36× vs roundhouse",
+      abK3Kicker: "Rails + rubun vs Rails",
+      abK3Val: "1.45× mais rápido",
+      abK3Note: "36/36 mais rápidas · 1.45× menos CPU · até 2.18×",
+      abK4Kicker: "Paridade HTTP 200 & Erros",
       abK4Val: "36 / 36 OK",
-      abK4Note: "36/36 significativas (p < 5e-9) · 0 erros em 3 ciclos quadrado latino + 2 fila fixa",
+      abK4Note: "0 erros em 3 ciclos quadrado latino + 2 ciclos fila fixa",
       abRouteSingular: "rota",
       abRoutePlural: "rotas",
-      abBarNonDb: "Sem DB",
-      abBarP50: "p50 Total",
-      abViewsLbl: "Views:",
-      abSqliteLbl: "SQLite:",
-      abBestP50Lbl: "Melhor:",
-      abSummaryTitle: "Todas as Rotas (Mediana · 36 rotas)",
-      abSummaryP50: "p50: 1.26× mais rápido (Ponderado: 1.52×)",
-      abSummaryNonDb: "Sem DB: 1.41× mais rápido (-14.5% AR)",
-      abSummaryBest: "Melhor rota: 5.41× mais rápida",
+      abBestP50Lbl: "Pico:",
+      abSummaryTitle: "Todas as Rotas (Média geométrica p50 · 36 rotas)",
+      abSummaryP50: "Combo vs Rails: 4.41× (CPU 4.56×)",
+      abSummaryNonDb: "vs Rails+rubun: 3.04× (36/36)",
+      abSummaryBest: "Melhor rota: 14.97× mais rápida",
       aboardAmdahl:
-        "<strong>Superando a Lei de Amdahl em banco SQLite de 7.2 GB:</strong> ~45.5% do tempo mediano de uma requisição HTML fica dentro de queries da <code>libsqlite3</code>. Cortando o overhead de SQL do ActiveRecord em <strong>-14.5%</strong> (caminho C fundido SQLite3 + QueryCache) enquanto acelera Views ERB em <strong>1.61×</strong> na mediana (até <strong>2.43×</strong>) e APIs Ruby-bound em até <strong>5.41×</strong> ponta-a-ponta (<strong>8.32×</strong> sem DB), o <code>rubun v0.4.17</code> entrega <strong>1.52×</strong> de velocidade ponderada (<strong>36/36 estatisticamente significativas, p &lt; 5e-9</strong>) e <strong>1.38× a 1.48× de vazão</strong> sob concorrência multi-worker.",
-      abT1Kicker: "Bundle AOT (v0.4.17, 8 Cores)",
-      abT1Val: "48.8s frio",
-      abT1Note: "966 Ruby + 368 arquivos de gems + 582 ERB → 5.241 AOT (44.9%, .so de 37.1 MB)",
+        "<strong>Empilhando AOT em banco SQLite de 13.4 GB (<code>rubun v0.4.50</code>):</strong> Em uma base SQLite real em escala de produção (13.4 GB, 205 boards, 18.4k cards, 159k comentários, 3.98M spans), o <code>rubun v0.4.50</code> acelera o <strong>Rails 8.1 + YJIT</strong> puro em <strong>1.45×</strong> no p50 (<strong>36/36 mais rápidas</strong>, <strong>1.45×</strong> menos CPU). O <code>roundhouse --target ruby</code> sozinho atinge <strong>3.24×</strong>, e somando <strong><code>roundhouse + rubun</code></strong> chegamos a <strong>4.41×</strong> no p50 (<strong>4.56×</strong> menos CPU, até <strong>14.97×</strong> em views ERB pesadas) — vencendo <code>Rails + rubun</code> em <strong>3.04×</strong> (<strong>36/36 vitórias</strong>) e <code>roundhouse</code> sozinho em <strong>1.36×</strong> (<strong>1.43×</strong> menos CPU, <strong>35/36 vitórias</strong>), com vazão multi-worker de <strong>3.18× a 3.61×</strong>.",
+      abT1Kicker: "Compilação AOT (v0.4.50, 8 Cores)",
+      abT1Val: "85.9s / 228.7s",
+      abT1Note: "Rails: 9.490 AOT (70.5%, 51.7 MB) · RH: 36.063 AOT (77.1%, 130.9 MB)",
       abT2Kicker: "Warmup (108 Reqs / 36 Rotas)",
-      abT2Val: "18.09s → 13.32s",
-      abT2Note: "1.36× mais rápido no aquecimento a frio",
+      abT2Val: "13.53s → 5.98s",
+      abT2Note: "2.26× mais rápido no aquecimento (Rails+rubun: 9.83s · RH: 10.15s)",
       abT3Kicker: "Boot Cluster (3w×3t +YJIT)",
-      abT3Val: "5.34s → 5.86s",
-      abT3Note: "+0.52s carregando .so de 37.1 MB (app + 6 gems)",
-      abT4Kicker: "RSS Cluster (q_prod c=6, 3w)",
-      abT4Val: "2,154 → 2,333 MiB",
-      abT4Note: "+179 MiB (+8.3%) somando os 3 Puma workers",
+      abT3Val: "5.86s → 4.10s",
+      abT3Note: "1.43× mais rápido que Rails (Rails+rubun: 6.40s · RH: 3.69s)",
+      abT4Kicker: "RSS Cluster (pós-warmup, 3w)",
+      abT4Val: "1,823 → 4,690 MiB",
+      abT4Note: "Rails+rubun: 1,962 MiB (+7.6%) · RH+rubun: -218 MiB vs RH (4,908 MiB)",
       aboardFootnote:
-        "Conjunto oficial isolado em GCP: aboard é uma aplicação Rails 8.1 interna (966 arquivos Ruby + 368 arquivos em 6 gems, 582 views ERB, banco SQLite de 7.2 GB) medida em n2-standard-8 (Linux x86_64, 3 Puma workers × 3 threads, RAILS_ENV=production) comparando CRuby 4.0.10 +YJIT vs rubun v0.4.17 +YJIT em 3 ciclos quadrado latino + 2 ciclos de fila fixa determinística (0 erros, paridade HTTP 200 36/36, 36/36 rotas estatisticamente mais rápidas com p < 5e-9).",
+        "Conjunto oficial isolado em GCP (rubun v0.4.50): aboard é uma aplicação Rails 8.1 interna (1.054 arquivos Ruby + 368 arquivos em 6 gems, 626 views ERB, banco SQLite de 13.4 GB) medida em n2-standard-8 (Linux x86_64, servidor fixado nas CPUs 0–3 / cliente nas CPUs 4–7, 3 Puma workers × 3 threads, RAILS_ENV=production) comparando 4 stacks — Rails 8.1 + YJIT, Rails + rubun, roundhouse --target ruby e roundhouse + rubun — em 3 ciclos quadrado latino rotacionados + 2 ciclos espelho de fila fixa determinística (0 erros, paridade HTTP 200 36/36, 36/36 vitórias contra Rails + YJIT e Rails + rubun).",
       tabAll: "Todas as 9 Rotas",
       tabErb: "ERB Pesado (4)",
       tabApi: "API JSON & Sistema (5)",
@@ -1237,9 +1232,9 @@
     if (!kpisEl || !rowsEl) return;
 
     const isC1 = currentComboMode === "c1";
-    const gmCombo = isC1 ? "5.15×" : "4.15×";
-    const gmVsRh = isC1 ? "1.50×" : "1.58×";
-    const gmRh = isC1 ? "3.44×" : "2.62×";
+    const gmCombo = isC1 ? "5.10×" : "4.09×";
+    const gmVsRh = isC1 ? "1.39×" : "1.38×";
+    const gmRh = isC1 ? "3.66×" : "2.95×";
 
     kpisEl.innerHTML = `
       <div class="aboard-kpi">
@@ -1259,7 +1254,7 @@
       </div>
       <div class="aboard-kpi">
         <div class="aboard-kpi-kicker">${t("comboK4Title")}</div>
-        <div class="aboard-kpi-val tabular">1.63× ${t("rpsFasterWord")}</div>
+        <div class="aboard-kpi-val tabular">1.57× ${t("rpsFasterWord")}</div>
         <div class="aboard-kpi-note tabular">${t("comboK4Sub")}</div>
       </div>
     `;
@@ -1324,37 +1319,52 @@
 
     grid.innerHTML = ABOARD_RPS_MIXES.map((mix) => {
       const mixName = mix.name[currentLang] || mix.name.en;
-      const rubunWidth = 96;
-      const crubyWidth = Math.max(12, (1 / mix.rubunMult) * rubunWidth);
-      const p95Chip = mix.p95Speedup
-        ? `<span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Speedup} ${t("rpsFasterWord")}</strong></span>`
-        : "";
+      const maxVal = Math.max(1.0, mix.rubunMult, mix.rhMult, mix.comboMult);
+      const wRails = Math.max(8, (1.0 / maxVal) * 96);
+      const wRubun = Math.max(10, (mix.rubunMult / maxVal) * 96);
+      const wRh = Math.max(12, (mix.rhMult / maxVal) * 96);
+      const wCombo = Math.max(14, (mix.comboMult / maxVal) * 96);
 
       return `
         <div class="rps-card">
           <div class="rps-card-top">
             <span class="rps-mix-name">${mixName}</span>
-            <span class="speedup-badge tabular">${mix.rpsGain} ${t("rpsFasterWord")}</span>
+            <span class="speedup-badge tabular">${mix.comboMult.toFixed(2)}× ${t("rpsFasterWord")}</span>
           </div>
           <div class="rps-bars">
             <div class="rps-bar-row">
               <span class="rps-bar-label">${t("rpsBaselineLbl")}</span>
               <div class="bar-track">
-                <div class="bar-fill cruby" style="width: ${crubyWidth.toFixed(1)}%"></div>
+                <div class="bar-fill cruby" style="width: ${wRails.toFixed(1)}%"></div>
               </div>
               <span class="rps-bar-val tabular">1.00×</span>
             </div>
             <div class="rps-bar-row">
               <span class="rps-bar-label is-rubun">${t("rpsRubunLbl")}</span>
               <div class="bar-track">
-                <div class="bar-fill rubun" style="width: ${rubunWidth}%"></div>
+                <div class="bar-fill rubun" style="width: ${wRubun.toFixed(1)}%"></div>
               </div>
               <span class="rps-bar-val is-rubun tabular">${mix.rubunMult.toFixed(2)}×</span>
             </div>
+            <div class="rps-bar-row">
+              <span class="rps-bar-label is-rh">${t("rpsRhLbl")}</span>
+              <div class="bar-track">
+                <div class="bar-fill rh" style="width: ${wRh.toFixed(1)}%"></div>
+              </div>
+              <span class="rps-bar-val is-rh tabular">${mix.rhMult.toFixed(2)}×</span>
+            </div>
+            <div class="rps-bar-row">
+              <span class="rps-bar-label is-combo">${t("rpsComboLbl")}</span>
+              <div class="bar-track">
+                <div class="bar-fill combo" style="width: ${wCombo.toFixed(1)}%"></div>
+              </div>
+              <span class="rps-bar-val is-combo tabular">${mix.comboMult.toFixed(2)}×</span>
+            </div>
           </div>
           <div class="rps-sub-metrics tabular">
+            <span>${t("rpsVsRubunLabel")} <strong class="rps-sub-chip">${mix.vsRubun}</strong></span>
             <span>${t("rpsCpuLabel")} <strong class="rps-sub-chip">${mix.cpuSpeedup} ${t("rpsLessWord")}</strong></span>
-            ${p95Chip}
+            <span>${t("rpsP95Label")} <strong class="rps-sub-chip">${mix.p95Speedup}</strong></span>
           </div>
         </div>
       `;
@@ -1384,19 +1394,14 @@
     const summaryEl = document.getElementById("aboard-summary");
     if (!container) return;
 
-    const maxScale = 42;
     const html = ABOARD_CATEGORIES.map((cat) => {
       const catName = cat.name[currentLang] || cat.name.en;
       const routeWord = cat.routes === 1 ? t("abRouteSingular") : t("abRoutePlural");
-      const nonDbWidth = cat.nonDbMag > 0 ? Math.min(98, (cat.nonDbMag / maxScale) * 96) : 3;
-      const p50Width = cat.p50Mag > 0 ? Math.min(98, (cat.p50Mag / maxScale) * 96) : 3;
-
-      const viewsChip = cat.viewsStr
-        ? `<span class="views-pill tabular">${t("abViewsLbl")} ${cat.viewsStr}</span>`
-        : "";
-      const bestText = cat.bestCpuStr
-        ? `${t("abBestP50Lbl")} ${cat.bestStr} (CPU ${cat.bestCpuStr})`
-        : `${t("abBestP50Lbl")} ${cat.bestStr}`;
+      const maxVal = Math.max(1.0, cat.rubunVsRails, cat.rhVsRails, cat.comboVsRails);
+      const wRails = Math.max(8, (1.0 / maxVal) * 96);
+      const wRubun = Math.max(10, (cat.rubunVsRails / maxVal) * 96);
+      const wRh = Math.max(12, (cat.rhVsRails / maxVal) * 96);
+      const wCombo = Math.max(14, (cat.comboVsRails / maxVal) * 96);
 
       return `
         <div class="bench-row">
@@ -1406,26 +1411,31 @@
               <span class="bench-route-desc tabular">(${cat.routes} ${routeWord})</span>
             </div>
             <div class="bench-badges" style="flex-wrap:wrap;">
-              <span class="sqlite-pill tabular">${t("abSqliteLbl")} ${cat.sqliteStr}</span>
-              ${viewsChip}
-              <span class="peak-badge tabular">${bestText}</span>
-              <span class="speedup-badge tabular">${cat.nonDbStr} ${t("abBarNonDb")}</span>
+              <span class="sqlite-pill tabular">${t("abBestP50Lbl")} ${cat.bestStr}</span>
+              <span class="peak-badge tabular">${cat.comboVsRubun.toFixed(2)}× ${t("comboBadgeVsRubun")}</span>
+              <span class="speedup-badge tabular">${cat.comboVsRails.toFixed(2)}× ${t("comboBadgeVsRails")}</span>
             </div>
           </div>
           <div class="bench-bars">
             <div class="bar-track-row">
-              <span class="bar-label is-cpu">${t("abBarNonDb")}</span>
-              <div class="bar-track">
-                <div class="bar-fill cpu-saved" style="width: ${nonDbWidth.toFixed(1)}%"></div>
-              </div>
-              <span class="bar-val is-rubun tabular">${cat.nonDbStr}</span>
+              <span class="bar-label">Rails + YJIT</span>
+              <div class="bar-track"><div class="bar-fill cruby" style="width: ${wRails.toFixed(1)}%"></div></div>
+              <span class="bar-val tabular">1.00×</span>
             </div>
             <div class="bar-track-row">
-              <span class="bar-label">${t("abBarP50")}</span>
-              <div class="bar-track">
-                <div class="bar-fill instr-saved" style="width: ${p50Width.toFixed(1)}%"></div>
-              </div>
-              <span class="bar-val tabular">${cat.p50Str}</span>
+              <span class="bar-label is-rubun">Rails + rubun</span>
+              <div class="bar-track"><div class="bar-fill rubun" style="width: ${wRubun.toFixed(1)}%"></div></div>
+              <span class="bar-val is-rubun tabular">${cat.rubunVsRails.toFixed(2)}×</span>
+            </div>
+            <div class="bar-track-row">
+              <span class="bar-label is-rh">roundhouse</span>
+              <div class="bar-track"><div class="bar-fill rh" style="width: ${wRh.toFixed(1)}%"></div></div>
+              <span class="bar-val is-rh tabular">${cat.rhVsRails.toFixed(2)}×</span>
+            </div>
+            <div class="bar-track-row">
+              <span class="bar-label is-combo">roundhouse + rubun</span>
+              <div class="bar-track"><div class="bar-fill combo" style="width: ${wCombo.toFixed(1)}%"></div></div>
+              <span class="bar-val is-combo tabular">${cat.comboVsRails.toFixed(2)}×</span>
             </div>
           </div>
         </div>
