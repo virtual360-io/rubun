@@ -7887,13 +7887,20 @@ unsafe fn build_csrf_hidden_input(self_val: VALUE, tok_v: VALUE) -> Option<VALUE
 }
 
 static mut A_AC_FORGERY_OFF_SLOT57: VALUE = QNIL;
+static mut SC_AC57: VALUE = QNIL;
 static mut AC_FORGERY_OFF_EP57: u64 = u64::MAX;
+static mut AC_FORGERY_OFF_OK57: bool = false;
 static mut VH_TOKEN_OMITTED_EP57: u64 = u64::MAX;
+static mut VH_TOKEN_OMITTED_OK57: bool = false;
 static mut VH_TOKEN_OMITTED_CONST_FALSE57: bool = false;
 static mut VH_FORM_AUTH_TOK_FOR_EP57: u64 = u64::MAX;
+static mut VH_FORM_AUTH_TOK_FOR_OK57: bool = false;
 static mut VH_FORM_AUTH_TOK_EP57: u64 = u64::MAX;
+static mut VH_FORM_AUTH_TOK_OK57: bool = false;
 static mut AC_MASKED_AUTH_TOK_FOR_EP57: u64 = u64::MAX;
+static mut AC_MASKED_AUTH_TOK_FOR_OK57: bool = false;
 static mut AC_MASKED_AUTH_TOK_EP57: u64 = u64::MAX;
+static mut AC_MASKED_AUTH_TOK_OK57: bool = false;
 static mut ID_AC_MASKED_AUTH_TOK_FOR57: ID = 0;
 static mut ID_AC_MASKED_AUTH_TOK57: ID = 0;
 static mut ID_APP_TOK_OMITTED57: ID = 0;
@@ -7902,8 +7909,15 @@ static mut FSTR_POST57: VALUE = QNIL;
 #[inline]
 unsafe fn vh_forgery_off_fast57() -> bool {
     if !nil_p(A_AC_FORGERY_OFF_SLOT57)
+        && !nil_p(SC_AC57)
         && AC_FORGERY_OFF_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_FORGERY_OFF) == AC_FORGERY_OFF_EP57
+        && stock_ruby_or_aot_active40(
+            SC_AC57,
+            ID_FORGERY_OFF,
+            b"action_controller/base.rb",
+            ptr::addr_of_mut!(AC_FORGERY_OFF_EP57),
+            ptr::addr_of_mut!(AC_FORGERY_OFF_OK57),
+        )
         && exact_ary_p(A_AC_FORGERY_OFF_SLOT57)
         && rarray_len(A_AC_FORGERY_OFF_SLOT57) >= 1
     {
@@ -7914,14 +7928,23 @@ unsafe fn vh_forgery_off_fast57() -> bool {
 
 #[inline]
 unsafe fn vh_token_fields_omitted_fast57(self_val: VALUE) -> bool {
-    if VH_TOKEN_OMITTED_EP57 != u64::MAX && rubun_epoch_for_id(ID_TOKEN_FIELDS_OMITTED) == VH_TOKEN_OMITTED_EP57 {
-        if VH_TOKEN_OMITTED_CONST_FALSE57 {
-            return false;
-        }
-        if !nil_p(M_RAILS45) && ID_APP_TOK_OMITTED57 != 0 {
-            let app = rb_funcallv(M_RAILS45, ID_RAILS_APP46, 0, ptr::null());
-            if !nil_p(app) && rb_respond_to(app, ID_APP_TOK_OMITTED57) != 0 {
-                return rtest(rb_funcallv(app, ID_APP_TOK_OMITTED57, 0, ptr::null()));
+    if VH_TOKEN_OMITTED_EP57 != u64::MAX && !nil_p(SC_VIEW_HELPERS57) {
+        let suffix: &[u8] = if VH_TOKEN_OMITTED_CONST_FALSE57 { b"view_helpers.rb" } else { b"thread_state.rb" };
+        if stock_ruby_or_aot_active40(
+            SC_VIEW_HELPERS57,
+            ID_TOKEN_FIELDS_OMITTED,
+            suffix,
+            ptr::addr_of_mut!(VH_TOKEN_OMITTED_EP57),
+            ptr::addr_of_mut!(VH_TOKEN_OMITTED_OK57),
+        ) {
+            if VH_TOKEN_OMITTED_CONST_FALSE57 {
+                return false;
+            }
+            if !nil_p(M_RAILS45) && ID_APP_TOK_OMITTED57 != 0 {
+                let app = rb_funcallv(M_RAILS45, ID_RAILS_APP46, 0, ptr::null());
+                if !nil_p(app) && rb_respond_to(app, ID_APP_TOK_OMITTED57) != 0 {
+                    return rtest(rb_funcallv(app, ID_APP_TOK_OMITTED57, 0, ptr::null()));
+                }
             }
         }
     }
@@ -7944,16 +7967,42 @@ unsafe extern "C" fn rubun_vh_csrf_input_for(self_val: VALUE, action_v: VALUE, m
     }
     let tok = if exact_str_p(action_v)
         && exact_str_p(method_v)
+        && !nil_p(SC_VIEW_HELPERS57)
+        && !nil_p(SC_AC57)
         && VH_FORM_AUTH_TOK_FOR_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_FORM_AUTH_TOKEN_FOR) == VH_FORM_AUTH_TOK_FOR_EP57
         && AC_MASKED_AUTH_TOK_FOR_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_AC_MASKED_AUTH_TOK_FOR57) == AC_MASKED_AUTH_TOK_FOR_EP57
+        && stock_ruby_or_aot_active40(
+            SC_VIEW_HELPERS57,
+            ID_FORM_AUTH_TOKEN_FOR,
+            b"view_helpers.rb",
+            ptr::addr_of_mut!(VH_FORM_AUTH_TOK_FOR_EP57),
+            ptr::addr_of_mut!(VH_FORM_AUTH_TOK_FOR_OK57),
+        )
+        && stock_ruby_or_aot_active40(
+            SC_AC57,
+            ID_AC_MASKED_AUTH_TOK_FOR57,
+            b"authenticity_token.rb",
+            ptr::addr_of_mut!(AC_MASKED_AUTH_TOK_FOR_EP57),
+            ptr::addr_of_mut!(AC_MASKED_AUTH_TOK_FOR_OK57),
+        )
     {
         if rstring_len(action_v) == 0 {
             if VH_FORM_AUTH_TOK_EP57 != u64::MAX
-                && rubun_epoch_for_id(ID_FORM_AUTH_TOKEN) == VH_FORM_AUTH_TOK_EP57
                 && AC_MASKED_AUTH_TOK_EP57 != u64::MAX
-                && rubun_epoch_for_id(ID_AC_MASKED_AUTH_TOK57) == AC_MASKED_AUTH_TOK_EP57
+                && stock_ruby_or_aot_active40(
+                    SC_VIEW_HELPERS57,
+                    ID_FORM_AUTH_TOKEN,
+                    b"view_helpers.rb",
+                    ptr::addr_of_mut!(VH_FORM_AUTH_TOK_EP57),
+                    ptr::addr_of_mut!(VH_FORM_AUTH_TOK_OK57),
+                )
+                && stock_ruby_or_aot_active40(
+                    SC_AC57,
+                    ID_AC_MASKED_AUTH_TOK57,
+                    b"authenticity_token.rb",
+                    ptr::addr_of_mut!(AC_MASKED_AUTH_TOK_EP57),
+                    ptr::addr_of_mut!(AC_MASKED_AUTH_TOK_OK57),
+                )
             {
                 if let Some(t) = crate::fast_wave17::rubun_at_masked_direct57() {
                     t
@@ -7999,10 +8048,24 @@ unsafe extern "C" fn rubun_vh_csrf_input(self_val: VALUE) -> VALUE {
     if vh_token_fields_omitted_fast57(self_val) {
         return FSTR_EMPTY32;
     }
-    let tok = if VH_FORM_AUTH_TOK_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_FORM_AUTH_TOKEN) == VH_FORM_AUTH_TOK_EP57
+    let tok = if !nil_p(SC_VIEW_HELPERS57)
+        && !nil_p(SC_AC57)
+        && VH_FORM_AUTH_TOK_EP57 != u64::MAX
         && AC_MASKED_AUTH_TOK_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_AC_MASKED_AUTH_TOK57) == AC_MASKED_AUTH_TOK_EP57
+        && stock_ruby_or_aot_active40(
+            SC_VIEW_HELPERS57,
+            ID_FORM_AUTH_TOKEN,
+            b"view_helpers.rb",
+            ptr::addr_of_mut!(VH_FORM_AUTH_TOK_EP57),
+            ptr::addr_of_mut!(VH_FORM_AUTH_TOK_OK57),
+        )
+        && stock_ruby_or_aot_active40(
+            SC_AC57,
+            ID_AC_MASKED_AUTH_TOK57,
+            b"authenticity_token.rb",
+            ptr::addr_of_mut!(AC_MASKED_AUTH_TOK_EP57),
+            ptr::addr_of_mut!(AC_MASKED_AUTH_TOK_OK57),
+        )
     {
         if let Some(t) = crate::fast_wave17::rubun_at_masked_direct57() {
             t
@@ -9694,14 +9757,22 @@ static mut DB_HAS_OWN_QCACHE76: bool = false;
 static mut DB_HAS_SQL_INST76: bool = false;
 static mut DB_HAS_QC_LIMITS76: bool = false;
 static mut DB_OWN_QCACHE_EP76: u64 = u64::MAX;
+static mut DB_OWN_QCACHE_OK76: bool = false;
 static mut DB_CURRENT_DBH_EP76: u64 = u64::MAX;
+static mut DB_CURRENT_DBH_OK76: bool = false;
 
 #[inline]
 unsafe fn db_own_qcache_fast76(self_val: VALUE) -> VALUE {
     if DB_HAS_OWN_QCACHE76 {
         if !nil_p(UM_ORIG_DB_OWN_QCACHE66)
+            && !nil_p(SC_DB57)
             && DB_OWN_QCACHE_EP76 != u64::MAX
-            && rubun_epoch_for_id(ID_DB_OWN_QCACHE) == DB_OWN_QCACHE_EP76
+            && c_hook_still_active40(
+                SC_DB57,
+                ID_DB_OWN_QCACHE,
+                ptr::addr_of_mut!(DB_OWN_QCACHE_EP76),
+                ptr::addr_of_mut!(DB_OWN_QCACHE_OK76),
+            )
         {
             return rubun_db_own_qcache66(self_val);
         }
@@ -10563,9 +10634,14 @@ static mut DB_PREPARE_PLAIN_OK57: bool = false;
 static mut DB_PREPARE_MARKED_EP57: u64 = u64::MAX;
 static mut DB_PREPARE_MARKED_OK57: bool = false;
 static mut DB_BEGIN_SNAP_EP57: u64 = u64::MAX;
+static mut DB_BEGIN_SNAP_OK57: bool = false;
 static mut DB_SQL_INST_EP57: u64 = u64::MAX;
+static mut DB_SQL_INST_OK57: bool = false;
+static mut SC_AS_NOTIF57: VALUE = QNIL;
 static mut NOTIF_SQL_LISTENING_EP57: u64 = u64::MAX;
+static mut NOTIF_SQL_LISTENING_OK57: bool = false;
 static mut NOTIF_PROC_LISTENING_EP57: u64 = u64::MAX;
+static mut NOTIF_PROC_LISTENING_OK57: bool = false;
 static mut ID_NOTIF_SQL_LISTENING57: ID = 0;
 static mut ID_NOTIF_PROC_LISTENING57: ID = 0;
 static mut IV_CONN_RH_SNAP57: ID = 0;
@@ -10577,17 +10653,53 @@ static mut ID_DB_RAISE_STMT_ERR57: ID = 0;
 static mut ID_MESSAGE57: ID = 0;
 
 #[inline]
+unsafe fn notif_stock_or_hook_active79(id: ID, last_ep: *mut u64, cached_ok: *mut bool) -> bool {
+    let ep = rubun_epoch_for_id(id);
+    if *last_ep == ep {
+        return *cached_ok;
+    }
+    let ok = !nil_p(SC_AS_NOTIF57)
+        && (stock_method(SC_AS_NOTIF57, id, b"active_support_core_ext.rb")
+            || stock_method(SC_AS_NOTIF57, id, b"active_support_notifications.rb")
+            || stock_method(SC_AS_NOTIF57, id, b"active_support_instrumentation.rb")
+            || {
+                let sym = id2sym(id);
+                let um = rb_funcallv(SC_AS_NOTIF57, ID_INST_METHOD32, 1, &sym);
+                rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == SC_AS_NOTIF57
+                    && nil_p(crate::patch_rt::rubun_raw_source_location(um))
+            });
+    *last_ep = ep;
+    *cached_ok = ok;
+    ok
+}
+
+#[inline]
 unsafe fn db_sql_instrumenting_fast57(self_val: VALUE) -> bool {
     if !DB_HAS_SQL_INST76 {
         return false;
     }
     if DB_SQL_INST_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_DB_SQL_INST) == DB_SQL_INST_EP57
+        && !nil_p(SC_DB57)
+        && stock_ruby_or_aot_active40(
+            SC_DB57,
+            ID_DB_SQL_INST,
+            b"db.rb",
+            ptr::addr_of_mut!(DB_SQL_INST_EP57),
+            ptr::addr_of_mut!(DB_SQL_INST_OK57),
+        )
         && !nil_p(M_AS_NOTIF32)
         && NOTIF_SQL_LISTENING_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_NOTIF_SQL_LISTENING57) == NOTIF_SQL_LISTENING_EP57
+        && notif_stock_or_hook_active79(
+            ID_NOTIF_SQL_LISTENING57,
+            ptr::addr_of_mut!(NOTIF_SQL_LISTENING_EP57),
+            ptr::addr_of_mut!(NOTIF_SQL_LISTENING_OK57),
+        )
         && (NOTIF_PROC_LISTENING_EP57 == u64::MAX
-            || rubun_epoch_for_id(ID_NOTIF_PROC_LISTENING57) == NOTIF_PROC_LISTENING_EP57)
+            || notif_stock_or_hook_active79(
+                ID_NOTIF_PROC_LISTENING57,
+                ptr::addr_of_mut!(NOTIF_PROC_LISTENING_EP57),
+                ptr::addr_of_mut!(NOTIF_PROC_LISTENING_OK57),
+            ))
     {
         if !nil_p(FSTR_SQL_AR37) && notif_has_subscriber(FSTR_SQL_AR37) {
             return true;
@@ -10605,7 +10717,14 @@ unsafe fn db_sql_instrumenting_fast57(self_val: VALUE) -> bool {
 #[inline]
 unsafe fn db_begin_snapshot_fast57(self_val: VALUE, conn: VALUE) {
     if DB_BEGIN_SNAP_EP57 != u64::MAX
-        && rubun_epoch_for_id(ID_DB_BEGIN_SNAPSHOT) == DB_BEGIN_SNAP_EP57
+        && !nil_p(SC_DB57)
+        && stock_ruby_or_aot_active40(
+            SC_DB57,
+            ID_DB_BEGIN_SNAPSHOT,
+            b"db.rb",
+            ptr::addr_of_mut!(DB_BEGIN_SNAP_EP57),
+            ptr::addr_of_mut!(DB_BEGIN_SNAP_OK57),
+        )
         && !special_const_p(conn)
     {
         let v = if rb_type_p(conn, RUBY_T_OBJECT) {
@@ -10629,7 +10748,14 @@ unsafe fn prepare_stmt_handle_inner41(
     let inst = db_sql_instrumenting_fast57(self_val);
     let t0_ns = if inst { monotonic_nanos() } else { 0 };
     let conn = if DB_CURRENT_DBH_EP76 != u64::MAX
-        && rubun_epoch_for_id(ID_DB_CURRENT_DBH) == DB_CURRENT_DBH_EP76
+        && !nil_p(SC_DB57)
+        && stock_ruby_or_aot_active40(
+            SC_DB57,
+            ID_DB_CURRENT_DBH,
+            b"db.rb",
+            ptr::addr_of_mut!(DB_CURRENT_DBH_EP76),
+            ptr::addr_of_mut!(DB_CURRENT_DBH_OK76),
+        )
     {
         db_current_dbh_fast68(self_val)
     } else {
@@ -22989,6 +23115,10 @@ pub unsafe fn install() {
             rubun_gc_pin(M_ACTION_CONTROLLER32);
         }
         let sc_ac = rb_singleton_class(m_ac);
+        if nil_p(SC_AC57) {
+            SC_AC57 = sc_ac;
+            rubun_gc_pin(SC_AC57);
+        }
         let id_fos = rb_intern(c"FORGERY_OFF_SLOT".as_ptr());
         if nil_p(A_AC_FORGERY_OFF_SLOT57)
             && const_ready(m_ac, id_fos)
@@ -22999,13 +23129,16 @@ pub unsafe fn install() {
                 A_AC_FORGERY_OFF_SLOT57 = slot_v;
                 rubun_gc_pin(A_AC_FORGERY_OFF_SLOT57);
                 AC_FORGERY_OFF_EP57 = rubun_epoch_for_id(ID_FORGERY_OFF);
+                AC_FORGERY_OFF_OK57 = true;
             }
         }
         if stock_method(sc_ac, ID_AC_MASKED_AUTH_TOK_FOR57, b"authenticity_token.rb") {
             AC_MASKED_AUTH_TOK_FOR_EP57 = rubun_epoch_for_id(ID_AC_MASKED_AUTH_TOK_FOR57);
+            AC_MASKED_AUTH_TOK_FOR_OK57 = true;
         }
         if stock_method(sc_ac, ID_AC_MASKED_AUTH_TOK57, b"authenticity_token.rb") {
             AC_MASKED_AUTH_TOK_EP57 = rubun_epoch_for_id(ID_AC_MASKED_AUTH_TOK57);
+            AC_MASKED_AUTH_TOK_OK57 = true;
         }
         let id_at = rb_intern(c"AuthenticityToken".as_ptr());
         if !fast_skipped("w32_csrf") && const_ready(m_ac, id_at) {
@@ -23034,15 +23167,19 @@ pub unsafe fn install() {
             if stock_method(sc, ID_TOKEN_FIELDS_OMITTED, b"view_helpers.rb") {
                 VH_TOKEN_OMITTED_CONST_FALSE57 = true;
                 VH_TOKEN_OMITTED_EP57 = rubun_epoch_for_id(ID_TOKEN_FIELDS_OMITTED);
+                VH_TOKEN_OMITTED_OK57 = true;
             } else if stock_method(sc, ID_TOKEN_FIELDS_OMITTED, b"thread_state.rb") {
                 VH_TOKEN_OMITTED_CONST_FALSE57 = false;
                 VH_TOKEN_OMITTED_EP57 = rubun_epoch_for_id(ID_TOKEN_FIELDS_OMITTED);
+                VH_TOKEN_OMITTED_OK57 = true;
             }
             if stock_method(sc, ID_FORM_AUTH_TOKEN_FOR, b"view_helpers.rb") {
                 VH_FORM_AUTH_TOK_FOR_EP57 = rubun_epoch_for_id(ID_FORM_AUTH_TOKEN_FOR);
+                VH_FORM_AUTH_TOK_FOR_OK57 = true;
             }
             if stock_method(sc, ID_FORM_AUTH_TOKEN, b"view_helpers.rb") {
                 VH_FORM_AUTH_TOK_EP57 = rubun_epoch_for_id(ID_FORM_AUTH_TOKEN);
+                VH_FORM_AUTH_TOK_OK57 = true;
             }
             if !nil_p(C_SAFE_STRING) {
                 install_own_hook_fast(sc, m_vh, true, false, b"html_escape\0", rubun_vh_html_escape as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_VH_HTML_ESCAPE));
@@ -23137,29 +23274,38 @@ pub unsafe fn install() {
         }
         if !nil_p(M_AS_NOTIF32) {
             let sc_nf = rb_singleton_class(M_AS_NOTIF32);
+            if nil_p(SC_AS_NOTIF57) {
+                SC_AS_NOTIF57 = sc_nf;
+                rubun_gc_pin(SC_AS_NOTIF57);
+            }
             if stock_method(sc_nf, ID_NOTIF_SQL_LISTENING57, b"active_support_core_ext.rb")
                 || stock_method(sc_nf, ID_NOTIF_SQL_LISTENING57, b"active_support_notifications.rb")
                 || stock_method(sc_nf, ID_NOTIF_SQL_LISTENING57, b"active_support_instrumentation.rb")
             {
                 NOTIF_SQL_LISTENING_EP57 = rubun_epoch_for_id(ID_NOTIF_SQL_LISTENING57);
+                NOTIF_SQL_LISTENING_OK57 = true;
             }
             if stock_method(sc_nf, ID_NOTIF_PROC_LISTENING57, b"active_support_core_ext.rb")
                 || stock_method(sc_nf, ID_NOTIF_PROC_LISTENING57, b"active_support_notifications.rb")
                 || stock_method(sc_nf, ID_NOTIF_PROC_LISTENING57, b"active_support_instrumentation.rb")
             {
                 NOTIF_PROC_LISTENING_EP57 = rubun_epoch_for_id(ID_NOTIF_PROC_LISTENING57);
+                NOTIF_PROC_LISTENING_OK57 = true;
             }
         }
         if stock_method(sc, ID_DB_BEGIN_SNAPSHOT, b"db.rb") {
             DB_BEGIN_SNAP_EP57 = rubun_epoch_for_id(ID_DB_BEGIN_SNAPSHOT);
+            DB_BEGIN_SNAP_OK57 = true;
         }
         if stock_method(sc, ID_DB_CURRENT_DBH, b"db.rb") {
             DB_CURRENT_DBH_EP76 = rubun_epoch_for_id(ID_DB_CURRENT_DBH);
+            DB_CURRENT_DBH_OK76 = true;
         }
         DB_HAS_OWN_QCACHE76 = rb_method_boundp(sc, ID_DB_OWN_QCACHE, 0) != 0;
         DB_HAS_SQL_INST76 = rb_method_boundp(sc, ID_DB_SQL_INST, 0) != 0;
         if DB_HAS_SQL_INST76 && stock_method(sc, ID_DB_SQL_INST, b"db.rb") {
             DB_SQL_INST_EP57 = rubun_epoch_for_id(ID_DB_SQL_INST);
+            DB_SQL_INST_OK57 = true;
         }
         let id_cap = rb_intern(c"STMT_CACHE_CAP".as_ptr());
         if const_ready(m_db, id_cap) {
@@ -24027,6 +24173,7 @@ pub unsafe fn install() {
     install_wave71_fastpaths();
     install_wave77_fastpaths();
     install_wave78_fastpaths();
+    install_wave79_fastpaths();
 
     rubun_installing = prev;
 }
@@ -29634,9 +29781,15 @@ unsafe extern "C" fn rubun_pure_memo_store64(
 #[inline]
 unsafe fn db_write_generation_fast64() -> VALUE {
     if !nil_p(M_DB32)
+        && !nil_p(SC_DB57)
         && DB_WRITE_GEN_EP64 != u64::MAX
-        && rubun_epoch_for_id(ID_DB_WRITE_GEN64) == DB_WRITE_GEN_EP64
-        && DB_WRITE_GEN_OK64
+        && stock_ruby_or_aot_active40(
+            SC_DB57,
+            ID_DB_WRITE_GEN64,
+            b"db.rb",
+            ptr::addr_of_mut!(DB_WRITE_GEN_EP64),
+            ptr::addr_of_mut!(DB_WRITE_GEN_OK64),
+        )
     {
         let v = rb_attr_get(M_DB32, IV_DB_WRITE_GEN64);
         return if nil_p(v) { long2fix(0) } else { v };
@@ -29892,8 +30045,19 @@ unsafe extern "C" fn rubun_cruby_decode_pos_rows64(
                     let dt_fast_ok = !nil_p(M_ACTIVE_SUPPORT)
                         && PARSE_DB_TIME_EPOCH45 != u64::MAX
                         && PRESENT_DB_EPOCH45 != u64::MAX
-                        && rubun_epoch_for_id(ID_PARSE_DB_TIME45) == PARSE_DB_TIME_EPOCH45
-                        && rubun_epoch_for_id(ID_PRESENT_DB45) == PRESENT_DB_EPOCH45;
+                        && stock_ruby_or_aot_active40(
+                            rb_singleton_class(M_ACTIVE_SUPPORT),
+                            ID_PARSE_DB_TIME45,
+                            b"active_support_date_parsing.rb",
+                            ptr::addr_of_mut!(PARSE_DB_TIME_EPOCH45),
+                            ptr::addr_of_mut!(PARSE_DB_TIME_OK49),
+                        )
+                        && c_hook_still_active40(
+                            rb_singleton_class(M_ACTIVE_SUPPORT),
+                            ID_PRESENT_DB45,
+                            ptr::addr_of_mut!(PRESENT_DB_EPOCH45),
+                            ptr::addr_of_mut!(PRESENT_DB_OK49),
+                        );
                     let out = rb_ary_new_capa(n as c_long);
                     if nc == 1 {
                         let b0 = is_blob[0];
@@ -30990,6 +31154,7 @@ unsafe fn install_wave66_fastpaths() {
                 ptr::addr_of_mut!(UM_ORIG_DB_OWN_QCACHE66),
             );
             DB_OWN_QCACHE_EP76 = rubun_epoch_for_id(ID_DB_OWN_QCACHE);
+            DB_OWN_QCACHE_OK76 = true;
         }
         let id_rsb = rb_intern(c"read_snapshot_begin".as_ptr());
         if nil_p(UM_ORIG_DB_READ_SNAP_BEGIN66) && stock_method(sc_db, id_rsb, b"db.rb") {
@@ -34464,38 +34629,22 @@ unsafe fn install_wave77_fastpaths() {
  * ============================================================================ */
 
 static mut W78_INIT: bool = false;
-static mut DB_POOL_EVER_WAITED78: bool = false;
 
 static mut M_DB78: VALUE = QNIL;
-static mut C_CONN_POOL78: VALUE = QNIL;
 static mut C_AC_BASE78_RH: VALUE = QNIL;
 static mut M_RAILS78_RH: VALUE = QNIL;
 static mut C_COOKIE_JAR78: VALUE = QNIL;
 static mut C_REQ_PATH_PARAMS78: VALUE = QNIL;
 static mut C_AD_HEADERS78: VALUE = QNIL;
 
-static mut SYM_DB_OWNER78: VALUE = QNIL;
-static mut SYM_DB_TXN_PIN78: VALUE = QNIL;
 static mut SYM_RH_QC_PARTIALS78: VALUE = QNIL;
 static mut FSTR_AD_COOKIES78: VALUE = QNIL;
 
 static mut IV_DB_POOL78: ID = 0;
 static mut IV_DB_OWNER_PID78: ID = 0;
-static mut IV_DB_MUTEX78: ID = 0;
-static mut IV_DB_CV78: ID = 0;
 static mut IV_DB_PERMIT_OWNER78: ID = 0;
-static mut IV_DB_CKPT_WANTED78: ID = 0;
-static mut IV_POOL_FREE78: ID = 0;
-static mut IV_H_RH_OPEN78: ID = 0;
-static mut IV_H_SNAPSHOT_DEPTH78: ID = 0;
-static mut ID_CLOSED_P78: ID = 0;
+static mut H_HDR_ENV_NAME79: VALUE = QNIL;
 static mut ID_TXN_ACTIVE_P78: ID = 0;
-static mut ID_SIGNAL78: ID = 0;
-static mut ID_READ_SNAP_END78: ID = 0;
-static mut ID_REL_PERMIT78: ID = 0;
-static mut ID_REL_OPEN_STMTS78: ID = 0;
-static mut ID_QUARANTINE_CONN78: ID = 0;
-static mut ID_CHECKIN78: ID = 0;
 
 static mut IV_NOTIF_PROC_LISTENING78: ID = 0;
 static mut IV_AC_SESSION78: ID = 0;
@@ -34517,7 +34666,6 @@ static mut VERIFIED_REQ_EP78: u64 = u64::MAX;
 static mut VERIFIED_REQ_CACHE78: [(VALUE, bool); 16] = [(0, false); 16];
 static mut VERIFIED_REQ_CACHE_LEN78: usize = 0;
 
-static mut UM_ORIG_DB_WITH_CONN78: VALUE = QNIL;
 static mut UM_ORIG_DB_PERMIT_OWNED78: VALUE = QNIL;
 static mut UM_ORIG_DB_REL_ABANDONED78: VALUE = QNIL;
 static mut UM_ORIG_DB_COMP_PARTIALS78: VALUE = QNIL;
@@ -34538,246 +34686,6 @@ static mut UM_ORIG_HDR_ASET78: VALUE = QNIL;
 static mut UM_ORIG_HDR_KEY_P78: VALUE = QNIL;
 static mut UM_ORIG_HDR_INCLUDE_P78: VALUE = QNIL;
 static mut UM_ORIG_HDR_ENV_NAME78: VALUE = QNIL;
-
-#[inline]
-unsafe fn db_in_lease_fast78() -> bool {
-    let h = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_DB_HANDLE68);
-    if nil_p(h) {
-        return false;
-    }
-    let owner = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_DB_OWNER78);
-    if owner == rb_thread_current() {
-        return true;
-    }
-    let pin = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_DB_TXN_PIN78);
-    pin == QTRUE
-}
-
-#[inline]
-unsafe fn fiber_set78(sym: VALUE, val: VALUE) {
-    let av = [sym, val];
-    let _ = rb_funcallv(C_FIBER50, rubun_id_aset, 2, av.as_ptr());
-}
-
-struct DbWithConnCtx78 {
-    m_db: VALUE,
-    h: VALUE,
-    lease_pool: VALUE,
-    mutex: VALUE,
-    cv: VALUE,
-    succeeded: bool,
-}
-
-unsafe extern "C" fn db_with_conn_body78(arg: VALUE) -> VALUE {
-    let ctx = &mut *(arg as *mut DbWithConnCtx78);
-    let res = rb_yield_values2(0, ptr::null());
-    ctx.succeeded = true;
-    res
-}
-
-struct DbCleanupCall78 {
-    recv: VALUE,
-    mid: ID,
-    argc: c_int,
-    arg0: VALUE,
-}
-
-unsafe extern "C" fn db_cleanup_prot78(arg: VALUE) -> VALUE {
-    let c = &*(arg as *const DbCleanupCall78);
-    if c.argc == 0 {
-        rb_funcallv(c.recv, c.mid, 0, ptr::null())
-    } else {
-        rb_funcallv(c.recv, c.mid, 1, &c.arg0)
-    }
-}
-
-unsafe fn db_call_capturing_err78(
-    recv: VALUE,
-    mid: ID,
-    argc: c_int,
-    arg0: VALUE,
-    cleanup_err: &mut VALUE,
-) {
-    let mut call = DbCleanupCall78 { recv, mid, argc, arg0 };
-    let mut st: c_int = 0;
-    let _ = rb_protect(db_cleanup_prot78, &mut call as *mut DbCleanupCall78 as VALUE, &mut st);
-    if st != 0 {
-        let err = rb_errinfo();
-        rb_set_errinfo(QNIL);
-        if nil_p(*cleanup_err) && !nil_p(err) {
-            *cleanup_err = err;
-        }
-    }
-}
-
-unsafe extern "C" fn db_with_conn_ensure78(arg: VALUE) -> VALUE {
-    let ctx = &*(arg as *const DbWithConnCtx78);
-    let m_db = ctx.m_db;
-    let h = ctx.h;
-    let lease_pool = ctx.lease_pool;
-    let mutex = ctx.mutex;
-    let cv = ctx.cv;
-    let request_failed = !ctx.succeeded;
-
-    let open = rb_attr_get(h, IV_H_RH_OPEN78);
-    let closed = rtest(rb_funcallv(h, ID_CLOSED_P78, 0, ptr::null()));
-    let snap_v = rb_attr_get(h, IV_H_SNAPSHOT_DEPTH78);
-    let snap_pos = fixnum_p(snap_v) && fix2long(snap_v) > 0;
-    let owned = rb_ivar_get(m_db, IV_DB_PERMIT_OWNER78) == rb_fiber_current();
-    let open_empty = nil_p(open) || (exact_ary_p(open) && rarray_len(open) == 0);
-    let cur_pool = rb_ivar_get(m_db, IV_DB_POOL78);
-
-    // Ultra-fast clean path (~99.9% of requests)
-    if !closed && !snap_pos && !owned && open_empty && cur_pool == lease_pool {
-        let txn_active = rtest(rb_funcallv(h, ID_TXN_ACTIVE_P78, 0, ptr::null()));
-        if !txn_active {
-            fiber_set78(SYM_DB_HANDLE68, QNIL);
-            fiber_set78(SYM_DB_OWNER78, QNIL);
-            if rb_mutex_trylock(mutex) == QTRUE {
-                let p2 = rb_ivar_get(m_db, IV_DB_POOL78);
-                if p2 == lease_pool && !special_const_p(p2) && rbasic_class(p2) == C_CONN_POOL78 {
-                    let free_ary = rb_ivar_get(p2, IV_POOL_FREE78);
-                    if exact_ary_p(free_ary) {
-                        let len_before = rarray_len(free_ary);
-                        rb_ary_push(free_ary, h);
-                        let need_sig = DB_POOL_EVER_WAITED78 || len_before == 0;
-                        if need_sig {
-                            let _ = rb_funcallv(cv, ID_SIGNAL78, 0, ptr::null());
-                        }
-                        rb_mutex_unlock(mutex);
-                        return QNIL;
-                    }
-                }
-                rb_mutex_unlock(mutex);
-            }
-            let mut cleanup_err = QNIL;
-            rb_mutex_lock(mutex);
-            let p2 = rb_ivar_get(m_db, IV_DB_POOL78);
-            if p2 == lease_pool && !rtest(rb_funcallv(h, ID_CLOSED_P78, 0, ptr::null())) {
-                db_call_capturing_err78(p2, ID_CHECKIN78, 1, h, &mut cleanup_err);
-                db_call_capturing_err78(cv, ID_SIGNAL78, 0, QNIL, &mut cleanup_err);
-            }
-            rb_mutex_unlock(mutex);
-            if !nil_p(cleanup_err) && !request_failed {
-                rb_exc_raise(cleanup_err);
-            }
-            return QNIL;
-        }
-    }
-
-    // Slow/exceptional cleanup path matching db.rb semantics identically
-    let mut cleanup_err = QNIL;
-    if closed {
-        if owned {
-            db_call_capturing_err78(m_db, ID_REL_PERMIT78, 0, QNIL, &mut cleanup_err);
-        }
-    } else if snap_pos {
-        rb_ivar_set(h, IV_H_SNAPSHOT_DEPTH78, long2fix(1));
-        db_call_capturing_err78(m_db, ID_READ_SNAP_END78, 0, QNIL, &mut cleanup_err);
-    }
-    if !closed {
-        let mut st: c_int = 0;
-        let mut call = DbCleanupCall78 {
-            recv: m_db,
-            mid: rb_intern(c"release_abandoned_write".as_ptr()),
-            argc: 1,
-            arg0: h,
-        };
-        let _ = rb_protect(db_cleanup_prot78, &mut call as *mut DbCleanupCall78 as VALUE, &mut st);
-        if st != 0 {
-            let err = rb_errinfo();
-            rb_set_errinfo(QNIL);
-            if nil_p(cleanup_err) && !nil_p(err) {
-                cleanup_err = err;
-            }
-        }
-    }
-    if !open_empty {
-        db_call_capturing_err78(m_db, ID_REL_OPEN_STMTS78, 1, h, &mut cleanup_err);
-    }
-    fiber_set78(SYM_DB_HANDLE68, QNIL);
-    fiber_set78(SYM_DB_OWNER78, QNIL);
-
-    let p_now = rb_ivar_get(m_db, IV_DB_POOL78);
-    let is_closed_now = rtest(rb_funcallv(h, ID_CLOSED_P78, 0, ptr::null()));
-    let same_pool = !nil_p(h) && !is_closed_now && !nil_p(lease_pool) && !nil_p(p_now) && p_now == lease_pool;
-    if same_pool {
-        let open_now = rb_attr_get(h, IV_H_RH_OPEN78);
-        let open_now_empty = nil_p(open_now) || (exact_ary_p(open_now) && rarray_len(open_now) == 0);
-        let txn_now = rtest(rb_funcallv(h, ID_TXN_ACTIVE_P78, 0, ptr::null()));
-        if open_now_empty && !txn_now {
-            rb_mutex_lock(mutex);
-            let p2 = rb_ivar_get(m_db, IV_DB_POOL78);
-            if p2 == lease_pool && !rtest(rb_funcallv(h, ID_CLOSED_P78, 0, ptr::null())) {
-                db_call_capturing_err78(p2, ID_CHECKIN78, 1, h, &mut cleanup_err);
-                db_call_capturing_err78(cv, ID_SIGNAL78, 0, QNIL, &mut cleanup_err);
-            }
-            rb_mutex_unlock(mutex);
-        } else {
-            db_call_capturing_err78(m_db, ID_QUARANTINE_CONN78, 1, h, &mut cleanup_err);
-        }
-    }
-    if !nil_p(cleanup_err) && !request_failed {
-        rb_exc_raise(cleanup_err);
-    }
-    QNIL
-}
-
-unsafe extern "C" fn rubun_db_with_connection78(self_val: VALUE) -> VALUE {
-    if self_val == M_DB78 && !nil_p(C_FIBER50) && rb_block_given_p() != 0 {
-        if db_in_lease_fast78() {
-            return rb_yield_values2(0, ptr::null());
-        }
-        let pool = rb_ivar_get(self_val, IV_DB_POOL78);
-        let owner_pid = rb_ivar_get(self_val, IV_DB_OWNER_PID78);
-        let ckpt = rb_ivar_get(self_val, IV_DB_CKPT_WANTED78);
-        if !special_const_p(pool)
-            && rbasic_class(pool) == C_CONN_POOL78
-            && fixnum_p(owner_pid)
-            && fix2long(owner_pid) == (libc::getpid() as i64)
-            && !rtest(ckpt)
-        {
-            let mutex = rb_ivar_get(self_val, IV_DB_MUTEX78);
-            let cv = rb_ivar_get(self_val, IV_DB_CV78);
-            if !special_const_p(mutex) && !special_const_p(cv) && rb_mutex_trylock(mutex) == QTRUE {
-                let p2 = rb_ivar_get(self_val, IV_DB_POOL78);
-                if p2 == pool {
-                    let free_ary = rb_ivar_get(p2, IV_POOL_FREE78);
-                    if exact_ary_p(free_ary) {
-                        if rarray_len(free_ary) > 0 {
-                            let h = rb_ary_pop(free_ary);
-                            rb_mutex_unlock(mutex);
-                            if !nil_p(h) {
-                                fiber_set78(SYM_DB_HANDLE68, h);
-                                fiber_set78(SYM_DB_OWNER78, rb_thread_current());
-                                fiber_set78(SYM_DB_TXN_PIN78, QFALSE);
-                                let mut ctx = DbWithConnCtx78 {
-                                    m_db: self_val,
-                                    h,
-                                    lease_pool: p2,
-                                    mutex,
-                                    cv,
-                                    succeeded: false,
-                                };
-                                let ptr_v = &mut ctx as *mut DbWithConnCtx78 as VALUE;
-                                return rb_ensure(
-                                    db_with_conn_body78,
-                                    ptr_v,
-                                    db_with_conn_ensure78,
-                                    ptr_v,
-                                );
-                            }
-                        } else {
-                            DB_POOL_EVER_WAITED78 = true;
-                        }
-                    }
-                }
-                rb_mutex_unlock(mutex);
-            }
-        }
-    }
-    call_orig_um_kw(UM_ORIG_DB_WITH_CONN78, self_val, 0, ptr::null())
-}
 
 unsafe extern "C" fn rubun_db_permit_owned78(self_val: VALUE) -> VALUE {
     if self_val == M_DB78 {
@@ -35026,6 +34934,12 @@ unsafe fn headers_env_name_fast78(key: VALUE) -> Option<VALUE> {
     if !exact_str_p(key) {
         return None;
     }
+    if !nil_p(H_HDR_ENV_NAME79) {
+        let cached = rb_hash_lookup2(H_HDR_ENV_NAME79, key, QUNDEF);
+        if cached != QUNDEF {
+            return Some(cached);
+        }
+    }
     let len = rstring_len(key) as usize;
     if len == 0 || len > 120 {
         return None;
@@ -35050,32 +34964,40 @@ unsafe fn headers_env_name_fast78(key: VALUE) -> Option<VALUE> {
         }
     }
     let us = &up[..len];
-    if us == b"CONTENT_TYPE" || us == b"CONTENT_LENGTH" {
-        return Some(rb_utf8_str_new(us.as_ptr() as *const c_char, len as c_long));
-    }
-    if len >= 6 && &us[..5] == b"HTTP_" && all_http_pref_chars {
+    let res = if us == b"CONTENT_TYPE" || us == b"CONTENT_LENGTH" {
+        rb_str_new_frozen(rb_utf8_str_new(us.as_ptr() as *const c_char, len as c_long))
+    } else if len >= 6 && &us[..5] == b"HTTP_" && all_http_pref_chars {
         for b in &mut up[..len] {
             if *b == b'-' {
                 *b = b'_';
             }
         }
-        return Some(rb_utf8_str_new(up.as_ptr() as *const c_char, len as c_long));
-    }
-    if !all_http_hdr {
-        return Some(key);
-    }
-    for b in &mut up[..len] {
-        if *b == b'-' {
-            *b = b'_';
+        rb_str_new_frozen(rb_utf8_str_new(up.as_ptr() as *const c_char, len as c_long))
+    } else if !all_http_hdr {
+        rb_str_new_frozen(key)
+    } else {
+        for b in &mut up[..len] {
+            if *b == b'-' {
+                *b = b'_';
+            }
         }
+        if is_cgi_var_upper78(&up[..len]) {
+            rb_str_new_frozen(rb_utf8_str_new(up.as_ptr() as *const c_char, len as c_long))
+        } else {
+            let mut out = [0u8; 128];
+            out[..5].copy_from_slice(b"HTTP_");
+            out[5..5 + len].copy_from_slice(&up[..len]);
+            rb_str_new_frozen(rb_utf8_str_new(out.as_ptr() as *const c_char, (5 + len) as c_long))
+        }
+    };
+    if !nil_p(H_HDR_ENV_NAME79)
+        && rb_enc_get_index(key) == rb_utf8_encindex()
+        && rhash_size(H_HDR_ENV_NAME79) < 512
+    {
+        let fk = rb_str_new_frozen(key);
+        rb_hash_aset(H_HDR_ENV_NAME79, fk, res);
     }
-    if is_cgi_var_upper78(&up[..len]) {
-        return Some(rb_utf8_str_new(up.as_ptr() as *const c_char, len as c_long));
-    }
-    let mut out = [0u8; 128];
-    out[..5].copy_from_slice(b"HTTP_");
-    out[5..5 + len].copy_from_slice(&up[..len]);
-    Some(rb_utf8_str_new(out.as_ptr() as *const c_char, (5 + len) as c_long))
+    Some(res)
 }
 
 unsafe extern "C" fn rubun_hdr_init78(self_val: VALUE, env: VALUE) -> VALUE {
@@ -35146,28 +35068,15 @@ unsafe fn install_wave78_fastpaths() {
     }
     if !W78_INIT {
         W78_INIT = true;
-        SYM_DB_OWNER78 = id2sym(rb_intern(c"db_owner".as_ptr()));
-        SYM_DB_TXN_PIN78 = id2sym(rb_intern(c"db_txn_pin".as_ptr()));
         SYM_RH_QC_PARTIALS78 = id2sym(rb_intern(c"rh_qc_partials".as_ptr()));
         FSTR_AD_COOKIES78 = pin_fstr(b"action_dispatch.cookies");
 
         IV_DB_POOL78 = rb_intern(c"@pool".as_ptr());
         IV_DB_OWNER_PID78 = rb_intern(c"@owner_pid".as_ptr());
-        IV_DB_MUTEX78 = rb_intern(c"@mutex".as_ptr());
-        IV_DB_CV78 = rb_intern(c"@cv".as_ptr());
         IV_DB_PERMIT_OWNER78 = rb_intern(c"@permit_owner".as_ptr());
-        IV_DB_CKPT_WANTED78 = rb_intern(c"@checkpoint_wanted".as_ptr());
-        IV_POOL_FREE78 = rb_intern(c"@free".as_ptr());
-        IV_H_RH_OPEN78 = rb_intern(c"@rh_open".as_ptr());
-        IV_H_SNAPSHOT_DEPTH78 = rb_intern(c"@rh_snapshot_depth".as_ptr());
-        ID_CLOSED_P78 = rb_intern(c"closed?".as_ptr());
+        H_HDR_ENV_NAME79 = rb_hash_new_capa(64);
+        rubun_gc_pin(H_HDR_ENV_NAME79);
         ID_TXN_ACTIVE_P78 = rb_intern(c"transaction_active?".as_ptr());
-        ID_SIGNAL78 = rb_intern(c"signal".as_ptr());
-        ID_READ_SNAP_END78 = rb_intern(c"read_snapshot_end".as_ptr());
-        ID_REL_PERMIT78 = rb_intern(c"release_permit".as_ptr());
-        ID_REL_OPEN_STMTS78 = rb_intern(c"release_open_statements".as_ptr());
-        ID_QUARANTINE_CONN78 = rb_intern(c"quarantine_connection".as_ptr());
-        ID_CHECKIN78 = rb_intern(c"checkin".as_ptr());
 
         IV_NOTIF_PROC_LISTENING78 = rb_intern(c"@process_listening".as_ptr());
         IV_AC_SESSION78 = rb_intern(c"@session".as_ptr());
@@ -35188,38 +35097,15 @@ unsafe fn install_wave78_fastpaths() {
         rubun_aot_id_add(ID_VERIFIED_REQ78);
     }
 
-    // 1. Db.with_connection / permit_owned? / release_abandoned_write / complete_partial_replays
-    if !fast_skipped("w78_db_conn") {
+    // 1. Db lightweight lease helpers (permit_owned?, release_abandoned_write, complete_partial_replays)
+    {
         let id_db = rb_intern(c"Db".as_ptr());
         if const_ready(rb_cObject, id_db) {
             let m_db = rb_const_get_at(rb_cObject, id_db);
-            let c_pool = crate::patch_rt::rubun_lookup_const_path(
-                c"ActiveRecord::ConnectionAdapters::ConnectionPool".as_ptr(),
-            );
             if rb_type_p(m_db, RUBY_T_MODULE) {
                 M_DB78 = m_db;
                 rubun_gc_pin(M_DB78);
                 let sc = rb_singleton_class(m_db);
-                if !nil_p(c_pool)
-                    && rb_type_p(c_pool, RUBY_T_CLASS)
-                    && stock_method(c_pool, rb_intern(c"checkout".as_ptr()), b"connection_pool.rb")
-                    && stock_method(c_pool, ID_CHECKIN78, b"connection_pool.rb")
-                    && stock_method(sc, rb_intern(c"with_connection".as_ptr()), b"db.rb")
-                    && nil_p(UM_ORIG_DB_WITH_CONN78)
-                {
-                    C_CONN_POOL78 = c_pool;
-                    rubun_gc_pin(C_CONN_POOL78);
-                    install_own_hook(
-                        sc,
-                        m_db,
-                        true,
-                        false,
-                        b"with_connection\0",
-                        rubun_db_with_connection78 as *const c_void,
-                        0,
-                        ptr::addr_of_mut!(UM_ORIG_DB_WITH_CONN78),
-                    );
-                }
                 if nil_p(UM_ORIG_DB_PERMIT_OWNED78)
                     && stock_method(sc, rb_intern(c"permit_owned?".as_ptr()), b"db.rb")
                 {
@@ -35455,6 +35341,565 @@ unsafe fn install_wave78_fastpaths() {
                     }
                 }
             }
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 79: Standalone Runtime Request-Pipeline & Model-Hydration C Fastpaths
+ *   1. GzipCache.{note_fragment,note_token} (zero-alloc nil-list fastpath)
+ *   2. Db.{query_cache_end,adopt_after_fork,prepare_for_checkpointer}
+ *   3. ActionDispatch::Request#headers (memoized @_rh_headers with @env guard)
+ *   4. Main.{restore_session,commit_session} & CookieStore.payload
+ *   5. RoundhouseJsonColumn.{settle,settle_serialized,settle_store}
+ *   6. ActiveSupport.{cast_integer,cast_boolean}
+ *   7. ActiveRecord::Base#_note_hydrated (skip empty _typed_store_stored.merge)
+ * ============================================================================ */
+
+static mut W79_INIT: bool = false;
+
+static mut M_GZIP_CACHE79: VALUE = QNIL;
+static mut C_FIBER79: VALUE = QNIL;
+static mut ID_AREF79: ID = 0;
+static mut IV_REQ_ENV79: ID = 0;
+static mut ID_TH_GZIP_FRAGS79: ID = 0;
+static mut ID_TH_GZIP_TOKENS79: ID = 0;
+static mut UM_ORIG_GZIP_NOTE_FRAG79: VALUE = QNIL;
+static mut UM_ORIG_GZIP_NOTE_TOK79: VALUE = QNIL;
+
+static mut SYM_RH_QCACHE79: VALUE = QNIL;
+static mut IV_DB_CKPT_EXT79: ID = 0;
+static mut IV_DB_CKPT_PID79: ID = 0;
+static mut IV_H_MANUAL_CKPT79: ID = 0;
+static mut UM_ORIG_DB_QC_END79: VALUE = QNIL;
+static mut UM_ORIG_DB_ADOPT_FORK79: VALUE = QNIL;
+static mut UM_ORIG_DB_PREP_CKPT79: VALUE = QNIL;
+
+static mut IV_REQ_CACHED_HDRS79: ID = 0;
+static mut UM_ORIG_REQ_HDRS79: VALUE = QNIL;
+
+static mut M_MAIN79: VALUE = QNIL;
+static mut C_AD_SESSION79: VALUE = QNIL;
+static mut M_COOKIE_STORE79: VALUE = QNIL;
+static mut SC_COOKIE_STORE79: VALUE = QNIL;
+static mut IV_SESS_DATA79: ID = 0;
+static mut ID_SESS_COOKIE_KEY79: ID = 0;
+static mut ID_RAILS_APP79: ID = 0;
+static mut ID_CS_RESTORE79: ID = 0;
+static mut ID_CS_PAYLOAD79: ID = 0;
+static mut CS_RESTORE_EP79: u64 = u64::MAX;
+static mut CS_RESTORE_OK79: bool = false;
+static mut CS_PAYLOAD_EP79: u64 = u64::MAX;
+static mut CS_PAYLOAD_OK79: bool = false;
+static mut FSTR_RACK_SESSION79: VALUE = QNIL;
+static mut FSTR_RACK_SESS_OPTS79: VALUE = QNIL;
+static mut FSTR_RH_SESSION79: VALUE = QNIL;
+static mut FSTR_RH_SESSION_IN79: VALUE = QNIL;
+static mut FSTR_EMPTY_JSON79: VALUE = QNIL;
+static mut UM_ORIG_MAIN_RESTORE_SESS79: VALUE = QNIL;
+static mut UM_ORIG_MAIN_COMMIT_SESS79: VALUE = QNIL;
+static mut UM_ORIG_CS_PAYLOAD79: VALUE = QNIL;
+
+static mut M_RJC79: VALUE = QNIL;
+static mut UM_ORIG_RJC_SETTLE79: VALUE = QNIL;
+static mut UM_ORIG_RJC_SETTLE_SER79: VALUE = QNIL;
+static mut UM_ORIG_RJC_SETTLE_STORE79: VALUE = QNIL;
+
+static mut M_AS79: VALUE = QNIL;
+static mut UM_ORIG_AS_CAST_INT79: VALUE = QNIL;
+static mut UM_ORIG_AS_CAST_BOOL79: VALUE = QNIL;
+
+static mut C_AR_BASE79: VALUE = QNIL;
+static mut ID_TYPED_STORE_STORED79: ID = 0;
+static mut SYM_TYPED_STORE_STORED79: VALUE = QNIL;
+static mut IV_UNLOADED_WRITES79: ID = 0;
+static mut UM_ORIG_NOTE_HYDRATED79: VALUE = QNIL;
+static mut NH_TS_EP79: u64 = u64::MAX;
+static mut NH_TS_CACHE79: [(VALUE, bool); 32] = [(0, false); 32];
+static mut NH_TS_CACHE_LEN79: usize = 0;
+
+unsafe extern "C" fn rubun_gzip_note_frag79(self_val: VALUE, frag: VALUE) -> VALUE {
+    if self_val == M_GZIP_CACHE79 {
+        let list = rb_thread_local_aref(rb_thread_current(), ID_TH_GZIP_FRAGS79);
+        if nil_p(list) {
+            return QNIL;
+        }
+    }
+    call_orig_um1(UM_ORIG_GZIP_NOTE_FRAG79, self_val, frag)
+}
+
+unsafe extern "C" fn rubun_gzip_note_tok79(self_val: VALUE, tok: VALUE) -> VALUE {
+    if self_val == M_GZIP_CACHE79 {
+        let list = rb_thread_local_aref(rb_thread_current(), ID_TH_GZIP_TOKENS79);
+        if nil_p(list) {
+            return QNIL;
+        }
+    }
+    call_orig_um1(UM_ORIG_GZIP_NOTE_TOK79, self_val, tok)
+}
+
+unsafe extern "C" fn rubun_db_qc_end79(self_val: VALUE) -> VALUE {
+    if self_val == M_DB78 && !nil_p(C_FIBER79) {
+        let reg = rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_PARTIALS78);
+        let no_partials = if nil_p(reg) {
+            true
+        } else if exact_ary_p(reg) && rarray_len(reg) >= 2 {
+            if rarray_aref(reg, 0) != rb_fiber_current() {
+                true
+            } else {
+                let list = rarray_aref(reg, 1);
+                exact_ary_p(list) && rarray_len(list) == 0
+            }
+        } else {
+            false
+        };
+        if no_partials {
+            let av = [SYM_RH_QCACHE79, QNIL];
+            let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av.as_ptr());
+            return QNIL;
+        }
+    }
+    call_orig_um0(UM_ORIG_DB_QC_END79, self_val)
+}
+
+unsafe extern "C" fn rubun_db_adopt_after_fork79(self_val: VALUE) -> VALUE {
+    if self_val == M_DB78 {
+        let pool = rb_ivar_get(self_val, IV_DB_POOL78);
+        if nil_p(pool) {
+            return QNIL;
+        }
+        let pid_v = rb_ivar_get(self_val, IV_DB_OWNER_PID78);
+        if fixnum_p(pid_v) && fix2long(pid_v) == (libc::getpid() as i64) {
+            return QNIL;
+        }
+    }
+    call_orig_um0(UM_ORIG_DB_ADOPT_FORK79, self_val)
+}
+
+unsafe extern "C" fn rubun_db_prep_ckpt79(self_val: VALUE, conn: VALUE) -> VALUE {
+    if self_val == M_DB78 && !special_const_p(conn) {
+        if !rtest(rb_ivar_get(self_val, IV_DB_CKPT_EXT79)) {
+            let pid_v = rb_ivar_get(self_val, IV_DB_CKPT_PID79);
+            if fixnum_p(pid_v)
+                && fix2long(pid_v) == (libc::getpid() as i64)
+                && rtest(rb_attr_get(conn, IV_H_MANUAL_CKPT79))
+            {
+                return QNIL;
+            }
+        }
+    }
+    call_orig_um1(UM_ORIG_DB_PREP_CKPT79, self_val, conn)
+}
+
+unsafe extern "C" fn rubun_req_headers79(self_val: VALUE) -> VALUE {
+    if !nil_p(C_AD_HEADERS78) {
+        let env = rb_ivar_get(self_val, IV_REQ_ENV79);
+        if exact_hash_p(env) {
+            let cached = rb_ivar_get(self_val, IV_REQ_CACHED_HDRS79);
+            if !special_const_p(cached)
+                && rbasic_class(cached) == C_AD_HEADERS78
+                && rb_ivar_get(cached, IV_HDR_ENV78) == env
+            {
+                return cached;
+            }
+            let obj = rb_obj_alloc(C_AD_HEADERS78);
+            rb_ivar_set(obj, IV_HDR_ENV78, env);
+            rb_ivar_set(self_val, IV_REQ_CACHED_HDRS79, obj);
+            return obj;
+        }
+    }
+    call_orig_um0(UM_ORIG_REQ_HDRS79, self_val)
+}
+
+unsafe extern "C" fn rubun_cs_payload79(self_val: VALUE, session: VALUE) -> VALUE {
+    if self_val == M_COOKIE_STORE79
+        && !special_const_p(session)
+        && rbasic_class(session) == C_AD_SESSION79
+    {
+        let data = rb_ivar_get(session, IV_SESS_DATA79);
+        if exact_hash_p(data) && rhash_size(data) == 0 {
+            return rb_utf8_str_new(c"{}".as_ptr(), 2);
+        }
+    }
+    call_orig_um1(UM_ORIG_CS_PAYLOAD79, self_val, session)
+}
+
+unsafe extern "C" fn rubun_main_restore_session79(
+    self_val: VALUE,
+    env: VALUE,
+    cookies: VALUE,
+) -> VALUE {
+    if self_val == M_MAIN79 && exact_hash_p(env) && !nil_p(C_AD_SESSION79) {
+        let existing = rb_hash_lookup2(env, FSTR_RACK_SESSION79, QNIL);
+        if !special_const_p(existing) && rbasic_class(existing) == C_AD_SESSION79 {
+            return existing;
+        }
+        if nil_p(existing)
+            && nil_p(rb_hash_lookup2(env, FSTR_RH_SESSION79, QNIL))
+            && exact_hash_p(cookies)
+            && !nil_p(M_RAILS78_RH)
+            && !nil_p(SC_COOKIE_STORE79)
+            && stock_ruby_or_aot_active40(
+                SC_COOKIE_STORE79,
+                ID_CS_RESTORE79,
+                b"cookie_store.rb",
+                ptr::addr_of_mut!(CS_RESTORE_EP79),
+                ptr::addr_of_mut!(CS_RESTORE_OK79),
+            )
+            && stock_ruby_or_aot_active40(
+                SC_COOKIE_STORE79,
+                ID_CS_PAYLOAD79,
+                b"cookie_store.rb",
+                ptr::addr_of_mut!(CS_PAYLOAD_EP79),
+                ptr::addr_of_mut!(CS_PAYLOAD_OK79),
+            )
+        {
+            let empty_cookie = if rhash_size(cookies) == 0 {
+                true
+            } else {
+                let app = rb_funcallv(M_RAILS78_RH, ID_RAILS_APP79, 0, ptr::null());
+                if !special_const_p(app) {
+                    let sck = rb_funcallv(app, ID_SESS_COOKIE_KEY79, 0, ptr::null());
+                    if exact_str_p(sck) {
+                        let sym = id2sym(rb_intern2(rstring_ptr(sck) as *const c_char, rstring_len(sck) as c_long));
+                        let raw = rb_hash_lookup2(cookies, sym, QNIL);
+                        nil_p(raw) || (exact_str_p(raw) && rstring_len(raw) == 0)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if empty_cookie {
+                let sess = rb_obj_alloc(C_AD_SESSION79);
+                rb_ivar_set(sess, IV_SESS_DATA79, rb_hash_new());
+                rb_hash_aset(env, FSTR_RH_SESSION_IN79, FSTR_EMPTY_JSON79);
+                if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
+                    rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
+                }
+                rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
+                return sess;
+            }
+        }
+    }
+    call_orig_um2(UM_ORIG_MAIN_RESTORE_SESS79, self_val, env, cookies)
+}
+
+unsafe extern "C" fn rubun_main_commit_session79(
+    self_val: VALUE,
+    env: VALUE,
+    headers: VALUE,
+) -> VALUE {
+    if self_val == M_MAIN79 && exact_hash_p(env) && !nil_p(C_AD_SESSION79) {
+        let sess = rb_hash_lookup2(env, FSTR_RACK_SESSION79, QNIL);
+        if nil_p(sess) {
+            return QNIL;
+        }
+        if !special_const_p(sess)
+            && rbasic_class(sess) == C_AD_SESSION79
+            && !nil_p(SC_COOKIE_STORE79)
+            && stock_ruby_or_aot_active40(
+                SC_COOKIE_STORE79,
+                ID_CS_PAYLOAD79,
+                b"cookie_store.rb",
+                ptr::addr_of_mut!(CS_PAYLOAD_EP79),
+                ptr::addr_of_mut!(CS_PAYLOAD_OK79),
+            )
+        {
+            let data = rb_ivar_get(sess, IV_SESS_DATA79);
+            if exact_hash_p(data) && rhash_size(data) == 0 {
+                let orig_in = rb_hash_lookup2(env, FSTR_RH_SESSION_IN79, QNIL);
+                if exact_str_p(orig_in)
+                    && rstring_len(orig_in) == 2
+                    && std::slice::from_raw_parts(rstring_ptr(orig_in), 2) == b"{}"
+                {
+                    return QNIL;
+                }
+            }
+        }
+    }
+    call_orig_um2(UM_ORIG_MAIN_COMMIT_SESS79, self_val, env, headers)
+}
+
+unsafe extern "C" fn rubun_rjc_settle79(self_val: VALUE, serialized: VALUE, held: VALUE) -> VALUE {
+    if self_val == M_RJC79 && !rtest(held) {
+        return serialized;
+    }
+    call_orig_um2(UM_ORIG_RJC_SETTLE79, self_val, serialized, held)
+}
+
+unsafe extern "C" fn rubun_rjc_settle_ser79(self_val: VALUE, serialized: VALUE, held: VALUE) -> VALUE {
+    if self_val == M_RJC79 && !rtest(held) {
+        return serialized;
+    }
+    call_orig_um2(UM_ORIG_RJC_SETTLE_SER79, self_val, serialized, held)
+}
+
+unsafe extern "C" fn rubun_rjc_settle_store79(self_val: VALUE, serialized: VALUE, held: VALUE) -> VALUE {
+    if self_val == M_RJC79 && !rtest(held) {
+        return serialized;
+    }
+    call_orig_um2(UM_ORIG_RJC_SETTLE_STORE79, self_val, serialized, held)
+}
+
+unsafe extern "C" fn rubun_as_cast_integer79(self_val: VALUE, val: VALUE) -> VALUE {
+    if self_val == M_AS79 {
+        if fixnum_p(val) || rb_type_p(val, RUBY_T_BIGNUM) {
+            return val;
+        }
+        if nil_p(val) {
+            return QNIL;
+        }
+        if val == QTRUE {
+            return long2fix(1);
+        }
+        if val == QFALSE {
+            return long2fix(0);
+        }
+    }
+    call_orig_um1(UM_ORIG_AS_CAST_INT79, self_val, val)
+}
+
+unsafe extern "C" fn rubun_as_cast_boolean79(self_val: VALUE, val: VALUE) -> VALUE {
+    if self_val == M_AS79 {
+        if val == QTRUE || val == QFALSE {
+            return val;
+        }
+        if nil_p(val) {
+            return QNIL;
+        }
+        if fixnum_p(val) {
+            return if fix2long(val) == 0 { QFALSE } else { QTRUE };
+        }
+        if exact_str_p(val) {
+            let len = rstring_len(val) as usize;
+            if len == 0 {
+                return QNIL;
+            }
+            let b = std::slice::from_raw_parts(rstring_ptr(val), len);
+            let is_f = matches!(b, b"0" | b"f" | b"F" | b"false" | b"FALSE" | b"off" | b"OFF");
+            return if is_f { QFALSE } else { QTRUE };
+        }
+    }
+    call_orig_um1(UM_ORIG_AS_CAST_BOOL79, self_val, val)
+}
+
+#[inline]
+unsafe fn typed_store_stored_is_base79(cls: VALUE) -> bool {
+    let ep = rubun_epoch_for_id(ID_TYPED_STORE_STORED79);
+    if ep != NH_TS_EP79 {
+        NH_TS_CACHE_LEN79 = 0;
+        NH_TS_EP79 = ep;
+    }
+    let len = NH_TS_CACHE_LEN79;
+    for i in 0..len {
+        if NH_TS_CACHE79[i].0 == cls {
+            return NH_TS_CACHE79[i].1;
+        }
+    }
+    let um = rb_funcallv(cls, ID_INST_METHOD32, 1, &SYM_TYPED_STORE_STORED79);
+    let is_base = !nil_p(um) && rb_funcallv(um, ID_OWNER32, 0, ptr::null()) == C_AR_BASE79;
+    if rubun_is_permanent_class(cls) && len < 32 {
+        NH_TS_CACHE79[len] = (cls, is_base);
+        NH_TS_CACHE_LEN79 = len + 1;
+    }
+    is_base
+}
+
+unsafe extern "C" fn rubun_ar_note_hydrated79(self_val: VALUE) -> VALUE {
+    if !special_const_p(self_val)
+        && !nil_p(C_AR_BASE79)
+        && typed_store_stored_is_base79(rbasic_class(self_val))
+    {
+        let snap = rb_funcallv(self_val, ID_ATTRS_SNAPSHOT46, 0, ptr::null());
+        rb_ivar_set(self_val, IV_LAST_SAVED_ATTRS46, snap);
+        rb_ivar_set(self_val, IV_TOUCHED_UPDATED_AT42, QNIL);
+        rb_ivar_set(self_val, IV_UNLOADED_WRITES79, QNIL);
+        return QNIL;
+    }
+    call_orig_um0(UM_ORIG_NOTE_HYDRATED79, self_val)
+}
+
+#[cold]
+unsafe fn install_wave79_fastpaths() {
+    if fast_skipped("w79_rh") {
+        return;
+    }
+    if !W79_INIT {
+        W79_INIT = true;
+        let id_fib = rb_intern(c"Fiber".as_ptr());
+        if const_ready(rb_cObject, id_fib) {
+            C_FIBER79 = rb_const_get_at(rb_cObject, id_fib);
+            rubun_gc_pin(C_FIBER79);
+        }
+        ID_AREF79 = rb_intern(c"[]".as_ptr());
+        IV_REQ_ENV79 = rb_intern(c"@env".as_ptr());
+        ID_TH_GZIP_FRAGS79 = rb_intern(c"rh_gzip_fragments".as_ptr());
+        ID_TH_GZIP_TOKENS79 = rb_intern(c"rh_gzip_tokens".as_ptr());
+
+        SYM_RH_QCACHE79 = id2sym(rb_intern(c"rh_qcache".as_ptr()));
+        IV_DB_CKPT_EXT79 = rb_intern(c"@checkpoint_external".as_ptr());
+        IV_DB_CKPT_PID79 = rb_intern(c"@checkpointer_pid".as_ptr());
+        IV_H_MANUAL_CKPT79 = rb_intern(c"@rh_manual_checkpoint".as_ptr());
+
+        IV_REQ_CACHED_HDRS79 = rb_intern(c"@_rh_headers".as_ptr());
+
+        IV_SESS_DATA79 = rb_intern(c"@data".as_ptr());
+        ID_SESS_COOKIE_KEY79 = rb_intern(c"session_cookie_key".as_ptr());
+        ID_RAILS_APP79 = rb_intern(c"application".as_ptr());
+        ID_CS_RESTORE79 = rb_intern(c"restore".as_ptr());
+        ID_CS_PAYLOAD79 = rb_intern(c"payload".as_ptr());
+        FSTR_RACK_SESSION79 = pin_fstr(b"rack.session");
+        FSTR_RACK_SESS_OPTS79 = pin_fstr(b"rack.session.options");
+        FSTR_RH_SESSION79 = pin_fstr(b"roundhouse.session");
+        FSTR_RH_SESSION_IN79 = pin_fstr(b"roundhouse.session.in");
+        FSTR_EMPTY_JSON79 = pin_fstr(b"{}");
+
+        ID_TYPED_STORE_STORED79 = rb_intern(c"_typed_store_stored".as_ptr());
+        SYM_TYPED_STORE_STORED79 = id2sym(ID_TYPED_STORE_STORED79);
+        rubun_aot_id_add(ID_TYPED_STORE_STORED79);
+        IV_UNLOADED_WRITES79 = rb_intern(c"@__unloaded_writes".as_ptr());
+    }
+
+    // 1. GzipCache.{note_fragment,note_token} (un-nested from GzipCache.call which fast_wave17 hooks)
+    if !fast_skipped("w79_gzip_cache") {
+        let id_gc = rb_intern(c"GzipCache".as_ptr());
+        if const_ready(rb_cObject, id_gc) {
+            let m_gc = rb_const_get_at(rb_cObject, id_gc);
+            if rb_type_p(m_gc, RUBY_T_MODULE) {
+                let sc = rb_singleton_class(m_gc);
+                if nil_p(UM_ORIG_GZIP_NOTE_FRAG79) && stock_method(sc, rb_intern(c"note_fragment".as_ptr()), b"gzip_cache.rb") {
+                    M_GZIP_CACHE79 = m_gc;
+                    rubun_gc_pin(M_GZIP_CACHE79);
+                    install_own_hook_fast(sc, m_gc, true, false, b"note_fragment\0", rubun_gzip_note_frag79 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_GZIP_NOTE_FRAG79));
+                }
+                if nil_p(UM_ORIG_GZIP_NOTE_TOK79) && stock_method(sc, rb_intern(c"note_token".as_ptr()), b"gzip_cache.rb") {
+                    M_GZIP_CACHE79 = m_gc;
+                    rubun_gc_pin(M_GZIP_CACHE79);
+                    install_own_hook_fast(sc, m_gc, true, false, b"note_token\0", rubun_gzip_note_tok79 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_GZIP_NOTE_TOK79));
+                }
+            }
+        }
+    }
+
+    // 2. Db.{query_cache_end,adopt_after_fork,prepare_for_checkpointer}
+    if !nil_p(M_DB78) {
+        let sc = rb_singleton_class(M_DB78);
+        if !fast_skipped("w79_db_qc_end")
+            && nil_p(UM_ORIG_DB_QC_END79)
+            && stock_method(sc, rb_intern(c"query_cache_end".as_ptr()), b"db.rb")
+        {
+            install_own_hook_fast(sc, M_DB78, true, false, b"query_cache_end\0", rubun_db_qc_end79 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_DB_QC_END79));
+        }
+        if !fast_skipped("w79_db_fork_ckpt") {
+            if nil_p(UM_ORIG_DB_ADOPT_FORK79) && stock_method(sc, rb_intern(c"adopt_after_fork".as_ptr()), b"db.rb") {
+                install_own_hook_fast(sc, M_DB78, true, false, b"adopt_after_fork\0", rubun_db_adopt_after_fork79 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_DB_ADOPT_FORK79));
+            }
+            if nil_p(UM_ORIG_DB_PREP_CKPT79) && stock_method(sc, rb_intern(c"prepare_for_checkpointer".as_ptr()), b"db.rb") {
+                install_own_hook_fast(sc, M_DB78, true, false, b"prepare_for_checkpointer\0", rubun_db_prep_ckpt79 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_DB_PREP_CKPT79));
+            }
+        }
+    }
+
+    // 3. ActionDispatch::Request#headers (memoize @_rh_headers)
+    if !fast_skipped("w79_req_headers") && nil_p(UM_ORIG_REQ_HDRS79) && !nil_p(C_AD_HEADERS78) {
+        let c_req = crate::patch_rt::rubun_lookup_const_path(c"ActionDispatch::Request".as_ptr());
+        if !nil_p(c_req)
+            && rb_type_p(c_req, RUBY_T_CLASS)
+            && stock_method(c_req, rb_intern(c"headers".as_ptr()), b"action_dispatch_request.rb")
+        {
+            install_own_hook_fast(c_req, c_req, false, false, b"headers\0", rubun_req_headers79 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_REQ_HDRS79));
+        }
+    }
+
+    // 4. Main.{restore_session,commit_session} & ActionDispatch::CookieStore.payload
+    if !fast_skipped("w79_main_session") {
+        let c_sess = crate::patch_rt::rubun_lookup_const_path(c"ActionDispatch::Session".as_ptr());
+        let m_cs = crate::patch_rt::rubun_lookup_const_path(c"ActionDispatch::CookieStore".as_ptr());
+        if !nil_p(c_sess) && rb_type_p(c_sess, RUBY_T_CLASS) && !nil_p(m_cs) && rb_type_p(m_cs, RUBY_T_MODULE) {
+            if nil_p(C_AD_SESSION79) {
+                C_AD_SESSION79 = c_sess;
+                rubun_gc_pin(C_AD_SESSION79);
+            }
+            if nil_p(M_COOKIE_STORE79) {
+                M_COOKIE_STORE79 = m_cs;
+                SC_COOKIE_STORE79 = rb_singleton_class(m_cs);
+                rubun_gc_pin(M_COOKIE_STORE79);
+                rubun_gc_pin(SC_COOKIE_STORE79);
+            }
+            if stock_method(SC_COOKIE_STORE79, ID_CS_RESTORE79, b"cookie_store.rb") {
+                CS_RESTORE_EP79 = rubun_epoch_for_id(ID_CS_RESTORE79);
+                CS_RESTORE_OK79 = true;
+            }
+            if nil_p(UM_ORIG_CS_PAYLOAD79) && stock_method(SC_COOKIE_STORE79, ID_CS_PAYLOAD79, b"cookie_store.rb") {
+                install_own_hook_fast(SC_COOKIE_STORE79, m_cs, true, false, b"payload\0", rubun_cs_payload79 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CS_PAYLOAD79));
+                CS_PAYLOAD_EP79 = rubun_epoch_for_id(ID_CS_PAYLOAD79);
+                CS_PAYLOAD_OK79 = true;
+            }
+            let id_main = rb_intern(c"Main".as_ptr());
+            if const_ready(rb_cObject, id_main) {
+                let m_main = rb_const_get_at(rb_cObject, id_main);
+                if rb_type_p(m_main, RUBY_T_MODULE) {
+                    M_MAIN79 = m_main;
+                    rubun_gc_pin(M_MAIN79);
+                    let sc_m = rb_singleton_class(m_main);
+                    if nil_p(UM_ORIG_MAIN_RESTORE_SESS79) && stock_method(sc_m, rb_intern(c"restore_session".as_ptr()), b"main.rb") {
+                        install_own_hook_fast(sc_m, m_main, true, false, b"restore_session\0", rubun_main_restore_session79 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_MAIN_RESTORE_SESS79));
+                    }
+                    if nil_p(UM_ORIG_MAIN_COMMIT_SESS79) && stock_method(sc_m, rb_intern(c"commit_session".as_ptr()), b"main.rb") {
+                        install_own_hook_fast(sc_m, m_main, true, false, b"commit_session\0", rubun_main_commit_session79 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_MAIN_COMMIT_SESS79));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. RoundhouseJsonColumn.{settle,settle_serialized,settle_store}
+    if !fast_skipped("w79_rjc_settle") {
+        let id_rjc = rb_intern(c"RoundhouseJsonColumn".as_ptr());
+        if const_ready(rb_cObject, id_rjc) {
+            let m_rjc = rb_const_get_at(rb_cObject, id_rjc);
+            if rb_type_p(m_rjc, RUBY_T_MODULE) {
+                M_RJC79 = m_rjc;
+                rubun_gc_pin(M_RJC79);
+                let sc = rb_singleton_class(m_rjc);
+                if nil_p(UM_ORIG_RJC_SETTLE79) && stock_method(sc, rb_intern(c"settle".as_ptr()), b"json_column.rb") {
+                    install_own_hook_fast(sc, m_rjc, true, false, b"settle\0", rubun_rjc_settle79 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_SETTLE79));
+                }
+                if nil_p(UM_ORIG_RJC_SETTLE_SER79) && stock_method(sc, rb_intern(c"settle_serialized".as_ptr()), b"json_column.rb") {
+                    install_own_hook_fast(sc, m_rjc, true, false, b"settle_serialized\0", rubun_rjc_settle_ser79 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_SETTLE_SER79));
+                }
+                if nil_p(UM_ORIG_RJC_SETTLE_STORE79) && stock_method(sc, rb_intern(c"settle_store".as_ptr()), b"json_column.rb") {
+                    install_own_hook_fast(sc, m_rjc, true, false, b"settle_store\0", rubun_rjc_settle_store79 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_RJC_SETTLE_STORE79));
+                }
+            }
+        }
+    }
+
+    // 6. ActiveSupport.{cast_integer,cast_boolean}
+    if !fast_skipped("w79_as_cast") && !nil_p(M_ACTIVE_SUPPORT) {
+        M_AS79 = M_ACTIVE_SUPPORT;
+        let sc = rb_singleton_class(M_AS79);
+        if nil_p(UM_ORIG_AS_CAST_INT79) && stock_method(sc, rb_intern(c"cast_integer".as_ptr()), b"active_support_ext.rb") {
+            install_own_hook_fast(sc, M_AS79, true, false, b"cast_integer\0", rubun_as_cast_integer79 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_CAST_INT79));
+        }
+        if nil_p(UM_ORIG_AS_CAST_BOOL79) && stock_method(sc, rb_intern(c"cast_boolean".as_ptr()), b"active_support_ext.rb") {
+            install_own_hook_fast(sc, M_AS79, true, false, b"cast_boolean\0", rubun_as_cast_boolean79 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AS_CAST_BOOL79));
+        }
+    }
+
+    // 7. ActiveRecord::Base#_note_hydrated (skip empty _typed_store_stored.merge)
+    if !fast_skipped("w79_note_hydrated") && nil_p(UM_ORIG_NOTE_HYDRATED79) {
+        let c_ar = crate::patch_rt::rubun_lookup_const_path(c"ActiveRecord::Base".as_ptr());
+        if !nil_p(c_ar)
+            && rb_type_p(c_ar, RUBY_T_CLASS)
+            && stock_method(c_ar, ID_NOTE_HYDRATED, b"active_record/connection.rb")
+            && stock_method(c_ar, ID_TYPED_STORE_STORED79, b"active_record/connection.rb")
+        {
+            C_AR_BASE79 = c_ar;
+            rubun_gc_pin(C_AR_BASE79);
+            install_own_hook_fast(c_ar, c_ar, false, false, b"_note_hydrated\0", rubun_ar_note_hydrated79 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_NOTE_HYDRATED79));
         }
     }
 }

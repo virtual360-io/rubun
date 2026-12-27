@@ -289,6 +289,141 @@ SCRIPT = <<~'RUBY'
     check.call("w78_rack_static_miss_and_hit", st_m == 200 && b_m == ["dyn:/up"] && st_h == 200 && bh_str == "console.log(1);")
   end
 
+  # Wave 79 Stock Rails 8.1 hotpaths
+  req79 = ActionDispatch::Request.new({
+    "REQUEST_METHOD" => "POST",
+    "SCRIPT_NAME" => "/sub",
+    "PATH_INFO" => "/hello",
+    "QUERY_STRING" => "a=1",
+  })
+  c1 = req79.controller_class_for("home")
+  c2 = req79.controller_class_for("home")
+  c_api = req79.controller_class_for("api/v1/items")
+  c_nil = req79.controller_class_for(nil)
+  missing_raised = false
+  begin
+    req79.controller_class_for("definitely_nonexistent_w79")
+  rescue ActionDispatch::MissingController
+    missing_raised = true
+  end
+  check.call("w79_controller_class_for",
+    c1 == HomeController && c2 == HomeController &&
+    c_api == Api::V1::ItemsController && c_nil == ActionDispatch::Request::PASS_NOT_FOUND &&
+    missing_raised)
+
+  # Reload-safety check for controller_class_for
+  Object.const_set(:W79TempReloadController, Class.new)
+  tr1 = req79.controller_class_for("w79_temp_reload")
+  Object.send(:remove_const, :W79TempReloadController)
+  Object.const_set(:W79TempReloadController, Class.new)
+  tr2 = req79.controller_class_for("w79_temp_reload")
+  Object.send(:remove_const, :W79TempReloadController)
+  check.call("w79_controller_class_for_reload_safe", tr1 != tr2 && tr2.is_a?(Class))
+
+  # Concurrent::Synchronization::SafeInitialization#new (positional, kwargs, block)
+  cm = Concurrent::Map.new
+  cm[:k] = 42
+  si_cls = Class.new do
+    extend Concurrent::Synchronization::SafeInitialization
+    attr_reader :a, :b, :blk
+    def initialize(a, b: 1, &blk); @a = a; @b = b; @blk = blk&.call; end
+  end
+  si_obj = si_cls.new(10, b: 20) { 30 }
+  check.call("w79_concurrent_safe_init_new", cm[:k] == 42 && si_obj.a == 10 && si_obj.b == 20 && si_obj.blk == 30)
+
+  # ActionDispatch::Response#{get_header,set_header,delete_header} (lowercase + mixed-case)
+  r79 = ActionDispatch::Response.new
+  r79.set_header("x-test-lower", "abc")
+  r79.set_header("X-Test-Mixed", "def")
+  g_lo = r79.get_header("x-test-lower")
+  g_mi = r79.get_header("X-Test-Mixed")
+  d_lo = r79.delete_header("x-test-lower")
+  check.call("w79_response_headers",
+    g_lo == "abc" && g_mi == "def" && d_lo == "abc" && r79.get_header("x-test-lower").nil?)
+
+  # Notifications::Fanout::Subscribers::Evented#silenced?
+  ev_unsil = ActiveSupport::Notifications::Fanout::Subscribers::Evented.new("a", Object.new)
+  ls_sub = Class.new(ActiveSupport::LogSubscriber) do
+    attr_accessor :my_logger
+    def logger; @my_logger; end
+  end.new
+  ls_sub.my_logger = nil
+  ev_ls = ActiveSupport::Notifications::Fanout::Subscribers::Evented.new("a", ls_sub)
+  s_nil = ev_ls.silenced?("x.y")
+  ls_sub.my_logger = Object.new
+  s_open = ev_ls.silenced?("x.y")
+  ls_sub.event_levels = { "x.y" => ->(_lg) { true } }
+  s_rule = ev_ls.silenced?("x.y")
+  check.call("w79_evented_silenced",
+    ev_unsil.silenced?("x.y") == false && s_nil == true && s_open == false && s_rule == true)
+
+  # Rack::Request::Helpers#{script_name,path_info,request_method,query_string}
+  req79_empty = ActionDispatch::Request.new({})
+  check.call("w79_rack_req_helpers",
+    req79.script_name == "/sub" && req79.path_info == "/hello" &&
+    req79.request_method == "POST" && req79.query_string == "a=1" &&
+    req79_empty.script_name == "" && req79_empty.path_info == "" && req79_empty.query_string == "")
+
+  # AbstractCookieJar#request + TagHelper#tag_builder + GC.compact
+  cj79 = ActionDispatch::Cookies::CookieJar.new(req79)
+  signed_jar = cj79.permanent
+  2.times { GC.compact }
+  vctx = ActionView::Base.with_empty_template_cache.empty
+  tb1 = vctx.send(:tag_builder)
+  tb2 = vctx.send(:tag_builder)
+  check.call("w79_cookie_jar_and_tag_builder",
+    signed_jar.send(:request).equal?(req79) &&
+    ActionDispatch::Cookies::AbstractCookieJar.protected_method_defined?(:request) &&
+    ActionDispatch::Cookies::AbstractCookieJar.instance_method(:request).source_location.nil? &&
+    tb1.equal?(tb2) && tb1.is_a?(ActionView::Helpers::TagHelper::TagBuilder))
+
+  # Wave 79 part 2: SafeBuffer, Hash#stringify_keys, ensure_valid_html5_tag_name, Concurrent::Map, Session/Relation
+  sb_plain = "hello".html_safe
+  sb_new = ActiveSupport::SafeBuffer.new("world")
+  sb_empty = ActiveSupport::SafeBuffer.new
+  check.call("w79_safe_buffer",
+    sb_plain.is_a?(ActiveSupport::SafeBuffer) && sb_plain.html_safe? && sb_plain == "hello" &&
+    !sb_plain.html_safe.equal?(sb_plain) && sb_plain.html_safe == "hello" && sb_plain.html_safe.html_safe? &&
+    sb_new.is_a?(ActiveSupport::SafeBuffer) && sb_new == "world" && sb_empty == "")
+
+  sk = { a: 1, "b" => 2 }.stringify_keys
+  sk_int = { 1 => :x }.stringify_keys
+  check.call("w79_hash_stringify_keys",
+    sk == { "a" => 1, "b" => 2 } && sk_int == { "1" => :x } && {}.stringify_keys == {})
+
+  tag_bad_raised = begin
+    ActionView::Helpers::TagHelper.ensure_valid_html5_tag_name("bad>tag")
+    false
+  rescue ArgumentError
+    true
+  end
+  tag_bad_num = begin
+    ActionView::Helpers::TagHelper.ensure_valid_html5_tag_name("1div")
+    false
+  rescue ArgumentError
+    true
+  end
+  check.call("w79_html5_tag_name",
+    ActionView::Helpers::TagHelper.ensure_valid_html5_tag_name("div").nil? &&
+    ActionView::Helpers::TagHelper.ensure_valid_html5_tag_name(:custom_el).nil? &&
+    vctx.send(:ensure_valid_html5_tag_name, "span").nil? &&
+    tag_bad_raised && tag_bad_num)
+
+  cm2 = Concurrent::Map.new
+  v_a = cm2.compute_if_absent(:k1) { "computed1" }
+  v_b = cm2.compute_if_absent(:k1) { raise "must not yield on hit" }
+  cm2[:k2] = 99
+  check.call("w79_concurrent_map", v_a == "computed1" && v_b == "computed1" && cm2[:k2] == 99 && cm2[:miss].nil?)
+
+  sess_env = { "rack.session" => { "u" => 1 }, "rack.session.options" => { skip: false } }
+  req_s = ActionDispatch::Request.new(sess_env)
+  rel79 = Item.where(name: "x")
+  rel79.send(:assert_modifiable!)
+  check.call("w79_session_and_rel",
+    req_s.session == { "u" => 1 } && req_s.session_options == { skip: false } &&
+    ActionDispatch::Request::Session.instance_method(:loaded?).source_location.nil? &&
+    ActionDispatch::Request::Session.instance_method(:enabled?).source_location.nil?)
+
   puts "Rails-Accel Summary (YJIT=#{defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?}): #{passed} passed, #{failed} failed"
   exit(failed == 0 ? 0 : 1)
 RUBY

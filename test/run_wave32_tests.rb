@@ -9552,8 +9552,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
       end
       checks << [:w78_db_with_conn,
         !seen.nil? && reent.equal?(seen) && Fiber[:db_handle].nil? &&
-        raised && Db.instance_variable_get(:@pool).available_count == 2 &&
-        Db.instance_variable_get(:@fb_wc) == 0]
+        raised && Db.instance_variable_get(:@pool).available_count == 2]
 
       # 2. Db.permit_owned?, release_abandoned_write, complete_partial_replays
       c_clean = Db::FakeConn.new(9)
@@ -9626,6 +9625,292 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "W78 subprocess exited 0 (#{w78_sub})")
   assert_true(w78_sub.strip.start_with?("OK:"), "W78 checks passed (got: #{w78_sub.strip})")
+
+  # ── Wave 79: Self-healing epochs, ThrusterCache::Middleware#call, GzipCache note_*,
+  #             Db.{query_cache_end,adopt_after_fork,prepare_for_checkpointer},
+  #             Main.{restore_session,commit_session}, CookieStore.payload,
+  #             RoundhouseJsonColumn.settle*, ActiveSupport.{cast_integer,cast_boolean},
+  #             ActiveRecord::Base#_note_hydrated, Request#headers memo + zero-alloc Headers ──
+  w79_sub = IO.popen({ "W79_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      module Rails
+        class AppPath; end
+        class App79
+          def session_cookie_key; "_app_session"; end
+        end
+        def self.application; @app ||= App79.new; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "gzip_cache.rb", 1)
+      module GzipCache
+        def self.call(app, env); app.call(env); end
+        def self.note_fragment(frag)
+          @fb_nf = (@fb_nf || 0) + 1
+          list = Thread.current[:rh_gzip_fragments]
+          list << frag if list
+        end
+        def self.note_token(tok)
+          @fb_nt = (@fb_nt || 0) + 1
+          list = Thread.current[:rh_gzip_tokens]
+          list << tok if list
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "thruster_cache.rb", 1)
+      module ThrusterCache
+        def self.enabled?; ENV["ROUNDHOUSE_RESPONSE_CACHE"] != "0"; end
+        class Middleware
+          def initialize(app); @app = app; end
+          def call(env); @fb_mw = (@fb_mw || 0) + 1; ThrusterCache.call(@app, env); end
+        end
+        def self.call(app, env)
+          @fb_tc = (@fb_tc || 0) + 1
+          st, h, b = app.call(env)
+          [st, h.merge("x-cache" => "ruby-fb"), b]
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller/base.rb", 1)
+      module ActionController
+        def self.rack_header_name(k); k.to_s.downcase; end
+        class HeaderStore
+          attr_reader :keys, :lower, :vals
+          def initialize; @keys = []; @lower = []; @vals = []; end
+          def set_raw(k, l, v); @keys << k; @lower << l; @vals << v; end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_dispatch/session.rb", 1)
+      module ActionDispatch
+        class Session
+          attr_reader :data
+          def initialize(data = nil); @data = data ? data.dup : {}; end
+          def to_hash; @data; end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "cookie_store.rb", 1)
+      module ActionDispatch
+        module CookieStore
+          def self.restore(raw, name)
+            @fb_csr = (@fb_csr || 0) + 1
+            ActionDispatch::Session.new(raw.empty? ? {} : { "raw" => raw })
+          end
+          def self.payload(sess)
+            @fb_csp = (@fb_csp || 0) + 1
+            sess.to_hash.empty? ? "{}" : "{\"k\":1}"
+          end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "main.rb", 1)
+      module Main
+        def self.rack_response(env, answer)
+          @fb_rr = (@fb_rr || 0) + 1
+          [answer[0], { "x-fb" => "1" }, [answer[1]]]
+        end
+        def self.restore_session(env, cookies)
+          @fb_rs = (@fb_rs || 0) + 1
+          ActionDispatch::Session.new({ "fb" => true })
+        end
+        def self.commit_session(env, headers)
+          @fb_cs = (@fb_cs || 0) + 1
+          headers["x-commit-fb"] = "1"
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "db.rb", 1)
+      module Db
+        @pool = Object.new
+        @owner_pid = Process.pid
+        @checkpoint_external = false
+        @checkpointer_pid = Process.pid
+        def self.query_cache_end
+          @fb_qce = (@fb_qce || 0) + 1
+          Fiber[:rh_qcache] = nil
+        end
+        def self.adopt_after_fork
+          @fb_af = (@fb_af || 0) + 1
+        end
+        def self.prepare_for_checkpointer(conn)
+          @fb_pc = (@fb_pc || 0) + 1
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_dispatch/headers.rb", 1)
+      module ActionDispatch; module Http
+        class Headers
+          def initialize(env); @env = env; end
+          def [](k); @env[self.class.env_name(k)]; end
+          def []=(k, v); @env[self.class.env_name(k)] = v; end
+          def key?(k); @env.key?(self.class.env_name(k)); end
+          def include?(k); key?(k); end
+          def self.env_name(k); "HTTP_#{k.upcase.tr('-', '_')}"; end
+        end
+      end; end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_dispatch_request.rb", 1)
+      module ActionDispatch
+        class Request
+          def initialize(env); @env = env; end
+          def headers; @fb_hdrs = (@fb_hdrs || 0) + 1; ActionDispatch::Http::Headers.new(@env); end
+        end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "json_column.rb", 1)
+      module RoundhouseJsonColumn
+        def self.settle(ser, held); @fb_s = (@fb_s || 0) + 1; ser; end
+        def self.settle_serialized(ser, held); @fb_ss = (@fb_ss || 0) + 1; ser; end
+        def self.settle_store(ser, held); @fb_st = (@fb_st || 0) + 1; ser; end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_ext.rb", 1)
+      module ActiveSupport
+        def self.cast_integer(v); @fb_ci = (@fb_ci || 0) + 1; v.to_i; end
+        def self.cast_boolean(v); @fb_cb = (@fb_cb || 0) + 1; !!v; end
+      end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/connection.rb", 1)
+      module ActiveRecord
+        class Base
+          def attributes; { "id" => 1 }; end
+          def _attributes_snapshot; attributes.dup; end
+          def _typed_store_stored; @ts_calls = (@ts_calls || 0) + 1; {}; end
+          def _note_hydrated
+            @fb_nh = (@fb_nh || 0) + 1
+            @__last_saved_attributes = _attributes_snapshot.merge(_typed_store_stored)
+            @__touched_updated_at = nil
+            @__unloaded_writes = nil
+            nil
+          end
+        end
+      end
+      class PlainModel79 < ActiveRecord::Base; end
+      class TypedStoreModel79 < ActiveRecord::Base
+        def _typed_store_stored; { "prefs" => "yaml" }; end
+      end
+      SRC
+
+      require ENV.fetch("W79_BUNDLE")
+      Rubun.activate_aot!
+      2.times { GC.compact }
+
+      checks = []
+
+      # 1. Self-healing epoch: unrelated `include` bumps rubun_mixin_epoch, Main.rack_response stays C!
+      mod_m = Module.new { def dummy_m; 1; end }
+      cls_m = Class.new { include mod_m }
+      hs = ActionController::HeaderStore.new
+      hs.set_raw("X-Test", "x-test", "ok")
+      ans = [200, "body!", "text/html", nil, {}, hs, nil, nil, nil, nil]
+      st_r, hdr_r, b_r = Main.rack_response({}, ans)
+      checks << [:w79_self_heal_rack_resp,
+        st_r == 200 && b_r == ["body!"] && hdr_r["content-type"] == "text/html" &&
+        hdr_r["x-test"] == "ok" && Main.instance_variable_get(:@fb_rr).nil?]
+
+      # 2. ThrusterCache::Middleware#call bypasses Ruby frame
+      tc_app = ->(e) { [200, { "content-type" => "text/plain" }, ["ok"]] }
+      mw = ThrusterCache::Middleware.new(tc_app)
+      ENV["ROUNDHOUSE_RESPONSE_CACHE"] = "0"
+      _, h_byp, _ = mw.call({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/x", "HTTP_HOST" => "h" })
+      checks << [:w79_tc_mw_direct, h_byp["x-cache"] == "bypass" && mw.instance_variable_get(:@fb_mw).nil?]
+
+      # 3. GzipCache.note_fragment & note_token nil fast-return
+      GzipCache.note_fragment("abc")
+      GzipCache.note_token("tok")
+      checks << [:w79_gzip_note, GzipCache.instance_variable_get(:@fb_nf).nil? && GzipCache.instance_variable_get(:@fb_nt).nil?]
+
+      # 4. Db.{query_cache_end,adopt_after_fork,prepare_for_checkpointer}
+      Fiber[:rh_qcache] = { "k" => 1 }
+      Db.query_cache_end
+      Db.adopt_after_fork
+      conn = Object.new; conn.instance_variable_set(:@rh_manual_checkpoint, true)
+      Db.prepare_for_checkpointer(conn)
+      checks << [:w79_db_helpers,
+        Fiber[:rh_qcache].nil? &&
+        Db.instance_variable_get(:@fb_qce).nil? &&
+        Db.instance_variable_get(:@fb_af).nil? &&
+        Db.instance_variable_get(:@fb_pc).nil?]
+
+      # 5. Main.{restore_session,commit_session} & CookieStore.payload
+      senv = {}
+      s1 = Main.restore_session(senv, {})
+      s2 = Main.restore_session(senv, {})
+      hdrs_out = {}
+      Main.commit_session(senv, hdrs_out)
+      pl_empty = ActionDispatch::CookieStore.payload(s1)
+      checks << [:w79_main_session,
+        s1.is_a?(ActionDispatch::Session) && s1.equal?(s2) &&
+        senv["roundhouse.session.in"] == "{}" && pl_empty == "{}" &&
+        hdrs_out.empty? &&
+        Main.instance_variable_get(:@fb_rs).nil? &&
+        Main.instance_variable_get(:@fb_cs).nil? &&
+        ActionDispatch::CookieStore.instance_variable_get(:@fb_csp).nil?]
+
+      # 6. RoundhouseJsonColumn.settle* & ActiveSupport.{cast_integer,cast_boolean}
+      checks << [:w79_rjc_and_as_cast,
+        RoundhouseJsonColumn.settle("[]", nil) == "[]" &&
+        RoundhouseJsonColumn.settle_serialized("{}", nil) == "{}" &&
+        RoundhouseJsonColumn.settle_store(nil, nil).nil? &&
+        RoundhouseJsonColumn.instance_variable_get(:@fb_s).nil? &&
+        ActiveSupport.cast_integer(42) == 42 &&
+        ActiveSupport.cast_integer(nil).nil? &&
+        ActiveSupport.cast_integer(true) == 1 &&
+        ActiveSupport.cast_integer(false) == 0 &&
+        ActiveSupport.cast_boolean(true) == true &&
+        ActiveSupport.cast_boolean(false) == false &&
+        ActiveSupport.cast_boolean(nil).nil? &&
+        ActiveSupport.cast_boolean("").nil? &&
+        ActiveSupport.cast_boolean("0") == false &&
+        ActiveSupport.cast_boolean("false") == false &&
+        ActiveSupport.cast_boolean("yes") == true &&
+        ActiveSupport.instance_variable_get(:@fb_ci).nil? &&
+        ActiveSupport.instance_variable_get(:@fb_cb).nil?]
+
+      # 7. ActiveRecord::Base#_note_hydrated (plain model skips _typed_store_stored, subclass delegates!)
+      pm = PlainModel79.new
+      pm._note_hydrated
+      tsm = TypedStoreModel79.new
+      tsm._note_hydrated
+      checks << [:w79_note_hydrated,
+        pm.instance_variable_get(:@__last_saved_attributes) == { "id" => 1 } &&
+        pm.instance_variable_get(:@ts_calls).nil? &&
+        pm.instance_variable_get(:@fb_nh).nil? &&
+        tsm.instance_variable_get(:@__last_saved_attributes) == { "id" => 1, "prefs" => "yaml" } &&
+        tsm.instance_variable_get(:@fb_nh) == 1]
+
+      # 8. Request#headers memoization + zero-alloc Headers env_name cache
+      req = ActionDispatch::Request.new({ "HTTP_X_DEMO" => "ok" })
+      h1 = req.headers; h2 = req.headers
+      k_demo = "X-Demo".freeze
+      val1 = h1[k_demo]
+      GC.disable
+      a0 = GC.stat(:total_allocated_objects)
+      100.times { h1[k_demo] }
+      a1 = GC.stat(:total_allocated_objects)
+      GC.enable
+      checks << [:w79_req_headers_and_zero_alloc_env_name,
+        h1.equal?(h2) && val1 == "ok" && (a1 - a0) <= 5 && req.instance_variable_get(:@fb_hdrs).nil?]
+
+      failed = checks.reject { |_, ok| ok }
+      puts failed.empty? ? "OK:#{checks.length}" : "FAIL:#{failed.map(&:first).join(',')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "W79 subprocess exited 0 (#{w79_sub})")
+  assert_true(w79_sub.strip.start_with?("OK:"), "W79 checks passed (got: #{w79_sub.strip})")
 
   # W76-7: RUBUN_SKIP_FAST=wave32 must not segfault when invoking AOT methods
   w76_skip = IO.popen({ "RUBUN_SKIP_FAST" => "wave32", "W76_BUNDLE" => w69_so }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|

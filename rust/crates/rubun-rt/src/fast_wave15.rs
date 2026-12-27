@@ -3650,6 +3650,31 @@ unsafe extern "C" fn rubun_ar_attr_before_type_cast(self_val: VALUE, attr_name: 
     rb_funcallv(self_val, id_orig_attr_btc, 1, &attr_name)
 }
 
+static mut m_ARAttrBtc15: VALUE = QNIL;
+static mut ATTR_BTC_LAST_EP15: u64 = u64::MAX;
+static mut ATTR_BTC_LAST_CLS15: VALUE = QUNDEF;
+static mut ATTR_BTC_LAST_OK15: bool = false;
+
+#[inline]
+unsafe fn ar15_attr_btc_stock(cls: VALUE) -> bool {
+    if nil_p(m_ARAttrBtc15) {
+        return false;
+    }
+    let ep = rubun_epoch_for_id(id_m_attr_btc15);
+    if ep == ATTR_BTC_LAST_EP15 && cls == ATTR_BTC_LAST_CLS15 {
+        return ATTR_BTC_LAST_OK15;
+    }
+    let sym = id2sym(id_m_attr_btc15);
+    let um = rb_funcallv(cls, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+    let ok = !nil_p(um)
+        && rb_funcallv(um, rb_intern(c"owner".as_ptr()), 0, ptr::null()) == m_ARAttrBtc15
+        && nil_p(crate::patch_rt::rubun_raw_source_location(um));
+    ATTR_BTC_LAST_EP15 = ep;
+    ATTR_BTC_LAST_CLS15 = cls;
+    ATTR_BTC_LAST_OK15 = ok;
+    ok
+}
+
 unsafe extern "C" fn rubun_ar_read_attr_before_type_cast(self_val: VALUE, attr_name: VALUE) -> VALUE {
     let name = if exact_str_p(attr_name) {
         attr_name
@@ -3658,18 +3683,21 @@ unsafe extern "C" fn rubun_ar_read_attr_before_type_cast(self_val: VALUE, attr_n
     } else {
         QUNDEF
     };
-    if name != QUNDEF && rubun_epoch_for_id(id_m_attr_btc15) == 0 {
-        let aa = ar15_aliases_hash(rb_obj_class(self_val));
-        if exact_hash_p(aa) {
-            let resolved = if rhash_size(aa) > 0 {
-                let a = rb_hash_lookup2(aa, name, QUNDEF);
-                if a != QUNDEF && exact_str_p(a) { a } else { name }
-            } else {
-                name
-            };
-            let v = ar_attr_btc_fast(self_val, resolved);
-            if v != QUNDEF {
-                return v;
+    if name != QUNDEF {
+        let cls = rb_obj_class(self_val);
+        if ar15_attr_btc_stock(cls) {
+            let aa = ar15_aliases_hash(cls);
+            if exact_hash_p(aa) {
+                let resolved = if rhash_size(aa) > 0 {
+                    let a = rb_hash_lookup2(aa, name, QUNDEF);
+                    if a != QUNDEF && exact_str_p(a) { a } else { name }
+                } else {
+                    name
+                };
+                let v = ar_attr_btc_fast(self_val, resolved);
+                if v != QUNDEF {
+                    return v;
+                }
             }
         }
     }
@@ -3881,6 +3909,31 @@ unsafe extern "C" fn rubun_reflect_on_association(self_val: VALUE, name: VALUE) 
     rb_funcallv(self_val, id_orig_reflect_on_assoc, 1, &name)
 }
 
+static mut REFL_ON_ASSOC_LAST_EP15: u64 = u64::MAX;
+static mut REFL_ON_ASSOC_LAST_CLS15: VALUE = QUNDEF;
+static mut REFL_ON_ASSOC_LAST_OK15: bool = false;
+
+#[inline]
+unsafe fn ar15_reflect_on_assoc_stock(model_cls: VALUE) -> bool {
+    if nil_p(m_ARReflectionCM15) {
+        return false;
+    }
+    let ep = rubun_epoch_for_id(id_m__reflect_on_assoc15);
+    if ep == REFL_ON_ASSOC_LAST_EP15 && model_cls == REFL_ON_ASSOC_LAST_CLS15 {
+        return REFL_ON_ASSOC_LAST_OK15;
+    }
+    let scls = rb_singleton_class(model_cls);
+    let sym = id2sym(id_m__reflect_on_assoc15);
+    let um = rb_funcallv(scls, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+    let ok = !nil_p(um)
+        && rb_funcallv(um, rb_intern(c"owner".as_ptr()), 0, ptr::null()) == m_ARReflectionCM15
+        && nil_p(crate::patch_rt::rubun_raw_source_location(um));
+    REFL_ON_ASSOC_LAST_EP15 = ep;
+    REFL_ON_ASSOC_LAST_CLS15 = model_cls;
+    REFL_ON_ASSOC_LAST_OK15 = ok;
+    ok
+}
+
 unsafe extern "C" fn rubun_ar_association(self_val: VALUE, name: VALUE) -> VALUE {
     static mut ivc_ac: RubunIvarCache = RubunIvarCache::new();
     let cache = rubun_ivar_get_ic(ptr::addr_of_mut!(ivc_ac), self_val, id_ivar_assoc_cache15);
@@ -3889,7 +3942,7 @@ unsafe extern "C" fn rubun_ar_association(self_val: VALUE, name: VALUE) -> VALUE
         if hit != QUNDEF && !nil_p(hit) {
             return hit;
         }
-        if symbol_p(name) && rubun_epoch_for_id(id_m__reflect_on_assoc15) == 0 {
+        if symbol_p(name) && ar15_reflect_on_assoc_stock(rb_obj_class(self_val)) {
             if !ASSOC_BASE_STOCK || nil_p(c_ARBelongsToAssoc15) || nil_p(c_ARHasManyAssoc15) || nil_p(c_ARHasOneAssoc15) {
                 ensure_assoc_classes_resolved();
             }
@@ -5752,6 +5805,8 @@ pub unsafe fn install() {
             && stock_method(m_btc, id_rabtc, b"/active_record/attribute_methods/before_type_cast.rb")
         {
             DONE_BEFORE_TYPE_CAST = true;
+            m_ARAttrBtc15 = m_btc;
+            rubun_gc_pin(m_btc);
             AA15_ROOTS = rb_ary_new_capa((AA15_CAP * 2) as c_long);
             rb_ary_store(AA15_ROOTS, (AA15_CAP * 2 - 1) as c_long, QNIL);
             rubun_gc_pin(AA15_ROOTS);
