@@ -424,6 +424,83 @@ SCRIPT = <<~'RUBY'
     ActionDispatch::Request::Session.instance_method(:loaded?).source_location.nil? &&
     ActionDispatch::Request::Session.instance_method(:enabled?).source_location.nil?)
 
+  # Wave 80: MonitorMixin, Response#{committed?,sending?,sent?}, Notifications, HWIA, URL#protocol
+  mon_cls80 = Class.new do
+    include MonitorMixin
+    def initialize; super(); @n = 0; end
+    def bump; synchronize { @n += 1 }; end
+    def bump_mon; mon_synchronize { @n += 10 }; end
+  end
+  m80 = mon_cls80.new
+  check.call("w80_monitor_mixin",
+    m80.bump == 1 && m80.bump_mon == 11 &&
+    MonitorMixin.instance_method(:mon_synchronize).source_location.nil? &&
+    MonitorMixin.instance_method(:synchronize).source_location.nil?)
+
+  resp80 = ActionDispatch::Response.new
+  r80_init = (!resp80.committed? && !resp80.sending? && !resp80.sent?)
+  resp80.commit!
+  r80_after = (resp80.committed? && !resp80.sending? && !resp80.sent?)
+  resp80.sending!
+  r80_sending = (resp80.committed? && resp80.sending? && !resp80.sent?)
+  resp80.sent!
+  r80_sent = (resp80.committed? && resp80.sending? && resp80.sent?)
+  check.call("w80_resp_state",
+    r80_init && r80_after && r80_sending && r80_sent &&
+    ActionDispatch::Response.instance_method(:committed?).source_location.nil? &&
+    ActionDispatch::Response.instance_method(:sending?).source_location.nil? &&
+    ActionDispatch::Response.instance_method(:sent?).source_location.nil?)
+
+  ev80_seen = []
+  fan80 = ActiveSupport::Notifications::Fanout.new
+  fan80_before = fan80.listening?("w80.local.event")
+  sub80 = fan80.subscribe("w80.local.event") { |*a| ev80_seen << a.first }
+  fan80_during = fan80.listening?("w80.local.event")
+  fan80.unsubscribe(sub80)
+  fan80_after = fan80.listening?("w80.local.event")
+  prev_notifier80 = ActiveSupport::Notifications.notifier
+  begin
+    ActiveSupport::Notifications.notifier = fan80
+    unheard_ret = ActiveSupport::Notifications.instrument("w80.unheard.event", { k: 1 }) { |p| p[:v] = 2; :ok }
+    ActiveSupport::Notifications.subscribed(->(*a) { ev80_seen << a.first }, "w80.heard.event") do
+      ActiveSupport::Notifications.instrument("w80.heard.event", { k: 2 }) { :heard_ok }
+    end
+    after_unsub = ActiveSupport::Notifications.notifier.listening?("w80.heard.event")
+  ensure
+    ActiveSupport::Notifications.notifier = prev_notifier80
+  end
+  check.call("w80_notifications",
+    !fan80_before && fan80_during && !fan80_after &&
+    unheard_ret == :ok && ev80_seen == ["w80.heard.event"] && !after_unsub &&
+    ActiveSupport::Notifications.method(:instrument).source_location.nil? &&
+    ActiveSupport::Notifications::Fanout.instance_method(:listening?).source_location.nil? &&
+    ActiveSupport::Notifications::Fanout.instance_method(:all_listeners_for).source_location.nil?)
+
+  hw80_empty = ActiveSupport::HashWithIndifferentAccess.new
+  hw80_nil = ActiveSupport::HashWithIndifferentAccess.new(nil)
+  hw80_blk = ActiveSupport::HashWithIndifferentAccess.new { |h, k| h[k] = [] }
+  hw80_blk[:items] << 1
+  hw80_def = ActiveSupport::HashWithIndifferentAccess.new("fallback")
+  hw80_sub = Class.new(ActiveSupport::HashWithIndifferentAccess) do
+    def convert_key(k); super(k).upcase; end
+  end.new
+  hw80_sub[:abc] = 7
+  check.call("w80_hwia",
+    hw80_empty == {} && hw80_nil == {} && hw80_blk["items"] == [1] &&
+    hw80_def.default == "fallback" && hw80_def.default(:missing) == "fallback" &&
+    hw80_empty.convert_key(:foo) == "foo" && hw80_empty.convert_key("bar") == "bar" &&
+    hw80_sub["ABC"] == 7 &&
+    ActiveSupport::HashWithIndifferentAccess.instance_method(:convert_key).source_location.nil? &&
+    ActiveSupport::HashWithIndifferentAccess.instance_method(:default).source_location.nil? &&
+    ActiveSupport::HashWithIndifferentAccess.instance_method(:initialize).source_location.nil?)
+
+  req80_http = ActionDispatch::Request.new("rack.url_scheme" => "http", "HTTP_HOST" => "example.com")
+  req80_https = ActionDispatch::Request.new("rack.url_scheme" => "https", "HTTP_HOST" => "example.com")
+  check.call("w80_url_protocol",
+    req80_http.protocol == "http://" && req80_http.protocol == "http://" &&
+    req80_https.protocol == "https://" && req80_https.protocol == "https://" &&
+    ActionDispatch::Http::URL.instance_method(:protocol).source_location.nil?)
+
   puts "Rails-Accel Summary (YJIT=#{defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?}): #{passed} passed, #{failed} failed"
   exit(failed == 0 ? 0 : 1)
 RUBY

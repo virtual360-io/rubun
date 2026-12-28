@@ -3635,13 +3635,13 @@ unsafe extern "C" fn rubun_rack_static_plain_call(self_val: VALUE, env: VALUE) -
 
 static mut REQID_STUB_UUID_ON: VALUE = QNIL;
 
-unsafe extern "C" fn rubun_request_id_make(_self_val: VALUE, value: VALUE) -> VALUE {
+pub(crate) unsafe fn rubun_request_id_make_opt(value: VALUE) -> Option<VALUE> {
     if !nil_p(REQID_STUB_UUID_ON)
         && exact_ary_p(REQID_STUB_UUID_ON)
         && rarray_len(REQID_STUB_UUID_ON) > 0
         && rtest(*rarray_const_ptr(REQID_STUB_UUID_ON))
     {
-        return rb_call_super(1, &value);
+        return None;
     }
     if nil_p(value) {
         let mut raw = [0u8; 16];
@@ -3660,7 +3660,7 @@ unsafe extern "C" fn rubun_request_id_make(_self_val: VALUE, value: VALUE) -> VA
                 out[oi + 1] = HEX[(raw[i] & 0xf) as usize];
                 oi += 2;
             }
-            return rb_utf8_str_new(out.as_ptr() as *const c_char, 36);
+            return Some(rb_utf8_str_new(out.as_ptr() as *const c_char, 36));
         }
     } else if exact_str_p(value) {
         let b = std::slice::from_raw_parts(rstring_ptr(value), rstring_len(value) as usize);
@@ -3681,7 +3681,7 @@ unsafe extern "C" fn rubun_request_id_make(_self_val: VALUE, value: VALUE) -> VA
                     out[oi + 1] = HEX[(raw[i] & 0xf) as usize];
                     oi += 2;
                 }
-                return rb_utf8_str_new(out.as_ptr() as *const c_char, 36);
+                return Some(rb_utf8_str_new(out.as_ptr() as *const c_char, 36));
             }
         } else {
             let mut out = [0u8; 255];
@@ -3695,8 +3695,15 @@ unsafe extern "C" fn rubun_request_id_make(_self_val: VALUE, value: VALUE) -> VA
                     oi += 1;
                 }
             }
-            return rb_utf8_str_new(out.as_ptr() as *const c_char, oi as c_long);
+            return Some(rb_utf8_str_new(out.as_ptr() as *const c_char, oi as c_long));
         }
+    }
+    None
+}
+
+unsafe extern "C" fn rubun_request_id_make(_self_val: VALUE, value: VALUE) -> VALUE {
+    if let Some(res) = rubun_request_id_make_opt(value) {
+        return res;
     }
     rb_call_super(1, &value)
 }
