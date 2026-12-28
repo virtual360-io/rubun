@@ -10106,6 +10106,227 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "Compiler soundness fixture exited 0 (#{comp_sub})")
   assert_eq("COMP_FIX_OK", comp_sub.strip, "Compiler soundness regressions passed")
+
+  # Wave 80: Db.with_connection (full @checkpoint_wanted + re-entrancy + exception cleanup),
+  # JsonBuilder.escape_json_response in action_controller_json_render.rb, Main.run_rack & Main.route_parameters
+  w80_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle_file }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require ENV.fetch("RUBUN_TEST_BUNDLE")
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record/connection_pool.rb", 1)
+        module ActiveRecord
+          module ConnectionAdapters
+            class ConnectionPool
+              attr_accessor :size, :free
+              def initialize(size)
+                @size = size
+                @free = Array.new(size) { yield }
+              end
+              def checkout
+                @free.delete_at(0)
+              end
+              def checkin(h)
+                @free.push(h)
+              end
+              def available_count
+                @free.length
+              end
+            end
+          end
+        end
+      SRC
+
+      class FakeDbConn80
+        attr_accessor :closed_flag, :txn_flag, :execs
+        def initialize
+          @closed_flag = false
+          @txn_flag = false
+          @execs = []
+          @rh_open = nil
+          @rh_snapshot_depth = 0
+          @rh_manual_checkpoint = false
+        end
+        def closed?; @closed_flag; end
+        def transaction_active?; @txn_flag; end
+        def execute(sql)
+          @execs << sql
+          @txn_flag = false if sql == "ROLLBACK"
+        end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "db.rb", 1)
+        module Db
+          @mutex = Mutex.new
+          @cv = ConditionVariable.new
+          @owner_pid = Process.pid
+          @checkpoint_wanted = true
+          @checkpoint_external = false
+          @checkpointer_pid = Process.pid
+          @permit_owner = nil
+          @quarantined = []
+          @missing_connections = 0
+          @pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(2) { FakeDbConn80.new }
+          def self.pool; @pool; end
+          def self.quarantined; @quarantined; end
+          def self.in_lease?
+            return false if Fiber[:db_handle].nil?
+            return true if Fiber[:db_owner] == Thread.current
+            Fiber[:db_txn_pin] == true
+          end
+          def self.adopt_after_fork
+            return if @pool.nil? || @owner_pid == Process.pid
+          end
+          def self.prepare_for_checkpointer(conn)
+            return if conn.instance_variable_get(:@rh_manual_checkpoint)
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.instance_variable_set(:@rh_manual_checkpoint, true)
+          end
+          def self.permit_owned?; @permit_owner.equal?(Fiber.current); end
+          def self.release_permit; @permit_owner = nil; end
+          def self.read_snapshot_end
+            c = Fiber[:db_handle]
+            c.instance_variable_set(:@rh_snapshot_depth, 0) if c
+          end
+          def self.release_abandoned_write(conn)
+            conn.execute("ROLLBACK") if conn.transaction_active?
+          end
+          def self.release_open_statements(_conn); end
+          def self.quarantine_connection(conn)
+            @quarantined << conn
+          end
+          def self.with_connection
+            raise "ruby fallback should not be hit in happy path"
+          end
+        end
+      SRC
+
+      module Rails
+        class AppPath; end
+        class FakeApp80
+          def session_cookie_key; "_app_session"; end
+          def action_controller_escape_json_responses; true; end
+          def active_support_escape_html_entities_in_json; true; end
+          def active_support_escape_js_separators_in_json; true; end
+        end
+        def self.application; @app ||= FakeApp80.new; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller_json_render.rb", 1)
+        module JsonBuilder
+          def self.escape_html_entities(s); @fb_eh = true; s; end
+          def self.escape_json_response(s, escape = true); @fb_er = true; s; end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_dispatch/request_id.rb", 1)
+        module ActionDispatch
+          module RequestId
+            def self.make(v); v.to_s.empty? ? "fallback-id" : v.to_s; end
+          end
+          module Runtime
+            def self.clock_time; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+            def self.header_value(t); format("%.6f", Process.clock_gettime(Process::CLOCK_MONOTONIC) - t); end
+          end
+        end
+      SRC
+      module ActionDispatch
+        class Session
+          attr_reader :data
+          def initialize(d = {}); @data = d; end
+        end
+        module Router
+          class MatchResult
+            attr_reader :path_params, :action
+            def initialize(pp, act); @path_params = pp; @action = act; end
+          end
+        end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "cookie_store.rb", 1)
+        module ActionDispatch
+          module CookieStore
+            def self.restore(_raw, _name); ActionDispatch::Session.new({}); end
+            def self.payload(s); s.data.empty? ? "{}" : "{\"k\":1}"; end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "cgi_io.rb", 1)
+        module CgiIo
+          def self.parse_cookies(_hdr); {}; end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "main.rb", 1)
+        module Main
+          EMPTY_COOKIES = {}.freeze
+          @gem_stack = ->(env) { [200, { "content-type" => "text/plain" }, ["ok:#{Thread.current[:__rh_executor_depth]}"]] }
+          def self.restore_session(env, _c); env["rack.session"] ||= ActionDispatch::Session.new({}); end
+          def self.commit_session(_env, _h); nil; end
+          def self.run_rack(_env); raise "should not hit ruby run_rack"; end
+          def self.route_parameters(_c, _m); raise "should not hit ruby route_parameters"; end
+        end
+      SRC
+
+      module ActiveSupport
+        @reset_count = 0
+        def self.reset_count; @reset_count; end
+        def self.reset_current_attributes!; @reset_count += 1; nil; end
+      end
+
+      Rubun.activate_aot!
+
+      ok = true
+      # 1. Db.with_connection with @checkpoint_wanted = true + re-entrancy + exception cleanup
+      r1 = Db.with_connection do
+        h = Fiber[:db_handle]
+        inner = Db.with_connection { Fiber[:db_handle].equal?(h) ? :nested_ok : :bad }
+        [inner, h.execs.dup, h.instance_variable_get(:@rh_manual_checkpoint)]
+      end
+      ok &&= (r1 == [:nested_ok, ["PRAGMA wal_autocheckpoint=0"], true])
+      ok &&= Fiber[:db_handle].nil? && Db.pool.available_count == 2
+      # Second call on same handle skips prepare_for_checkpointer
+      r2 = Db.with_connection { Fiber[:db_handle].execs.length }
+      ok &&= (r2 == 1 || r2 == 0) # pool FIFO shifts 2nd handle then 1st
+      r3 = Db.with_connection { Fiber[:db_handle].execs.length }
+      ok &&= (r3 == 1)
+      # Exception inside with_connection still checks handle back in and re-raises
+      raised = false
+      begin
+        Db.with_connection { raise RuntimeError, "boom80" }
+      rescue RuntimeError => e
+        raised = (e.message == "boom80")
+      end
+      ok &&= raised && Fiber[:db_handle].nil? && Db.pool.available_count == 2
+      # Abandoned transaction rolls back cleanly and checks back in
+      Db.with_connection { Fiber[:db_handle].txn_flag = true }
+      ok &&= Db.pool.available_count == 2 && Db.quarantined.empty?
+      ok &&= Db.method(:with_connection).source_location.nil?
+
+      # 2. JsonBuilder.escape_json_response hooked from action_controller_json_render.rb
+      esc = JsonBuilder.escape_json_response('{"a":"<x>"}', true)
+      clean = JsonBuilder.escape_json_response('{"a":"ok"}', true)
+      ok &&= (esc == '{"a":"\u003cx\u003e"}' && clean == '{"a":"ok"}' && JsonBuilder.method(:escape_json_response).source_location.nil?)
+
+      # 3. Main.run_rack + Main.route_parameters
+      env80 = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/up" }
+      st, hdrs, body = Main.run_rack(env80)
+      ok &&= (st == 200 && body == ["ok:1"] && hdrs["x-request-id"].length == 36 && hdrs["x-runtime"] =~ /\A\d+\.\d{6}\z/)
+      ok &&= (Thread.current[:__rh_executor_depth] == 0 && ActiveSupport.reset_count == 1)
+      ok &&= Main.method(:run_rack).source_location.nil?
+
+      ctrl80 = Struct.new(:controller_path).new("items")
+      mr80 = ActionDispatch::Router::MatchResult.new({ "id" => "42" }, :show)
+      rp80 = Main.route_parameters(ctrl80, mr80)
+      ok &&= (rp80 == { "id" => "42", "controller" => "items", "action" => "show" } && Main.method(:route_parameters).source_location.nil?)
+
+      puts ok ? "W80_OK" : "FAIL:r1=#{r1.inspect},esc=#{esc.inspect},hdrs=#{hdrs.inspect},rp=#{rp80.inspect},avail=#{Db.pool.available_count}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "Wave 80 subprocess exited 0 (#{w80_sub})")
+  assert_eq("W80_OK", w80_sub.strip, "Wave 80 Db.with_connection / JsonBuilder / Main.run_rack / route_parameters passed")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

@@ -5157,6 +5157,7 @@ end
     install_fast_check_param_encoding();
     install_wave78_rails_fastpaths();
     install_wave79_rails_fastpaths();
+    install_wave80_rails_fastpaths();
     crate::fast_schema::install();
     crate::fast_attributes::install();
     crate::fast_inflector::install();
@@ -5186,6 +5187,7 @@ pub unsafe fn rubun_install_late_fast_rails() {
     install_fast_check_param_encoding();
     install_wave78_rails_fastpaths();
     install_wave79_rails_fastpaths();
+    install_wave80_rails_fastpaths();
     crate::fast_schema::install();
     crate::fast_attributes::install();
     crate::fast_inflector::install();
@@ -10409,6 +10411,523 @@ unsafe fn install_wave79_rails_fastpaths() {
                     rb_define_method(m_qm, c"assert_modifiable!".as_ptr(), rubun_assert_modifiable79 as *const c_void, 0);
                     rubun_rt_protect_method(m_qm, mid_am);
                 }
+            }
+        }
+    }
+
+    rubun_installing = prev;
+}
+
+/* ============================================================================
+ * Wave 80: Stock Rails 8.1 & Stdlib Per-Request Hotpaths
+ *   1. MonitorMixin#{mon_synchronize,synchronize} (direct block forward to Monitor)
+ *   2. ActionDispatch::Response#{committed?,sending?,sent?} (non-Live Buffer ivar)
+ *   3. ActiveSupport::Notifications::Fanout#{all_listeners_for,listening?}
+ *      & ActiveSupport::Notifications.instrument (fast zero-listener yield)
+ *   4. ActiveSupport::HashWithIndifferentAccess#{convert_key,default,initialize}
+ *   5. ActionDispatch::Http::URL#protocol (cached @protocol ivar)
+ * ============================================================================ */
+
+static mut C_MONITOR80: VALUE = QNIL;
+static mut IV_MON_DATA80: ID = 0;
+static mut ID_MON_SYNCHRONIZE80: ID = 0;
+static mut ID_ORIG_MON_SYNC80: ID = 0;
+static mut ID_ORIG_MON_SYNC_ALIAS80: ID = 0;
+
+static mut C_AD_RESP80: VALUE = QNIL;
+static mut C_AD_RESP_BUF80: VALUE = QNIL;
+static mut IV_RESP_STREAM80: ID = 0;
+static mut IV_RESP_COMMITTED80: ID = 0;
+static mut IV_RESP_SENDING80: ID = 0;
+static mut IV_RESP_SENT80: ID = 0;
+static mut ID_ORIG_RESP_COMMITTED80: ID = 0;
+static mut ID_ORIG_RESP_SENDING80: ID = 0;
+static mut ID_ORIG_RESP_SENT80: ID = 0;
+
+static mut M_AS_NOTIF80: VALUE = QNIL;
+static mut SC_AS_NOTIF80: VALUE = QNIL;
+static mut C_FANOUT80: VALUE = QNIL;
+static mut C_CMAP80: VALUE = QNIL;
+static mut C_SUB_EVENTED80: VALUE = QNIL;
+static mut C_SUB_TIMED80: VALUE = QNIL;
+static mut C_SUB_MONO_TIMED80: VALUE = QNIL;
+static mut C_SUB_EVENT_OBJ80: VALUE = QNIL;
+static mut IV_NOTIFIER80: ID = 0;
+static mut IV_ALL_LISTENERS_FOR80: ID = 0;
+static mut ID_NOTIFIER80: ID = 0;
+static mut ID_LISTENING_P80: ID = 0;
+static mut ID_SILENCED_P80: ID = 0;
+static mut ID_ORIG_FANOUT_ALL_LISTENERS80: ID = 0;
+static mut ID_ORIG_FANOUT_LISTENING80: ID = 0;
+static mut ID_ORIG_NOTIF_INSTR80: ID = 0;
+static mut NOTIF_NOTIFIER_EP80: u64 = u64::MAX;
+static mut NOTIF_NOTIFIER_OK80: bool = false;
+static mut FANOUT_LISTENING_EP80: u64 = u64::MAX;
+static mut FANOUT_LISTENING_OK80: bool = false;
+
+static mut C_HWIA80: VALUE = QNIL;
+static mut ID_HWIA_CONVERT_KEY80: ID = 0;
+static mut ID_ORIG_HWIA_CK80: ID = 0;
+static mut ID_ORIG_HWIA_DEFAULT80: ID = 0;
+static mut UM_ORIG_HWIA_INIT80: VALUE = QNIL;
+static mut ID_BIND_CALL80: ID = 0;
+static mut HWIA_CK_EP80: u64 = u64::MAX;
+static mut HWIA_CK_OK80: bool = false;
+
+static mut IV_URL_PROTOCOL80: ID = 0;
+static mut ID_ORIG_URL_PROTOCOL80: ID = 0;
+
+unsafe extern "C" fn rubun_monitor_mixin_sync80(self_val: VALUE) -> VALUE {
+    if !special_const_p(self_val) && rb_block_given_p() != 0 {
+        let mon = rb_attr_get(self_val, IV_MON_DATA80);
+        if !special_const_p(mon) && rbasic_class(mon) == C_MONITOR80 {
+            return rb_funcall_passing_block(mon, ID_MON_SYNCHRONIZE80, 0, ptr::null());
+        }
+    }
+    rb_funcall_passing_block(self_val, ID_ORIG_MON_SYNC80, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_monitor_mixin_sync_alias80(self_val: VALUE) -> VALUE {
+    if !special_const_p(self_val) && rb_block_given_p() != 0 {
+        let mon = rb_attr_get(self_val, IV_MON_DATA80);
+        if !special_const_p(mon) && rbasic_class(mon) == C_MONITOR80 {
+            return rb_funcall_passing_block(mon, ID_MON_SYNCHRONIZE80, 0, ptr::null());
+        }
+    }
+    rb_funcall_passing_block(self_val, ID_ORIG_MON_SYNC_ALIAS80, 0, ptr::null())
+}
+
+#[inline(always)]
+unsafe fn resp_is_non_live_buf80(self_val: VALUE) -> bool {
+    if !special_const_p(self_val) && rbasic_class(self_val) == C_AD_RESP80 {
+        let stream = rb_attr_get(self_val, IV_RESP_STREAM80);
+        return !special_const_p(stream) && rbasic_class(stream) == C_AD_RESP_BUF80;
+    }
+    false
+}
+
+unsafe extern "C" fn rubun_resp_committed_p80(self_val: VALUE) -> VALUE {
+    if resp_is_non_live_buf80(self_val) {
+        return if rtest(rb_attr_get(self_val, IV_RESP_COMMITTED80)) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(self_val, ID_ORIG_RESP_COMMITTED80, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_resp_sending_p80(self_val: VALUE) -> VALUE {
+    if resp_is_non_live_buf80(self_val) {
+        return if rtest(rb_attr_get(self_val, IV_RESP_SENDING80)) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(self_val, ID_ORIG_RESP_SENDING80, 0, ptr::null())
+}
+
+unsafe extern "C" fn rubun_resp_sent_p80(self_val: VALUE) -> VALUE {
+    if resp_is_non_live_buf80(self_val) {
+        return if rtest(rb_attr_get(self_val, IV_RESP_SENT80)) { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(self_val, ID_ORIG_RESP_SENT80, 0, ptr::null())
+}
+
+#[inline(always)]
+unsafe fn fanout_all_listeners_cached80(fanout: VALUE, name: VALUE) -> VALUE {
+    if !special_const_p(fanout) && rbasic_class(fanout) == C_FANOUT80 && !nil_p(C_CMAP80) {
+        let map = rb_attr_get(fanout, IV_ALL_LISTENERS_FOR80);
+        if !special_const_p(map) && rbasic_class(map) == C_CMAP80 {
+            let backend = rb_attr_get(map, IV_CMAP_BACKEND79);
+            if exact_hash_p(backend) {
+                let hit = rb_hash_lookup2(backend, name, QNIL);
+                if exact_ary_p(hit) {
+                    return hit;
+                }
+            }
+        }
+    }
+    QNIL
+}
+
+unsafe extern "C" fn rubun_fanout_all_listeners80(self_val: VALUE, name: VALUE) -> VALUE {
+    let hit = fanout_all_listeners_cached80(self_val, name);
+    if !nil_p(hit) {
+        return hit;
+    }
+    rb_funcallv(self_val, ID_ORIG_FANOUT_ALL_LISTENERS80, 1, &name)
+}
+
+#[inline]
+unsafe fn fanout_listening_opt80(fanout: VALUE, name: VALUE) -> Option<bool> {
+    let arr = fanout_all_listeners_cached80(fanout, name);
+    if nil_p(arr) {
+        return None;
+    }
+    let len = rarray_len(arr);
+    if len == 0 {
+        return Some(false);
+    }
+    let ptr = rarray_const_ptr(arr);
+    for i in 0..len {
+        let sub = *ptr.add(i as usize);
+        if !special_const_p(sub) {
+            let sc = rbasic_class(sub);
+            if sc == C_SUB_EVENTED80
+                || sc == C_SUB_TIMED80
+                || sc == C_SUB_MONO_TIMED80
+                || (!nil_p(C_SUB_EVENT_OBJ80) && sc == C_SUB_EVENT_OBJ80)
+            {
+                if !rtest(rb_attr_get(sub, IV_EV_SILENCEABLE79)) {
+                    return Some(true);
+                }
+            }
+        }
+        let sil = rb_funcallv(sub, ID_SILENCED_P80, 1, &name);
+        if !rtest(sil) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+unsafe extern "C" fn rubun_fanout_listening_p80(self_val: VALUE, name: VALUE) -> VALUE {
+    if let Some(ans) = fanout_listening_opt80(self_val, name) {
+        return if ans { QTRUE } else { QFALSE };
+    }
+    rb_funcallv(self_val, ID_ORIG_FANOUT_LISTENING80, 1, &name)
+}
+
+#[inline]
+unsafe fn method_is_own_cfunc80(cls: VALUE, id: ID) -> bool {
+    if rb_method_boundp(cls, id, 0) == 0 {
+        return false;
+    }
+    let sym = id2sym(id);
+    let um = rb_funcallv(cls, rb_intern(c"instance_method".as_ptr()), 1, &sym);
+    if nil_p(um) {
+        return false;
+    }
+    if rb_funcallv(um, rb_intern(c"owner".as_ptr()), 0, ptr::null()) != cls {
+        return false;
+    }
+    nil_p(rb_funcallv(um, rb_intern(c"source_location".as_ptr()), 0, ptr::null()))
+}
+
+#[inline]
+unsafe fn notif_fast_ready80() -> bool {
+    let ep_n = rubun_epoch_for_id(ID_NOTIFIER80);
+    if ep_n != NOTIF_NOTIFIER_EP80 {
+        NOTIF_NOTIFIER_OK80 = !nil_p(SC_AS_NOTIF80)
+            && stock_method(SC_AS_NOTIF80, ID_NOTIFIER80, b"/active_support/notifications.rb");
+        NOTIF_NOTIFIER_EP80 = ep_n;
+    }
+    if !NOTIF_NOTIFIER_OK80 {
+        return false;
+    }
+    let ep_l = rubun_epoch_for_id(ID_LISTENING_P80);
+    if ep_l != FANOUT_LISTENING_EP80 {
+        FANOUT_LISTENING_OK80 = !nil_p(C_FANOUT80)
+            && method_is_own_cfunc80(C_FANOUT80, ID_LISTENING_P80);
+        FANOUT_LISTENING_EP80 = ep_l;
+    }
+    FANOUT_LISTENING_OK80
+}
+
+unsafe extern "C" fn rubun_notif_instrument80(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if self_val == M_AS_NOTIF80 && (argc == 1 || argc == 2) && notif_fast_ready80() {
+        let notifier = rb_attr_get(self_val, IV_NOTIFIER80);
+        if !special_const_p(notifier) && rbasic_class(notifier) == C_FANOUT80 {
+            if let Some(false) = fanout_listening_opt80(notifier, *argv) {
+                if rb_block_given_p() != 0 {
+                    let payload = if argc == 2 { *argv.add(1) } else { rb_hash_new() };
+                    return rb_yield(payload);
+                }
+                return QNIL;
+            }
+        }
+    }
+    rb_funcall_passing_block_kw(
+        self_val,
+        ID_ORIG_NOTIF_INSTR80,
+        argc,
+        argv,
+        rb_pass_called_keywords(),
+    )
+}
+
+#[inline]
+unsafe fn hwia_ck_fast_ok80() -> bool {
+    let ep = rubun_epoch_for_id(ID_HWIA_CONVERT_KEY80);
+    if ep != HWIA_CK_EP80 {
+        HWIA_CK_OK80 = !nil_p(C_HWIA80)
+            && method_is_own_cfunc80(C_HWIA80, ID_HWIA_CONVERT_KEY80);
+        HWIA_CK_EP80 = ep;
+    }
+    HWIA_CK_OK80
+}
+
+unsafe extern "C" fn rubun_hwia_convert_key80(_self_val: VALUE, key: VALUE) -> VALUE {
+    if symbol_p(key) {
+        rb_sym2str(key)
+    } else {
+        key
+    }
+}
+
+unsafe extern "C" fn rubun_hwia_default80(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if argc == 0 {
+        return rb_call_super(0, ptr::null());
+    }
+    if argc == 1 && rbasic_class(self_val) == C_HWIA80 && hwia_ck_fast_ok80() {
+        let k = if symbol_p(*argv) { rb_sym2str(*argv) } else { *argv };
+        return rb_call_super(1, &k);
+    }
+    rb_funcallv(self_val, ID_ORIG_HWIA_DEFAULT80, argc, argv)
+}
+
+unsafe extern "C" fn rubun_hwia_init80(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if rbasic_class(self_val) == C_HWIA80 && rb_block_given_p() == 0 {
+        if argc == 0 || (argc == 1 && nil_p(*argv)) {
+            return rb_call_super(0, ptr::null());
+        }
+    }
+    let n = argc.max(0) as usize;
+    if n <= 15 {
+        let mut buf = [QNIL; 16];
+        buf[0] = self_val;
+        for i in 0..n {
+            buf[i + 1] = *argv.add(i);
+        }
+        rb_funcall_passing_block_kw(
+            UM_ORIG_HWIA_INIT80,
+            ID_BIND_CALL80,
+            (n + 1) as c_int,
+            buf.as_ptr(),
+            rb_pass_called_keywords(),
+        )
+    } else {
+        let mut v = Vec::with_capacity(n + 1);
+        v.push(self_val);
+        for i in 0..n {
+            v.push(*argv.add(i));
+        }
+        rb_funcall_passing_block_kw(
+            UM_ORIG_HWIA_INIT80,
+            ID_BIND_CALL80,
+            v.len() as c_int,
+            v.as_ptr(),
+            rb_pass_called_keywords(),
+        )
+    }
+}
+
+unsafe extern "C" fn rubun_url_protocol80(self_val: VALUE) -> VALUE {
+    if !special_const_p(self_val) {
+        let p = rb_attr_get(self_val, IV_URL_PROTOCOL80);
+        if rtest(p) {
+            return p;
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_URL_PROTOCOL80, 0, ptr::null())
+}
+
+#[cold]
+unsafe fn install_wave80_rails_fastpaths() {
+    if fast_skipped("w80_rails") {
+        return;
+    }
+    let prev = rubun_installing;
+    rubun_installing = 1;
+
+    // 1. MonitorMixin#{mon_synchronize,synchronize}
+    if ID_ORIG_MON_SYNC80 == 0 && !fast_skipped("w80_monitor_mixin") {
+        let m_mm = crate::patch_rt::rubun_lookup_const_path(c"MonitorMixin".as_ptr());
+        let c_mon = crate::patch_rt::rubun_lookup_const_path(c"Monitor".as_ptr());
+        if !nil_p(m_mm)
+            && rb_type_p(m_mm, RUBY_T_MODULE)
+            && !nil_p(c_mon)
+            && rb_type_p(c_mon, RUBY_T_CLASS)
+        {
+            let mid_ms = rb_intern(c"mon_synchronize".as_ptr());
+            let mid_s = rb_intern(c"synchronize".as_ptr());
+            if stock_method(m_mm, mid_ms, b"/monitor.rb") {
+                C_MONITOR80 = c_mon;
+                rubun_pin_static(ptr::addr_of_mut!(C_MONITOR80));
+                IV_MON_DATA80 = rb_intern(c"@mon_data".as_ptr());
+                ID_MON_SYNCHRONIZE80 = mid_s;
+                ID_ORIG_MON_SYNC80 = rb_intern(c"_rubun_orig_mon_sync80".as_ptr());
+                rubun_alias_once(m_mm, ID_ORIG_MON_SYNC80, mid_ms);
+                rb_define_method(m_mm, c"mon_synchronize".as_ptr(), rubun_monitor_mixin_sync80 as *const c_void, 0);
+                rubun_rt_protect_method(m_mm, mid_ms);
+                if stock_method(m_mm, mid_s, b"/monitor.rb") {
+                    ID_ORIG_MON_SYNC_ALIAS80 = rb_intern(c"_rubun_orig_mon_sync_alias80".as_ptr());
+                    rubun_alias_once(m_mm, ID_ORIG_MON_SYNC_ALIAS80, mid_s);
+                    rb_define_method(m_mm, c"synchronize".as_ptr(), rubun_monitor_mixin_sync_alias80 as *const c_void, 0);
+                    rubun_rt_protect_method(m_mm, mid_s);
+                }
+            }
+        }
+    }
+
+    // 2. ActionDispatch::Response#{committed?,sending?,sent?}
+    if ID_ORIG_RESP_COMMITTED80 == 0 && !fast_skipped("w80_resp_state") {
+        let c_resp = crate::patch_rt::rubun_lookup_const_path(c"ActionDispatch::Response".as_ptr());
+        let c_buf = crate::patch_rt::rubun_lookup_const_path(c"ActionDispatch::Response::Buffer".as_ptr());
+        if !nil_p(c_resp)
+            && rb_type_p(c_resp, RUBY_T_CLASS)
+            && !nil_p(c_buf)
+            && rb_type_p(c_buf, RUBY_T_CLASS)
+        {
+            C_AD_RESP80 = c_resp;
+            C_AD_RESP_BUF80 = c_buf;
+            rubun_pin_static(ptr::addr_of_mut!(C_AD_RESP80));
+            rubun_pin_static(ptr::addr_of_mut!(C_AD_RESP_BUF80));
+            IV_RESP_STREAM80 = rb_intern(c"@stream".as_ptr());
+            IV_RESP_COMMITTED80 = rb_intern(c"@committed".as_ptr());
+            IV_RESP_SENDING80 = rb_intern(c"@sending".as_ptr());
+            IV_RESP_SENT80 = rb_intern(c"@sent".as_ptr());
+            let mid_c = rb_intern(c"committed?".as_ptr());
+            let mid_sg = rb_intern(c"sending?".as_ptr());
+            let mid_st = rb_intern(c"sent?".as_ptr());
+            if stock_method(c_resp, mid_c, b"/action_dispatch/http/response.rb") {
+                ID_ORIG_RESP_COMMITTED80 = rb_intern(c"_rubun_orig_resp_committed80".as_ptr());
+                rubun_alias_once(c_resp, ID_ORIG_RESP_COMMITTED80, mid_c);
+                rb_define_method(c_resp, c"committed?".as_ptr(), rubun_resp_committed_p80 as *const c_void, 0);
+                rubun_rt_protect_method(c_resp, mid_c);
+            }
+            if stock_method(c_resp, mid_sg, b"/action_dispatch/http/response.rb") {
+                ID_ORIG_RESP_SENDING80 = rb_intern(c"_rubun_orig_resp_sending80".as_ptr());
+                rubun_alias_once(c_resp, ID_ORIG_RESP_SENDING80, mid_sg);
+                rb_define_method(c_resp, c"sending?".as_ptr(), rubun_resp_sending_p80 as *const c_void, 0);
+                rubun_rt_protect_method(c_resp, mid_sg);
+            }
+            if stock_method(c_resp, mid_st, b"/action_dispatch/http/response.rb") {
+                ID_ORIG_RESP_SENT80 = rb_intern(c"_rubun_orig_resp_sent80".as_ptr());
+                rubun_alias_once(c_resp, ID_ORIG_RESP_SENT80, mid_st);
+                rb_define_method(c_resp, c"sent?".as_ptr(), rubun_resp_sent_p80 as *const c_void, 0);
+                rubun_rt_protect_method(c_resp, mid_st);
+            }
+        }
+    }
+
+    // 3. ActiveSupport::Notifications::Fanout#{all_listeners_for,listening?} & Notifications.instrument
+    if ID_ORIG_FANOUT_LISTENING80 == 0 && !fast_skipped("w80_notifications") {
+        let m_notif = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Notifications".as_ptr());
+        let c_fan = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout".as_ptr());
+        let c_cmap = crate::patch_rt::rubun_lookup_const_path(c"Concurrent::Map".as_ptr());
+        if !nil_p(m_notif)
+            && rb_type_p(m_notif, RUBY_T_MODULE)
+            && !nil_p(c_fan)
+            && rb_type_p(c_fan, RUBY_T_CLASS)
+            && !nil_p(c_cmap)
+            && rb_type_p(c_cmap, RUBY_T_CLASS)
+        {
+            if IV_CMAP_BACKEND79 == 0 {
+                IV_CMAP_BACKEND79 = rb_intern(c"@backend".as_ptr());
+            }
+            if IV_EV_SILENCEABLE79 == 0 {
+                IV_EV_SILENCEABLE79 = rb_intern(c"@silenceable".as_ptr());
+            }
+            M_AS_NOTIF80 = m_notif;
+            SC_AS_NOTIF80 = rb_singleton_class(m_notif);
+            C_FANOUT80 = c_fan;
+            C_CMAP80 = c_cmap;
+            rubun_pin_static(ptr::addr_of_mut!(M_AS_NOTIF80));
+            rubun_pin_static(ptr::addr_of_mut!(SC_AS_NOTIF80));
+            rubun_pin_static(ptr::addr_of_mut!(C_FANOUT80));
+            rubun_pin_static(ptr::addr_of_mut!(C_CMAP80));
+            let c_ev = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::Evented".as_ptr());
+            if !nil_p(c_ev) && rb_type_p(c_ev, RUBY_T_CLASS) {
+                C_SUB_EVENTED80 = c_ev;
+                rubun_pin_static(ptr::addr_of_mut!(C_SUB_EVENTED80));
+            }
+            let c_ti = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::Timed".as_ptr());
+            if !nil_p(c_ti) && rb_type_p(c_ti, RUBY_T_CLASS) {
+                C_SUB_TIMED80 = c_ti;
+                rubun_pin_static(ptr::addr_of_mut!(C_SUB_TIMED80));
+            }
+            let c_mt = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::MonotonicTimed".as_ptr());
+            if !nil_p(c_mt) && rb_type_p(c_mt, RUBY_T_CLASS) {
+                C_SUB_MONO_TIMED80 = c_mt;
+                rubun_pin_static(ptr::addr_of_mut!(C_SUB_MONO_TIMED80));
+            }
+            let c_eo = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::Notifications::Fanout::Subscribers::EventObject".as_ptr());
+            if !nil_p(c_eo) && rb_type_p(c_eo, RUBY_T_CLASS) {
+                C_SUB_EVENT_OBJ80 = c_eo;
+                rubun_pin_static(ptr::addr_of_mut!(C_SUB_EVENT_OBJ80));
+            }
+            IV_NOTIFIER80 = rb_intern(c"@notifier".as_ptr());
+            IV_ALL_LISTENERS_FOR80 = rb_intern(c"@all_listeners_for".as_ptr());
+            ID_NOTIFIER80 = rb_intern(c"notifier".as_ptr());
+            ID_LISTENING_P80 = rb_intern(c"listening?".as_ptr());
+            ID_SILENCED_P80 = rb_intern(c"silenced?".as_ptr());
+            let mid_alf = rb_intern(c"all_listeners_for".as_ptr());
+            if stock_method(c_fan, mid_alf, b"/active_support/notifications/fanout.rb") {
+                ID_ORIG_FANOUT_ALL_LISTENERS80 = rb_intern(c"_rubun_orig_fanout_alf80".as_ptr());
+                rubun_alias_once(c_fan, ID_ORIG_FANOUT_ALL_LISTENERS80, mid_alf);
+                rb_define_method(c_fan, c"all_listeners_for".as_ptr(), rubun_fanout_all_listeners80 as *const c_void, 1);
+                rubun_rt_protect_method(c_fan, mid_alf);
+            }
+            if stock_method(c_fan, ID_LISTENING_P80, b"/active_support/notifications/fanout.rb") {
+                ID_ORIG_FANOUT_LISTENING80 = rb_intern(c"_rubun_orig_fanout_listening80".as_ptr());
+                rubun_alias_once(c_fan, ID_ORIG_FANOUT_LISTENING80, ID_LISTENING_P80);
+                rb_define_method(c_fan, c"listening?".as_ptr(), rubun_fanout_listening_p80 as *const c_void, 1);
+                rubun_rt_protect_method(c_fan, ID_LISTENING_P80);
+                let mid_inst = rb_intern(c"instrument".as_ptr());
+                if stock_method(SC_AS_NOTIF80, mid_inst, b"/active_support/notifications.rb") {
+                    ID_ORIG_NOTIF_INSTR80 = rb_intern(c"_rubun_orig_notif_instr80".as_ptr());
+                    rubun_alias_once(SC_AS_NOTIF80, ID_ORIG_NOTIF_INSTR80, mid_inst);
+                    rb_define_singleton_method(m_notif, c"instrument".as_ptr(), rubun_notif_instrument80 as *const c_void, -1);
+                    rubun_rt_protect_method(SC_AS_NOTIF80, mid_inst);
+                    NOTIF_NOTIFIER_EP80 = u64::MAX;
+                    FANOUT_LISTENING_EP80 = u64::MAX;
+                }
+            }
+        }
+    }
+
+    // 4. ActiveSupport::HashWithIndifferentAccess#{convert_key,default,initialize}
+    if ID_ORIG_HWIA_CK80 == 0 && !fast_skipped("w80_hwia") {
+        let c_hwia = crate::patch_rt::rubun_lookup_const_path(c"ActiveSupport::HashWithIndifferentAccess".as_ptr());
+        if !nil_p(c_hwia) && rb_type_p(c_hwia, RUBY_T_CLASS) {
+            C_HWIA80 = c_hwia;
+            rubun_pin_static(ptr::addr_of_mut!(C_HWIA80));
+            ID_HWIA_CONVERT_KEY80 = rb_intern(c"convert_key".as_ptr());
+            let mid_def = rb_intern(c"default".as_ptr());
+            let mid_ini = rb_intern(c"initialize".as_ptr());
+            if stock_method(c_hwia, ID_HWIA_CONVERT_KEY80, b"/active_support/hash_with_indifferent_access.rb") {
+                ID_ORIG_HWIA_CK80 = rb_intern(c"_rubun_orig_hwia_ck80".as_ptr());
+                rubun_alias_once(c_hwia, ID_ORIG_HWIA_CK80, ID_HWIA_CONVERT_KEY80);
+                rb_define_method(c_hwia, c"convert_key".as_ptr(), rubun_hwia_convert_key80 as *const c_void, 1);
+                rubun_rt_protect_method(c_hwia, ID_HWIA_CONVERT_KEY80);
+                HWIA_CK_EP80 = u64::MAX;
+            }
+            if stock_method(c_hwia, mid_def, b"/active_support/hash_with_indifferent_access.rb") {
+                ID_ORIG_HWIA_DEFAULT80 = rb_intern(c"_rubun_orig_hwia_def80".as_ptr());
+                rubun_alias_once(c_hwia, ID_ORIG_HWIA_DEFAULT80, mid_def);
+                rb_define_method(c_hwia, c"default".as_ptr(), rubun_hwia_default80 as *const c_void, -1);
+                rubun_rt_protect_method(c_hwia, mid_def);
+            }
+            if nil_p(UM_ORIG_HWIA_INIT80) && stock_method(c_hwia, mid_ini, b"/active_support/hash_with_indifferent_access.rb") {
+                ID_BIND_CALL80 = rb_intern(c"bind_call".as_ptr());
+                let sym_ini = id2sym(mid_ini);
+                let um = rb_funcallv(c_hwia, rb_intern(c"instance_method".as_ptr()), 1, &sym_ini);
+                if !nil_p(um) {
+                    UM_ORIG_HWIA_INIT80 = um;
+                    rubun_pin_static(ptr::addr_of_mut!(UM_ORIG_HWIA_INIT80));
+                    rb_define_private_method(c_hwia, c"initialize".as_ptr(), rubun_hwia_init80 as *const c_void, -1);
+                    rubun_rt_protect_method(c_hwia, mid_ini);
+                }
+            }
+        }
+    }
+
+    // 5. ActionDispatch::Http::URL#protocol
+    if ID_ORIG_URL_PROTOCOL80 == 0 && !fast_skipped("w80_url_protocol") {
+        let m_url = crate::patch_rt::rubun_lookup_const_path(c"ActionDispatch::Http::URL".as_ptr());
+        if !nil_p(m_url) && rb_type_p(m_url, RUBY_T_MODULE) {
+            let mid_p = rb_intern(c"protocol".as_ptr());
+            if stock_method(m_url, mid_p, b"/action_dispatch/http/url.rb") {
+                IV_URL_PROTOCOL80 = rb_intern(c"@protocol".as_ptr());
+                ID_ORIG_URL_PROTOCOL80 = rb_intern(c"_rubun_orig_url_protocol80".as_ptr());
+                rubun_alias_once(m_url, ID_ORIG_URL_PROTOCOL80, mid_p);
+                rb_define_method(m_url, c"protocol".as_ptr(), rubun_url_protocol80 as *const c_void, 0);
+                rubun_rt_protect_method(m_url, mid_p);
             }
         }
     }
