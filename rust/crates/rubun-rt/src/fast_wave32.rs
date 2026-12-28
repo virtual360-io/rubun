@@ -17104,19 +17104,39 @@ unsafe fn ar_attr_changed_fast42(self_val: VALUE, name_str: VALUE) -> Option<VAL
     Some(if rb_equal(prev, cur) == QTRUE { QFALSE } else { QTRUE })
 }
 
-unsafe extern "C" fn rubun_ar_attr_changed42(self_val: VALUE, name: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_ar_attr_changed42_a1(self_val: VALUE, name: VALUE) -> VALUE {
     if let Some(res) = ar_attr_changed_fast42(self_val, name) {
         return res;
     }
     call_orig_um1(UM_ORIG_AR_ATTR_CHANGED42, self_val, name)
 }
 
-unsafe extern "C" fn rubun_ar_will_save42(self_val: VALUE, name: VALUE) -> VALUE {
+unsafe extern "C" fn rubun_ar_attr_changed42(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if argc == 1 && rb_keyword_given_p() == 0 {
+        if let Some(res) = ar_attr_changed_fast42(self_val, *argv) {
+            return res;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_AR_ATTR_CHANGED42, self_val, argc, argv)
+}
+
+unsafe extern "C" fn rubun_ar_will_save42_a1(self_val: VALUE, name: VALUE) -> VALUE {
     let s = if symbol_p(name) { rb_sym2str(name) } else { name };
     if let Some(res) = ar_attr_changed_fast42(self_val, s) {
         return res;
     }
     call_orig_um1(UM_ORIG_AR_WILL_SAVE42, self_val, name)
+}
+
+unsafe extern "C" fn rubun_ar_will_save42(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
+    if argc == 1 && rb_keyword_given_p() == 0 {
+        let name = *argv;
+        let s = if symbol_p(name) { rb_sym2str(name) } else { name };
+        if let Some(res) = ar_attr_changed_fast42(self_val, s) {
+            return res;
+        }
+    }
+    call_orig_um_kw(UM_ORIG_AR_WILL_SAVE42, self_val, argc, argv)
 }
 
 /* ============================================================================
@@ -23539,11 +23559,23 @@ pub unsafe fn install() {
                     && (stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record/base.rb")
                         || stock_method(c_base, rb_intern(c"attribute_changed?".as_ptr()), b"active_record_bang.rb"))
                 {
-                    install_own_hook_fast(c_base, c_base, false, false, b"attribute_changed?\0", rubun_ar_attr_changed42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_ATTR_CHANGED42));
+                    let id_ac42 = rb_intern(c"attribute_changed?".as_ptr());
+                    let was_nil_ac42 = nil_p(UM_ORIG_AR_ATTR_CHANGED42);
+                    install_own_hook(c_base, c_base, false, false, b"attribute_changed?\0", rubun_ar_attr_changed42 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_AR_ATTR_CHANGED42));
+                    if was_nil_ac42 && !nil_p(UM_ORIG_AR_ATTR_CHANGED42) {
+                        crate::core_rt::rubun_mt_put_ex(c_base, id_ac42, rubun_ar_attr_changed42_a1 as *mut c_void, 1, 0, 0, ptr::null_mut(), 0);
+                        crate::core_rt::rubun_bump_id_epoch(id_ac42);
+                    }
                     if stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record/base.rb")
                         || stock_method(c_base, rb_intern(c"will_save_change_to_attribute?".as_ptr()), b"active_record_bang.rb")
                     {
-                        install_own_hook_fast(c_base, c_base, false, false, b"will_save_change_to_attribute?\0", rubun_ar_will_save42 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_AR_WILL_SAVE42));
+                        let id_ws42 = rb_intern(c"will_save_change_to_attribute?".as_ptr());
+                        let was_nil_ws42 = nil_p(UM_ORIG_AR_WILL_SAVE42);
+                        install_own_hook(c_base, c_base, false, false, b"will_save_change_to_attribute?\0", rubun_ar_will_save42 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_AR_WILL_SAVE42));
+                        if was_nil_ws42 && !nil_p(UM_ORIG_AR_WILL_SAVE42) {
+                            crate::core_rt::rubun_mt_put_ex(c_base, id_ws42, rubun_ar_will_save42_a1 as *mut c_void, 1, 0, 0, ptr::null_mut(), 0);
+                            crate::core_rt::rubun_bump_id_epoch(id_ws42);
+                        }
                     }
                 }
                 // Wave 40-3: Fast Model.instantiate(hash) on eligible ActiveRecord::Base descendants
@@ -33593,6 +33625,8 @@ static mut IV_AC_LOCATION71: ID = 0;
 static mut IV_AC_REQ_METHOD71: ID = 0;
 static mut IV_AC_REQ_PATH71: ID = 0;
 static mut IV_AC_REQ_FORMAT71: ID = 0;
+static mut IV_AC_PINNED_FMT71: ID = 0;
+static mut AC_BASE_HAS_PINNED_FMT71: bool = false;
 static mut IV_AC_QUERY_STRING71: ID = 0;
 static mut IV_AC_ACCEPTS_ANY71: ID = 0;
 static mut IV_AC_ACCEPT_HDR71: ID = 0;
@@ -33748,6 +33782,9 @@ unsafe extern "C" fn rubun_ac_base_init71(self_val: VALUE) -> VALUE {
         rb_ivar_set(self_val, IV_AC_REQ_METHOD71, rb_utf8_str_new(c"".as_ptr(), 0));
         rb_ivar_set(self_val, IV_AC_REQ_PATH71, rb_utf8_str_new(c"".as_ptr(), 0));
         rb_ivar_set(self_val, IV_AC_REQ_FORMAT71, SYM_HTML71);
+        if AC_BASE_HAS_PINNED_FMT71 {
+            rb_ivar_set(self_val, IV_AC_PINNED_FMT71, rb_utf8_str_new(c"".as_ptr(), 0));
+        }
         rb_ivar_set(self_val, IV_AC_QUERY_STRING71, rb_utf8_str_new(c"".as_ptr(), 0));
         rb_ivar_set(self_val, IV_AC_ACCEPTS_ANY71, QFALSE);
         rb_ivar_set(self_val, IV_AC_ACCEPT_HDR71, rb_utf8_str_new(c"".as_ptr(), 0));
@@ -33852,6 +33889,7 @@ unsafe fn install_wave71_fastpaths() {
         IV_AC_REQ_METHOD71 = rb_intern(c"@request_method".as_ptr());
         IV_AC_REQ_PATH71 = rb_intern(c"@request_path".as_ptr());
         IV_AC_REQ_FORMAT71 = rb_intern(c"@request_format".as_ptr());
+        IV_AC_PINNED_FMT71 = rb_intern(c"@pinned_format".as_ptr());
         IV_AC_QUERY_STRING71 = rb_intern(c"@query_string".as_ptr());
         IV_AC_ACCEPTS_ANY71 = rb_intern(c"@accepts_any_format".as_ptr());
         IV_AC_ACCEPT_HDR71 = rb_intern(c"@accept_header".as_ptr());
@@ -33972,6 +34010,7 @@ unsafe fn install_wave71_fastpaths() {
                         rubun_aot_id_add(rubun_id_initialize);
                         rubun_aot_id_add(ID_NEW32);
                         C_AC_BASE71 = c_base;
+                        AC_BASE_HAS_PINNED_FMT71 = rb_method_boundp(c_base, rb_intern(c"pinned_format".as_ptr()), 0) != 0;
                         rubun_gc_pin(c_base);
                         install_own_hook(c_base, c_base, false, true, b"initialize\0", rubun_ac_base_init71 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_BASE_INIT71));
                     }

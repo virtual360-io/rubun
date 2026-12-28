@@ -7115,13 +7115,16 @@ Dir.mktmpdir("rubun_w63") do |tmp|
                 super
               end
             end
-            def attribute_changed?(name)
+            DIRTY_UNSET = Object.new
+            def attribute_changed?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
               @fb_ac = (@fb_ac || 0) + 1
-              false
+              @fb_ac_kw = [name, from, to]
+              !from.equal?(DIRTY_UNSET) || !to.equal?(DIRTY_UNSET)
             end
-            def will_save_change_to_attribute?(name)
+            def will_save_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
               @fb_ws = (@fb_ws || 0) + 1
-              false
+              @fb_ws_kw = [name, from, to]
+              !from.equal?(DIRTY_UNSET) || !to.equal?(DIRTY_UNSET)
             end
           end
         end
@@ -7256,7 +7259,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         tr_utf8[0] == "olá_mundo" && tr_utf8[0].encoding == Encoding::UTF_8 &&
         bad_raised]
 
-      # 6. W65-6: attribute_changed? in active_record_bang.rb + tag_attr Float & >512B
+      # 6. W65-6: attribute_changed? in active_record_bang.rb + keyword-arg fallback (from:/to:) + tag_attr Float & >512B
       checks << [:w65_attr_changed_and_tag_attr,
         ActiveRecord::Base.instance_method(:attribute_changed?).source_location.nil? &&
         ActiveRecord::Base.instance_method(:will_save_change_to_attribute?).source_location.nil? &&
@@ -7264,6 +7267,13 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         m1a.will_save_change_to_attribute?(:name) == false &&
         m1a.instance_variable_get(:@fb_ac).nil? &&
         m1a.instance_variable_get(:@fb_ws).nil? &&
+        m1a.attribute_changed?("name", from: "old", to: "new") == true &&
+        m1a.instance_variable_get(:@fb_ac) == 1 &&
+        m1a.instance_variable_get(:@fb_ac_kw) == ["name", "old", "new"] &&
+        m1a.will_save_change_to_attribute?(:name, to: "next") == true &&
+        m1a.instance_variable_get(:@fb_ws) == 1 &&
+        m1a.instance_variable_get(:@fb_ws_kw)[0] == :name &&
+        m1a.instance_variable_get(:@fb_ws_kw)[2] == "next" &&
         ActionView::ViewHelpers.tag_attr("x", 12.5) == ' x="12.5"' &&
         ActionView::ViewHelpers.tag_attr("d", "M" + "0 " * 400) == ' d="M' + "0 " * 400 + '"' &&
         ActionView::ViewHelpers.instance_variable_get(:@fb_ta).nil?]
@@ -8707,6 +8717,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
             end
           end
           class Base
+            attr_accessor :pinned_format
             def initialize
               @fb_ac = true
               @params = {}; @path_parameters = {}; @action_name = ""
@@ -8714,6 +8725,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
               @flash = ActionDispatch::Flash.new
               @_status = 200; @_body = +""; @_location = nil
               @request_method = +""; @request_path = +""; @request_format = :html
+              @pinned_format = +""
               @query_string = +""; @accepts_any_format = false; @accept_header = +""
               @explicit_format = +""; @explicit_format_registered = true
               @accepted_format_names = ["html"]
@@ -8768,6 +8780,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         c2.instance_variable_get(:@cache_control).instance_variable_get(:@max_age) == 0 &&
         c2.instance_variable_get(:@_status) == 200 &&
         c2.instance_variable_get(:@_body) == "" && !c2.instance_variable_get(:@_body).frozen? &&
+        c2.instance_variable_get(:@pinned_format) == "" && !c2.instance_variable_get(:@pinned_format).frozen? &&
         c2.instance_variable_get(:@_content_type) == "text/html; charset=utf-8" &&
         c2.instance_variable_get(:@accepted_format_names) == ["html"] &&
         fl_empty.instance_variable_get(:@fb_flash).nil? &&
