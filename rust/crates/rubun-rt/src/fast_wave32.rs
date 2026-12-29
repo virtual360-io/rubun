@@ -9209,25 +9209,10 @@ unsafe fn notif_sql_fast(statement: VALUE, elapsed: f64) -> bool {
         return true;
     }
     let elapsed = if elapsed < 0.0 || !elapsed.is_finite() { 0.0 } else { elapsed };
-    let stack = rb_thread_local_aref(th, ID_TH_PROC_STACK39);
-    if exact_ary_p(stack) {
-        let slen = rarray_len(stack);
-        if slen > 0 {
-            let frame = rarray_aref(stack, slen - 1);
-            if exact_hash_p(frame) {
-                let q = rb_hash_lookup2(frame, SYM_NOTIF_QUERIES39, QNIL);
-                if fixnum_p(q) {
-                    rb_hash_aset(frame, SYM_NOTIF_QUERIES39, long2fix(fix2long(q) + 1));
-                }
-                let dm = rb_hash_lookup2(frame, SYM_NOTIF_DB_MS39, QNIL);
-                if rb_float_type_p(dm) {
-                    rb_hash_aset(frame, SYM_NOTIF_DB_MS39, rb_float_new(rfloat_value(dm) + elapsed * 1000.0));
-                }
-            }
-        }
-    }
 
     // Wave 40-1: O(1) snapshot-cached SQL listeners (zero Regexp#=== per SQL query!)
+    // Collect and validate listeners BEFORE mutating frame[:queries]/frame[:db_ms] so a
+    // fallback to UM_ORIG_NOTIF_SQL39 never double-counts process_action metrics.
     let mut listeners = [QNIL; 16];
     let mut count: usize = 0;
     if notif_sync_snapshot40() && NOTIF_SNAP40.sql_fast_ok {
@@ -9261,6 +9246,24 @@ unsafe fn notif_sql_fast(statement: VALUE, elapsed: f64) -> bool {
                 }
                 listeners[count] = l;
                 count += 1;
+            }
+        }
+    }
+
+    let stack = rb_thread_local_aref(th, ID_TH_PROC_STACK39);
+    if exact_ary_p(stack) {
+        let slen = rarray_len(stack);
+        if slen > 0 {
+            let frame = rarray_aref(stack, slen - 1);
+            if exact_hash_p(frame) {
+                let q = rb_hash_lookup2(frame, SYM_NOTIF_QUERIES39, QNIL);
+                if fixnum_p(q) {
+                    rb_hash_aset(frame, SYM_NOTIF_QUERIES39, long2fix(fix2long(q) + 1));
+                }
+                let dm = rb_hash_lookup2(frame, SYM_NOTIF_DB_MS39, QNIL);
+                if rb_float_type_p(dm) {
+                    rb_hash_aset(frame, SYM_NOTIF_DB_MS39, rb_float_new(rfloat_value(dm) + elapsed * 1000.0));
+                }
             }
         }
     }
@@ -10852,6 +10855,25 @@ unsafe fn prepare_stmt_handle_inner41(
     Some(handle)
 }
 
+#[inline]
+unsafe fn db_xreq_lookup_fast80(self_val: VALUE, qcache: VALUE, key_v: VALUE) -> Option<VALUE> {
+    if !nil_p(C_FIBER50) && !nil_p(SYM_RH_QC_XREQ_CONN64) {
+        let xconn = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QC_XREQ_CONN64);
+        if !nil_p(xconn) {
+            let conn = db_current_dbh_fast68(self_val);
+            db_begin_snapshot_fast57(self_val, conn);
+            if conn == xconn && (IV_RH_SNAPSHOT66 == 0 || rb_attr_get(conn, IV_RH_SNAPSHOT66) != SYM_OPEN66) {
+                let hit = rb_hash_lookup2(qcache, key_v, QNIL);
+                if rtest(hit) {
+                    return None;
+                }
+                return Some(QNIL);
+            }
+        }
+    }
+    Some(rb_hash_lookup2(qcache, key_v, QNIL))
+}
+
 unsafe extern "C" fn rubun_db_prepare_plain(self_val: VALUE, sql_v: VALUE) -> VALUE {
     if !exact_str_p(sql_v) || !nil_p(rb_ivar_get(self_val, IV_DB_QUERY_LOG)) {
         return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
@@ -10859,10 +10881,13 @@ unsafe extern "C" fn rubun_db_prepare_plain(self_val: VALUE, sql_v: VALUE) -> VA
     let slen = rstring_len(sql_v) as usize;
     let sb = std::slice::from_raw_parts(rstring_ptr(sql_v), slen);
     let parameterized = sb.contains(&b'?');
-    // Wave 50 (P3) + Wave 76: Check per-fiber query cache BEFORE cacheability check so replay hits never re-parse.
+    // Wave 50 (P3) + Wave 76 + Wave 80: Check per-fiber query cache (pinning WAL snapshot and
+    // deferring to Ruby xreq_lookup when xreq is active outside an open read snapshot).
     let qcache = db_own_qcache_fast76(self_val);
     if !nil_p(qcache) && !parameterized && exact_hash_p(qcache) {
-        let hit = rb_hash_lookup2(qcache, sql_v, QNIL);
+        let Some(hit) = db_xreq_lookup_fast80(self_val, qcache, sql_v) else {
+            return call_orig_um1(UM_ORIG_DB_PREPARE_PLAIN, self_val, sql_v);
+        };
         if rtest(hit) {
             if db_sql_instrumenting_fast57(self_val)
                 && !nil_p(M_AS_NOTIF32)
@@ -11272,7 +11297,10 @@ unsafe extern "C" fn rubun_db_prepare_marked41(self_val: VALUE, marked_v: VALUE)
                 let qcache = db_own_qcache_fast76(self_val);
                 let cacheable = !nil_p(qcache) && !sc.inline.contains(&b'?');
                 if cacheable && exact_hash_p(qcache) {
-                    let hit = rb_hash_lookup2(qcache, key_v, QNIL);
+                    let Some(hit) = db_xreq_lookup_fast80(self_val, qcache, key_v) else {
+                        drop(sc_guard);
+                        return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+                    };
                     if rtest(hit) {
                         if db_sql_instrumenting_fast57(self_val)
                             && !nil_p(M_AS_NOTIF32)
@@ -11419,7 +11447,9 @@ unsafe extern "C" fn rubun_db_prepare_marked41(self_val: VALUE, marked_v: VALUE)
     let qcache = db_own_qcache_fast76(self_val);
     let cacheable = !nil_p(qcache) && !kb.contains(&b'?');
     if cacheable && exact_hash_p(qcache) {
-        let hit = rb_hash_lookup2(qcache, key_v, QNIL);
+        let Some(hit) = db_xreq_lookup_fast80(self_val, qcache, key_v) else {
+            return call_orig_um1(UM_ORIG_DB_PREPARE_MARKED41, self_val, marked_v);
+        };
         if rtest(hit) {
             if db_sql_instrumenting_fast57(self_val)
                 && !nil_p(M_AS_NOTIF32)
@@ -11769,12 +11799,23 @@ unsafe extern "C" fn rubun_db_finalize50(self_val: VALUE, entry: VALUE) -> VALUE
                             let mut total_rows: isize = 0;
                             let mut total_bytes: isize = 0;
                             if !nil_p(C_FIBER50) {
-                                let qr = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QC_ROWS50);
+                                let holder = if !nil_p(SYM_RH_QCACHE66) {
+                                    rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QCACHE66)
+                                } else {
+                                    QNIL
+                                };
+                                let (qr, qb) = if exact_ary_p(holder) && rarray_len(holder) >= 4 {
+                                    (rarray_aref(holder, 2), rarray_aref(holder, 3))
+                                } else {
+                                    (
+                                        rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QC_ROWS50),
+                                        rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QC_BYTES50),
+                                    )
+                                };
                                 if exact_ary_p(qr) && rarray_len(qr) >= 1 && fixnum_p(rarray_aref(qr, 0)) {
                                     qc_rows_ary = qr;
                                     total_rows = fix2long(rarray_aref(qr, 0)) as isize;
                                 }
-                                let qb = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QC_BYTES50);
                                 if exact_ary_p(qb) && rarray_len(qb) >= 1 && fixnum_p(rarray_aref(qb, 0)) {
                                     qc_bytes_ary = qb;
                                     total_bytes = fix2long(rarray_aref(qb, 0)) as isize;
@@ -12052,24 +12093,67 @@ struct SelectedPlanCacheEntry {
 
 static mut AR_BATCH_PEERS_MAX63: usize = 0;
 static mut IV_RH_BATCH_PEERS63: ID = 0;
+static mut AR_PEER_WEAKMAP_MODE64: bool = false;
+static mut C_WEAK_MAP64: VALUE = QNIL;
+static mut SYM_PEER_MAP64: VALUE = QNIL;
+static mut SYM_PEER_PINS80: VALUE = QNIL;
+static mut SYM_PEER_BATCHES_DV64: VALUE = QNIL;
+static mut SYM_PEER_BATCHES_SNAP80: VALUE = QNIL;
+static mut IV_RH_SNAPSHOT_TOK80: ID = 0;
 static mut AR_SINGLE_ALIAS_IVARS63: bool = false;
 static mut IV_RH_ALIAS0_KEY63: ID = 0;
 static mut IV_RH_ALIAS0_VAL63: ID = 0;
 
-/// Wave 63 (Contract #5): Stamp ephemeral `@__rh_batch_peers = results` on hydrated batches
-/// (`2 <= len <= ActiveRecord::Base::RH_BATCH_PEERS_MAX`) so lazy sibling association preloading
-/// works identically on Rubun-hydrated and Ruby-hydrated batches.
+/// Wave 63 (Contract #5) + Wave 80 (WeakMap peer registry + request-scoped batch pinning):
+/// Register hydrated sibling batches (`2 <= len <= ActiveRecord::Base::RH_BATCH_PEERS_MAX`)
+/// in `Fiber[:__rh_peer_map]` (WeakMap, keeping record ivar shapes clean) and pin `results`
+/// in `Fiber[:__rh_peer_pins]` while query cache is active so mid-request GC never drops
+/// temporary batch Arrays (cleared in `Db.query_cache_end`).
 #[inline]
 unsafe fn stamp_batch_peers63(results: VALUE) {
     let max_n = AR_BATCH_PEERS_MAX63;
-    if max_n >= 2 && IV_RH_BATCH_PEERS63 != 0 && exact_ary_p(results) {
+    if max_n >= 2 && exact_ary_p(results) {
         let len = rarray_len(results);
         if len >= 2 && (len as usize) <= max_n {
-            let ptr = rarray_const_ptr(results);
-            for i in 0..len {
-                let rec = *ptr.offset(i);
-                if !special_const_p(rec) {
-                    rb_ivar_set(rec, IV_RH_BATCH_PEERS63, results);
+            if AR_PEER_WEAKMAP_MODE64 {
+                if !nil_p(C_FIBER50) && !nil_p(C_WEAK_MAP64) && !nil_p(SYM_PEER_MAP64) {
+                    let mut pm = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_MAP64);
+                    if nil_p(pm) {
+                        pm = rb_funcallv(C_WEAK_MAP64, ID_NEW32, 0, ptr::null());
+                        let av = [SYM_PEER_MAP64, pm];
+                        rb_funcallv(C_FIBER50, ID_ASET64, 2, av.as_ptr());
+                    }
+                    let ptr = rarray_const_ptr(results);
+                    for i in 0..len {
+                        let rec = *ptr.offset(i);
+                        if !special_const_p(rec) {
+                            let av = [rec, results];
+                            rb_funcallv(pm, ID_ASET64, 2, av.as_ptr());
+                        }
+                    }
+                    if !nil_p(SYM_PEER_PINS80)
+                        && !nil_p(SYM_RH_QCACHE66)
+                        && !nil_p(rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QCACHE66))
+                    {
+                        let mut pins = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_PINS80);
+                        if !exact_ary_p(pins) {
+                            pins = rb_ary_new_capa(16);
+                            let av = [SYM_PEER_PINS80, pins];
+                            rb_funcallv(C_FIBER50, ID_ASET64, 2, av.as_ptr());
+                        }
+                        let plen = rarray_len(pins);
+                        if plen < 256 && (plen == 0 || rarray_aref(pins, plen - 1) != results) {
+                            rb_ary_push(pins, results);
+                        }
+                    }
+                }
+            } else if IV_RH_BATCH_PEERS63 != 0 {
+                let ptr = rarray_const_ptr(results);
+                for i in 0..len {
+                    let rec = *ptr.offset(i);
+                    if !special_const_p(rec) {
+                        rb_ivar_set(rec, IV_RH_BATCH_PEERS63, results);
+                    }
                 }
             }
         }
@@ -15214,6 +15298,7 @@ static mut SYM_T_BOOLEAN: VALUE = QNIL;
 static mut SYM_T_DATETIME: VALUE = QNIL;
 static mut SYM_T_DATE: VALUE = QNIL;
 static mut SYM_T_DECIMAL: VALUE = QNIL;
+static mut SYM_T_BINARY: VALUE = QNIL;
 
 static mut ID_SCHEMA_BOOL_COLS: ID = 0;
 static mut ID_SCHEMA_TIME_COLS: ID = 0;
@@ -15322,8 +15407,10 @@ unsafe fn decode_plucked_cell(
     col_sym: VALUE,
     needs_decode: bool,
     cast: PluckCast,
+    is_blob: bool,
     raw: VALUE,
 ) -> VALUE {
+    let raw = fix_bin_utf8_cell64(raw, is_blob, BIN_ENC_IDX32, rb_utf8_encindex());
     let val = if needs_decode {
         let av = [col_sym, raw];
         rb_funcallv(model, ID_DECODE_PLUCKED, 2, av.as_ptr())
@@ -15411,6 +15498,7 @@ struct PluckSpec {
     col_sym: VALUE,
     needs_decode: bool,
     cast: PluckCast,
+    is_blob: bool,
 }
 
 struct PluckDrainCtx {
@@ -15481,7 +15569,7 @@ unsafe fn read_direct_pluck_cell(ds: DirectStmt, col: c_int, sp: &PluckSpec) -> 
                     return s;
                 }
                 SQLITE_FLOAT => return rb_float_new(ds.value_double(cv)),
-                _ => return ds.column_value_rb(col),
+                _ => return fix_bin_utf8_cell64(ds.column_value_rb(col), sp.is_blob, BIN_ENC_IDX32, rb_utf8_encindex()),
             },
             PluckCast::Boolean => {
                 if ty == SQLITE_INTEGER {
@@ -15535,7 +15623,7 @@ unsafe fn read_direct_pluck_cell(ds: DirectStmt, col: c_int, sp: &PluckSpec) -> 
         }
     }
     let raw = ds.column_value_rb(col);
-    decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, raw)
+    decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, sp.is_blob, raw)
 }
 
 unsafe extern "C" fn pluck_drain_body_cb(arg: VALUE) -> VALUE {
@@ -15558,7 +15646,7 @@ unsafe extern "C" fn pluck_drain_body_cb(arg: VALUE) -> VALUE {
                             ctx.bounced = true;
                             return QNIL;
                         }
-                        rb_ary_push(ctx.out, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, rarray_aref(raw, 0)));
+                        rb_ary_push(ctx.out, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, sp.is_blob, rarray_aref(raw, 0)));
                     }
                 } else {
                     for ri in 0..n {
@@ -15570,7 +15658,7 @@ unsafe extern "C" fn pluck_drain_body_cb(arg: VALUE) -> VALUE {
                         let rptr = rarray_const_ptr(raw);
                         let row_ary = rb_ary_new_capa(ctx.ncols as c_long);
                         for (i, sp) in specs.iter().enumerate() {
-                            rb_ary_push(row_ary, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, *rptr.add(i)));
+                            rb_ary_push(row_ary, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, sp.is_blob, *rptr.add(i)));
                         }
                         rb_ary_push(ctx.out, row_ary);
                     }
@@ -15617,12 +15705,12 @@ unsafe extern "C" fn pluck_drain_body_cb(arg: VALUE) -> VALUE {
                     db_qc_append_row49(ctx.stmt, &mut cap, cap_rows, raw_ary);
                     if ctx.ncols == 1 {
                         let sp = &specs[0];
-                        rb_ary_push(ctx.out, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, rarray_aref(raw_ary, 0)));
+                        rb_ary_push(ctx.out, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, sp.is_blob, rarray_aref(raw_ary, 0)));
                     } else {
                         let row_ary = rb_ary_new_capa(ctx.ncols as c_long);
                         let rptr = rarray_const_ptr(raw_ary);
                         for (i, sp) in specs.iter().enumerate() {
-                            rb_ary_push(row_ary, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, *rptr.add(i)));
+                            rb_ary_push(row_ary, decode_plucked_cell(sp.target_model, sp.col_sym, sp.needs_decode, sp.cast, sp.is_blob, *rptr.add(i)));
                         }
                         rb_ary_push(ctx.out, row_ary);
                     }
@@ -15666,6 +15754,7 @@ unsafe extern "C" fn pluck_drain_body_cb(arg: VALUE) -> VALUE {
                 sp.col_sym,
                 sp.needs_decode,
                 sp.cast,
+                sp.is_blob,
                 rarray_aref(raw, 0),
             );
             rb_ary_push(ctx.out, v);
@@ -15685,6 +15774,7 @@ unsafe extern "C" fn pluck_drain_body_cb(arg: VALUE) -> VALUE {
                     sp.col_sym,
                     sp.needs_decode,
                     sp.cast,
+                    sp.is_blob,
                     *rptr.add(i),
                 );
                 rb_ary_push(row_ary, v);
@@ -15774,6 +15864,7 @@ unsafe extern "C" fn rubun_rel_pluck(argc: c_int, argv: *const VALUE, self_val: 
                                 col_sym: col,
                                 needs_decode,
                                 cast,
+                                is_blob: sc.binary_cols.contains(cb),
                             });
                             fast_done = true;
                         }
@@ -15817,6 +15908,7 @@ unsafe extern "C" fn rubun_rel_pluck(argc: c_int, argv: *const VALUE, self_val: 
             col_sym: target_col,
             needs_decode,
             cast: sym_to_pluck_cast(col_type),
+            is_blob: col_type == SYM_T_BINARY,
         });
     }
 
@@ -15939,6 +16031,11 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
     let (sel_str, specs_vec, _plan_guard, spec_roots) = if let Some(plan) = cached_plan {
         (plan.sel_str, Vec::new(), Some(plan), QNIL)
     } else {
+        let rel_sc_sql = if !special_const_p(model) && rb_type_p(model, RUBY_T_CLASS) {
+            get_rel_model_schema47(model)
+        } else {
+            None
+        };
         let mut proj_sql = String::with_capacity(ncols_in * 40);
         let mut specs = Vec::with_capacity(ncols_in);
         let spec_roots = rb_ary_new_capa(ncols_in as c_long);
@@ -15962,6 +16059,17 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
                 proj_sql.push_str(std::str::from_utf8(sb).unwrap_or(""));
                 let gcol = rb_funcallv(self_val, ID_SCHEMA_GROUP_COL, 1, &s);
                 let cast = schema_col_to_pluck_sql_cast(model, gcol);
+                let is_blob = if symbol_p(gcol) {
+                    if let Some(sc) = rel_sc_sql.as_deref() {
+                        let gs = rb_sym2str(gcol);
+                        let gb = std::slice::from_raw_parts(rstring_ptr(gs), rstring_len(gs) as usize);
+                        sc.binary_cols.contains(gb)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let needs_decode = if symbol_p(gcol) {
                     model_col_needs_decode(model, s)
                 } else {
@@ -15972,6 +16080,7 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
                     col_sym: s,
                     needs_decode,
                     cast,
+                    is_blob,
                 });
             } else {
                 let p = rb_funcallv(self_val, ID_PLUCK_COL_SQL, 1, &col);
@@ -15988,6 +16097,17 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
                 let col_s = rb_obj_as_string(col);
                 let gcol = rb_funcallv(self_val, ID_SCHEMA_GROUP_COL, 1, &col_s);
                 let cast = schema_col_to_pluck_sql_cast(model, gcol);
+                let is_blob = if symbol_p(gcol) {
+                    if let Some(sc) = rel_sc_sql.as_deref() {
+                        let gs = rb_sym2str(gcol);
+                        let gb = std::slice::from_raw_parts(rstring_ptr(gs), rstring_len(gs) as usize);
+                        sc.binary_cols.contains(gb)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let col_key = if symbol_p(col) { col } else { col_s };
                 rb_ary_push(spec_roots, col_key);
                 let needs_decode = model_col_needs_decode(model, col_key);
@@ -15996,6 +16116,7 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
                     col_sym: col_key,
                     needs_decode,
                     cast,
+                    is_blob,
                 });
             }
         }
@@ -16020,6 +16141,7 @@ unsafe extern "C" fn rubun_rel_pluck_sql(self_val: VALUE, cols_v: VALUE) -> VALU
                             col_sym: ckey,
                             needs_decode: sp.needs_decode,
                             cast: sp.cast,
+                            is_blob: sp.is_blob,
                         });
                     }
                     let arc = Arc::new(PluckSqlPlan61 { sel_str, specs: pinned_specs });
@@ -16798,10 +16920,7 @@ unsafe fn ar_eq_impl42(self_val: VALUE, other: VALUE, orig_um: VALUE) -> VALUE {
     if rb_obj_class(other) != cls {
         return QFALSE;
     }
-    if is_simple_id_model42(cls)
-        && !rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS))
-        && !rtest(rubun_ivar_get_shape_fast(other, IV_UNLOADED_COLS))
-    {
+    if is_simple_id_model42(cls) {
         let id_a = rubun_ivar_get_shape_fast(self_val, IV_ID42);
         let id_b = rubun_ivar_get_shape_fast(other, IV_ID42);
         if fixnum_p(id_a) && fixnum_p(id_b) {
@@ -16809,14 +16928,18 @@ unsafe fn ar_eq_impl42(self_val: VALUE, other: VALUE, orig_um: VALUE) -> VALUE {
             if id_a != zero && id_b != zero {
                 return if id_a == id_b { QTRUE } else { QFALSE };
             }
-            let ka = rtest(rubun_ivar_get_shape_fast(self_val, IV_PERSISTED))
-                || rtest(rubun_ivar_get_shape_fast(self_val, IV_DESTROYED));
-            let kb = rtest(rubun_ivar_get_shape_fast(other, IV_PERSISTED))
-                || rtest(rubun_ivar_get_shape_fast(other, IV_DESTROYED));
-            if !ka || !kb {
-                return QFALSE;
+            if !rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS))
+                && !rtest(rubun_ivar_get_shape_fast(other, IV_UNLOADED_COLS))
+            {
+                let ka = rtest(rubun_ivar_get_shape_fast(self_val, IV_PERSISTED))
+                    || rtest(rubun_ivar_get_shape_fast(self_val, IV_DESTROYED));
+                let kb = rtest(rubun_ivar_get_shape_fast(other, IV_PERSISTED))
+                    || rtest(rubun_ivar_get_shape_fast(other, IV_DESTROYED));
+                if !ka || !kb {
+                    return QFALSE;
+                }
+                return if id_a == id_b { QTRUE } else { QFALSE };
             }
-            return if id_a == id_b { QTRUE } else { QFALSE };
         }
     }
     call_orig_um1(orig_um, self_val, other)
@@ -16832,7 +16955,7 @@ unsafe extern "C" fn rubun_ar_eql42(self_val: VALUE, other: VALUE) -> VALUE {
 
 unsafe extern "C" fn rubun_ar_hash42(self_val: VALUE) -> VALUE {
     let cls = rb_obj_class(self_val);
-    if is_simple_id_model42(cls) && !rtest(rubun_ivar_get_shape_fast(self_val, IV_UNLOADED_COLS)) {
+    if is_simple_id_model42(cls) {
         let id_v = rubun_ivar_get_shape_fast(self_val, IV_ID42);
         if fixnum_p(id_v) && id_v != long2fix(0) {
             let h = (cls as u64)
@@ -22370,6 +22493,7 @@ pub unsafe fn install() {
         SYM_T_DATETIME = id2sym(rb_intern(c"datetime".as_ptr()));
         SYM_T_DATE = id2sym(rb_intern(c"date".as_ptr()));
         SYM_T_DECIMAL = id2sym(rb_intern(c"decimal".as_ptr()));
+        SYM_T_BINARY = id2sym(rb_intern(c"binary".as_ptr()));
 
         ID_FIND_ZONE_BANG = rb_intern(c"find_zone!".as_ptr());
         ID_MINUS = rb_intern(c"-".as_ptr());
@@ -25022,6 +25146,7 @@ struct RelationModelSchema47 {
     time_cols: HashSet<Vec<u8>>,
     date_cols: HashSet<Vec<u8>>,
     decimal_cols: HashSet<Vec<u8>>,
+    binary_cols: HashSet<Vec<u8>>,
     coded_cols: HashSet<Vec<u8>>,
     enum_cols: HashSet<Vec<u8>>,
     uuid_cols: HashSet<Vec<u8>>,
@@ -25077,6 +25202,8 @@ unsafe extern "C" fn rel_schema_types_cb47(k: VALUE, v: VALUE, arg: VALUE) -> c_
         sc.int_cols.entry(kb.to_vec()).or_insert(0);
     } else if v == SYM_T_BOOLEAN {
         sc.bool_cols.insert(kb.to_vec());
+    } else if v == SYM_T_BINARY {
+        sc.binary_cols.insert(kb.to_vec());
     }
     ST_CONTINUE
 }
@@ -25161,6 +25288,7 @@ unsafe fn build_rel_model_schema47(model: VALUE) -> Option<RelationModelSchema47
         time_cols: HashSet::new(),
         date_cols: HashSet::new(),
         decimal_cols: HashSet::new(),
+        binary_cols: HashSet::new(),
         coded_cols: HashSet::new(),
         enum_cols: HashSet::new(),
         uuid_cols: HashSet::new(),
@@ -25493,9 +25621,9 @@ unsafe extern "C" fn rubun_rel_assoc_proxy47(
             }
             return rows;
         }
-        // Wave 49-3 + Wave 63: Direct CollectionProxy allocation for preloaded/loaded Array rows,
-        // preserving lazy `has_many` auto-caching (`@<assoc>_cache`, `@<assoc>_loaded`,
-        // `@__rh_auto_cached_assocs`) when `ActiveRecord::AutoCachedAssocInvalidation` is active!
+        // Wave 49-3 + Wave 80: Direct CollectionProxy allocation for preloaded/loaded Array rows.
+        // Fall back to Ruby when `owner` carries held records (`@__held_<name>`) so Roundhouse's
+        // merge logic runs faithfully, and do NOT auto-cache uncached `has_many` reads across writes.
         if exact_ary_p(rows)
             && owner_id != long2fix(0)
             && !special_const_p(model)
@@ -25504,6 +25632,27 @@ unsafe extern "C" fn rubun_rel_assoc_proxy47(
             && rb_respond_to(model, ID_READ_THROUGH_REL49) != 0
             && !rtest(rb_funcallv(model, ID_READ_THROUGH_REL49, 0, ptr::null()))
         {
+            if !nil_p(owner) && !special_const_p(owner) && symbol_p(assoc_name) {
+                let an_s = rb_sym2str(assoc_name);
+                let an_b = std::slice::from_raw_parts(rstring_ptr(an_s), rstring_len(an_s) as usize);
+                let mut hbuf = [0u8; 160];
+                let held_id = if an_b.len() <= 140 {
+                    hbuf[0..8].copy_from_slice(b"@__held_");
+                    hbuf[8..8 + an_b.len()].copy_from_slice(an_b);
+                    rb_intern2(hbuf.as_ptr() as *const c_char, (8 + an_b.len()) as c_long)
+                } else {
+                    let mut hv = Vec::with_capacity(an_b.len() + 8);
+                    hv.extend_from_slice(b"@__held_");
+                    hv.extend_from_slice(an_b);
+                    rb_intern2(hv.as_ptr() as *const c_char, hv.len() as c_long)
+                };
+                if rtest(rb_ivar_defined(owner, held_id)) {
+                    let held = rb_ivar_get(owner, held_id);
+                    if !nil_p(held) && (!exact_ary_p(held) || rarray_len(held) > 0) {
+                        return call_orig_um_kw(UM_ORIG_REL_ASSOC_PROXY47, self_val, argc, argv);
+                    }
+                }
+            }
             let type_col = if argc >= 8 { *argv.add(7) } else { QNIL };
             let type_val = if argc >= 9 { *argv.add(8) } else { QNIL };
             let unscope_fk = if argc >= 10 { *argv.add(9) } else { QFALSE };
@@ -25518,70 +25667,6 @@ unsafe extern "C" fn rubun_rel_assoc_proxy47(
                 let iv_id = rb_sym2id(cache_ivar);
                 if rtest(rb_ivar_defined(owner, iv_id)) && rb_ivar_get(owner, iv_id) == rows {
                     rb_ivar_set(owner, iv_id, proxy);
-                } else if REL_AUTO_CACHE_ASSOC63 && !nil_p(owner_id) && symbol_p(assoc_name) {
-                    let owner_unsaved = rb_respond_to(owner, ID_NEW_RECORD_P63) != 0
-                        && rtest(rb_funcallv(owner, ID_NEW_RECORD_P63, 0, ptr::null()));
-                    let no_scopes = nil_p(M_DB32)
-                        || rb_respond_to(M_DB32, ID_DB_CURRENT_SCOPES63) == 0
-                        || nil_p(rb_funcallv(M_DB32, ID_DB_CURRENT_SCOPES63, 0, ptr::null()));
-                    if !owner_unsaved && no_scopes {
-                        let an_s = rb_sym2str(assoc_name);
-                        let an_b = std::slice::from_raw_parts(rstring_ptr(an_s), rstring_len(an_s) as usize);
-                        let mut lbuf = [0u8; 160];
-                        let mut hbuf = [0u8; 160];
-                        let (loaded_id, held_id) = if an_b.len() <= 140 {
-                            lbuf[0] = b'@';
-                            lbuf[1..1 + an_b.len()].copy_from_slice(an_b);
-                            lbuf[1 + an_b.len()..1 + an_b.len() + 7].copy_from_slice(b"_loaded");
-                            let lid = rb_intern2(lbuf.as_ptr() as *const c_char, (1 + an_b.len() + 7) as c_long);
-                            hbuf[0..8].copy_from_slice(b"@__held_");
-                            hbuf[8..8 + an_b.len()].copy_from_slice(an_b);
-                            let hid = rb_intern2(hbuf.as_ptr() as *const c_char, (8 + an_b.len()) as c_long);
-                            (lid, hid)
-                        } else {
-                            let mut lv = Vec::with_capacity(an_b.len() + 8);
-                            lv.push(b'@');
-                            lv.extend_from_slice(an_b);
-                            lv.extend_from_slice(b"_loaded");
-                            let lid = rb_intern2(lv.as_ptr() as *const c_char, lv.len() as c_long);
-                            let mut hv = Vec::with_capacity(an_b.len() + 8);
-                            hv.extend_from_slice(b"@__held_");
-                            hv.extend_from_slice(an_b);
-                            let hid = rb_intern2(hv.as_ptr() as *const c_char, hv.len() as c_long);
-                            (lid, hid)
-                        };
-                        let held = if rtest(rb_ivar_defined(owner, held_id)) {
-                            rb_ivar_get(owner, held_id)
-                        } else {
-                            QNIL
-                        };
-                        let held_empty = nil_p(held)
-                            || (exact_ary_p(held) && rarray_len(held) == 0)
-                            || (exact_hash_p(held) && rhash_size(held) == 0)
-                            || (rb_respond_to(held, ID_EMPTY_P63) != 0
-                                && rtest(rb_funcallv(held, ID_EMPTY_P63, 0, ptr::null())));
-                        let already_loaded = rtest(rb_ivar_defined(owner, loaded_id))
-                            && rtest(rb_ivar_get(owner, loaded_id));
-                        if held_empty && !already_loaded {
-                            rb_ivar_set(owner, iv_id, proxy);
-                            rb_ivar_set(owner, loaded_id, QTRUE);
-                            let mut auto = if rtest(rb_ivar_defined(owner, IV_RH_AUTO_CACHED_ASSOCS63)) {
-                                rb_ivar_get(owner, IV_RH_AUTO_CACHED_ASSOCS63)
-                            } else {
-                                QNIL
-                            };
-                            if !rtest(auto) {
-                                auto = rb_hash_new_capa(4);
-                                rb_ivar_set(owner, IV_RH_AUTO_CACHED_ASSOCS63, auto);
-                            }
-                            if exact_hash_p(auto) {
-                                rb_hash_aset(auto, assoc_name, model);
-                            } else {
-                                let av = [assoc_name, model];
-                                rb_funcallv(auto, rubun_id_aset, 2, av.as_ptr());
-                            }
-                        }
-                    }
                 }
             }
             return proxy;
@@ -29264,12 +29349,28 @@ unsafe fn install_wave63_fastpaths() {
         ID_EMPTY_P63 = rb_intern(c"empty?".as_ptr());
         IV_RH_AUTO_CACHED_ASSOCS63 = rb_intern(c"@__rh_auto_cached_assocs".as_ptr());
     }
-    if !nil_p(M_ACTIVE_RECORD32) {
-        if const_ready(M_ACTIVE_RECORD32, rb_intern(c"AutoCachedAssocInvalidation".as_ptr())) {
-            REL_AUTO_CACHE_ASSOC63 = true;
-        }
-    }
     if !nil_p(C_AR_BASE44) {
+        if rb_method_boundp(C_AR_BASE44, rb_intern(c"_rh_set_batch_peers".as_ptr()), 0) != 0 {
+            AR_PEER_WEAKMAP_MODE64 = true;
+            if nil_p(SYM_PEER_MAP64) {
+                SYM_PEER_MAP64 = id2sym(rb_intern(c"__rh_peer_map".as_ptr()));
+                SYM_PEER_PINS80 = id2sym(rb_intern(c"__rh_peer_pins".as_ptr()));
+                SYM_PEER_BATCHES_DV64 = id2sym(rb_intern(c"__rh_peer_batches_dv".as_ptr()));
+                SYM_PEER_BATCHES_SNAP80 = id2sym(rb_intern(c"__rh_peer_batches_snap".as_ptr()));
+                IV_RH_SNAPSHOT_TOK80 = rb_intern(c"@rh_snapshot_tok".as_ptr());
+            }
+            if nil_p(C_WEAK_MAP64) {
+                let id_os = rb_intern(c"ObjectSpace".as_ptr());
+                if const_ready(rb_cObject, id_os) {
+                    let os_m = rb_const_get_at(rb_cObject, id_os);
+                    let id_wm = rb_intern(c"WeakMap".as_ptr());
+                    if const_ready(os_m, id_wm) {
+                        C_WEAK_MAP64 = rb_const_get_at(os_m, id_wm);
+                        rubun_gc_pin(C_WEAK_MAP64);
+                    }
+                }
+            }
+        }
         let prev_bp = AR_BATCH_PEERS_MAX63;
         let id_bp = rb_intern(c"RH_BATCH_PEERS_MAX".as_ptr());
         if const_ready(C_AR_BASE44, id_bp) {
@@ -29837,39 +29938,117 @@ unsafe fn db_write_generation_fast64() -> VALUE {
 }
 
 unsafe extern "C" fn rubun_peer_batch_lookup64(
+    argc: c_int,
+    argv: *const VALUE,
     self_val: VALUE,
-    rec: VALUE,
-    peers: VALUE,
-    assoc: VALUE,
-    key: VALUE,
 ) -> VALUE {
     if !nil_p(C_FIBER50) && !nil_p(RH_PEER_MISS64) {
-        let wgen = db_write_generation_fast64();
-        let batches = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES64);
-        if exact_hash_p(batches) {
-            let bwgen = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES_WGEN64);
-            if bwgen == wgen {
-                let pmap = rb_hash_lookup2(batches, peers, QNIL);
-                if exact_hash_p(pmap) {
-                    let amap = rb_hash_lookup2(pmap, assoc, QNIL);
-                    if exact_hash_p(amap) {
-                        return rb_hash_lookup2(amap, key, RH_PEER_MISS64);
+        if AR_PEER_WEAKMAP_MODE64 {
+            if argc == 3 || argc == 4 {
+                let rec = *argv;
+                let assoc = *argv.add(1);
+                let key = *argv.add(2);
+                if nil_p(SYM_RH_QCACHE66)
+                    || nil_p(rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QCACHE66))
+                {
+                    return RH_PEER_MISS64;
+                }
+                if !nil_p(M_DB32)
+                    && ID_DB_CURRENT_SCOPES63 != 0
+                    && rb_respond_to(M_DB32, ID_DB_CURRENT_SCOPES63) != 0
+                    && !nil_p(rb_funcallv(M_DB32, ID_DB_CURRENT_SCOPES63, 0, ptr::null()))
+                {
+                    return RH_PEER_MISS64;
+                }
+                let pm = if !nil_p(SYM_PEER_MAP64) {
+                    rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_MAP64)
+                } else {
+                    QNIL
+                };
+                if nil_p(pm) {
+                    return RH_PEER_MISS64;
+                }
+                let peers = if exact_hash_p(pm) {
+                    rb_hash_lookup2(pm, rec, QNIL)
+                } else {
+                    rb_funcallv(pm, ID_AREF47, 1, &rec)
+                };
+                if nil_p(peers) {
+                    return RH_PEER_MISS64;
+                }
+                let snap_tok = if !nil_p(M_DB32) && IV_RH_SNAPSHOT66 != 0 && IV_RH_SNAPSHOT_TOK80 != 0 {
+                    let conn = db_current_dbh_fast68(M_DB32);
+                    if !special_const_p(conn) && rb_attr_get(conn, IV_RH_SNAPSHOT66) == SYM_OPEN66 {
+                        rb_attr_get(conn, IV_RH_SNAPSHOT_TOK80)
+                    } else {
+                        QNIL
+                    }
+                } else {
+                    QNIL
+                };
+                let batches = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES64);
+                if !nil_p(batches) && !nil_p(snap_tok) {
+                    let wgen = db_write_generation_fast64();
+                    let bwgen = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES_WGEN64);
+                    let bsnap = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES_SNAP80);
+                    if bwgen == wgen && bsnap == snap_tok {
+                        let pmap = if exact_hash_p(batches) {
+                            rb_hash_lookup2(batches, peers, QNIL)
+                        } else {
+                            rb_funcallv(batches, ID_AREF47, 1, &peers)
+                        };
+                        if exact_hash_p(pmap) {
+                            let amap = rb_hash_lookup2(pmap, assoc, QNIL);
+                            if exact_hash_p(amap) {
+                                return rb_hash_lookup2(amap, key, RH_PEER_MISS64);
+                            }
+                        }
+                    }
+                }
+                if !exact_ary_p(peers) {
+                    if special_const_p(peers) || !rb_type_p(peers, RUBY_T_ARRAY) {
+                        return RH_PEER_MISS64;
+                    }
+                } else {
+                    let n = rarray_len(peers) as usize;
+                    if n < 2 || n > AR_BATCH_PEERS_MAX63 {
+                        return RH_PEER_MISS64;
                     }
                 }
             }
+            return call_orig_um_kw(UM_ORIG_PEER_BATCH_LOOKUP64, self_val, argc, argv);
         }
-        if !exact_ary_p(peers) {
-            if special_const_p(peers) || !rb_type_p(peers, RUBY_T_ARRAY) {
-                return RH_PEER_MISS64;
+        if argc == 4 {
+            let peers = *argv.add(1);
+            let assoc = *argv.add(2);
+            let key = *argv.add(3);
+            let wgen = db_write_generation_fast64();
+            let batches = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES64);
+            if exact_hash_p(batches) {
+                let bwgen = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_PEER_BATCHES_WGEN64);
+                if bwgen == wgen {
+                    let pmap = rb_hash_lookup2(batches, peers, QNIL);
+                    if exact_hash_p(pmap) {
+                        let amap = rb_hash_lookup2(pmap, assoc, QNIL);
+                        if exact_hash_p(amap) {
+                            return rb_hash_lookup2(amap, key, RH_PEER_MISS64);
+                        }
+                    }
+                }
             }
-        } else {
-            let n = rarray_len(peers) as usize;
-            if n < 2 || n > AR_BATCH_PEERS_MAX63 {
-                return RH_PEER_MISS64;
+            if !exact_ary_p(peers) {
+                if special_const_p(peers) || !rb_type_p(peers, RUBY_T_ARRAY) {
+                    return RH_PEER_MISS64;
+                }
+            } else {
+                let n = rarray_len(peers) as usize;
+                if n < 2 || n > AR_BATCH_PEERS_MAX63 {
+                    return RH_PEER_MISS64;
+                }
             }
         }
     }
-    call_orig_um4(UM_ORIG_PEER_BATCH_LOOKUP64, self_val, rec, peers, assoc, key)
+    call_orig_um_kw(UM_ORIG_PEER_BATCH_LOOKUP64, self_val, argc, argv)
 }
 
 unsafe extern "C" fn rubun_db_dup_row_strings64(self_val: VALUE, row: VALUE) -> VALUE {
@@ -29980,12 +30159,12 @@ unsafe fn cruby_decode_pos_cell64(
                 val
             }
         }
-        3 => decode_plucked_cell(model, col, false, PluckCast::Date, val),
+        3 => decode_plucked_cell(model, col, false, PluckCast::Date, false, val),
         4 => {
             if !nil_p(C_BIGDECIMAL64) && !special_const_p(val) && rb_obj_is_kind_of(val, C_BIGDECIMAL64) == QTRUE {
                 val
             } else if !nil_p(C_BIGDECIMAL64) {
-                decode_plucked_cell(model, col, false, PluckCast::Decimal, val)
+                decode_plucked_cell(model, col, false, PluckCast::Decimal, false, val)
             } else {
                 val
             }
@@ -30491,7 +30670,7 @@ unsafe fn install_wave64_fastpaths() {
                 false,
                 b"_rh_peer_batch_lookup\0",
                 rubun_peer_batch_lookup64 as *const c_void,
-                4,
+                -1,
                 ptr::addr_of_mut!(UM_ORIG_PEER_BATCH_LOOKUP64),
             );
         }
@@ -31026,6 +31205,12 @@ unsafe extern "C" fn rubun_db_own_qcache66(self_val: VALUE) -> VALUE {
             }
             if exact_hash_p(qcache) {
                 return qcache;
+            }
+            if exact_ary_p(qcache) && rarray_len(qcache) >= 1 {
+                let inner = rarray_aref(qcache, 0);
+                if exact_hash_p(inner) {
+                    return inner;
+                }
             }
         }
     }
@@ -35483,6 +35668,11 @@ unsafe extern "C" fn rubun_gzip_note_tok79(self_val: VALUE, tok: VALUE) -> VALUE
 
 unsafe extern "C" fn rubun_db_qc_end79(self_val: VALUE) -> VALUE {
     if self_val == M_DB78 && !nil_p(C_FIBER79) {
+        if !nil_p(SYM_RH_QC_XREQ_CONN64)
+            && !nil_p(rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_XREQ_CONN64))
+        {
+            return call_orig_um0(UM_ORIG_DB_QC_END79, self_val);
+        }
         let reg = rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_PARTIALS78);
         let no_partials = if nil_p(reg) {
             true
@@ -35499,6 +35689,14 @@ unsafe extern "C" fn rubun_db_qc_end79(self_val: VALUE) -> VALUE {
         if no_partials {
             let av = [SYM_RH_QCACHE79, QNIL];
             let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av.as_ptr());
+            if !nil_p(SYM_PEER_BATCHES64) {
+                let av2 = [SYM_PEER_BATCHES64, QNIL];
+                let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av2.as_ptr());
+            }
+            if !nil_p(SYM_PEER_PINS80) {
+                let av3 = [SYM_PEER_PINS80, QNIL];
+                let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av3.as_ptr());
+            }
             return QNIL;
         }
     }

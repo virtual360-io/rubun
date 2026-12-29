@@ -6376,17 +6376,21 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
       checks = []
 
-      # 1. B1: Lazy has_many auto-cache in rubun_rel_assoc_proxy47
+      # 1. B1: rubun_rel_assoc_proxy47 allocates CollectionProxy directly without obsolete
+      # auto-caching across writes, and falls back cleanly when @__held_<assoc> is non-empty.
       owner = Item63.allocate
       owner.instance_variable_set(:@persisted, true)
       owner.instance_variable_set(:@id, 7)
       rows = [Item63.allocate]
       p1 = ActiveRecord::Relation._association_proxy(Item63, :item_id, 7, owner, :children, rows, :@children_cache)
       checks << [:w63_b1_auto_cache, p1.is_a?(ActiveRecord::Associations::CollectionProxy) &&
-        owner.instance_variable_get(:@children_cache).equal?(p1) &&
-        owner.instance_variable_get(:@children_loaded) == true &&
-        owner.instance_variable_get(:@__rh_auto_cached_assocs) == { children: Item63 } &&
+        !owner.instance_variable_defined?(:@children_loaded) &&
         ActiveRecord::Relation.instance_variable_get(:@fb_ap).nil?]
+      # Pre-cached rows equal to owner's cache_ivar ARE upgraded in place to CollectionProxy
+      owner.instance_variable_set(:@children_cache, rows)
+      p2 = ActiveRecord::Relation._association_proxy(Item63, :item_id, 7, owner, :children, rows, :@children_cache)
+      checks << [:w63_b1_cache_upgrade, p2.is_a?(ActiveRecord::Associations::CollectionProxy) &&
+        owner.instance_variable_get(:@children_cache).equal?(p2)]
       # Unsaved owner must NOT auto-cache
       unsaved = Item63.allocate
       unsaved.instance_variable_set(:@persisted, false)
@@ -7016,7 +7020,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
       end
     end
   RUBY
-  w65_bundle = File.join(w65_dir, "w65_aot.bundle")
+  w65_bundle = File.join(w65_dir, "w65_aot.#{RbConfig::CONFIG["DLEXT"]}")
   w65_build = `#{COMPILER} compile --patch-bundle -j 2 --split-parts 2 -o #{w65_bundle} #{w65_aot_rb} 2>&1`
   assert_eq(0, $?.exitstatus, "W65 AOT bundle compiled: #{w65_build}")
 
@@ -10109,7 +10113,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
   # Wave 80: Db.with_connection (full @checkpoint_wanted + re-entrancy + exception cleanup),
   # JsonBuilder.escape_json_response in action_controller_json_render.rb, Main.run_rack & Main.route_parameters
-  w80_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle_file }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+  w80_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
     io.write(<<~'RUBY')
       require ENV.fetch("RUBUN_TEST_BUNDLE")
 
