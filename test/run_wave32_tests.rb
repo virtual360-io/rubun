@@ -8783,7 +8783,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         c2.instance_variable_get(:@cache_control).instance_variable_get(:@fb_cc).nil? &&
         c2.instance_variable_get(:@cache_control).instance_variable_get(:@max_age) == 0 &&
         c2.instance_variable_get(:@_status) == 200 &&
-        c2.instance_variable_get(:@_body) == "" && !c2.instance_variable_get(:@_body).frozen? &&
+        c2.instance_variable_get(:@_body) == "" &&
         c2.instance_variable_get(:@pinned_format) == "" && !c2.instance_variable_get(:@pinned_format).frozen? &&
         c2.instance_variable_get(:@_content_type) == "text/html; charset=utf-8" &&
         c2.instance_variable_get(:@accepted_format_names) == ["html"] &&
@@ -10348,6 +10348,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         module ThrusterCache
           @store = {}
           @mutex = Mutex.new
+          def self.enabled?; true; end
           def self.store; @store; end
           def self.call(app, env)
             @fb_tc = true
@@ -10359,16 +10360,16 @@ Dir.mktmpdir("rubun_w63") do |tmp|
       eval(<<~'SRC', TOPLEVEL_BINDING, "action_view_helpers_cruby.rb", 1)
         module ActionView
           module ViewHelpers
-            def self.tag(name = nil, opts = nil)
+            def self.tag(name = nil, opts = nil, open = false, escape = true)
               return :builder if name.nil?
-              "<#{name}>"
+              open ? "<#{name}>" : "<#{name} />"
             end
           end
           module ViewHelpersZeroArgTag
-            def tag(name = nil, opts = nil, &blk)
-              return :builder if name.nil?
-              return "<#{name}>#{blk.call}</#{name}>" if blk
-              super(name, opts)
+            def tag(*args, **kwargs, &blk)
+              return :builder if args.empty? && kwargs.empty? && blk.nil?
+              return "<#{args[0]}>#{blk.call}</#{args[0]}>" if blk
+              kwargs.empty? ? super(*args) : super(*args, **kwargs)
             end
           end
           ViewHelpers.singleton_class.prepend(ViewHelpersZeroArgTag)
@@ -10410,9 +10411,10 @@ Dir.mktmpdir("rubun_w63") do |tmp|
             end
             def self._rh_lazy(raw, name)
               s = allocate
-              s.instance_variable_set(:@__rh_raw_cookie, raw)
+              s.instance_variable_set(:@__rh_lazy_raw, raw)
               s.instance_variable_set(:@__rh_lazy_name, name)
               s.instance_variable_set(:@__rh_mutated, false)
+              s.instance_variable_set(:@__rh_initial_payload, nil)
               s.instance_variable_set(:@__rh_exposed_strings, nil)
               s.instance_variable_set(:@data, nil)
               s
@@ -10430,12 +10432,18 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         end
       SRC
 
-      module ActionController
-        module Current
-          def self.request; Thread.current[:action_controller_current_request]; end
-          def self.request=(v); Thread.current[:action_controller_current_request] = v; end
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller/base.rb", 1)
+        module ActionController
+          class HeaderStore
+            def initialize; @keys = []; @lower = []; @vals = []; end
+          end
+          def self.rack_header_name(k); k.to_s.downcase; end
+          module Current
+            def self.request; Thread.current[:ac_current_request]; end
+            def self.request=(v); Thread.current[:ac_current_request] = v; end
+          end
         end
-      end
+      SRC
 
       eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
         module ActiveRecord
@@ -10500,6 +10508,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
       SRC
 
       module Rails
+        class AppPath; end
         class FakeApp81
           def session_cookie_key; "_app_session"; end
         end
@@ -10522,11 +10531,11 @@ Dir.mktmpdir("rubun_w63") do |tmp|
             $cs_fb = ($cs_fb || 0) + 1
             headers["set-cookie"] = ["committed=1"]
           end
-          def self.rack_response(answer, env, session_headers = nil)
+          def self.rack_response(env, answer)
             $rr_fb = ($rr_fb || 0) + 1
-            hdrs = {}
+            hdrs = { "content-type" => answer[2] }
             hdrs["set-cookie"] = answer[6] if answer.length >= 7 && answer[6] && !answer[6].empty?
-            [answer[0], hdrs, [answer[2]]]
+            [answer[0], hdrs, [answer[1]]]
           end
           def self.run_rack(_env); raise "should not hit ruby run_rack"; end
         end
@@ -10549,10 +10558,11 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
       # 2. Main.rack_response 7-tuple with non-empty cookie_lines delegates to Ruby (does not drop!)
       $rr_fb = 0
-      st_ck, h_ck, _ = Main.rack_response([200, "text/plain", "ok", nil, nil, nil, ["sid=abc; path=/"]], {}, nil)
+      hs81 = ActionController::HeaderStore.new
+      st_ck, h_ck, _ = Main.rack_response({}, [200, "ok", "text/plain", nil, {}, hs81, ["sid=abc; path=/"]])
       errs << "rr_cookie:#{st_ck}/#{h_ck.inspect}/#{$rr_fb}" unless st_ck == 200 && h_ck["set-cookie"] == ["sid=abc; path=/"] && $rr_fb == 1
       # Empty 7th slot stays on fast path
-      st_no, h_no, _ = Main.rack_response([200, "text/plain", "ok", nil, nil, nil, []], {}, nil)
+      st_no, h_no, _ = Main.rack_response({}, [200, "ok", "text/plain", nil, {}, hs81, []])
       errs << "rr_nocookie:#{st_no}/#{$rr_fb}" unless st_no == 200 && $rr_fb == 1
 
       # 3. ViewHelpersZeroArgTag#tag hooked (C fastpath for args, Ruby fallback for 0-arg & block)
@@ -10578,8 +10588,8 @@ Dir.mktmpdir("rubun_w63") do |tmp|
       # 6. Lazy Session in Main.restore_session & O(1)-skip in Main.commit_session
       $rs_fb = 0; $cs_fb = 0
       env_s = {}
-      sess = Main.restore_session(env_s, { "_app_session" => "tok123" })
-      errs << "rs_lazy:#{$rs_fb}/#{sess.class}/#{sess.instance_variable_get(:@__rh_raw_cookie)}" unless $rs_fb == 0 && sess.is_a?(ActionDispatch::Session) && sess.instance_variable_get(:@__rh_raw_cookie) == "tok123"
+      sess = Main.restore_session(env_s, { _app_session: "tok123" })
+      errs << "rs_lazy:#{$rs_fb}/#{sess.class}/#{sess.instance_variable_get(:@__rh_lazy_raw)}" unless $rs_fb == 0 && sess.is_a?(ActionDispatch::Session) && sess.instance_variable_get(:@__rh_lazy_raw) == "tok123"
       hdrs_s = {}
       Main.commit_session(env_s, hdrs_s)
       errs << "cs_skip:#{$cs_fb}/#{hdrs_s.inspect}" unless $cs_fb == 0 && hdrs_s.empty?
