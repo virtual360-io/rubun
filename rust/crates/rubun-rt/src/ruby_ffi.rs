@@ -123,6 +123,17 @@ extern "C" {
     pub fn rubun_shim_set_new_capa(capa: size_t) -> VALUE;
     pub fn rubun_shim_set_add(set: VALUE, elem: VALUE) -> c_int;
     pub fn rubun_shim_set_size(set: VALUE) -> size_t;
+    pub fn rubun_shim_io_fd(io: VALUE) -> c_int;
+    pub fn rubun_shim_stat_file_full(
+        path: *const c_char,
+        sec: *mut i64,
+        nsec: *mut i64,
+        dev: *mut u64,
+        ino: *mut u64,
+        size: *mut i64,
+        is_reg: *mut c_int,
+        readable: *mut c_int,
+    ) -> c_int;
 }
 
 /* ── Zero-Overhead Inline Layout Helpers (using exact <ruby.h> probed offsets) ── */

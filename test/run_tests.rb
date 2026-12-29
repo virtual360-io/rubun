@@ -1721,7 +1721,7 @@ Dir.mktmpdir("rubun_test_") do |dir|
     File.write(fc, "module IncC\n  def self.greet(n); \"hi:\#{n}\"; end\nend\n")
     File.write(fd, "module IncD\n  def self.tag(v); \"tag:\#{v}\"; end\nend\n")
     files = [fa, fb, fc, fd].map { |p| File.realpath(p) }
-    pb_inc = File.join(inc_dir, "inc_pb.bundle")
+    pb_inc = File.join(inc_dir, "inc_pb.#{RbConfig::CONFIG['DLEXT']}")
 
     parse_cache = lambda do |out|
       m = out.match(/cache: hits=(\d+)\/(\d+) misses=(\d+)/)

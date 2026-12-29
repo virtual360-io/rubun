@@ -36,7 +36,7 @@ use crate::ruby_ffi::*;
 use libc::{c_char, c_long, c_void};
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 const FORMAT_EXTENSIONS: &[&str] = &[
     "html", "text", "js", "css", "ics", "csv", "vcf", "vtt", "png", "jpeg", "jpg", "gif", "bmp",
@@ -121,7 +121,11 @@ struct SegSeq {
 #[derive(Clone)]
 enum SegPat {
     Seq(SegSeq),
-    Alt(Vec<SegSeq>),
+    Alt {
+        alts: Vec<SegSeq>,
+        by_exact_len: Vec<Vec<usize>>,
+        var_len: Vec<usize>,
+    },
 }
 
 impl SegPat {
@@ -140,7 +144,32 @@ impl SegPat {
                 alts.push(parse_seg_seq(alt_str)?);
                 i = end;
             }
-            Some(SegPat::Alt(alts))
+            let mut max_exact = 0usize;
+            for s in &alts {
+                if s.max_chars == Some(s.min_chars) && s.min_chars <= 128 {
+                    if s.min_chars > max_exact {
+                        max_exact = s.min_chars;
+                    }
+                }
+            }
+            let mut by_exact_len: Vec<Vec<usize>> = if max_exact > 0 {
+                vec![Vec::new(); max_exact + 1]
+            } else {
+                Vec::new()
+            };
+            let mut var_len = Vec::new();
+            for (idx, s) in alts.iter().enumerate() {
+                if s.max_chars == Some(s.min_chars) && s.min_chars <= 128 && !by_exact_len.is_empty() {
+                    by_exact_len[s.min_chars].push(idx);
+                } else {
+                    var_len.push(idx);
+                }
+            }
+            Some(SegPat::Alt {
+                alts,
+                by_exact_len,
+                var_len,
+            })
         } else {
             Some(SegPat::Seq(parse_seg_seq(raw)?))
         }
@@ -149,10 +178,22 @@ impl SegPat {
     fn matches(&self, value: &str) -> bool {
         match self {
             SegPat::Seq(s) => s.matches(value),
-            SegPat::Alt(alts) => {
+            SegPat::Alt {
+                alts,
+                by_exact_len,
+                var_len,
+            } => {
                 let is_ascii = value.is_ascii();
                 let vlen = if is_ascii { value.len() } else { value.chars().count() };
-                for s in alts {
+                if vlen < by_exact_len.len() {
+                    for &idx in &by_exact_len[vlen] {
+                        if alts[idx].matches_with_len(value, is_ascii) {
+                            return true;
+                        }
+                    }
+                }
+                for &idx in var_len {
+                    let s = &alts[idx];
                     if vlen < s.min_chars {
                         continue;
                     }
@@ -515,19 +556,19 @@ enum PatternPart {
         name: String,
         name_val: VALUE,
         int_only: bool,
-        seg_pat: Option<SegPat>,
+        seg_pat: Option<Arc<SegPat>>,
     },
     PrefixedParam {
         prefix: String,
         name: String,
         name_val: VALUE,
         int_only: bool,
-        seg_pat: Option<SegPat>,
+        seg_pat: Option<Arc<SegPat>>,
     },
     Glob {
         name: String,
         name_val: VALUE,
-        seg_pat: Option<SegPat>,
+        seg_pat: Option<Arc<SegPat>>,
     },
 }
 
@@ -545,8 +586,8 @@ struct CompiledRoute {
     req_format: VALUE,
     guard: i64,
     defaults: i64,
-    format_pat: Option<SegPat>,
-    format_suffix_pat: Option<SegPat>,
+    format_pat: Option<Arc<SegPat>>,
+    format_suffix_pat: Option<Arc<SegPat>>,
     format_held_param_tail: bool,
     tail_accepts_dot: bool,
     is_pure_static: bool,
@@ -558,7 +599,7 @@ struct CompiledRouteTable {
     const_epoch: u64,
     routes: Vec<CompiledRoute>,
     // Exact static lookup for `start == 0` with no dot in path (verified declaration-order safe!)
-    static_exact: HashMap<(u8, String), usize>,
+    static_exact: HashMap<u8, HashMap<String, usize>>,
     // Bucket by lead literal segment (sorted ascending index)
     by_lead: HashMap<String, Vec<usize>>,
     // Wildcard-lead routes (sorted ascending index)
@@ -792,6 +833,19 @@ static mut IV_MR_GUARD: ID = 0;
 static mut IV_MR_DEFAULTS: ID = 0;
 
 static ROUTE_TABLES: RwLock<Vec<CompiledRouteTable>> = RwLock::new(Vec::new());
+static FAILED_ROUTE_TABLES: RwLock<Vec<(VALUE, usize, u64)>> = RwLock::new(Vec::new());
+
+fn parse_seg_pat_cached(
+    cache: &mut HashMap<String, Arc<SegPat>>,
+    raw_p: &str,
+) -> Option<Arc<SegPat>> {
+    if let Some(arc) = cache.get(raw_p) {
+        return Some(Arc::clone(arc));
+    }
+    let parsed = Arc::new(SegPat::parse(raw_p)?);
+    cache.insert(raw_p.to_string(), Arc::clone(&parsed));
+    Some(parsed)
+}
 
 unsafe fn ruby_str_to_string(v: VALUE) -> Option<String> {
     if !exact_str_p(v) {
@@ -807,6 +861,7 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
     let mut routes = Vec::with_capacity(n);
     let mut by_lead: HashMap<String, Vec<usize>> = HashMap::new();
     let mut wildcard_lead: Vec<usize> = Vec::new();
+    let mut pat_cache: HashMap<String, Arc<SegPat>> = HashMap::new();
 
     for idx in 0..n {
         let r = *ptr.add(idx);
@@ -864,7 +919,7 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
                 ));
                 rubun_gc_pin(name_val);
                 let seg_pat = match sc_map.get(&p_str) {
-                    Some(raw_p) => Some(SegPat::parse(raw_p)?),
+                    Some(raw_p) => Some(parse_seg_pat_cached(&mut pat_cache, raw_p)?),
                     None => None,
                 };
                 parts.push(PatternPart::Glob {
@@ -882,7 +937,7 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
                 ));
                 rubun_gc_pin(name_val);
                 let seg_pat = match sc_map.get(&name) {
-                    Some(raw_p) => Some(SegPat::parse(raw_p)?),
+                    Some(raw_p) => Some(parse_seg_pat_cached(&mut pat_cache, raw_p)?),
                     None => None,
                 };
                 parts.push(PatternPart::Param {
@@ -902,7 +957,7 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
                 ));
                 rubun_gc_pin(name_val);
                 let seg_pat = match sc_map.get(&name) {
-                    Some(raw_p) => Some(SegPat::parse(raw_p)?),
+                    Some(raw_p) => Some(parse_seg_pat_cached(&mut pat_cache, raw_p)?),
                     None => None,
                 };
                 parts.push(PatternPart::PrefixedParam {
@@ -919,11 +974,11 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
 
         let fmt_raw = sc_map.get("format");
         let format_pat = match fmt_raw {
-            Some(r) => Some(SegPat::parse(r)?),
+            Some(r) => Some(parse_seg_pat_cached(&mut pat_cache, r)?),
             None => None,
         };
         let format_suffix_pat = match sc_map.get("format_suffix") {
-            Some(r) => Some(SegPat::parse(r)?),
+            Some(r) => Some(parse_seg_pat_cached(&mut pat_cache, r)?),
             None => None,
         };
         let format_held_param_tail = if tail_str.starts_with(':') {
@@ -979,7 +1034,7 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
     }
 
     // Build exact O(1) static map ONLY for static routes where no earlier route matches that (verb, path)
-    let mut static_exact: HashMap<(u8, String), usize> = HashMap::new();
+    let mut static_exact: HashMap<u8, HashMap<String, usize>> = HashMap::new();
     for idx in 0..routes.len() {
         let rt = &routes[idx];
         if !rt.is_pure_static || rt.verb == VerbKind::Any || rt.verb == VerbKind::Other {
@@ -1004,7 +1059,9 @@ unsafe fn compile_route_table(table: VALUE) -> Option<CompiledRouteTable> {
         }
         if !shadowed {
             static_exact
-                .entry((rt.verb.tag(), rt.pattern.clone()))
+                .entry(rt.verb.tag())
+                .or_default()
+                .entry(rt.pattern.clone())
                 .or_insert(idx);
         }
     }
@@ -1128,10 +1185,12 @@ impl CompiledRouteTable {
         path: &str,
         start: usize,
     ) -> Result<Option<(usize, Vec<(VALUE, String)>)>, ()> {
-        // Ultra-fast O(1) path for start == 0, common verb, no '.' in path
+        // Ultra-fast O(1) path for start == 0, common verb, no '.' in path (zero heap allocs!)
         if start == 0 && req_verb != VerbKind::Other && req_verb != VerbKind::Head && !path.contains('.') {
-            if let Some(&idx) = self.static_exact.get(&(req_verb.tag(), path.to_string())) {
-                return Ok(Some((idx, Vec::new())));
+            if let Some(m) = self.static_exact.get(&req_verb.tag()) {
+                if let Some(&idx) = m.get(path) {
+                    return Ok(Some((idx, Vec::new())));
+                }
             }
         }
         // Check `(.:format)` extension (exact port of router.rb:172-196)
@@ -1191,6 +1250,135 @@ unsafe extern "C" fn rubun_router_decode_capture(_self_val: VALUE, val: VALUE) -
     rb_call_super(1, &val)
 }
 
+#[inline]
+unsafe fn router_match_from_fallback(
+    self_val: VALUE,
+    method_v: VALUE,
+    path_v: VALUE,
+    table_v: VALUE,
+    start_v: VALUE,
+) -> VALUE {
+    let av = [method_v, path_v, table_v, start_v];
+    rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr())
+}
+
+/// Core fast-router match helper shared by `ActionDispatch::Router.match_from` and
+/// Wave 68's `RouterDecodeCopy#match_from` fallback (for routes with segment regex
+/// constraints such as length-bucketed alternations).
+/// When `cached_only` is true, only consults tables already compiled in `ROUTE_TABLES`.
+pub(crate) unsafe fn try_match_from_fast83(
+    method_v: VALUE,
+    path_v: VALUE,
+    table_v: VALUE,
+    start_v: VALUE,
+    cached_only: bool,
+) -> Option<VALUE> {
+    if nil_p(C_MATCH_RESULT) || nil_p(C_ROUTE) {
+        return None;
+    }
+    if !(exact_str_p(method_v) && exact_str_p(path_v) && exact_ary_p(table_v) && fixnum_p(start_v)) {
+        return None;
+    }
+    let start_i = fix2long(start_v);
+    if start_i < 0 {
+        return None;
+    }
+    let mbytes = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
+    let pbytes = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
+    let path_str = std::str::from_utf8(pbytes).ok()?;
+
+    let mut mbuf = [0u8; 16];
+    let req_verb_owned: String;
+    let req_verb: VerbKind;
+    let req_verb_str: &str = if mbytes.len() <= 16 && mbytes.is_ascii() {
+        for (i, &c) in mbytes.iter().enumerate() {
+            mbuf[i] = c.to_ascii_uppercase();
+        }
+        req_verb = VerbKind::from_bytes(&mbuf[..mbytes.len()]);
+        std::str::from_utf8_unchecked(&mbuf[..mbytes.len()])
+    } else if let Ok(ms) = std::str::from_utf8(mbytes) {
+        req_verb_owned = ms.to_ascii_uppercase();
+        req_verb = VerbKind::from_bytes(req_verb_owned.as_bytes());
+        req_verb_owned.as_str()
+    } else {
+        return None;
+    };
+
+    let tlen = rarray_len(table_v) as usize;
+    let ep = rubun_const_epoch;
+    let mut tables_read = ROUTE_TABLES.read().unwrap();
+    let mut pos = tables_read
+        .iter()
+        .position(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep);
+    if pos.is_none() {
+        if cached_only {
+            return None;
+        }
+        drop(tables_read);
+        {
+            let failed = FAILED_ROUTE_TABLES.read().unwrap();
+            if failed.iter().any(|&(tv, tl, te)| tv == table_v && tl == tlen && te == ep) {
+                return None;
+            }
+        }
+        if let Some(compiled) = compile_route_table(table_v) {
+            {
+                let mut w = ROUTE_TABLES.write().unwrap();
+                if !w.iter().any(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep) {
+                    if w.len() >= 16 {
+                        w.remove(0);
+                    }
+                    w.push(compiled);
+                }
+            }
+            tables_read = ROUTE_TABLES.read().unwrap();
+            pos = tables_read
+                .iter()
+                .position(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep);
+        } else {
+            let mut fw = FAILED_ROUTE_TABLES.write().unwrap();
+            if fw.len() >= 16 {
+                fw.remove(0);
+            }
+            fw.push((table_v, tlen, ep));
+            return None;
+        }
+    }
+    let tidx = pos?;
+    let match_res = tables_read[tidx].match_from(req_verb, req_verb_str, path_str, start_i as usize);
+    match match_res {
+        Ok(Some((ridx, captures))) => {
+            let rt = &tables_read[tidx].routes[ridx];
+            let ctrl = rt.controller;
+            let act = rt.action;
+            let rfmt = rt.req_format;
+            let idx_i = rt.index;
+            let guard = rt.guard;
+            let defaults = rt.defaults;
+            drop(tables_read);
+            let params = rb_hash_new_capa(captures.len() as c_long);
+            for (k, v) in &captures {
+                let vstr = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
+                rb_hash_aset(params, *k, vstr);
+            }
+            let mr = rb_obj_alloc(C_MATCH_RESULT);
+            rb_ivar_set(mr, IV_MR_CONTROLLER, ctrl);
+            rb_ivar_set(mr, IV_MR_ACTION, act);
+            rb_ivar_set(mr, IV_MR_PATH_PARAMS, params);
+            rb_ivar_set(mr, IV_MR_REQ_FORMAT, rfmt);
+            rb_ivar_set(mr, IV_MR_INDEX, long2fix(idx_i as i64));
+            rb_ivar_set(mr, IV_MR_GUARD, long2fix(guard));
+            rb_ivar_set(mr, IV_MR_DEFAULTS, long2fix(defaults));
+            Some(mr)
+        }
+        Ok(None) => Some(QNIL),
+        Err(()) => {
+            drop(tables_read);
+            rb_raise(rb_eArgError, c"Invalid encoding for path parameter".as_ptr());
+        }
+    }
+}
+
 unsafe extern "C" fn rubun_router_match_from(
     self_val: VALUE,
     method_v: VALUE,
@@ -1198,103 +1386,10 @@ unsafe extern "C" fn rubun_router_match_from(
     table_v: VALUE,
     start_v: VALUE,
 ) -> VALUE {
-    if exact_str_p(method_v) && exact_str_p(path_v) && exact_ary_p(table_v) && fixnum_p(start_v) {
-        let start_i = fix2long(start_v);
-        if start_i >= 0 {
-            let mbytes = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
-            let pbytes = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
-            if let Ok(path_str) = std::str::from_utf8(pbytes) {
-                let mut mbuf = [0u8; 16];
-                let req_verb_owned: String;
-                let req_verb: VerbKind;
-                let req_verb_str: &str = if mbytes.len() <= 16 && mbytes.is_ascii() {
-                    for (i, &c) in mbytes.iter().enumerate() {
-                        mbuf[i] = c.to_ascii_uppercase();
-                    }
-                    req_verb = VerbKind::from_bytes(&mbuf[..mbytes.len()]);
-                    std::str::from_utf8_unchecked(&mbuf[..mbytes.len()])
-                } else if let Ok(ms) = std::str::from_utf8(mbytes) {
-                    req_verb_owned = ms.to_ascii_uppercase();
-                    req_verb = VerbKind::from_bytes(req_verb_owned.as_bytes());
-                    req_verb_owned.as_str()
-                } else {
-                    let av = [method_v, path_v, table_v, start_v];
-                    return rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr());
-                };
-
-                let tlen = rarray_len(table_v) as usize;
-                let ep = rubun_const_epoch;
-                let mut tables_read = ROUTE_TABLES.read().unwrap();
-                let mut pos = tables_read
-                    .iter()
-                    .position(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep);
-                if pos.is_none() {
-                    // Release read lock while calling Ruby getters to compile the table
-                    drop(tables_read);
-                    if let Some(compiled) = compile_route_table(table_v) {
-                        {
-                            let mut w = ROUTE_TABLES.write().unwrap();
-                            if !w.iter().any(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep) {
-                                if w.len() >= 16 {
-                                    w.remove(0);
-                                }
-                                w.push(compiled);
-                            }
-                        }
-                        tables_read = ROUTE_TABLES.read().unwrap();
-                        pos = tables_read
-                            .iter()
-                            .position(|t| t.table_val == table_v && t.table_len == tlen && t.const_epoch == ep);
-                    } else {
-                        let av = [method_v, path_v, table_v, start_v];
-                        return rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr());
-                    }
-                }
-                let Some(tidx) = pos else {
-                    drop(tables_read);
-                    let av = [method_v, path_v, table_v, start_v];
-                    return rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr());
-                };
-                let match_res = tables_read[tidx].match_from(req_verb, req_verb_str, path_str, start_i as usize);
-                match match_res {
-                    Ok(Some((ridx, captures))) => {
-                        // Copy needed scalar fields before releasing read lock and calling Ruby allocators
-                        let rt = &tables_read[tidx].routes[ridx];
-                        let ctrl = rt.controller;
-                        let act = rt.action;
-                        let rfmt = rt.req_format;
-                        let idx_i = rt.index;
-                        let guard = rt.guard;
-                        let defaults = rt.defaults;
-                        drop(tables_read);
-                        let params = rb_hash_new_capa(captures.len() as c_long);
-                        for (k, v) in &captures {
-                            let vstr = rb_utf8_str_new(v.as_ptr() as *const c_char, v.len() as c_long);
-                            rb_hash_aset(params, *k, vstr);
-                        }
-                        let mr = rb_obj_alloc(C_MATCH_RESULT);
-                        rb_ivar_set(mr, IV_MR_CONTROLLER, ctrl);
-                        rb_ivar_set(mr, IV_MR_ACTION, act);
-                        rb_ivar_set(mr, IV_MR_PATH_PARAMS, params);
-                        rb_ivar_set(mr, IV_MR_REQ_FORMAT, rfmt);
-                        rb_ivar_set(mr, IV_MR_INDEX, long2fix(idx_i as i64));
-                        rb_ivar_set(mr, IV_MR_GUARD, long2fix(guard));
-                        rb_ivar_set(mr, IV_MR_DEFAULTS, long2fix(defaults));
-                        return mr;
-                    }
-                    Ok(None) => {
-                        return QNIL;
-                    }
-                    Err(()) => {
-                        drop(tables_read);
-                        rb_raise(rb_eArgError, c"Invalid encoding for path parameter".as_ptr());
-                    }
-                }
-            }
-        }
+    if let Some(res) = try_match_from_fast83(method_v, path_v, table_v, start_v, false) {
+        return res;
     }
-    let av = [method_v, path_v, table_v, start_v];
-    rb_funcallv(self_val, ID_ORIG_MATCH_FROM, 4, av.as_ptr())
+    router_match_from_fallback(self_val, method_v, path_v, table_v, start_v)
 }
 
 #[inline(always)]
@@ -1304,7 +1399,7 @@ unsafe fn const_ready(parent: VALUE, id: ID) -> bool {
 
 pub unsafe fn install() {
     static mut DONE: bool = false;
-    if DONE || fast_skipped("router_table") {
+    if fast_skipped("router_table") {
         return;
     }
     let id_ad = rb_intern(c"ActionDispatch".as_ptr());
@@ -1327,53 +1422,52 @@ pub unsafe fn install() {
     if rb_method_boundp(sc, id_mf, 0) == 0 {
         return;
     }
-    ID_ORIG_MATCH_FROM = rb_intern(c"_rubun_orig_router_match_from".as_ptr());
-    if rb_method_boundp(sc, ID_ORIG_MATCH_FROM, 0) != 0 {
+    if !DONE {
+        ID_ORIG_MATCH_FROM = rb_intern(c"_rubun_orig_router_match_from".as_ptr());
+        C_ROUTE = rb_const_get_at(m_rtr, id_route);
+        C_MATCH_RESULT = rb_const_get_at(m_rtr, id_mr);
+        rubun_gc_pin(C_ROUTE);
+        rubun_gc_pin(C_MATCH_RESULT);
+
+        FSTR_FORMAT = rb_str_new_frozen(rb_utf8_str_new(c"format".as_ptr(), 6));
+        rubun_gc_pin(FSTR_FORMAT);
+
+        ID_VERB = rb_intern(c"verb".as_ptr());
+        ID_PATTERN = rb_intern(c"pattern".as_ptr());
+        ID_PATTERN_PARTS = rb_intern(c"pattern_parts".as_ptr());
+        ID_CONTROLLER = rb_intern(c"controller".as_ptr());
+        ID_ACTION = rb_intern(c"action".as_ptr());
+        ID_REQ_FORMAT = rb_intern(c"req_format".as_ptr());
+        ID_INT_PARAMS = rb_intern(c"int_params".as_ptr());
+        ID_SEG_CONSTRAINTS = rb_intern(c"seg_constraints".as_ptr());
+        ID_GUARD = rb_intern(c"guard".as_ptr());
+        ID_DEFAULTS = rb_intern(c"defaults".as_ptr());
+        ID_LEAD = rb_intern(c"lead".as_ptr());
+
+        IV_MR_CONTROLLER = rb_intern(c"@controller".as_ptr());
+        IV_MR_ACTION = rb_intern(c"@action".as_ptr());
+        IV_MR_PATH_PARAMS = rb_intern(c"@path_params".as_ptr());
+        IV_MR_REQ_FORMAT = rb_intern(c"@req_format".as_ptr());
+        IV_MR_INDEX = rb_intern(c"@index".as_ptr());
+        IV_MR_GUARD = rb_intern(c"@guard".as_ptr());
+        IV_MR_DEFAULTS = rb_intern(c"@defaults".as_ptr());
+
+        let id_dc = rb_intern(c"decode_capture".as_ptr());
+        let prev = rubun_installing;
+        rubun_installing = 1;
+        if rb_method_boundp(sc, ID_ORIG_MATCH_FROM, 0) == 0 {
+            rubun_alias_once(sc, ID_ORIG_MATCH_FROM, id_mf);
+            rb_define_singleton_method(m_rtr, c"match_from".as_ptr(), rubun_router_match_from as *const c_void, 4);
+        }
+        let m_rubun = rb_define_module(c"Rubun".as_ptr());
+        let id_fast_dc = rb_intern(c"FastRouterDecode".as_ptr());
+        if rb_const_defined_at(m_rubun, id_fast_dc) == 0 && rb_method_boundp(sc, id_dc, 0) != 0 {
+            let m_fast = rb_define_module_under(m_rubun, c"FastRouterDecode".as_ptr());
+            rb_define_method(m_fast, c"decode_capture".as_ptr(), rubun_router_decode_capture as *const c_void, 1);
+            rb_prepend_module(sc, m_fast);
+        }
+        rubun_installing = prev;
+        rubun_rt_protect_method(sc, id_mf);
         DONE = true;
-        return;
     }
-
-    C_ROUTE = rb_const_get_at(m_rtr, id_route);
-    C_MATCH_RESULT = rb_const_get_at(m_rtr, id_mr);
-    rubun_gc_pin(C_ROUTE);
-    rubun_gc_pin(C_MATCH_RESULT);
-
-    FSTR_FORMAT = rb_str_new_frozen(rb_utf8_str_new(c"format".as_ptr(), 6));
-    rubun_gc_pin(FSTR_FORMAT);
-
-    ID_VERB = rb_intern(c"verb".as_ptr());
-    ID_PATTERN = rb_intern(c"pattern".as_ptr());
-    ID_PATTERN_PARTS = rb_intern(c"pattern_parts".as_ptr());
-    ID_CONTROLLER = rb_intern(c"controller".as_ptr());
-    ID_ACTION = rb_intern(c"action".as_ptr());
-    ID_REQ_FORMAT = rb_intern(c"req_format".as_ptr());
-    ID_INT_PARAMS = rb_intern(c"int_params".as_ptr());
-    ID_SEG_CONSTRAINTS = rb_intern(c"seg_constraints".as_ptr());
-    ID_GUARD = rb_intern(c"guard".as_ptr());
-    ID_DEFAULTS = rb_intern(c"defaults".as_ptr());
-    ID_LEAD = rb_intern(c"lead".as_ptr());
-
-    IV_MR_CONTROLLER = rb_intern(c"@controller".as_ptr());
-    IV_MR_ACTION = rb_intern(c"@action".as_ptr());
-    IV_MR_PATH_PARAMS = rb_intern(c"@path_params".as_ptr());
-    IV_MR_REQ_FORMAT = rb_intern(c"@req_format".as_ptr());
-    IV_MR_INDEX = rb_intern(c"@index".as_ptr());
-    IV_MR_GUARD = rb_intern(c"@guard".as_ptr());
-    IV_MR_DEFAULTS = rb_intern(c"@defaults".as_ptr());
-
-    let id_dc = rb_intern(c"decode_capture".as_ptr());
-    let prev = rubun_installing;
-    rubun_installing = 1;
-    rubun_alias_once(sc, ID_ORIG_MATCH_FROM, id_mf);
-    rb_define_singleton_method(m_rtr, c"match_from".as_ptr(), rubun_router_match_from as *const c_void, 4);
-    let m_rubun = rb_define_module(c"Rubun".as_ptr());
-    let id_fast_dc = rb_intern(c"FastRouterDecode".as_ptr());
-    if rb_const_defined_at(m_rubun, id_fast_dc) == 0 && rb_method_boundp(sc, id_dc, 0) != 0 {
-        let m_fast = rb_define_module_under(m_rubun, c"FastRouterDecode".as_ptr());
-        rb_define_method(m_fast, c"decode_capture".as_ptr(), rubun_router_decode_capture as *const c_void, 1);
-        rb_prepend_module(sc, m_fast);
-    }
-    rubun_installing = prev;
-    rubun_rt_protect_method(sc, id_mf);
-    DONE = true;
 }

@@ -291,11 +291,11 @@ pub(crate) unsafe fn install_own_hook_fast(
  * ============================================================================ */
 
 static mut UM_ORIG_PUMA_STR_HEADERS: VALUE = QNIL;
-static mut PUMA_HAS_DATE_HEADER: bool = false;
-static mut C_RACK_HEADERS: VALUE = QNIL;
-static mut H_PUMA_STATUS_CODES: VALUE = QNIL;
-static mut IV_PUMA_QUEUE_REQUESTS: ID = 0;
-static mut IV_PUMA_DATE_HEADER: ID = 0;
+pub(crate) static mut PUMA_HAS_DATE_HEADER: bool = false;
+pub(crate) static mut C_RACK_HEADERS: VALUE = QNIL;
+pub(crate) static mut H_PUMA_STATUS_CODES: VALUE = QNIL;
+pub(crate) static mut IV_PUMA_QUEUE_REQUESTS: ID = 0;
+pub(crate) static mut IV_PUMA_DATE_HEADER: ID = 0;
 static mut ID_WRITE: ID = 0;
 static mut ID_TO_I: ID = 0;
 
@@ -354,7 +354,7 @@ const ILLEGAL_KEY_LUT: [u8; 256] = {
 };
 
 #[inline]
-fn illegal_header_key_bytes(b: &[u8]) -> bool {
+pub(crate) fn illegal_header_key_bytes(b: &[u8]) -> bool {
     for &c in b {
         if ILLEGAL_KEY_LUT[c as usize] != 0 {
             return true;
@@ -365,7 +365,7 @@ fn illegal_header_key_bytes(b: &[u8]) -> bool {
 
 // Matching Puma::Const::ILLEGAL_HEADER_VALUE_REGEX: /[\x00-\x08\x0A-\x1F]/
 #[inline]
-fn illegal_header_value_bytes(b: &[u8]) -> bool {
+pub(crate) fn illegal_header_value_bytes(b: &[u8]) -> bool {
     for &c in b {
         if c <= 0x1f && c != 0x09 {
             return true;
@@ -375,7 +375,7 @@ fn illegal_header_value_bytes(b: &[u8]) -> bool {
 }
 
 #[inline]
-fn puma_status_phrase(status: i64) -> Option<&'static [u8]> {
+pub(crate) fn puma_status_phrase(status: i64) -> Option<&'static [u8]> {
     match status {
         100 => Some(b"Continue"),
         101 => Some(b"Switching Protocols"),
@@ -477,7 +477,7 @@ const HTTP_MONTHS: [&[u8; 3]; 12] = [
 ];
 
 #[inline]
-fn cached_http_date_header_bytes() -> [u8; 37] {
+pub(crate) fn cached_http_date_header_bytes() -> [u8; 37] {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -530,7 +530,7 @@ fn cached_http_date_header_bytes() -> [u8; 37] {
 }
 
 #[inline]
-fn request_has_close_bytes(conn: &[u8]) -> bool {
+pub(crate) fn request_has_close_bytes(conn: &[u8]) -> bool {
     if conn.len() < 5 {
         return false;
     }
