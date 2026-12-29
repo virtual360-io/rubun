@@ -10652,6 +10652,438 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "Wave 81 subprocess exited 0 (#{w81_sub})")
   assert_eq("W81_OK", w81_sub.strip, "Wave 81 v0.4.61 parity & hook regressions passed")
+
+  # ── Wave 82: LIFO with_connection, IS NULL ts-lift index preservation, C PRAGMA data_version
+  #    for POST xreq/peer_batch, single-row EOF probe, consume-once/shared peer_batch,
+  #    Relation#strip_select_subqueries, RelationEagerLoadBelongsTo, TimeZoneLocalNameTag ──
+  w82_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require "sqlite3"
+      require ENV.fetch("RUBUN_TEST_BUNDLE")
+
+      module Rails
+        class AppPath; end
+      end
+
+      eval <<~'SRC', TOPLEVEL_BINDING, "connection_pool.rb", 1
+        module ActiveRecord
+          module ConnectionAdapters
+            class ConnectionPool
+              attr_reader :free
+              def initialize(conns)
+                @free = conns.dup
+              end
+              def checkout; @free.delete_at(0); end
+              def checkin(h); @free.unshift(h); end
+            end
+          end
+        end
+      SRC
+
+      # 1. SQLite3::FixedStatements + real SQLite DB to test DirectStmt PRAGMA data_version,
+      #    ts-lift EXPLAIN QUERY PLAN, single-row EOF probe, and RelationEagerLoadBelongsTo!
+      eval <<~'SRC', TOPLEVEL_BINDING, "db.rb", 1
+        module SQLite3
+          module FixedStatements
+            def fixed_statement_first_value(sql)
+              stmt = fixed_statement(sql)
+              begin
+                row = stmt.step
+              ensure
+                stmt.reset!
+              end
+              row.nil? ? nil : row[0]
+            end
+            def fixed_statement(sql)
+              cache = (@rh_fixed_statements ||= {})
+              stmt = cache[sql]
+              if stmt.nil? || stmt.closed?
+                stmt = prepare(sql)
+                cache[sql] = stmt
+              end
+              stmt
+            end
+          end
+        end
+        SQLite3::Database.prepend(SQLite3::FixedStatements)
+
+        module Db
+          class StmtHandle
+            attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
+                          :replay, :pos, :stepped, :stale, :live, :promoted,
+                          :read_ahead, :done, :closed, :step_t0
+            def initialize(stmt, cached, open, sql, replay = nil, pos = 0)
+              @stmt = stmt; @row = nil; @cached = cached; @capture = nil
+              @open = open; @sql = sql; @sql_spent = nil; @replay = replay
+              @pos = pos; @stepped = false; @stale = false; @live = nil
+              @promoted = false; @read_ahead = false; @done = false; @closed = false
+            end
+          end
+
+          @owner_pid = Process.pid
+          @mutex = Mutex.new
+          @cv = ConditionVariable.new
+          @query_log = nil
+          @write_generation = 1
+          @qc_write_epoch = Object.new
+          @checkpoint_wanted = false
+          @checkpoint_external = false
+          @checkpointer_pid = nil
+          @permit_owner = nil
+          @xreq_lookup_ruby_calls = 0
+
+          def self.setup!(conns)
+            @pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(conns)
+          end
+          def self.xreq_lookup_ruby_calls; @xreq_lookup_ruby_calls; end
+          def self.write_generation; @write_generation; end
+          def self.qc_generation; h = Fiber[:rh_qcache]; h ? h[1] : nil; end
+          def self.sql_instrumenting?; false; end
+          def self.begin_snapshot(_c); nil; end
+          def self.current_dbh; Fiber[:db_handle] || @pool.free[0]; end
+          def self.open_statements(c); c.instance_variable_get(:@rh_open) || c.instance_variable_set(:@rh_open, {}.compare_by_identity); end
+          def self.own_qcache
+            h = Fiber[:rh_qcache]
+            return nil if h.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
+            h[0]
+          end
+          def self.xreq_lookup(qcache, _conn, key)
+            @xreq_lookup_ruby_calls += 1
+            qcache[key]
+          end
+          def self.replay_handle(hit, sql); StmtHandle.new(nil, false, nil, sql, hit, 0); end
+          def self.prepare(sql); prepare_plain(sql); end
+          def self.prepare_plain(sql)
+            conn = current_dbh
+            cache = conn.instance_variable_get(:@rh_stmt_cache) || conn.instance_variable_set(:@rh_stmt_cache, {})
+            recent = conn.instance_variable_get(:@rh_stmt_recent) || conn.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+            sizes = conn.instance_variable_get(:@rh_stmt_sizes) || conn.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+            open = open_statements(conn)
+            stmt = cache[sql] ||= conn.prepare(sql)
+            recent[stmt] = -sql
+            sizes[stmt] = sql.bytesize
+            h = StmtHandle.new(stmt, true, open, sql)
+            open[stmt] = h
+            qc = own_qcache
+            h.capture = { rows: [], names: stmt.columns, eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0, has_strings: false } if qc && !sql.include?("?")
+            h
+          end
+          def self.step?(e)
+            if e.replay
+              r = e.replay[:rows][e.pos]
+              return false if r.nil?
+              e.row = r; e.pos += 1; return true
+            end
+            e.stepped = true
+            r = e.stmt.step
+            if r.nil?
+              e.capture[:eof] = true if e.capture
+              e.row = nil; return false
+            end
+            e.row = r
+            e.capture[:rows] << r.dup if e.capture
+            true
+          end
+          def self.release_statement(e)
+            e.open.delete(e.stmt) if e.open && e.stmt
+            if e.stmt && e.cached
+              e.stmt.reset!
+              e.stmt.clear_bindings!
+            end
+            e.stmt = nil
+          end
+          def self.finalize(e)
+            release_statement(e) if e
+          end
+          def self.with_connection
+            h = @pool.checkout
+            Fiber[:db_handle] = h
+            Fiber[:db_owner] = Thread.current
+            yield
+          ensure
+            Fiber[:db_handle] = nil
+            Fiber[:db_owner] = nil
+            @pool.checkin(h) if h
+          end
+          def self.query_cache_end
+            Fiber[:rh_qcache] = nil
+            Fiber[:rh_qcache_xreq_conn] = nil
+            Fiber[:rh_qcache_xreq_new] = nil
+            Fiber[:rh_qcache_xreq_seen] = nil
+            Fiber[:__rh_peer_batches] = nil
+            Fiber[:__rh_peer_shared_batches] = nil
+            Fiber[:__rh_peer_pins] = nil
+            Fiber[:__rh_assoc_cache] = nil
+          end
+        end
+      SRC
+
+      module SqliteAdapter; end
+      eval <<~'SRC', TOPLEVEL_BINDING, "active_record_bang.rb", 1
+        module ActiveRecord
+          def self.adapter; SqliteAdapter; end
+          class Base
+            RH_PEER_MISS = Object.new.freeze
+            RH_BATCH_PEERS_MAX = 512
+            def self._rh_set_batch_peers(_); nil; end
+            def _rh_set_batch_peers(_); nil; end
+            def self._rh_detach_peer_value(v); [:detached, v]; end
+            def self._rh_peer_batch_lookup(_rec, _assoc, _key, _col = nil)
+              $peer_ruby_fb += 1
+              RH_PEER_MISS
+            end
+          end
+        end
+      SRC
+
+      eval <<~'SRC', TOPLEVEL_BINDING, "active_record/relation.rb", 1
+        module ActiveRecord
+          class Relation
+            def initialize(model); @model = model; end
+            def strip_select_subqueries(sql)
+              $strip_ruby_fb += 1
+              sql.gsub(/\(\s*SELECT\b[^)]*\)/i, "()")
+            end
+          end
+        end
+      SRC
+
+      eval <<~'SRC', TOPLEVEL_BINDING, "active_record_relation_ext.rb", 1
+        module ActiveRecord
+          module RelationEagerLoadBelongsTo
+            def _rh_hydrate_eager_rows(_sql, _base_ncols, _direct_specs)
+              $eager_ruby_fb += 1
+              nil
+            end
+          end
+          Relation.prepend(RelationEagerLoadBelongsTo)
+        end
+      SRC
+
+      eval <<~'SRC', TOPLEVEL_BINDING, "active_support_time_zone.rb", 1
+        module ActiveSupport
+          RH_TIME_ZONES = {}.compare_by_identity
+          DEFAULT_ZONE = [nil]
+          def self.retain_time_zone_name(n); n; end
+          def self._rh_tag_time_zone(t, n); RH_TIME_ZONES[t] = n; end
+          class TimeZoneData
+            def initialize(name, off)
+              @name = name
+              @transitions = []
+              @offsets = [off]
+              @initial_offset = off
+              @rule = []
+              @isdsts = [false]
+              @abbrevs = [name]
+              @base_offset = off
+              @base_dst = false
+              @base_abbrev = name
+            end
+            def offset_at(_epoch); @base_offset; end
+          end
+          class TimeZone
+            def initialize(name, off); @name = name; @data = TimeZoneData.new(name, off); end
+            def local(*args); $tz_ruby_fb += 1; Time.utc(*args); end
+          end
+        end
+      SRC
+
+      eval <<~'SRC', TOPLEVEL_BINDING, "action_view_helpers_cruby.rb", 1
+        module ActiveSupport
+          module TimeZoneLocalNameTag
+            def local(*args)
+              $tz_lnt_ruby_fb += 1
+              out = super
+              ActiveSupport._rh_tag_time_zone(out, @name) if @name && @name != "UTC"
+              out
+            end
+          end
+          TimeZone.prepend(TimeZoneLocalNameTag)
+        end
+      SRC
+
+      # Simple models with FullModelPlan eligibility for RelationEagerLoadBelongsTo C test
+      class Parent82 < ActiveRecord::Base
+        attr_reader :id, :name
+        def self.schema_columns; [:id, :name]; end
+        def self.schema_column_types; { "id" => :integer, "name" => :string }; end
+        def self._columns_sql; '"parents"."id", "parents"."name"'; end
+        def self._rh_hydrate_specs; { "id" => [:int, :@id], "name" => [:text, :@name] }; end
+        def self._rh_direct_hydration_blocked?; false; end
+        def self._rh_lazy_dirty_eligible?; true; end
+        def self._rh_cow_lazy_dirty?; true; end
+        def _hydrate_from_row_cols(row); @persisted = true; @destroyed = false; @id = row[0]; @name = row[1]; self; end
+        def _hydrate_from_row(row); _hydrate_from_row_cols(row); @__rh_raw_row = true; self; end
+      end
+
+      class Child82 < ActiveRecord::Base
+        attr_reader :id, :parent_id, :title, :parent_cache, :parent_loaded
+        def self.schema_columns; [:id, :parent_id, :title]; end
+        def self.schema_column_types; { "id" => :integer, "parent_id" => :integer, "title" => :string }; end
+        def self._columns_sql; '"children"."id", "children"."parent_id", "children"."title"'; end
+        def self._rh_hydrate_specs; { "id" => [:int, :@id], "parent_id" => [:int_opt, :@parent_id], "title" => [:text, :@title] }; end
+        def self._rh_direct_hydration_blocked?; false; end
+        def self._rh_lazy_dirty_eligible?; true; end
+        def self._rh_cow_lazy_dirty?; true; end
+        def _hydrate_from_row_cols(row); @persisted = true; @destroyed = false; @id = row[0]; @parent_id = row[1]; @title = row[2]; self; end
+        def _hydrate_from_row(row); _hydrate_from_row_cols(row); @__rh_raw_row = true; self; end
+        def _preload_parent(p); @parent_cache = p; @parent_loaded = true; end
+      end
+
+      c1 = SQLite3::Database.new(":memory:")
+      c2 = SQLite3::Database.new(":memory:")
+      c3 = SQLite3::Database.new(":memory:")
+      [c1, c2, c3].each do |c|
+        c.execute("CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        c.execute("CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER, title TEXT NOT NULL, created_at TEXT)")
+        c.execute("CREATE INDEX idx_children_created_at ON children (created_at)")
+        c.execute("INSERT INTO parents (id, name) VALUES (1, 'Alpha'), (2, 'Beta')")
+        c.execute("INSERT INTO children (id, parent_id, title, created_at) VALUES (10, 1, 'C1', '2026-06-01 10:00:00'), (11, 1, 'C2', '2026-06-02 10:00:00'), (12, NULL, 'Orphan', '2026-06-03 10:00:00')")
+        c.instance_variable_set(:@rh_stmt_cache, {})
+        c.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+        c.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+        c.instance_variable_set(:@rh_stmt_bytes, 0)
+        c.instance_variable_set(:@rh_open, {}.compare_by_identity)
+        c.fixed_statement_first_value("PRAGMA data_version")
+      end
+      Db.setup!([c1, c2, c3])
+
+      Rubun.activate_aot!
+
+      errs = []
+      $peer_ruby_fb = 0
+      $strip_ruby_fb = 0
+      $eager_ruby_fb = 0
+      $tz_ruby_fb = 0
+      $tz_lnt_ruby_fb = 0
+
+      # 1. LIFO Db.with_connection reuses the exact same warm connection (c1) every time!
+      seen_conns = []
+      5.times { Db.with_connection { seen_conns << Db.current_dbh.object_id } }
+      errs << "lifo_pool:#{seen_conns.uniq.length}" unless seen_conns.uniq == [c1.object_id]
+
+      # 2. Timestamp lift does NOT turn `('2026-...' IS NULL OR col <= '2026-...')` into `(? IS NULL OR ...)`!
+      #    It normalizes the IS NULL literal to `''`, keeping BOTH SQLite index scan AND invariant stmt cache key!
+      Db.with_connection do
+        sql_a = "SELECT \"children\".\"id\" FROM \"children\" WHERE ('2026-06-02 12:00:00' IS NULL OR \"children\".\"created_at\" <= '2026-06-02 12:00:00')"
+        sql_b = "SELECT \"children\".\"id\" FROM \"children\" WHERE ('2026-06-03 12:00:00' IS NULL OR \"children\".\"created_at\" <= '2026-06-03 12:00:00')"
+        h_a = Db.prepare_plain(sql_a)
+        ids_a = []; ids_a << h_a.row[0] while Db.step?(h_a); Db.finalize(h_a)
+        h_b = Db.prepare_plain(sql_b)
+        ids_b = []; ids_b << h_b.row[0] while Db.step?(h_b); Db.finalize(h_b)
+        errs << "ts_ids:#{ids_a.inspect}/#{ids_b.inspect}" unless ids_a == [10, 11] && ids_b == [10, 11, 12]
+        cache_keys = c1.instance_variable_get(:@rh_stmt_cache).keys
+        norm_key = cache_keys.find { |k| k.include?("IS NULL OR") }
+        errs << "ts_norm_key:#{norm_key.inspect}" unless norm_key && norm_key.include?("('' IS NULL OR") && norm_key.include?("<= ?)")
+        if norm_key
+          plan_rows = c1.execute("EXPLAIN QUERY PLAN #{norm_key}").map { |r| r.last.to_s }.join(" | ")
+          errs << "ts_plan:#{plan_rows}" unless plan_rows.include?("idx_children_created_at")
+        end
+      end
+
+      # 3. Single-row EOF probe in rubun_db_finalize50 + C PRAGMA data_version in db_xreq_lookup_fast80 (POST / @rh_snapshot == nil)
+      Db.with_connection do
+        dv_now = c1.fixed_statement_first_value("PRAGMA data_version")
+        xreq = {}
+        c1.instance_variable_set(:@rh_xreq_qcache, xreq)
+        c1.instance_variable_set(:@rh_xreq_dv, dv_now)
+        c1.instance_variable_set(:@rh_xreq_wgen, 1)
+        c1.instance_variable_set(:@rh_xreq_local_wgen, 0)
+        c1.instance_variable_set(:@rh_local_write_gen, 0)
+        c1.instance_variable_set(:@rh_snapshot, nil)
+
+        Fiber[:rh_qcache_owner] = Fiber.current
+        Fiber[:rh_qcache] = [xreq, Object.new, [0], [0]]
+        Fiber[:rh_qcache_xreq_conn] = c1
+        Fiber[:rh_qcache_xreq_new] = nil
+        Fiber[:rh_qcache_xreq_seen] = nil
+
+        q_cnt = 'SELECT COUNT(*) FROM "children"'
+        h1 = Db.prepare_plain(q_cnt)
+        errs << "cnt_step" unless Db.step?(h1) && h1.row == [3]
+        Db.finalize(h1)
+        errs << "cnt_eof:#{xreq[q_cnt].inspect}" unless xreq[q_cnt] && xreq[q_cnt][:eof] == true
+        errs << "cnt_seen" unless Fiber[:rh_qcache_xreq_seen] && Fiber[:rh_qcache_xreq_seen][q_cnt] == true
+
+        q_lim1 = 'SELECT "parents"."id" FROM "parents" WHERE "parents"."id" = 1 LIMIT 1'
+        h2 = Db.prepare_plain(q_lim1)
+        errs << "lim1_step" unless Db.step?(h2) && h2.row == [1]
+        Db.finalize(h2)
+        errs << "lim1_eof:#{xreq[q_lim1].inspect}" unless xreq[q_lim1] && xreq[q_lim1][:eof] == true
+
+        # New POST request (clear seen, snapshot still nil): C db_xreq_lookup_fast80 validates PRAGMA data_version in C (0 Ruby xreq_lookup bounces!)
+        Fiber[:rh_qcache_xreq_seen] = nil
+        before_rb = Db.xreq_lookup_ruby_calls
+        h3 = Db.prepare_plain(q_cnt)
+        errs << "post_xreq_hit:#{Db.xreq_lookup_ruby_calls - before_rb}" unless Db.xreq_lookup_ruby_calls == before_rb && h3.replay == xreq[q_cnt]
+        errs << "post_xreq_seen_set" unless Fiber[:rh_qcache_xreq_seen] && Fiber[:rh_qcache_xreq_seen][q_cnt] == true
+        Db.finalize(h3)
+
+        # 4. C rubun_peer_batch_lookup64: POST data_version, consume-once, shared_batches, @destroyed, qc_end clears shared_batches
+        r1 = Parent82.new; r2 = Parent82.new
+        peers = [r1, r2]
+        Fiber[:__rh_peer_map] = { r1 => peers, r2 => peers }
+        Fiber[:__rh_peer_batches_wgen] = 1
+        Fiber[:__rh_peer_batches_snap] = nil
+        Fiber[:__rh_peer_batches_dv] = dv_now
+        Fiber[:__rh_peer_batches_conn] = c1
+        Fiber[:__rh_peer_batches] = { peers => { :children => { 1 => :val1 } } }
+        Fiber[:__rh_peer_shared_batches] = { peers => { :parent => [{ 1 => :shared_p, 2 => :uniq_p }, { 1 => true }] } }
+
+        v_once = ActiveRecord::Base._rh_peer_batch_lookup(r1, :children, 1, :id)
+        v_twice = ActiveRecord::Base._rh_peer_batch_lookup(r1, :children, 1, :id)
+        errs << "peer_consume_once:#{v_once.inspect}/#{v_twice.equal?(ActiveRecord::Base::RH_PEER_MISS)}/#{$peer_ruby_fb}" unless v_once == :val1 && v_twice.equal?(ActiveRecord::Base::RH_PEER_MISS) && $peer_ruby_fb == 0
+
+        v_sh = ActiveRecord::Base._rh_peer_batch_lookup(r1, :parent, 1, :parent_id)
+        v_un = ActiveRecord::Base._rh_peer_batch_lookup(r1, :parent, 2, :parent_id)
+        v_un2 = ActiveRecord::Base._rh_peer_batch_lookup(r1, :parent, 2, :parent_id)
+        errs << "peer_shared:#{v_sh.inspect}/#{v_un.inspect}/#{v_un2.equal?(ActiveRecord::Base::RH_PEER_MISS)}/#{$peer_ruby_fb}" unless v_sh == [:detached, :shared_p] && v_un == :uniq_p && v_un2.equal?(ActiveRecord::Base::RH_PEER_MISS) && $peer_ruby_fb == 0
+
+        r2.instance_variable_set(:@destroyed, true)
+        v_dest = ActiveRecord::Base._rh_peer_batch_lookup(r2, :parent, 1, :parent_id)
+        errs << "peer_destroyed" unless v_dest.equal?(ActiveRecord::Base::RH_PEER_MISS) && $peer_ruby_fb == 0
+
+        Db.query_cache_end
+        errs << "qc_end_shared_cleared" unless Fiber[:__rh_peer_shared_batches].nil?
+      end
+
+      # 5. Relation#strip_select_subqueries C fastpath
+      rel82 = ActiveRecord::Relation.new(Child82)
+      s_plain = '"children"."parent_id" IN (1, 2, 3)'
+      errs << "strip_c_fast:#{$strip_ruby_fb}" unless rel82.strip_select_subqueries(s_plain).equal?(s_plain) && $strip_ruby_fb == 0
+      s_sub = 'id IN (SELECT id FROM parents)'
+      errs << "strip_c_sub:#{$strip_ruby_fb}" unless rel82.strip_select_subqueries(s_sub) == 'id IN ()' && $strip_ruby_fb == 1
+
+      # 6. RelationEagerLoadBelongsTo#_rh_hydrate_eager_rows C stamped-shape hydration
+      Db.with_connection do
+        sql_el = 'SELECT "children"."id", "children"."parent_id", "children"."title", "parents"."id" AS "__rh_el_parent__id", "parents"."name" AS "__rh_el_parent__name" FROM "children" LEFT OUTER JOIN "parents" ON "parents"."id" = "children"."parent_id" ORDER BY "children"."id" ASC'
+        recs = rel82.send(:_rh_hydrate_eager_rows, sql_el, 3, [[3, 2, Parent82, :_preload_parent, 0]])
+        errs << "eager_c_fb:#{$eager_ruby_fb}" unless $eager_ruby_fb == 0
+        errs << "eager_c_len:#{recs.inspect}" unless recs.is_a?(Array) && recs.length == 3
+        if recs.is_a?(Array) && recs.length == 3
+          errs << "eager_c_shared" unless recs[0].parent_cache.equal?(recs[1].parent_cache) && recs[0].parent_cache.name == "Alpha"
+          errs << "eager_c_nil" unless recs[2].parent_cache.nil? && recs[2].parent_loaded == true
+          errs << "eager_c_titles" unless recs.map(&:title) == ["C1", "C2", "Orphan"]
+        end
+      end
+
+      # 7. TimeZoneLocalNameTag#local C hook preserves RH_TIME_ZONES tagging
+      tz_utc = ActiveSupport::TimeZone.new("UTC", 0)
+      tz_sp = ActiveSupport::TimeZone.new("America/Sao_Paulo", -10800)
+      t_utc = tz_utc.local(2026, 6, 15, 12, 0, 0)
+      t_sp = tz_sp.local(2026, 6, 15, 12, 0, 0)
+      errs << "tz_c_fb:#{$tz_ruby_fb}/#{$tz_lnt_ruby_fb}" unless $tz_ruby_fb == 0 && $tz_lnt_ruby_fb == 0
+      errs << "tz_tag_utc:#{ActiveSupport::RH_TIME_ZONES[t_utc].inspect}" unless ActiveSupport::RH_TIME_ZONES[t_utc].nil?
+      errs << "tz_tag_sp:#{ActiveSupport::RH_TIME_ZONES[t_sp].inspect}" unless ActiveSupport::RH_TIME_ZONES[t_sp] == "America/Sao_Paulo"
+      errs << "tz_sp_off:#{t_sp.utc_offset}" unless t_sp.utc_offset == -10800
+
+      puts errs.empty? ? "W82_OK" : "FAIL:#{errs.join('; ')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "Wave 82 subprocess exited 0 (#{w82_sub})")
+  assert_eq("W82_OK", w82_sub.strip, "Wave 82 LIFO/xreq/peer/eager/ts/tz regressions passed")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"
