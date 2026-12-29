@@ -10865,6 +10865,12 @@ unsafe fn db_xreq_lookup_fast80(self_val: VALUE, qcache: VALUE, key_v: VALUE) ->
             if conn == xconn && (IV_RH_SNAPSHOT66 == 0 || rb_attr_get(conn, IV_RH_SNAPSHOT66) != SYM_OPEN66) {
                 let hit = rb_hash_lookup2(qcache, key_v, QNIL);
                 if rtest(hit) {
+                    if !nil_p(SYM_RH_QC_XREQ_SEEN81) {
+                        let seen = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_QC_XREQ_SEEN81);
+                        if exact_hash_p(seen) && rb_hash_lookup2(seen, key_v, QUNDEF) != QUNDEF {
+                            return Some(hit);
+                        }
+                    }
                     return None;
                 }
                 return Some(QNIL);
@@ -11686,6 +11692,18 @@ static mut SYM_RH_QC_ROWS50: VALUE = QNIL;
 static mut SYM_RH_QC_BYTES50: VALUE = QNIL;
 static mut SYM_RH_QC_XREQ_CONN64: VALUE = QNIL;
 static mut SYM_RH_QC_XREQ_NEW64: VALUE = QNIL;
+static mut SYM_RH_QC_XREQ_SEEN81: VALUE = QNIL;
+static mut SYM_RH_ASSOC_CACHE81: VALUE = QNIL;
+static mut ID_DB_ACTIVE_POOL81: ID = 0;
+static mut ID_RH_ACTIVE_SEC_POOL81: ID = 0;
+static mut AD_SESSION_HAS_LAZY81: bool = false;
+static mut IV_SESS_RH_LAZY_RAW81: ID = 0;
+static mut IV_SESS_RH_LAZY_NAME81: ID = 0;
+static mut IV_SESS_RH_MUTATED81: ID = 0;
+static mut IV_SESS_RH_INIT_PAYLOAD81: ID = 0;
+static mut IV_SESS_RH_EXPOSED81: ID = 0;
+static mut PARAMS_WRAP_VALIDATE_QS81: bool = false;
+static mut FSTR_QUERY_STRING81: VALUE = QNIL;
 static mut SYM_C_EPOCH66: VALUE = QNIL;
 static mut IV_DB_QC_WRITE_EPOCH66: ID = 0;
 static mut SYM_RH_QCACHE66: VALUE = QNIL;
@@ -21255,7 +21273,7 @@ unsafe extern "C" fn rubun_vh_content_tag_html45(
 }
 
 unsafe extern "C" fn rubun_vh_tag45(argc: c_int, argv: *const VALUE, self_val: VALUE) -> VALUE {
-    if argc >= 1 && argc <= 4 {
+    if argc >= 1 && argc <= 4 && rb_block_given_p() == 0 {
         let name_v = *argv;
         let opts_v = if argc >= 2 { *argv.add(1) } else { QNIL };
         let open = if argc >= 3 { rtest(*argv.add(2)) } else { false };
@@ -21914,7 +21932,9 @@ unsafe fn dom_id_cls_lookup46(cls: VALUE) -> Option<Arc<DomIdClsInfo46>> {
         let own_p = rb_funcallv(um_p, ID_OWNER32, 0, ptr::null());
         if own_p == C_AR_BASE44 {
             let loc_p = crate::patch_rt::rubun_raw_source_location(um_p);
-            nil_p(loc_p) || stock_method(C_AR_BASE44, ID_PERSISTED_P46, b"active_record/base.rb")
+            nil_p(loc_p)
+                || stock_method(C_AR_BASE44, ID_PERSISTED_P46, b"active_record/base.rb")
+                || stock_method(C_AR_BASE44, ID_PERSISTED_P46, b"active_record_bang.rb")
         } else {
             false
         }
@@ -22392,6 +22412,11 @@ unsafe extern "C" fn rubun_cs_restore46(self_val: VALUE, raw_v: VALUE, name_v: V
     if exact_str_p(raw_v) && rstring_len(raw_v) == 0 && !nil_p(C_AD_SESSION46) {
         let sess = rb_obj_alloc(C_AD_SESSION46);
         rb_ivar_set(sess, IV_AD_SESSION_DATA46, rb_hash_new());
+        if AD_SESSION_HAS_LAZY81 {
+            rb_ivar_set(sess, IV_SESS_RH_MUTATED81, QFALSE);
+            rb_ivar_set(sess, IV_SESS_RH_INIT_PAYLOAD81, QNIL);
+            rb_ivar_set(sess, IV_SESS_RH_EXPOSED81, QNIL);
+        }
         return sess;
     }
     call_orig_um2(UM_ORIG_CS_RESTORE46, self_val, raw_v, name_v)
@@ -22626,6 +22651,16 @@ pub unsafe fn install() {
         SYM_RH_QCACHE66 = id2sym(rb_intern(c"rh_qcache".as_ptr()));
         SYM_RH_QC_XREQ_CONN64 = id2sym(rb_intern(c"rh_qcache_xreq_conn".as_ptr()));
         SYM_RH_QC_XREQ_NEW64 = id2sym(rb_intern(c"rh_qcache_xreq_new".as_ptr()));
+        SYM_RH_QC_XREQ_SEEN81 = id2sym(rb_intern(c"rh_qcache_xreq_seen".as_ptr()));
+        SYM_RH_ASSOC_CACHE81 = id2sym(rb_intern(c"__rh_assoc_cache".as_ptr()));
+        ID_DB_ACTIVE_POOL81 = rb_intern(c"active_db_pool".as_ptr());
+        ID_RH_ACTIVE_SEC_POOL81 = rb_intern(c"_rh_active_secondary_pool".as_ptr());
+        IV_SESS_RH_LAZY_RAW81 = rb_intern(c"@__rh_lazy_raw".as_ptr());
+        IV_SESS_RH_LAZY_NAME81 = rb_intern(c"@__rh_lazy_name".as_ptr());
+        IV_SESS_RH_MUTATED81 = rb_intern(c"@__rh_mutated".as_ptr());
+        IV_SESS_RH_INIT_PAYLOAD81 = rb_intern(c"@__rh_initial_payload".as_ptr());
+        IV_SESS_RH_EXPOSED81 = rb_intern(c"@__rh_exposed_strings".as_ptr());
+        FSTR_QUERY_STRING81 = pin_fstr(b"QUERY_STRING");
         ID_ASET64 = rb_intern(c"[]=".as_ptr());
         let id_fib = rb_intern(c"Fiber".as_ptr());
         if nil_p(C_FIBER50) && const_ready(rb_cObject, id_fib) {
@@ -23652,7 +23687,9 @@ pub unsafe fn install() {
                     install_own_hook_fast(sc_base, c_base, true, false, b"_hydrate_selected_all\0", rubun_rh_hyd_sel_all as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_RH_HYD_SEL_ALL));
                 }
                 if !fast_skipped("w42_ar_eq") {
-                    if stock_method(c_base, rb_intern(c"persisted?".as_ptr()), b"active_record/base.rb") {
+                    if stock_method(c_base, rb_intern(c"persisted?".as_ptr()), b"active_record/base.rb")
+                        || stock_method(c_base, rb_intern(c"persisted?".as_ptr()), b"active_record_bang.rb")
+                    {
                         install_own_hook_fast(c_base, c_base, false, false, b"persisted?\0", rubun_ar_persisted42 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AR_PERSISTED42));
                     }
                     if stock_method(c_base, rb_intern(c"_equality_key?".as_ptr()), b"active_record_bang.rb") {
@@ -24190,7 +24227,12 @@ pub unsafe fn install() {
             if stock_method(sc_vh, rb_intern(c"content_tag_html".as_ptr()), b"action_view/view_helpers.rb") {
                 install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"content_tag_html\0", rubun_vh_content_tag_html45 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_CONTENT_TAG_HTML45));
             }
-            if stock_method(sc_vh, rb_intern(c"tag".as_ptr()), b"action_view/view_helpers.rb") {
+            let m_vht = crate::patch_rt::rubun_lookup_const_path(c"ActionView::ViewHelpersZeroArgTag".as_ptr());
+            if !nil_p(m_vht) && rb_type_p(m_vht, RUBY_T_MODULE)
+                && stock_method(m_vht, rb_intern(c"tag".as_ptr()), b"action_view_helpers_cruby.rb")
+            {
+                install_own_hook(m_vht, m_vht, false, false, b"tag\0", rubun_vh_tag45 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_TAG45));
+            } else if stock_method(sc_vh, rb_intern(c"tag".as_ptr()), b"action_view/view_helpers.rb") {
                 install_own_hook(sc_vh, M_VIEW_HELPERS32, true, false, b"tag\0", rubun_vh_tag45 as *const c_void, -1, ptr::addr_of_mut!(UM_ORIG_VH_TAG45));
             }
             if stock_method(sc_vh, rb_intern(c"sanitize_to_id".as_ptr()), b"action_view/view_helpers_ext.rb")
@@ -24287,7 +24329,20 @@ pub unsafe fn install() {
                         C_AD_SESSION46 = c_sess;
                         rubun_gc_pin(C_AD_SESSION46);
                     }
-                    if stock_method(sc_cs, rb_intern(c"restore".as_ptr()), b"cookie_store.rb") {
+                    AD_SESSION_HAS_LAZY81 = rb_method_boundp(
+                        rb_singleton_class(c_sess),
+                        rb_intern(c"_rh_lazy".as_ptr()),
+                        0,
+                    ) != 0;
+                    let m_cssis = crate::patch_rt::rubun_lookup_const_path(
+                        c"ActionDispatch::CookieStoreSessionIdSync".as_ptr(),
+                    );
+                    if !nil_p(m_cssis)
+                        && rb_type_p(m_cssis, RUBY_T_MODULE)
+                        && stock_method(m_cssis, rb_intern(c"restore".as_ptr()), b"action_controller_session.rb")
+                    {
+                        install_own_hook_fast(m_cssis, m_cssis, false, false, b"restore\0", rubun_cs_restore46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_RESTORE46));
+                    } else if stock_method(sc_cs, rb_intern(c"restore".as_ptr()), b"cookie_store.rb") {
                         install_own_hook_fast(sc_cs, m_cs, true, false, b"restore\0", rubun_cs_restore46 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_RESTORE46));
                     }
                     if stock_method(sc_cs, rb_intern(c"payload".as_ptr()), b"cookie_store.rb") {
@@ -27629,6 +27684,7 @@ unsafe extern "C" fn rubun_rel_add_condition51(
 struct AssocSlot48 {
     loaded_iv: ID,
     cache_iv: ID,
+    held_iv: ID,
     loaded_sym: VALUE,
     cache_sym: VALUE,
     reader_id: ID,
@@ -27760,12 +27816,23 @@ unsafe fn get_assoc_slot48(owner_cls: VALUE, name_id: ID) -> AssocSlot48 {
         }
     };
 
+    let held_iv: ID = if is_rich_text {
+        0
+    } else {
+        let mut h = Vec::with_capacity(nb.len() + 10);
+        h.extend_from_slice(b"@__held_");
+        h.extend_from_slice(&nb);
+        h.push(0);
+        rb_intern(h.as_ptr() as *const c_char)
+    };
+
     let reader_id = rb_intern2(reader_bytes.as_ptr() as *const c_char, reader_bytes.len() as c_long);
     let reader_str = pin_fstr(&reader_bytes);
     let name_str = pin_fstr(&nb);
     let slot = AssocSlot48 {
         loaded_iv,
         cache_iv,
+        held_iv,
         loaded_sym: id2sym(loaded_iv),
         cache_sym: id2sym(cache_iv),
         reader_id,
@@ -27932,6 +27999,27 @@ unsafe extern "C" fn rubun_params_wrap48(
     if nil_p(request) {
         return params;
     }
+    if PARAMS_WRAP_VALIDATE_QS81 {
+        if !special_const_p(request) && rb_respond_to(request, ID_ENV48) != 0 {
+            let env = rb_funcallv(request, ID_ENV48, 0, ptr::null());
+            if exact_hash_p(env) {
+                let qs = rb_hash_lookup2(env, FSTR_QUERY_STRING81, QNIL);
+                if !(nil_p(qs) || (exact_str_p(qs) && rstring_len(qs) == 0)) {
+                    let av = [params, request, key, use_include, include, exclude];
+                    return call_orig_um_kw(UM_ORIG_PARAMS_WRAP48, self_val, 6, av.as_ptr());
+                }
+                if exact_hash_p(params) && rb_hash_lookup2(params, key, QUNDEF) != QUNDEF {
+                    return params;
+                }
+                let ct = rb_hash_lookup2(env, FSTR_CONTENT_TYPE48, QNIL);
+                if nil_p(ct) || (exact_str_p(ct) && rstring_len(ct) == 0) {
+                    return params;
+                }
+            }
+        }
+        let av = [params, request, key, use_include, include, exclude];
+        return call_orig_um_kw(UM_ORIG_PARAMS_WRAP48, self_val, 6, av.as_ptr());
+    }
     if exact_hash_p(params) && rb_hash_lookup2(params, key, QUNDEF) != QUNDEF {
         return params;
     }
@@ -27987,7 +28075,9 @@ unsafe fn install_wave48_fastpaths() {
                     if stock_method(c_rel, rb_intern(c"integer_query_limit".as_ptr()), b"active_record/relation.rb") {
                         install_own_hook_fast(c_rel, c_rel, false, false, b"integer_query_limit\0", rubun_rel_int_lim48 as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_REL_INT_LIM48));
                     }
-                    if stock_method(c_rel, rb_intern(c"cast_schema_value".as_ptr()), b"active_record/relation.rb") {
+                    if stock_method(c_rel, rb_intern(c"cast_schema_value".as_ptr()), b"active_record/relation.rb")
+                        || stock_method(c_rel, rb_intern(c"cast_schema_value".as_ptr()), b"active_record_relation_ext.rb")
+                    {
                         install_own_hook_fast(c_rel, c_rel, false, true, b"cast_schema_value\0", rubun_rel_cast_schema_val48 as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_REL_CAST_SCHEMA48));
                     }
                     if stock_method(c_rel, rb_intern(c"value_predicate".as_ptr()), b"active_record/relation.rb") {
@@ -28079,7 +28169,14 @@ unsafe fn install_wave48_fastpaths() {
         if const_ready(rb_cObject, id_params) {
             let m_params = rb_const_get_at(rb_cObject, id_params);
             let sc_params = rb_singleton_class(m_params);
-            if stock_method(sc_params, rb_intern(c"wrap".as_ptr()), b"params.rb") {
+            let m_vq = crate::patch_rt::rubun_lookup_const_path(c"RhValidateQueryStringOnWrap".as_ptr());
+            if !nil_p(m_vq)
+                && rb_type_p(m_vq, RUBY_T_MODULE)
+                && stock_method(m_vq, rb_intern(c"wrap".as_ptr()), b"cookie_round_trip_cruby.rb")
+            {
+                PARAMS_WRAP_VALIDATE_QS81 = true;
+                install_own_hook(m_vq, m_vq, false, false, b"wrap\0", rubun_params_wrap48 as *const c_void, 6, ptr::addr_of_mut!(UM_ORIG_PARAMS_WRAP48));
+            } else if stock_method(sc_params, rb_intern(c"wrap".as_ptr()), b"params.rb") {
                 install_own_hook(sc_params, m_params, true, false, b"wrap\0", rubun_params_wrap48 as *const c_void, 6, ptr::addr_of_mut!(UM_ORIG_PARAMS_WRAP48));
             }
         }
@@ -28187,12 +28284,27 @@ unsafe extern "C" fn rubun_ar_hash60(self_val: VALUE) -> VALUE {
 }
 
 unsafe fn install_wave60_time_iso8601() {
-    // W60-1: Time.iso8601 & Time.xmlschema (stock stdlib time.rb)
+    // W60-1: Time.iso8601 & Time.xmlschema (stock stdlib time.rb or prepended RoundhouseTimeZoneLoad)
     if !fast_skipped("w60_time_iso8601") && nil_p(UM_ORIG_TIME_ISO8601_60) {
         let sc_time = rb_singleton_class(rb_cTime);
         let id_iso = rb_intern(c"iso8601".as_ptr());
         let id_xml = rb_intern(c"xmlschema".as_ptr());
-        if stock_method(sc_time, id_iso, b"/time.rb")
+        let m_rtzl = crate::patch_rt::rubun_lookup_const_path(c"RoundhouseTimeZoneLoad".as_ptr());
+        if !nil_p(m_rtzl)
+            && rb_type_p(m_rtzl, RUBY_T_MODULE)
+            && stock_method(m_rtzl, id_iso, b"active_support_time_parsing.rb")
+        {
+            install_own_hook_fast(
+                m_rtzl,
+                m_rtzl,
+                false,
+                false,
+                b"iso8601\0",
+                rubun_time_iso8601_60 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_TIME_ISO8601_60),
+            );
+        } else if stock_method(sc_time, id_iso, b"/time.rb")
             || stock_method(sc_time, id_iso, b"active_support_time_parsing.rb")
             || stock_method(sc_time, id_iso, b"active_support_core_ext.rb")
         {
@@ -28207,7 +28319,21 @@ unsafe fn install_wave60_time_iso8601() {
                 ptr::addr_of_mut!(UM_ORIG_TIME_ISO8601_60),
             );
         }
-        if stock_method(sc_time, id_xml, b"/time.rb")
+        if !nil_p(m_rtzl)
+            && rb_type_p(m_rtzl, RUBY_T_MODULE)
+            && stock_method(m_rtzl, id_xml, b"active_support_time_parsing.rb")
+        {
+            install_own_hook_fast(
+                m_rtzl,
+                m_rtzl,
+                false,
+                false,
+                b"xmlschema\0",
+                rubun_time_xmlschema60 as *const c_void,
+                1,
+                ptr::addr_of_mut!(UM_ORIG_TIME_XMLSCHEMA60),
+            );
+        } else if stock_method(sc_time, id_xml, b"/time.rb")
             || stock_method(sc_time, id_xml, b"active_support_time_parsing.rb")
             || stock_method(sc_time, id_xml, b"active_support_core_ext.rb")
         {
@@ -29957,6 +30083,19 @@ unsafe extern "C" fn rubun_peer_batch_lookup64(
                     && ID_DB_CURRENT_SCOPES63 != 0
                     && rb_respond_to(M_DB32, ID_DB_CURRENT_SCOPES63) != 0
                     && !nil_p(rb_funcallv(M_DB32, ID_DB_CURRENT_SCOPES63, 0, ptr::null()))
+                {
+                    return RH_PEER_MISS64;
+                }
+                if !nil_p(M_DB32)
+                    && ID_DB_ACTIVE_POOL81 != 0
+                    && rb_respond_to(M_DB32, ID_DB_ACTIVE_POOL81) != 0
+                    && !nil_p(rb_funcallv(M_DB32, ID_DB_ACTIVE_POOL81, 0, ptr::null()))
+                {
+                    return RH_PEER_MISS64;
+                }
+                if ID_RH_ACTIVE_SEC_POOL81 != 0
+                    && rb_respond_to(self_val, ID_RH_ACTIVE_SEC_POOL81) != 0
+                    && !nil_p(rb_funcallv(self_val, ID_RH_ACTIVE_SEC_POOL81, 0, ptr::null()))
                 {
                     return RH_PEER_MISS64;
                 }
@@ -33638,6 +33777,13 @@ unsafe extern "C" fn rubun_ar_rh_assoc_target70(self_val: VALUE, name: VALUE) ->
         if let Some(nid) = name_to_id70(name) {
             let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
             if !rtest(rubun_ivar_get_shape_fast(self_val, slot.loaded_iv)) {
+                // Delegate unloaded collections / held targets to Ruby so collection
+                // associations return `[]` or held items identically to Roundhouse.
+                if slot.held_iv != 0
+                    && (slot.lazy_cache_id != 0 || rtest(rb_ivar_defined(self_val, slot.held_iv)))
+                {
+                    return call_orig_um1(UM_ORIG_RH_ASSOC_TARGET70, self_val, name);
+                }
                 return QNIL;
             }
             let val = rubun_ivar_get_shape_fast(self_val, slot.cache_iv);
@@ -33672,6 +33818,18 @@ unsafe extern "C" fn rubun_ar_rh_assoc_reset70(self_val: VALUE, name: VALUE) -> 
             let slot = get_assoc_slot48(rb_obj_class(self_val), nid);
             rb_ivar_set(self_val, slot.loaded_iv, QFALSE);
             rb_ivar_set(self_val, slot.cache_iv, QNIL);
+            if slot.held_iv != 0 && rtest(rb_ivar_defined(self_val, slot.held_iv)) {
+                rb_ivar_set(self_val, slot.held_iv, QNIL);
+            }
+            if !nil_p(C_FIBER50) && !nil_p(SYM_RH_ASSOC_CACHE81) {
+                let ac = rb_funcallv(C_FIBER50, ID_AREF47, 1, &SYM_RH_ASSOC_CACHE81);
+                if exact_hash_p(ac) {
+                    let sub = rb_hash_lookup2(ac, self_val, QNIL);
+                    if exact_hash_p(sub) {
+                        rb_hash_delete(sub, id2sym(nid));
+                    }
+                }
+            }
             return QNIL;
         }
     }
@@ -35454,7 +35612,8 @@ unsafe fn install_wave78_fastpaths() {
                     {
                         install_own_hook_fast(c_base, c_base, false, false, b"verified_request?\0", rubun_ac_verified_request78 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_VERIFIED_REQ78));
                         if nil_p(UM_ORIG_AC_VERIFY_AUTH78)
-                            && stock_method(c_base, rb_intern(c"verify_authenticity_token".as_ptr()), b"action_controller/base.rb")
+                            && (stock_method(c_base, rb_intern(c"verify_authenticity_token".as_ptr()), b"action_controller/base.rb")
+                                || stock_method(c_base, rb_intern(c"verify_authenticity_token".as_ptr()), b"request_forgery_protection.rb"))
                         {
                             install_own_hook_fast(c_base, c_base, false, false, b"verify_authenticity_token\0", rubun_ac_verify_auth_token78 as *const c_void, 0, ptr::addr_of_mut!(UM_ORIG_AC_VERIFY_AUTH78));
                         }
@@ -35668,11 +35827,6 @@ unsafe extern "C" fn rubun_gzip_note_tok79(self_val: VALUE, tok: VALUE) -> VALUE
 
 unsafe extern "C" fn rubun_db_qc_end79(self_val: VALUE) -> VALUE {
     if self_val == M_DB78 && !nil_p(C_FIBER79) {
-        if !nil_p(SYM_RH_QC_XREQ_CONN64)
-            && !nil_p(rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_XREQ_CONN64))
-        {
-            return call_orig_um0(UM_ORIG_DB_QC_END79, self_val);
-        }
         let reg = rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_PARTIALS78);
         let no_partials = if nil_p(reg) {
             true
@@ -35687,17 +35841,61 @@ unsafe extern "C" fn rubun_db_qc_end79(self_val: VALUE) -> VALUE {
             false
         };
         if no_partials {
-            let av = [SYM_RH_QCACHE79, QNIL];
-            let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av.as_ptr());
-            if !nil_p(SYM_PEER_BATCHES64) {
-                let av2 = [SYM_PEER_BATCHES64, QNIL];
-                let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av2.as_ptr());
+            let xconn = if !nil_p(SYM_RH_QC_XREQ_CONN64) {
+                rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_XREQ_CONN64)
+            } else {
+                QNIL
+            };
+            let xreq_fast_ok = if nil_p(xconn) {
+                true
+            } else {
+                // Warm-cache fast path: if no new SQL entries need pruning and no user write
+                // transaction is open (an open `:open` read snapshot is read-only), skip Ruby.
+                let xnew = if !nil_p(SYM_RH_QC_XREQ_NEW64) {
+                    rb_funcallv(C_FIBER79, ID_AREF79, 1, &SYM_RH_QC_XREQ_NEW64)
+                } else {
+                    QNIL
+                };
+                let no_new = nil_p(xnew) || (exact_ary_p(xnew) && rarray_len(xnew) == 0);
+                if no_new && !special_const_p(xconn) && ID_CLOSED_P80 != 0 && ID_TXN_ACTIVE_P80 != 0 {
+                    let closed = rtest(rb_funcallv(xconn, ID_CLOSED_P80, 0, ptr::null()));
+                    let user_txn = !closed
+                        && rtest(rb_funcallv(xconn, ID_TXN_ACTIVE_P80, 0, ptr::null()))
+                        && (IV_RH_SNAPSHOT66 == 0 || rb_attr_get(xconn, IV_RH_SNAPSHOT66) != SYM_OPEN66);
+                    !user_txn
+                } else {
+                    false
+                }
+            };
+            if xreq_fast_ok {
+                let av = [SYM_RH_QCACHE79, QNIL];
+                let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av.as_ptr());
+                if !nil_p(xconn) {
+                    let ax1 = [SYM_RH_QC_XREQ_CONN64, QNIL];
+                    let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, ax1.as_ptr());
+                    if !nil_p(SYM_RH_QC_XREQ_NEW64) {
+                        let ax2 = [SYM_RH_QC_XREQ_NEW64, QNIL];
+                        let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, ax2.as_ptr());
+                    }
+                    if !nil_p(SYM_RH_QC_XREQ_SEEN81) {
+                        let ax3 = [SYM_RH_QC_XREQ_SEEN81, QNIL];
+                        let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, ax3.as_ptr());
+                    }
+                }
+                if !nil_p(SYM_PEER_BATCHES64) {
+                    let av2 = [SYM_PEER_BATCHES64, QNIL];
+                    let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av2.as_ptr());
+                }
+                if !nil_p(SYM_PEER_PINS80) {
+                    let av3 = [SYM_PEER_PINS80, QNIL];
+                    let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av3.as_ptr());
+                }
+                if !nil_p(SYM_RH_ASSOC_CACHE81) {
+                    let av4 = [SYM_RH_ASSOC_CACHE81, QNIL];
+                    let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av4.as_ptr());
+                }
+                return QNIL;
             }
-            if !nil_p(SYM_PEER_PINS80) {
-                let av3 = [SYM_PEER_PINS80, QNIL];
-                let _ = rb_funcallv(C_FIBER79, rubun_id_aset, 2, av3.as_ptr());
-            }
-            return QNIL;
         }
     }
     call_orig_um0(UM_ORIG_DB_QC_END79, self_val)
@@ -35779,48 +35977,82 @@ unsafe extern "C" fn rubun_main_restore_session79(
             && nil_p(rb_hash_lookup2(env, FSTR_RH_SESSION79, QNIL))
             && exact_hash_p(cookies)
             && !nil_p(M_RAILS78_RH)
-            && !nil_p(SC_COOKIE_STORE79)
-            && stock_ruby_or_aot_active40(
-                SC_COOKIE_STORE79,
-                ID_CS_RESTORE79,
-                b"cookie_store.rb",
-                ptr::addr_of_mut!(CS_RESTORE_EP79),
-                ptr::addr_of_mut!(CS_RESTORE_OK79),
-            )
-            && stock_ruby_or_aot_active40(
-                SC_COOKIE_STORE79,
-                ID_CS_PAYLOAD79,
-                b"cookie_store.rb",
-                ptr::addr_of_mut!(CS_PAYLOAD_EP79),
-                ptr::addr_of_mut!(CS_PAYLOAD_OK79),
-            )
         {
-            let empty_cookie = if rhash_size(cookies) == 0 {
-                true
-            } else {
+            if AD_SESSION_HAS_LAZY81 {
                 let app = rb_funcallv(M_RAILS78_RH, ID_RAILS_APP79, 0, ptr::null());
                 if !special_const_p(app) {
                     let sck = rb_funcallv(app, ID_SESS_COOKIE_KEY79, 0, ptr::null());
                     if exact_str_p(sck) {
-                        let sym = id2sym(rb_intern2(rstring_ptr(sck) as *const c_char, rstring_len(sck) as c_long));
-                        let raw = rb_hash_lookup2(cookies, sym, QNIL);
-                        nil_p(raw) || (exact_str_p(raw) && rstring_len(raw) == 0)
+                        let raw = if rhash_size(cookies) == 0 {
+                            FSTR_EMPTY71
+                        } else {
+                            let sym = id2sym(rb_intern2(rstring_ptr(sck) as *const c_char, rstring_len(sck) as c_long));
+                            let v = rb_hash_lookup2(cookies, sym, QNIL);
+                            if nil_p(v) {
+                                FSTR_EMPTY71
+                            } else if exact_str_p(v) {
+                                v
+                            } else {
+                                rb_funcallv(v, ID_TO_S80, 0, ptr::null())
+                            }
+                        };
+                        let sess = rb_obj_alloc(C_AD_SESSION79);
+                        rb_ivar_set(sess, IV_SESS_DATA79, QNIL);
+                        rb_ivar_set(sess, IV_SESS_RH_LAZY_RAW81, raw);
+                        rb_ivar_set(sess, IV_SESS_RH_LAZY_NAME81, sck);
+                        rb_ivar_set(sess, IV_SESS_RH_MUTATED81, QFALSE);
+                        rb_ivar_set(sess, IV_SESS_RH_INIT_PAYLOAD81, QNIL);
+                        rb_ivar_set(sess, IV_SESS_RH_EXPOSED81, QNIL);
+                        if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
+                            rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
+                        }
+                        rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
+                        return sess;
+                    }
+                }
+            } else if !nil_p(SC_COOKIE_STORE79)
+                && (stock_ruby_or_aot_active40(
+                    SC_COOKIE_STORE79,
+                    ID_CS_RESTORE79,
+                    b"cookie_store.rb",
+                    ptr::addr_of_mut!(CS_RESTORE_EP79),
+                    ptr::addr_of_mut!(CS_RESTORE_OK79),
+                ) || stock_method(SC_COOKIE_STORE79, ID_CS_RESTORE79, b"action_controller_session.rb"))
+                && stock_ruby_or_aot_active40(
+                    SC_COOKIE_STORE79,
+                    ID_CS_PAYLOAD79,
+                    b"cookie_store.rb",
+                    ptr::addr_of_mut!(CS_PAYLOAD_EP79),
+                    ptr::addr_of_mut!(CS_PAYLOAD_OK79),
+                )
+            {
+                let empty_cookie = if rhash_size(cookies) == 0 {
+                    true
+                } else {
+                    let app = rb_funcallv(M_RAILS78_RH, ID_RAILS_APP79, 0, ptr::null());
+                    if !special_const_p(app) {
+                        let sck = rb_funcallv(app, ID_SESS_COOKIE_KEY79, 0, ptr::null());
+                        if exact_str_p(sck) {
+                            let sym = id2sym(rb_intern2(rstring_ptr(sck) as *const c_char, rstring_len(sck) as c_long));
+                            let raw = rb_hash_lookup2(cookies, sym, QNIL);
+                            nil_p(raw) || (exact_str_p(raw) && rstring_len(raw) == 0)
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
-                } else {
-                    false
+                };
+                if empty_cookie {
+                    let sess = rb_obj_alloc(C_AD_SESSION79);
+                    rb_ivar_set(sess, IV_SESS_DATA79, rb_hash_new());
+                    rb_hash_aset(env, FSTR_RH_SESSION_IN79, FSTR_EMPTY_JSON79);
+                    if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
+                        rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
+                    }
+                    rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
+                    return sess;
                 }
-            };
-            if empty_cookie {
-                let sess = rb_obj_alloc(C_AD_SESSION79);
-                rb_ivar_set(sess, IV_SESS_DATA79, rb_hash_new());
-                rb_hash_aset(env, FSTR_RH_SESSION_IN79, FSTR_EMPTY_JSON79);
-                if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
-                    rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
-                }
-                rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
-                return sess;
             }
         }
     }
@@ -35839,23 +36071,32 @@ unsafe extern "C" fn rubun_main_commit_session79(
         }
         if !special_const_p(sess)
             && rbasic_class(sess) == C_AD_SESSION79
-            && !nil_p(SC_COOKIE_STORE79)
-            && stock_ruby_or_aot_active40(
-                SC_COOKIE_STORE79,
-                ID_CS_PAYLOAD79,
-                b"cookie_store.rb",
-                ptr::addr_of_mut!(CS_PAYLOAD_EP79),
-                ptr::addr_of_mut!(CS_PAYLOAD_OK79),
-            )
         {
-            let data = rb_ivar_get(sess, IV_SESS_DATA79);
-            if exact_hash_p(data) && rhash_size(data) == 0 {
-                let orig_in = rb_hash_lookup2(env, FSTR_RH_SESSION_IN79, QNIL);
-                if exact_str_p(orig_in)
-                    && rstring_len(orig_in) == 2
-                    && std::slice::from_raw_parts(rstring_ptr(orig_in), 2) == b"{}"
+            if AD_SESSION_HAS_LAZY81 {
+                if rb_ivar_get(sess, IV_SESS_RH_MUTATED81) == QFALSE
+                    && nil_p(rb_ivar_get(sess, IV_SESS_RH_EXPOSED81))
                 {
                     return QNIL;
+                }
+            }
+            if !nil_p(SC_COOKIE_STORE79)
+                && stock_ruby_or_aot_active40(
+                    SC_COOKIE_STORE79,
+                    ID_CS_PAYLOAD79,
+                    b"cookie_store.rb",
+                    ptr::addr_of_mut!(CS_PAYLOAD_EP79),
+                    ptr::addr_of_mut!(CS_PAYLOAD_OK79),
+                )
+            {
+                let data = rb_ivar_get(sess, IV_SESS_DATA79);
+                if exact_hash_p(data) && rhash_size(data) == 0 {
+                    let orig_in = rb_hash_lookup2(env, FSTR_RH_SESSION_IN79, QNIL);
+                    if exact_str_p(orig_in)
+                        && rstring_len(orig_in) == 2
+                        && std::slice::from_raw_parts(rstring_ptr(orig_in), 2) == b"{}"
+                    {
+                        return QNIL;
+                    }
                 }
             }
         }
@@ -36063,13 +36304,20 @@ unsafe fn install_wave79_fastpaths() {
                 C_AD_SESSION79 = c_sess;
                 rubun_gc_pin(C_AD_SESSION79);
             }
+            AD_SESSION_HAS_LAZY81 = rb_method_boundp(
+                rb_singleton_class(c_sess),
+                rb_intern(c"_rh_lazy".as_ptr()),
+                0,
+            ) != 0;
             if nil_p(M_COOKIE_STORE79) {
                 M_COOKIE_STORE79 = m_cs;
                 SC_COOKIE_STORE79 = rb_singleton_class(m_cs);
                 rubun_gc_pin(M_COOKIE_STORE79);
                 rubun_gc_pin(SC_COOKIE_STORE79);
             }
-            if stock_method(SC_COOKIE_STORE79, ID_CS_RESTORE79, b"cookie_store.rb") {
+            if stock_method(SC_COOKIE_STORE79, ID_CS_RESTORE79, b"cookie_store.rb")
+                || stock_method(SC_COOKIE_STORE79, ID_CS_RESTORE79, b"action_controller_session.rb")
+            {
                 CS_RESTORE_EP79 = rubun_epoch_for_id(ID_CS_RESTORE79);
                 CS_RESTORE_OK79 = true;
             }
@@ -36510,30 +36758,51 @@ unsafe fn rubun_main_restore_session_empty80(self_val: VALUE, env: VALUE) -> boo
     if nil_p(existing)
         && nil_p(rb_hash_lookup2(env, FSTR_RH_SESSION79, QNIL))
         && !nil_p(C_AD_SESSION79)
-        && !nil_p(SC_COOKIE_STORE79)
-        && stock_ruby_or_aot_active40(
-            SC_COOKIE_STORE79,
-            ID_CS_RESTORE79,
-            b"cookie_store.rb",
-            ptr::addr_of_mut!(CS_RESTORE_EP79),
-            ptr::addr_of_mut!(CS_RESTORE_OK79),
-        )
-        && stock_ruby_or_aot_active40(
-            SC_COOKIE_STORE79,
-            ID_CS_PAYLOAD79,
-            b"cookie_store.rb",
-            ptr::addr_of_mut!(CS_PAYLOAD_EP79),
-            ptr::addr_of_mut!(CS_PAYLOAD_OK79),
-        )
     {
-        let sess = rb_obj_alloc(C_AD_SESSION79);
-        rb_ivar_set(sess, IV_SESS_DATA79, rb_hash_new());
-        rb_hash_aset(env, FSTR_RH_SESSION_IN79, FSTR_EMPTY_JSON79);
-        if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
-            rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
+        if AD_SESSION_HAS_LAZY81 && !nil_p(M_RAILS78_RH) {
+            let app = rb_funcallv(M_RAILS78_RH, ID_RAILS_APP79, 0, ptr::null());
+            if !special_const_p(app) {
+                let sck = rb_funcallv(app, ID_SESS_COOKIE_KEY79, 0, ptr::null());
+                if exact_str_p(sck) {
+                    let sess = rb_obj_alloc(C_AD_SESSION79);
+                    rb_ivar_set(sess, IV_SESS_DATA79, QNIL);
+                    rb_ivar_set(sess, IV_SESS_RH_LAZY_RAW81, FSTR_EMPTY71);
+                    rb_ivar_set(sess, IV_SESS_RH_LAZY_NAME81, sck);
+                    rb_ivar_set(sess, IV_SESS_RH_MUTATED81, QFALSE);
+                    rb_ivar_set(sess, IV_SESS_RH_INIT_PAYLOAD81, QNIL);
+                    rb_ivar_set(sess, IV_SESS_RH_EXPOSED81, QNIL);
+                    if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
+                        rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
+                    }
+                    rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
+                    return true;
+                }
+            }
+        } else if !nil_p(SC_COOKIE_STORE79)
+            && (stock_ruby_or_aot_active40(
+                SC_COOKIE_STORE79,
+                ID_CS_RESTORE79,
+                b"cookie_store.rb",
+                ptr::addr_of_mut!(CS_RESTORE_EP79),
+                ptr::addr_of_mut!(CS_RESTORE_OK79),
+            ) || stock_method(SC_COOKIE_STORE79, ID_CS_RESTORE79, b"action_controller_session.rb"))
+            && stock_ruby_or_aot_active40(
+                SC_COOKIE_STORE79,
+                ID_CS_PAYLOAD79,
+                b"cookie_store.rb",
+                ptr::addr_of_mut!(CS_PAYLOAD_EP79),
+                ptr::addr_of_mut!(CS_PAYLOAD_OK79),
+            )
+        {
+            let sess = rb_obj_alloc(C_AD_SESSION79);
+            rb_ivar_set(sess, IV_SESS_DATA79, rb_hash_new());
+            rb_hash_aset(env, FSTR_RH_SESSION_IN79, FSTR_EMPTY_JSON79);
+            if nil_p(rb_hash_lookup2(env, FSTR_RACK_SESS_OPTS79, QNIL)) {
+                rb_hash_aset(env, FSTR_RACK_SESS_OPTS79, rb_hash_new());
+            }
+            rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
+            return true;
         }
-        rb_hash_aset(env, FSTR_RACK_SESSION79, sess);
-        return true;
     }
     let empty_h = rb_hash_new();
     rubun_main_restore_session79(self_val, env, empty_h);
@@ -36640,9 +36909,13 @@ unsafe extern "C" fn rubun_main_run_rack80(self_val: VALUE, env: VALUE) -> VALUE
                 );
             if restore_ok && commit_ok {
                 let mut prev_exec_depth: i64 = 0;
+                let mut prev_curr_req: VALUE = QNIL;
                 let mut th: VALUE = QNIL;
                 if MAIN_RUN_RACK_HAS_EXEC80 {
                     th = rb_thread_current();
+                    if ID_TH_AC_CURR_REQ52 != 0 {
+                        prev_curr_req = rb_thread_local_aref(th, ID_TH_AC_CURR_REQ52);
+                    }
                     let pv = rb_thread_local_aref(th, ID_RH_EXEC_DEPTH80);
                     prev_exec_depth = if fixnum_p(pv) { fix2long(pv) } else { 0 };
                     rb_thread_local_aset(th, ID_RH_EXEC_DEPTH80, long2fix(prev_exec_depth + 1));
@@ -36700,6 +36973,9 @@ unsafe extern "C" fn rubun_main_run_rack80(self_val: VALUE, env: VALUE) -> VALUE
                         let saved_err = rb_errinfo();
                         rb_set_errinfo(QNIL);
                         rb_thread_local_aset(th, ID_RH_EXEC_DEPTH80, long2fix(prev_exec_depth));
+                        if ID_TH_AC_CURR_REQ52 != 0 {
+                            rb_thread_local_aset(th, ID_TH_AC_CURR_REQ52, prev_curr_req);
+                        }
                         if prev_exec_depth == 0 {
                             rb_funcallv(M_ACTIVE_SUPPORT, ID_RESET_CUR_ATTRS80, 0, ptr::null());
                         }
@@ -36733,6 +37009,9 @@ unsafe extern "C" fn rubun_main_run_rack80(self_val: VALUE, env: VALUE) -> VALUE
                         }
                         if MAIN_RUN_RACK_HAS_EXEC80 {
                             rb_thread_local_aset(th, ID_RH_EXEC_DEPTH80, long2fix(prev_exec_depth));
+                            if ID_TH_AC_CURR_REQ52 != 0 {
+                                rb_thread_local_aset(th, ID_TH_AC_CURR_REQ52, prev_curr_req);
+                            }
                             if prev_exec_depth == 0 {
                                 rb_funcallv(M_ACTIVE_SUPPORT, ID_RESET_CUR_ATTRS80, 0, ptr::null());
                             }
@@ -36746,6 +37025,9 @@ unsafe extern "C" fn rubun_main_run_rack80(self_val: VALUE, env: VALUE) -> VALUE
                 }
                 if MAIN_RUN_RACK_HAS_EXEC80 {
                     rb_thread_local_aset(th, ID_RH_EXEC_DEPTH80, long2fix(prev_exec_depth));
+                    if ID_TH_AC_CURR_REQ52 != 0 {
+                        rb_thread_local_aset(th, ID_TH_AC_CURR_REQ52, prev_curr_req);
+                    }
                     if prev_exec_depth == 0 {
                         rb_funcallv(M_ACTIVE_SUPPORT, ID_RESET_CUR_ATTRS80, 0, ptr::null());
                     }
