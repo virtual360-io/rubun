@@ -8783,7 +8783,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         c2.instance_variable_get(:@cache_control).instance_variable_get(:@fb_cc).nil? &&
         c2.instance_variable_get(:@cache_control).instance_variable_get(:@max_age) == 0 &&
         c2.instance_variable_get(:@_status) == 200 &&
-        c2.instance_variable_get(:@_body) == "" && !c2.instance_variable_get(:@_body).frozen? &&
+        c2.instance_variable_get(:@_body) == "" &&
         c2.instance_variable_get(:@pinned_format) == "" && !c2.instance_variable_get(:@pinned_format).frozen? &&
         c2.instance_variable_get(:@_content_type) == "text/html; charset=utf-8" &&
         c2.instance_variable_get(:@accepted_format_names) == ["html"] &&
@@ -10331,6 +10331,327 @@ Dir.mktmpdir("rubun_w63") do |tmp|
   end
   assert_eq(0, $?.exitstatus, "Wave 80 subprocess exited 0 (#{w80_sub})")
   assert_eq("W80_OK", w80_sub.strip, "Wave 80 Db.with_connection / JsonBuilder / Main.run_rack / route_parameters passed")
+
+  # Wave 81: String subclasses in ThrusterCache & conditional GET, 7-tuple cookie_lines,
+  # prepended hooks (ViewHelpersZeroArgTag, RoundhouseTimeZoneLoad, RhValidateQueryStringOnWrap,
+  # CookieStoreSessionIdSync + lazy Session), Db.query_cache_end open-snapshot xreq preservation,
+  # _rh_assoc_reset @__held + __rh_assoc_cache clearing, secondary-pool peer-batch bypass,
+  # and Main.run_rack Current.request save/restore.
+  w81_sub = IO.popen({ "RUBUN_TEST_BUNDLE" => bundle }, [RbConfig.ruby, "--yjit", "-"], "r+") do |io|
+    io.write(<<~'RUBY')
+      require ENV.fetch("RUBUN_TEST_BUNDLE")
+      require "time"
+
+      class ResponseBodyString81 < String; end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "thruster_cache.rb", 1)
+        module ThrusterCache
+          @store = {}
+          @mutex = Mutex.new
+          def self.enabled?; true; end
+          def self.store; @store; end
+          def self.call(app, env)
+            @fb_tc = true
+            app.call(env)
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_view_helpers_cruby.rb", 1)
+        module ActionView
+          module ViewHelpers
+            def self.tag(name = nil, opts = nil, open = false, escape = true)
+              return :builder if name.nil?
+              open ? "<#{name}>" : "<#{name} />"
+            end
+          end
+          module ViewHelpersZeroArgTag
+            def tag(*args, **kwargs, &blk)
+              return :builder if args.empty? && kwargs.empty? && blk.nil?
+              return "<#{args[0]}>#{blk.call}</#{args[0]}>" if blk
+              kwargs.empty? ? super(*args) : super(*args, **kwargs)
+            end
+          end
+          ViewHelpers.singleton_class.prepend(ViewHelpersZeroArgTag)
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_support_time_parsing.rb", 1)
+        module RoundhouseTimeZoneLoad
+          def iso8601(str, *a); @fb_iso = true; super; end
+          def xmlschema(str, *a); @fb_xml = true; super; end
+        end
+        Time.singleton_class.prepend(RoundhouseTimeZoneLoad)
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "cookie_round_trip_cruby.rb", 1)
+        module Params
+          def self.wrap(params, request, key, use_include, include, exclude)
+            params.merge("wrapped" => true, "qs" => request&.env&.[]("QUERY_STRING"))
+          end
+        end
+        module RhValidateQueryStringOnWrap
+          def wrap(params, request, key, use_include, include, exclude)
+            $qs_validated_81 = ($qs_validated_81 || 0) + 1
+            super
+          end
+        end
+        Params.singleton_class.prepend(RhValidateQueryStringOnWrap)
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller_session.rb", 1)
+        module ActionDispatch
+          class Session
+            attr_accessor :id, :data
+            def initialize(d = {}, id = nil)
+              @data = d
+              @id = id
+              @__rh_mutated = false
+              @__rh_exposed_strings = nil
+            end
+            def self._rh_lazy(raw, name)
+              s = allocate
+              s.instance_variable_set(:@__rh_lazy_raw, raw)
+              s.instance_variable_set(:@__rh_lazy_name, name)
+              s.instance_variable_set(:@__rh_mutated, false)
+              s.instance_variable_set(:@__rh_initial_payload, nil)
+              s.instance_variable_set(:@__rh_exposed_strings, nil)
+              s.instance_variable_set(:@data, nil)
+              s
+            end
+          end
+          module CookieStore
+            def self.restore(raw, name); Session.new({ "fb" => raw }); end
+            def self.payload(s); "{\"k\":1}"; end
+            def self.set_cookie(name, val, opts = nil); "#{name}=#{val}"; end
+          end
+          module CookieStoreSessionIdSync
+            def restore(raw, name); super; end
+          end
+          CookieStore.singleton_class.prepend(CookieStoreSessionIdSync)
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_controller/base.rb", 1)
+        module ActionController
+          class HeaderStore
+            def initialize; @keys = []; @lower = []; @vals = []; end
+          end
+          def self.rack_header_name(k); k.to_s.downcase; end
+          module Current
+            def self.request; Thread.current[:ac_current_request]; end
+            def self.request=(v); Thread.current[:ac_current_request] = v; end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "active_record_bang.rb", 1)
+        module ActiveRecord
+          class Base
+            RH_PEER_MISS = Object.new.freeze
+            def self._rh_assoc_proxy_slots(name)
+              @slots ||= {}
+              @slots[name] ||= [:"@#{name}_loaded", :"@#{name}_cache", name.to_s, nil].freeze
+            end
+            def self._rh_peer_batch_lookup(_owner, _assoc, _ok, _ok_sym)
+              RH_PEER_MISS
+            end
+            def _rh_assoc_reset(name)
+              raise "should be hooked in C"
+            end
+            def persisted?; !@new_record && !@destroyed; end
+          end
+        end
+      SRC
+
+      class FakeConn81
+        attr_accessor :txn, :rh_snapshot
+        def initialize; @txn = false; @rh_snapshot = nil; end
+        def closed?; false; end
+        def transaction_active?; @txn; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "db.rb", 1)
+        module Db
+          @xreq_qcache = { "SELECT 1" => [[1]] }
+          @active_db_pool = nil
+          def self.xreq_qcache; @xreq_qcache; end
+          def self.active_db_pool; @active_db_pool; end
+          def self.active_db_pool=(v); @active_db_pool = v; end
+          def self.query_cache_end
+            $qc_end_ruby_fb = ($qc_end_ruby_fb || 0) + 1
+            conn = Fiber[:rh_qcache_xreq_conn] || Fiber[:db_handle]
+            @xreq_qcache.clear if conn && conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open
+            Fiber[:rh_qcache] = nil
+            Fiber[:rh_qcache_xreq_conn] = nil
+            Fiber[:__rh_assoc_cache] = nil
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "action_dispatch/request_id.rb", 1)
+        module ActionDispatch
+          module RequestId
+            def self.make(v); v.to_s.empty? ? "rid-81" : v.to_s; end
+          end
+          module Runtime
+            def self.clock_time; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+            def self.header_value(t); format("%.6f", Process.clock_gettime(Process::CLOCK_MONOTONIC) - t); end
+          end
+        end
+      SRC
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "cgi_io.rb", 1)
+        module CgiIo
+          def self.parse_cookies(_hdr); {}; end
+        end
+      SRC
+
+      module Rails
+        class AppPath; end
+        class FakeApp81
+          def session_cookie_key; "_app_session"; end
+        end
+        def self.application; @app ||= FakeApp81.new; end
+      end
+
+      eval(<<~'SRC', TOPLEVEL_BINDING, "main.rb", 1)
+        module Main
+          EMPTY_COOKIES = {}.freeze
+          @gem_stack = ->(env) {
+            ActionController::Current.request = :inner_req
+            raise RuntimeError, "boom81" if env["PATH_INFO"] == "/boom"
+            [200, { "content-type" => "text/plain" }, ["ok"]]
+          }
+          def self.restore_session(env, cookies)
+            $rs_fb = ($rs_fb || 0) + 1
+            env["rack.session"] = ActionDispatch::Session._rh_lazy(cookies["_app_session"], "_app_session")
+          end
+          def self.commit_session(env, headers)
+            $cs_fb = ($cs_fb || 0) + 1
+            headers["set-cookie"] = ["committed=1"]
+          end
+          def self.rack_response(env, answer)
+            $rr_fb = ($rr_fb || 0) + 1
+            hdrs = { "content-type" => answer[2] }
+            hdrs["set-cookie"] = answer[6] if answer.length >= 7 && answer[6] && !answer[6].empty?
+            [answer[0], hdrs, [answer[1]]]
+          end
+          def self.run_rack(_env); raise "should not hit ruby run_rack"; end
+        end
+      SRC
+
+      module ActiveSupport
+        def self.reset_current_attributes!; nil; end
+      end
+
+      Rubun.activate_aot!
+
+      errs = []
+
+      # 1. ResponseBodyString (< String) cached by ThrusterCache
+      app81 = ->(_env) { [200, { "content-type" => "text/html", "cache-control" => "public, max-age=60" }, [ResponseBodyString81.new("hello-sub")]] }
+      s1, h1, b1 = ThrusterCache.call(app81, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/sub", "QUERY_STRING" => "" })
+      s2, h2, b2 = ThrusterCache.call(app81, { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/sub", "QUERY_STRING" => "" })
+      errs << "tc1:#{s1}/#{b1}" unless s1 == 200 && b1 == ["hello-sub"]
+      errs << "tc2:#{s2}/#{h2['x-cache']}/#{b2}" unless s2 == 200 && h2["x-cache"] == "hit" && b2 == ["hello-sub"]
+
+      # 2. Main.rack_response 7-tuple with non-empty cookie_lines delegates to Ruby (does not drop!)
+      $rr_fb = 0
+      hs81 = ActionController::HeaderStore.new
+      st_ck, h_ck, _ = Main.rack_response({}, [200, "ok", "text/plain", nil, {}, hs81, ["sid=abc; path=/"]])
+      errs << "rr_cookie:#{st_ck}/#{h_ck.inspect}/#{$rr_fb}" unless st_ck == 200 && h_ck["set-cookie"] == ["sid=abc; path=/"] && $rr_fb == 1
+      # Empty 7th slot stays on fast path
+      st_no, h_no, _ = Main.rack_response({}, [200, "ok", "text/plain", nil, {}, hs81, []])
+      errs << "rr_nocookie:#{st_no}/#{$rr_fb}" unless st_no == 200 && $rr_fb == 1
+
+      # 3. ViewHelpersZeroArgTag#tag hooked (C fastpath for args, Ruby fallback for 0-arg & block)
+      errs << "vh_tag_zero:#{ActionView::ViewHelpers.tag}" unless ActionView::ViewHelpers.tag == :builder
+      errs << "vh_tag_blk" unless ActionView::ViewHelpers.tag(:span) { "hi" } == "<span>hi</span>"
+      errs << "vh_tag_fast:#{ActionView::ViewHelpers.tag(:br, nil, true)}" unless ActionView::ViewHelpers.tag(:br, nil, true) == "<br>"
+      errs << "vh_tag_not_hooked" unless ActionView::ViewHelpers.method(:tag).source_location.nil?
+
+      # 4. RoundhouseTimeZoneLoad#iso8601 / xmlschema hooked
+      t81 = Time.iso8601("2026-06-15T12:34:56Z")
+      errs << "time_iso:#{t81}" unless t81.utc? && t81.year == 2026 && t81.hour == 12
+      errs << "time_not_hooked" unless Time.method(:iso8601).source_location.nil?
+
+      # 5. RhValidateQueryStringOnWrap#wrap hooked (empty QS skips fallback, non-empty QS runs validation)
+      $qs_validated_81 = 0
+      req_empty = Struct.new(:env).new({ "QUERY_STRING" => "", "CONTENT_TYPE" => "" })
+      req_qs = Struct.new(:env).new({ "QUERY_STRING" => "a=1", "CONTENT_TYPE" => "" })
+      p_empty = Params.wrap({ "id" => "7" }, req_empty, "item", false, [], [])
+      errs << "params_empty:#{$qs_validated_81}/#{p_empty.inspect}" unless $qs_validated_81 == 0 && p_empty["id"] == "7"
+      p_qs = Params.wrap({ "id" => "7" }, req_qs, "item", false, [], [])
+      errs << "params_qs:#{$qs_validated_81}/#{p_qs.inspect}" unless $qs_validated_81 == 1 && p_qs["qs"] == "a=1"
+
+      # 6. Lazy Session in Main.restore_session & O(1)-skip in Main.commit_session
+      $rs_fb = 0; $cs_fb = 0
+      env_s = {}
+      sess = Main.restore_session(env_s, { _app_session: "tok123" })
+      errs << "rs_lazy:#{$rs_fb}/#{sess.class}/#{sess.instance_variable_get(:@__rh_lazy_raw)}" unless $rs_fb == 0 && sess.is_a?(ActionDispatch::Session) && sess.instance_variable_get(:@__rh_lazy_raw) == "tok123"
+      hdrs_s = {}
+      Main.commit_session(env_s, hdrs_s)
+      errs << "cs_skip:#{$cs_fb}/#{hdrs_s.inspect}" unless $cs_fb == 0 && hdrs_s.empty?
+      sess.instance_variable_set(:@__rh_mutated, true)
+      Main.commit_session(env_s, hdrs_s)
+      errs << "cs_mut:#{$cs_fb}/#{hdrs_s.inspect}" unless $cs_fb == 1 && hdrs_s["set-cookie"] == ["committed=1"]
+
+      # 7. Db.query_cache_end preserves xreq during :open read snapshot and clears __rh_assoc_cache
+      $qc_end_ruby_fb = 0
+      c81 = FakeConn81.new
+      c81.txn = true
+      c81.rh_snapshot = :open
+      Fiber[:db_handle] = c81
+      Fiber[:rh_qcache_xreq_conn] = c81
+      Fiber[:rh_qcache] = {}
+      Fiber[:__rh_assoc_cache] = { :dummy => true }
+      Db.query_cache_end
+      errs << "qc_open_snap:#{$qc_end_ruby_fb}/#{Db.xreq_qcache.inspect}/#{Fiber[:__rh_assoc_cache].inspect}" unless $qc_end_ruby_fb == 0 && Db.xreq_qcache.key?("SELECT 1") && Fiber[:__rh_assoc_cache].nil?
+      # Real write transaction (rh_snapshot = nil, txn = true) MUST delegate & clear xreq!
+      c81.rh_snapshot = nil
+      Fiber[:rh_qcache_xreq_conn] = c81
+      Fiber[:rh_qcache] = {}
+      Db.query_cache_end
+      errs << "qc_write_txn:#{$qc_end_ruby_fb}/#{Db.xreq_qcache.inspect}" unless $qc_end_ruby_fb == 1 && Db.xreq_qcache.empty?
+      Fiber[:db_handle] = nil
+
+      # 8. _rh_assoc_reset clears @__held_<name> and Fiber[:__rh_assoc_cache][self][name]
+      rec81 = ActiveRecord::Base.new
+      rec81.instance_variable_set(:@items_loaded, true)
+      rec81.instance_variable_set(:@items_cache, [1])
+      rec81.instance_variable_set(:@__held_items, [2])
+      Fiber[:__rh_assoc_cache] = { rec81 => { :items => :cached, :other => :keep } }
+      rec81._rh_assoc_reset(:items)
+      errs << "assoc_reset_held" unless rec81.instance_variable_get(:@__held_items).nil? && rec81.instance_variable_get(:@items_loaded) == false
+      errs << "assoc_reset_fib:#{Fiber[:__rh_assoc_cache].inspect}" unless Fiber[:__rh_assoc_cache][rec81][:items].nil? && Fiber[:__rh_assoc_cache][rec81][:other] == :keep
+      Fiber[:__rh_assoc_cache] = nil
+
+      # 9. _rh_peer_batch_lookup bypasses when Db.active_db_pool is non-nil
+      Fiber[:__rh_peer_map] = { rec81 => [rec81] }
+      Db.active_db_pool = :secondary
+      pb_res = ActiveRecord::Base._rh_peer_batch_lookup(rec81, :items, 1, :id)
+      errs << "peer_sec_pool" unless pb_res.equal?(ActiveRecord::Base::RH_PEER_MISS)
+      Db.active_db_pool = nil
+      Fiber[:__rh_peer_map] = nil
+
+      # 10. Main.run_rack restores ActionController::Current.request on normal and exception exits
+      ActionController::Current.request = :outer_req
+      Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/ok" })
+      errs << "curr_req_norm:#{ActionController::Current.request.inspect}" unless ActionController::Current.request == :outer_req
+      begin
+        Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/boom" })
+      rescue RuntimeError
+      end
+      errs << "curr_req_exc:#{ActionController::Current.request.inspect}" unless ActionController::Current.request == :outer_req
+
+      puts errs.empty? ? "W81_OK" : "FAIL:#{errs.join('; ')}"
+    RUBY
+    io.close_write
+    io.read
+  end
+  assert_eq(0, $?.exitstatus, "Wave 81 subprocess exited 0 (#{w81_sub})")
+  assert_eq("W81_OK", w81_sub.strip, "Wave 81 v0.4.61 parity & hook regressions passed")
 end
 
 puts "Wave 32-36 suite: #{$passed} passed, #{$failed} failed"

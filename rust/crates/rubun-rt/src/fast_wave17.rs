@@ -655,7 +655,7 @@ static mut ID_ORIG_MD_SEC_CMP: ID = 0;
 static mut ID_ORIG_CS_GEN_SID: ID = 0;
 
 unsafe extern "C" fn rubun_body_sha256_hex(self_val: VALUE, body: VALUE) -> VALUE {
-    if exact_str_p(body) {
+    if !special_const_p(body) && rb_type_p(body, RUBY_T_STRING) {
         let slice = std::slice::from_raw_parts(rstring_ptr(body), rstring_len(body) as usize);
         if let Some(dig) = sha256_raw(slice) {
             let mut hex = [0u8; 64];
@@ -1726,9 +1726,16 @@ unsafe extern "C" fn rubun_main_rack_response67(
         let location = rarray_aref(answer, 3);
         let set_cookies = rarray_aref(answer, 4);
         let extra_headers = rarray_aref(answer, 5);
+        let cookie_lines_empty = if rarray_len(answer) >= 7 {
+            let cl = rarray_aref(answer, 6);
+            nil_p(cl) || (exact_ary_p(cl) && rarray_len(cl) == 0)
+        } else {
+            true
+        };
         if exact_str_p(content_type)
             && exact_hash_p(set_cookies)
             && rhash_size(set_cookies) == 0
+            && cookie_lines_empty
             && !special_const_p(extra_headers)
             && rbasic_class(extra_headers) == C_HEADER_STORE
         {
@@ -1890,7 +1897,7 @@ unsafe extern "C" fn rubun_commit_conditional_get(
     let headers = rb_ivar_get(self_val, IV_AC_HEADERS);
     let status_v = rb_ivar_get(self_val, IV_AC_STATUS);
     let body = rb_ivar_get(self_val, IV_AC_BODY);
-    if nil_p(headers) || !fixnum_p(status_v) || !exact_str_p(body) {
+    if nil_p(headers) || !fixnum_p(status_v) || special_const_p(body) || !rb_type_p(body, RUBY_T_STRING) {
         return rb_funcall_passing_block_kw(self_val, ID_ORIG_COMMIT_COND_GET, argc, argv, rb_pass_called_keywords());
     }
     let status = fix2long(status_v);
@@ -3207,7 +3214,7 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         return set_x_cache(resp, FSTR_MISS);
     }
     let chunk = rarray_aref(body_v, 0);
-    if !exact_str_p(chunk) {
+    if special_const_p(chunk) || !rb_type_p(chunk, RUBY_T_STRING) {
         return set_x_cache(resp, FSTR_MISS);
     }
     let blen = rstring_len(chunk) as usize;
