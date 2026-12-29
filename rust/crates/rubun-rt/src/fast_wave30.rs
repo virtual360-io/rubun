@@ -135,25 +135,41 @@ unsafe fn find_own_instance_method(target: VALUE, mid: ID) -> VALUE {
 
 #[inline]
 pub(crate) unsafe fn call_orig_um0(um: VALUE, self_val: VALUE) -> VALUE {
-    rb_funcallv(um, ID_BIND_CALL, 1, &self_val)
+    if rb_block_given_p() != 0 {
+        rb_funcall_passing_block(um, ID_BIND_CALL, 1, &self_val)
+    } else {
+        rb_funcallv(um, ID_BIND_CALL, 1, &self_val)
+    }
 }
 
 #[inline]
 pub(crate) unsafe fn call_orig_um1(um: VALUE, self_val: VALUE, a0: VALUE) -> VALUE {
     let av = [self_val, a0];
-    rb_funcallv(um, ID_BIND_CALL, 2, av.as_ptr())
+    if rb_block_given_p() != 0 {
+        rb_funcall_passing_block(um, ID_BIND_CALL, 2, av.as_ptr())
+    } else {
+        rb_funcallv(um, ID_BIND_CALL, 2, av.as_ptr())
+    }
 }
 
 #[inline]
 pub(crate) unsafe fn call_orig_um2(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE) -> VALUE {
     let av = [self_val, a0, a1];
-    rb_funcallv(um, ID_BIND_CALL, 3, av.as_ptr())
+    if rb_block_given_p() != 0 {
+        rb_funcall_passing_block(um, ID_BIND_CALL, 3, av.as_ptr())
+    } else {
+        rb_funcallv(um, ID_BIND_CALL, 3, av.as_ptr())
+    }
 }
 
 #[inline]
 pub(crate) unsafe fn call_orig_um3(um: VALUE, self_val: VALUE, a0: VALUE, a1: VALUE, a2: VALUE) -> VALUE {
     let av = [self_val, a0, a1, a2];
-    rb_funcallv(um, ID_BIND_CALL, 4, av.as_ptr())
+    if rb_block_given_p() != 0 {
+        rb_funcall_passing_block(um, ID_BIND_CALL, 4, av.as_ptr())
+    } else {
+        rb_funcallv(um, ID_BIND_CALL, 4, av.as_ptr())
+    }
 }
 
 #[inline]
@@ -166,7 +182,11 @@ pub(crate) unsafe fn call_orig_um4(
     a3: VALUE,
 ) -> VALUE {
     let av = [self_val, a0, a1, a2, a3];
-    rb_funcallv(um, ID_BIND_CALL, 5, av.as_ptr())
+    if rb_block_given_p() != 0 {
+        rb_funcall_passing_block(um, ID_BIND_CALL, 5, av.as_ptr())
+    } else {
+        rb_funcallv(um, ID_BIND_CALL, 5, av.as_ptr())
+    }
 }
 
 #[inline]
