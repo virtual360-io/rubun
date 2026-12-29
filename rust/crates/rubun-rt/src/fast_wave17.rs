@@ -250,7 +250,7 @@ thread_local! {
     };
 }
 
-const SHA256_H0: [u32; 8] = [
+pub(crate) const SHA256_H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
@@ -306,7 +306,7 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 #[inline]
-fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, msg: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, msg: &[u8]) -> [u8; 32] {
     let mut off = 0usize;
     let len = msg.len();
     while off + 64 <= len {
@@ -369,7 +369,7 @@ unsafe fn sha256_raw(data: &[u8]) -> Option<[u8; 32]> {
 }
 
 #[inline]
-fn bytes_to_hex(src: &[u8], dst: &mut [u8]) {
+pub(crate) fn bytes_to_hex(src: &[u8], dst: &mut [u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for (i, &b) in src.iter().enumerate() {
         dst[i * 2] = HEX[(b >> 4) as usize];
@@ -1441,19 +1441,22 @@ static mut ID_ORIG_HS_INDEX_OF: ID = 0;
 static mut ID_ORIG_HS_GET: ID = 0;
 static mut ID_ORIG_HS_SET: ID = 0;
 static mut ID_ORIG_COMMIT_DEF_HDRS: ID = 0;
-static mut IV_HS_KEYS: ID = 0;
-static mut IV_HS_LOWER: ID = 0;
-static mut IV_HS_VALS: ID = 0;
-static mut C_HEADER_STORE: VALUE = QNIL;
+pub(crate) static mut IV_HS_KEYS: ID = 0;
+pub(crate) static mut IV_HS_LOWER: ID = 0;
+pub(crate) static mut IV_HS_VALS: ID = 0;
+pub(crate) static mut C_HEADER_STORE: VALUE = QNIL;
 static mut FSTR_DH_PAIRS: [(VALUE, VALUE, VALUE); 5] = [(QNIL, QNIL, QNIL); 5];
 static mut ID_ORIG_RACK_HEADER_NAME: ID = 0;
 static mut ID_ORIG_COMMIT_COND_GET: ID = 0;
 static mut ID_ORIG_COMMIT_CACHE_CTRL67: ID = 0;
-static mut C_CACHE_CONTROL_STORE67: VALUE = QNIL;
-static mut IV_AC_CACHE_CONTROL67: ID = 0;
+pub(crate) static mut C_CACHE_CONTROL_STORE67: VALUE = QNIL;
+pub(crate) static mut IV_AC_CACHE_CONTROL67: ID = 0;
 static mut IV_AC_VARY_TURBO_FRAME67: ID = 0;
-static mut IV_CC_BOOLS67: [ID; 10] = [0; 10];
-static mut IV_CC_EXTRAS67: ID = 0;
+pub(crate) static mut IV_CC_BOOLS67: [ID; 10] = [0; 10];
+pub(crate) static mut IV_CC_EXTRAS67: ID = 0;
+pub(crate) static mut IV_CC_MAX_AGE83: ID = 0;
+pub(crate) static mut IV_CC_SWR83: ID = 0;
+pub(crate) static mut IV_CC_SIE83: ID = 0;
 static mut ID_ORIG_MAIN_RACK_RESP67: ID = 0;
 static mut FSTR_LOCATION_LOWER67: VALUE = QNIL;
 static mut ID_RACK_HEADER_NAME67: ID = 0;
@@ -1523,22 +1526,22 @@ unsafe fn stock_ruby_or_aot_active_w17(
     *cached_ok = ok;
     ok
 }
-static mut IV_AC_HEADERS: ID = 0;
-static mut IV_AC_STATUS: ID = 0;
-static mut IV_AC_BODY: ID = 0;
-static mut IV_AC_CONTENT_TYPE: ID = 0;
-static mut FSTR_ETAG: VALUE = QNIL;
-static mut FSTR_ETAG_LOWER: VALUE = QNIL;
-static mut FSTR_LAST_MODIFIED: VALUE = QNIL;
-static mut FSTR_CACHE_CONTROL: VALUE = QNIL;
+pub(crate) static mut IV_AC_HEADERS: ID = 0;
+pub(crate) static mut IV_AC_STATUS: ID = 0;
+pub(crate) static mut IV_AC_BODY: ID = 0;
+pub(crate) static mut IV_AC_CONTENT_TYPE: ID = 0;
+pub(crate) static mut FSTR_ETAG: VALUE = QNIL;
+pub(crate) static mut FSTR_ETAG_LOWER: VALUE = QNIL;
+pub(crate) static mut FSTR_LAST_MODIFIED: VALUE = QNIL;
+pub(crate) static mut FSTR_CACHE_CONTROL: VALUE = QNIL;
 static mut FSTR_DEFAULT_CC: VALUE = QNIL;
-static mut FSTR_NO_CACHE: VALUE = QNIL;
+pub(crate) static mut FSTR_NO_CACHE: VALUE = QNIL;
 static mut FSTR_EMPTY: VALUE = QNIL;
 static mut ID_HS_GET: ID = 0;
 static mut ID_HS_SET: ID = 0;
 
 #[inline]
-unsafe fn hs_find_ascii_index(lower: VALUE, kbytes: &[u8]) -> Option<isize> {
+pub(crate) unsafe fn hs_find_ascii_index(lower: VALUE, kbytes: &[u8]) -> Option<isize> {
     if !exact_ary_p(lower) {
         return None;
     }
@@ -1648,28 +1651,124 @@ unsafe extern "C" fn rubun_commit_cache_control67(self_val: VALUE) -> VALUE {
     let store = rb_ivar_get(self_val, IV_AC_HEADERS);
     if !special_const_p(store) && rbasic_class(store) == C_HEADER_STORE {
         let lower = rb_ivar_get(store, IV_HS_LOWER);
-        if hs_find_ascii_index(lower, b"cache-control") == Some(-1) {
+        let vals = rb_ivar_get(store, IV_HS_VALS);
+        let cc_idx_opt = hs_find_ascii_index(lower, b"cache-control");
+        if let Some(cc_idx) = cc_idx_opt {
+            let vary_tf = rtest(rb_ivar_get(self_val, IV_AC_VARY_TURBO_FRAME67));
             let cc = rb_ivar_get(self_val, IV_AC_CACHE_CONTROL67);
-            let cc_empty = if nil_p(cc) {
-                true
-            } else if !special_const_p(cc) && rbasic_class(cc) == C_CACHE_CONTROL_STORE67 {
-                let mut empty = true;
-                for &iv in &IV_CC_BOOLS67 {
-                    if rtest(rb_ivar_get(cc, iv)) {
-                        empty = false;
-                        break;
+            if cc_idx < 0 && nil_p(cc) {
+                if !vary_tf {
+                    return QNIL;
+                }
+            } else if !special_const_p(cc) && rbasic_class(cc) == C_CACHE_CONTROL_STORE67 && !vary_tf {
+                let b_pub = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[0]));
+                let b_priv = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[1]));
+                let b_no_store = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[2]));
+                let b_no_cache = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[3]));
+                let b_must_rev = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[4]));
+                let b_must_und = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[5]));
+                let b_immut = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[6]));
+                let b_has_ma = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[7]));
+                let b_has_swr = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[8]));
+                let b_has_sie = rtest(rb_ivar_get(cc, IV_CC_BOOLS67[9]));
+                let ex = rb_ivar_get(cc, IV_CC_EXTRAS67);
+                let ex_empty = nil_p(ex) || (exact_ary_p(ex) && rarray_len(ex) == 0);
+                let cc_empty = !(b_pub || b_priv || b_no_store || b_no_cache || b_must_rev || b_must_und || b_immut || b_has_ma || b_has_swr || b_has_sie) && ex_empty;
+                if cc_idx < 0 && cc_empty {
+                    return QNIL;
+                }
+                // Existing header is either absent or simple `"no-cache"`/`"no-store"` (which
+                // non-empty `CacheControlStore` unconditionally deletes before merging!).
+                let existing_ignorable = if cc_idx < 0 {
+                    true
+                } else if !cc_empty && exact_ary_p(vals) && cc_idx < rarray_len(vals) {
+                    let ev = rarray_aref(vals, cc_idx);
+                    if exact_str_p(ev) {
+                        let eb = std::slice::from_raw_parts(rstring_ptr(ev), rstring_len(ev) as usize);
+                        eb == b"no-cache" || eb == b"no-store" || eb.is_empty()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                // Wave 83: Format non-empty CacheControlStore directly in Rust when extras is empty
+                // (mirrors cache_control.rb:212-235 byte for byte).
+                if !cc_empty && existing_ignorable && ex_empty && IV_CC_MAX_AGE83 != 0 {
+                    let keys = rb_ivar_get(store, IV_HS_KEYS);
+                    if exact_ary_p(keys) && exact_ary_p(vals) {
+                        let mut buf = [0u8; 256];
+                        let mut w = 0usize;
+                        let push = |buf: &mut [u8; 256], w: &mut usize, s: &[u8]| -> bool {
+                            if *w + s.len() > buf.len() {
+                                return false;
+                            }
+                            buf[*w..*w + s.len()].copy_from_slice(s);
+                            *w += s.len();
+                            true
+                        };
+                        let push_sep = |buf: &mut [u8; 256], w: &mut usize| -> bool {
+                            if *w > 0 { push(buf, w, b", ") } else { true }
+                        };
+                        let mut ok = true;
+                        let mut nbuf = [0u8; 24];
+                        if b_no_store {
+                            if b_priv { ok = ok && push(&mut buf, &mut w, b"private"); }
+                            if b_must_und { ok = ok && push_sep(&mut buf, &mut w) && push(&mut buf, &mut w, b"must-understand"); }
+                            ok = ok && push_sep(&mut buf, &mut w) && push(&mut buf, &mut w, b"no-store");
+                        } else if b_no_cache {
+                            if b_pub { ok = ok && push(&mut buf, &mut w, b"public"); }
+                            ok = ok && push_sep(&mut buf, &mut w) && push(&mut buf, &mut w, b"no-cache");
+                        } else {
+                            if b_has_ma {
+                                let ma_v = rb_ivar_get(cc, IV_CC_MAX_AGE83);
+                                if fixnum_p(ma_v) {
+                                    ok = ok && push(&mut buf, &mut w, b"max-age=")
+                                        && push(&mut buf, &mut w, fmt_i64_bytes(fix2long(ma_v), &mut nbuf));
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            ok = ok && push_sep(&mut buf, &mut w)
+                                && push(&mut buf, &mut w, if b_pub { b"public" } else { b"private" });
+                            if b_must_rev {
+                                ok = ok && push(&mut buf, &mut w, b", must-revalidate");
+                            }
+                            if b_has_swr {
+                                let swr_v = rb_ivar_get(cc, IV_CC_SWR83);
+                                if fixnum_p(swr_v) {
+                                    ok = ok && push(&mut buf, &mut w, b", stale-while-revalidate=")
+                                        && push(&mut buf, &mut w, fmt_i64_bytes(fix2long(swr_v), &mut nbuf));
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if b_has_sie {
+                                let sie_v = rb_ivar_get(cc, IV_CC_SIE83);
+                                if fixnum_p(sie_v) {
+                                    ok = ok && push(&mut buf, &mut w, b", stale-if-error=")
+                                        && push(&mut buf, &mut w, fmt_i64_bytes(fix2long(sie_v), &mut nbuf));
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if b_immut {
+                                ok = ok && push(&mut buf, &mut w, b", immutable");
+                            }
+                        }
+                        if ok && w > 0 {
+                            let cc_str = rb_utf8_str_new(buf.as_ptr() as *const c_char, w as c_long);
+                            if cc_idx >= 0 && cc_idx < rarray_len(vals) {
+                                rarray_aset(vals, cc_idx, cc_str);
+                            } else {
+                                rb_ary_push(keys, FSTR_CACHE_CONTROL);
+                                rb_ary_push(lower, FSTR_CC_LOWER);
+                                rb_ary_push(vals, cc_str);
+                            }
+                            return QNIL;
+                        }
                     }
                 }
-                if empty {
-                    let ex = rb_ivar_get(cc, IV_CC_EXTRAS67);
-                    empty = nil_p(ex) || (exact_ary_p(ex) && rarray_len(ex) == 0);
-                }
-                empty
-            } else {
-                false
-            };
-            if cc_empty && !rtest(rb_ivar_get(self_val, IV_AC_VARY_TURBO_FRAME67)) {
-                return QNIL;
             }
         }
     }
@@ -2268,6 +2367,72 @@ struct FindByExec<'a> {
     kind: ColKind,
     qcache_key: VALUE,
     plan: &'a FindByPlan,
+    captured_raw_row: *mut VALUE,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+enum FbKeyVal83 {
+    Int(i64),
+    Text(Box<[u8]>),
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct FbRowCacheKey83 {
+    model: VALUE,
+    col_id: ID,
+    val: FbKeyVal83,
+}
+
+struct FbRowCacheItem83 {
+    conn: VALUE,
+    dv: VALUE,
+    wgen: VALUE,
+    lwgen: VALUE,
+    is_nil: bool,
+    rb_slot: u32,
+}
+
+struct FbRowCache83 {
+    pid: i32,
+    entries: HashMap<FbRowCacheKey83, FbRowCacheItem83>,
+    free_slots: Vec<u32>,
+    next_slot: u32,
+}
+
+static FB_ROW_CACHE83: RwLock<Option<FbRowCache83>> = RwLock::new(None);
+static mut FB_RB_POOL83: VALUE = QNIL;
+
+#[inline]
+unsafe fn fb_ensure_rb_pool83() {
+    if nil_p(FB_RB_POOL83) {
+        FB_RB_POOL83 = rb_ary_new();
+        rubun_gc_pin(FB_RB_POOL83);
+    }
+}
+
+#[inline]
+unsafe fn fb_freeze_raw_row83(raw: VALUE) -> Option<VALUE> {
+    if !exact_ary_p(raw) {
+        return None;
+    }
+    let n = rarray_len(raw);
+    let out = rb_ary_new_capa(n as c_long);
+    let ptr = rarray_const_ptr(raw);
+    for i in 0..n {
+        let v = *ptr.offset(i);
+        if special_const_p(v) || rb_float_type_p(v) || rb_type_p(v, RUBY_T_BIGNUM) {
+            rb_ary_push(out, v);
+        } else if exact_str_p(v) {
+            let enc = rb_enc_from_index(string_encoding_index(v));
+            let s = rb_enc_str_new(rstring_ptr(v) as *const c_char, rstring_len(v) as c_long, enc);
+            rb_obj_freeze(s);
+            rb_ary_push(out, s);
+        } else {
+            return None;
+        }
+    }
+    rb_obj_freeze(out);
+    Some(out)
 }
 
 unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
@@ -2279,8 +2444,13 @@ unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
     let bav = [ex.stmt, long2fix(1), ex.val];
     rb_funcallv(M_DB, bind_id, 3, bav.as_ptr());
     // Attach query-cache capture matching Db.prepare_marked so Db.finalize populates qcache!
-    if !nil_p(ex.qcache_key) && exact_hash_p(ex.stmt) {
-        let raw_stmt = rb_hash_lookup2(ex.stmt, SYM_QC_STMT, QNIL);
+    // Wave 83: Support both Db::StmtHandle and legacy Hash handles.
+    if !nil_p(ex.qcache_key) && crate::fast_wave30::db_handle_is_valid49(ex.stmt) {
+        let raw_stmt = crate::fast_wave30::db_handle_get49(
+            ex.stmt,
+            SYM_QC_STMT,
+            crate::fast_wave30::IV_DB_STMT,
+        );
         if !nil_p(raw_stmt) {
             let mut names = ex.plan.qc_names.load(Ordering::Relaxed) as VALUE;
             let mut types = ex.plan.qc_types.load(Ordering::Relaxed) as VALUE;
@@ -2315,10 +2485,25 @@ unsafe extern "C" fn find_by_body_cb(arg: VALUE) -> VALUE {
             rb_hash_aset(cap, SYM_QC_EOF, QFALSE);
             rb_hash_aset(cap, SYM_QC_SQL, ex.qcache_key);
             rb_hash_aset(cap, SYM_QC_GEN, gen);
-            rb_hash_aset(ex.stmt, SYM_QC_CAPTURE, cap);
+            crate::fast_wave30::db_handle_set49(
+                ex.stmt,
+                SYM_QC_CAPTURE,
+                crate::fast_wave30::IV_DB_CAPTURE,
+                cap,
+            );
         }
     }
     if rtest(rb_funcallv(M_DB, ID_DB_STEP_P, 1, &ex.stmt)) {
+        if !ex.captured_raw_row.is_null() && crate::fast_wave30::db_handle_is_valid49(ex.stmt) {
+            let raw = crate::fast_wave30::db_handle_get49(
+                ex.stmt,
+                crate::fast_wave30::SYM_DB_ROW,
+                crate::fast_wave30::IV_DB_ROW,
+            );
+            if exact_ary_p(raw) {
+                *ex.captured_raw_row = raw;
+            }
+        }
         rb_funcallv(ex.model, ID_AR_FROM_STMT, 1, &ex.stmt)
     } else {
         QNIL
@@ -2387,6 +2572,88 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
                     if plan.eligible && val_ok {
                         let sql_val = plan.sql_val;
                         let kind = plan.kind;
+
+                        // Wave 83: Direct 40ns PRAGMA data_version cross-request row cache.
+                        // Avoids opening BEGIN/SELECT 1/ROLLBACK snapshot or running SQLite when
+                        // the DB has not changed (either locally or from any other process).
+                        let mut xreq_ver83: Option<(VALUE, VALUE, VALUE, VALUE)> = None;
+                        let mut fb_cache_key83: Option<FbRowCacheKey83> = None;
+                        if !fast_skipped("w83_find_by_xreq") {
+                            let val_key_opt = match kind {
+                                ColKind::Int => Some(FbKeyVal83::Int(fix2long(entry.val))),
+                                ColKind::Text => {
+                                    let blen = rstring_len(entry.val) as usize;
+                                    if blen <= 256 {
+                                        let vb = std::slice::from_raw_parts(rstring_ptr(entry.val), blen);
+                                        Some(FbKeyVal83::Text(vb.into()))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(vk) = val_key_opt {
+                                if let Some((conn, dv, wgen, lwgen)) =
+                                    crate::fast_wave32::db_xreq_find_by_check83(M_DB)
+                                {
+                                    let pid = libc::getpid();
+                                    let ckey = FbRowCacheKey83 {
+                                        model: self_val,
+                                        col_id,
+                                        val: vk,
+                                    };
+                                    let hit_opt: Option<(bool, VALUE)> = {
+                                        let guard = FB_ROW_CACHE83.read().unwrap();
+                                        guard.as_ref().and_then(|c| {
+                                            if c.pid != pid {
+                                                return None;
+                                            }
+                                            c.entries.get(&ckey).and_then(|it| {
+                                                if it.conn == conn
+                                                    && it.dv == dv
+                                                    && it.wgen == wgen
+                                                    && it.lwgen == lwgen
+                                                {
+                                                    if it.is_nil {
+                                                        Some((true, QNIL))
+                                                    } else if !nil_p(FB_RB_POOL83)
+                                                        && exact_ary_p(FB_RB_POOL83)
+                                                        && (it.rb_slot as isize)
+                                                            < rarray_len(FB_RB_POOL83)
+                                                    {
+                                                        Some((
+                                                            false,
+                                                            rarray_aref(
+                                                                FB_RB_POOL83,
+                                                                it.rb_slot as isize,
+                                                            ),
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        })
+                                    };
+                                    if let Some((is_nil, raw_row)) = hit_opt {
+                                        if is_nil {
+                                            return QNIL;
+                                        }
+                                        if let Some(rec) =
+                                            crate::fast_wave32::hydrate_single_row_for_model83(
+                                                self_val, raw_row,
+                                            )
+                                        {
+                                            return rec;
+                                        }
+                                    }
+                                    xreq_ver83 = Some((conn, dv, wgen, lwgen));
+                                    fb_cache_key83 = Some(ckey);
+                                }
+                            }
+                        }
+
                         let mut qcache_key = QNIL;
                         if ID_DB_OWN_QCACHE != 0 {
                             let qcache = rb_funcallv(M_DB, ID_DB_OWN_QCACHE, 0, ptr::null());
@@ -2438,6 +2705,7 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
                             }
                         }
                         let stmt = rb_funcallv(M_DB, ID_DB_PREPARE_PLAIN, 1, &sql_val);
+                        let mut captured_raw: VALUE = QUNDEF;
                         let ex = FindByExec {
                             model: self_val,
                             stmt,
@@ -2445,13 +2713,102 @@ unsafe extern "C" fn rubun_ar_find_by(argc: c_int, argv: *mut VALUE, self_val: V
                             kind,
                             qcache_key,
                             plan: plan.as_ref(),
+                            captured_raw_row: if xreq_ver83.is_some() {
+                                &mut captured_raw as *mut VALUE
+                            } else {
+                                ptr::null_mut()
+                            },
                         };
-                        return rb_ensure(
+                        let res = rb_ensure(
                             find_by_body_cb,
                             &ex as *const FindByExec<'_> as VALUE,
                             db_finalize_ensure_cb,
                             stmt,
                         );
+                        if let (Some((conn, dv, wgen, lwgen)), Some(ckey)) =
+                            (xreq_ver83, fb_cache_key83)
+                        {
+                            // Store into FB_ROW_CACHE83 only if the version is still clean after the query
+                            let is_nil = nil_p(res);
+                            let frozen_row = if is_nil {
+                                Some(QNIL)
+                            } else if captured_raw != QUNDEF {
+                                fb_freeze_raw_row83(captured_raw)
+                            } else {
+                                None
+                            };
+                            if let Some(frow) = frozen_row {
+                                fb_ensure_rb_pool83();
+                                let pid = libc::getpid();
+                                let mut clear_slots: Vec<u32> = Vec::new();
+                                let slot: u32 = {
+                                    let mut guard = FB_ROW_CACHE83.write().unwrap();
+                                    let cache = guard.get_or_insert_with(|| FbRowCache83 {
+                                        pid,
+                                        entries: HashMap::new(),
+                                        free_slots: Vec::new(),
+                                        next_slot: 0,
+                                    });
+                                    if cache.pid != pid || cache.entries.len() >= 512 {
+                                        for (_, old) in cache.entries.drain() {
+                                            if !old.is_nil {
+                                                clear_slots.push(old.rb_slot);
+                                            }
+                                        }
+                                        cache.pid = pid;
+                                    }
+                                    if is_nil {
+                                        0
+                                    } else if let Some(s) = cache.free_slots.pop() {
+                                        s
+                                    } else {
+                                        let s = cache.next_slot;
+                                        cache.next_slot = cache.next_slot.wrapping_add(1);
+                                        s
+                                    }
+                                };
+                                if !clear_slots.is_empty() {
+                                    for &s in &clear_slots {
+                                        rb_ary_store(FB_RB_POOL83, s as c_long, QNIL);
+                                    }
+                                }
+                                if !is_nil {
+                                    rb_ary_store(FB_RB_POOL83, slot as c_long, frow);
+                                }
+                                let mut overwritten: Option<u32> = None;
+                                {
+                                    let mut guard = FB_ROW_CACHE83.write().unwrap();
+                                    if let Some(cache) = guard.as_mut() {
+                                        if !clear_slots.is_empty() {
+                                            cache.free_slots.extend_from_slice(&clear_slots);
+                                        }
+                                        if let Some(old) = cache.entries.insert(
+                                            ckey,
+                                            FbRowCacheItem83 {
+                                                conn,
+                                                dv,
+                                                wgen,
+                                                lwgen,
+                                                is_nil,
+                                                rb_slot: slot,
+                                            },
+                                        ) {
+                                            if !old.is_nil {
+                                                overwritten = Some(old.rb_slot);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(os) = overwritten {
+                                    rb_ary_store(FB_RB_POOL83, os as c_long, QNIL);
+                                    let mut guard = FB_ROW_CACHE83.write().unwrap();
+                                    if let Some(cache) = guard.as_mut() {
+                                        cache.free_slots.push(os);
+                                    }
+                                }
+                            }
+                        }
+                        return res;
                     }
                 }
             }
@@ -2554,7 +2911,7 @@ static mut FSTR_MISS: VALUE = QNIL;
 static mut FSTR_BYPASS: VALUE = QNIL;
 static mut FSTR_VARY: VALUE = QNIL;
 static mut FSTR_VARY_CAP: VALUE = QNIL;
-static mut FSTR_CC_LOWER: VALUE = QNIL;
+pub(crate) static mut FSTR_CC_LOWER: VALUE = QNIL;
 static mut FSTR_CC_CAP: VALUE = QNIL;
 static mut FSTR_CONTENT_TYPE_LOWER: VALUE = QNIL;
 static mut FSTR_CONTENT_LENGTH_LOWER: VALUE = QNIL;
@@ -2736,6 +3093,12 @@ struct CachedHttpItem {
     variant: Box<[(Box<str>, Box<[u8]>, bool)]>, // (Rack HTTP_* env key name, expected value bytes, is_accept_encoding)
     expires_at: f64,
     size: usize,
+    // Wave 83: Pre-formatted HTTP/1.1 wire header prefix (status line + validated lowercase
+    // headers + "x-cache: hit\r\n", excluding content-length/connection/date) for zero-alloc
+    // direct socket writes from Puma::Response#handle_request.
+    wire_hdrs_11: Box<[u8]>,
+    wire_has_date: bool,
+    wire_ok: bool,
 }
 
 struct NativeHttpCache {
@@ -3323,6 +3686,66 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
         .collect::<Vec<_>>()
         .into();
 
+    // Wave 83: Pre-format HTTP/1.1 wire header prefix for direct Puma socket write fastpath.
+    let mut wire_ok = status >= 200 && status <= 399 && status != 204 && status != 205 && status != 304;
+    let mut wire_has_date = false;
+    let mut wire_hdrs_vec: Vec<u8> = Vec::new();
+    if wire_ok {
+        wire_hdrs_vec.reserve(512);
+        if status == 200 {
+            wire_hdrs_vec.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        } else if let Some(phrase) = crate::fast_wave30::puma_status_phrase(status) {
+            wire_hdrs_vec.extend_from_slice(b"HTTP/1.1 ");
+            let mut nbuf = [0u8; 24];
+            wire_hdrs_vec.extend_from_slice(fmt_i64_bytes(status, &mut nbuf));
+            wire_hdrs_vec.push(b' ');
+            wire_hdrs_vec.extend_from_slice(phrase);
+            wire_hdrs_vec.extend_from_slice(b"\r\n");
+        } else {
+            wire_ok = false;
+        }
+    }
+    if wire_ok {
+        for (k, v) in cached_headers.iter() {
+            let kb = k.as_ref();
+            let vb = v.as_ref();
+            if !kb.is_ascii() || crate::fast_wave30::illegal_header_key_bytes(kb) {
+                if !kb.is_ascii() {
+                    wire_ok = false;
+                    break;
+                }
+                continue;
+            }
+            if kb == b"content-length" || kb == b"status" || kb.starts_with(b"rack.") {
+                continue;
+            }
+            if kb == b"transfer-encoding" {
+                wire_ok = false;
+                break;
+            }
+            if kb == b"date" {
+                wire_has_date = true;
+            }
+            if crate::fast_wave30::illegal_header_value_bytes(vb) {
+                if vb.contains(&b'\n') {
+                    wire_ok = false;
+                    break;
+                }
+                continue;
+            }
+            wire_hdrs_vec.extend_from_slice(kb);
+            wire_hdrs_vec.extend_from_slice(b": ");
+            wire_hdrs_vec.extend_from_slice(vb);
+            wire_hdrs_vec.extend_from_slice(b"\r\n");
+        }
+        if wire_ok {
+            wire_hdrs_vec.extend_from_slice(b"x-cache: hit\r\n");
+        } else {
+            wire_hdrs_vec.clear();
+        }
+    }
+    let wire_hdrs_11: Box<[u8]> = wire_hdrs_vec.into_boxed_slice();
+
     // Step A (write lock): reserve a free slot in TC_RB_POOL
     let slot: u32 = {
         let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
@@ -3393,6 +3816,9 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
                 variant,
                 expires_at: now + (lifetime as f64),
                 size: cctx.size_acc,
+                wire_hdrs_11,
+                wire_has_date,
+                wire_ok,
             },
         );
         NATIVE_HTTP_CACHE_NONEMPTY.store(true, Ordering::Relaxed);
@@ -3409,6 +3835,232 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
 
     let out_elts = [st_v, resp_hdrs, body_v];
     rb_ary_new_from_values(3, out_elts.as_ptr())
+}
+
+/// Wave 83: Returns true if `app` is the stock `ThrusterCache::Middleware` and
+/// `NATIVE_HTTP_CACHE` is enabled and non-empty.
+#[inline]
+pub(crate) unsafe fn tc_is_stock_middleware_nonempty83(app: VALUE) -> bool {
+    !special_const_p(app)
+        && !nil_p(C_TC_MW79)
+        && rbasic_class(app) == C_TC_MW79
+        && !nil_p(M_TC79)
+        && NATIVE_HTTP_CACHE_NONEMPTY.load(Ordering::Relaxed)
+        && thruster_cache_enabled_fast()
+        && c_hook_still_active_w17(
+            SC_TC79,
+            ID_TC_CALL79,
+            ptr::addr_of_mut!(TC_CALL_EP79),
+            ptr::addr_of_mut!(TC_CALL_OK79),
+        )
+}
+
+/// Wave 83: Fast zero-Ruby-allocation HTTP/1.1 wire lookup into `NATIVE_HTTP_CACHE`
+/// for `Puma::Response#handle_request`. Writes the complete HTTP/1.1 wire bytes
+/// (status line + headers + date + connection + content-length + CRLF + body)
+/// into `out_buf` and returns `true` on hit; returns `false` on miss, bypass,
+/// expiry, or non-wire-eligible entry so caller falls back cleanly to standard Puma.
+pub(crate) unsafe fn tc_try_puma_wire_hit83(
+    env: VALUE,
+    date_header_on: bool,
+    keep_alive: bool,
+    out_buf: &mut Vec<u8>,
+) -> bool {
+    let method_v = rb_hash_lookup2(env, FSTR_REQUEST_METHOD, QNIL);
+    if !exact_str_p(method_v) {
+        return false;
+    }
+    let mb = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
+    let is_head = mb == b"HEAD";
+    if mb != b"GET" && !is_head {
+        return false;
+    }
+    let upg = rb_hash_lookup2(env, FSTR_HTTP_UPGRADE, QNIL);
+    if exact_str_p(upg) {
+        let b = std::slice::from_raw_parts(rstring_ptr(upg), rstring_len(upg) as usize);
+        if b.eq_ignore_ascii_case(b"websocket") {
+            return false;
+        }
+    }
+    let conn = rb_hash_lookup2(env, FSTR_HTTP_CONNECTION, QNIL);
+    if exact_str_p(conn) {
+        let b = std::slice::from_raw_parts(rstring_ptr(conn), rstring_len(conn) as usize);
+        if b == b"Upgrade" {
+            return false;
+        }
+    }
+    let rng = rb_hash_lookup2(env, FSTR_HTTP_RANGE, QNIL);
+    if exact_str_p(rng) && rstring_len(rng) > 0 {
+        return false;
+    }
+
+    let path_v = rb_hash_lookup2(env, FSTR_PATH_INFO, FSTR_EMPTY);
+    let qs_v = rb_hash_lookup2(env, FSTR_QUERY_STRING, FSTR_EMPTY);
+    let host_v = rb_hash_lookup2(env, FSTR_HTTP_HOST, FSTR_EMPTY);
+    if !exact_str_p(path_v)
+        || (!nil_p(qs_v) && !exact_str_p(qs_v))
+        || (!nil_p(host_v) && !exact_str_p(host_v))
+    {
+        return false;
+    }
+    let pb = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
+    let qb = if exact_str_p(qs_v) {
+        std::slice::from_raw_parts(rstring_ptr(qs_v), rstring_len(qs_v) as usize)
+    } else {
+        b""
+    };
+    let hb = if exact_str_p(host_v) {
+        std::slice::from_raw_parts(rstring_ptr(host_v), rstring_len(host_v) as usize)
+    } else {
+        b""
+    };
+    let uri_len = pb.len() + if qb.is_empty() { 0 } else { 1 + qb.len() };
+    if uri_len >= 2048 || hb.len() > 512 {
+        return false;
+    }
+
+    let mut base_key = TcKeyBuf73::new();
+    base_key.push_len_prefixed(mb);
+    base_key.push_len_prefixed(pb);
+    base_key.push_len_prefixed(qb);
+    base_key.push_len_prefixed(hb);
+
+    let now = monotonic_secs();
+    let inm = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
+    let inm_str: Option<&str> = if exact_str_p(inm) && rstring_len(inm) > 0 {
+        let ib = std::slice::from_raw_parts(rstring_ptr(inm), rstring_len(inm) as usize);
+        std::str::from_utf8(ib).ok()
+    } else {
+        None
+    };
+
+    let guard = NATIVE_HTTP_CACHE.read().unwrap();
+    let Some(cache) = guard.as_ref() else {
+        return false;
+    };
+    let Some(primary) = cache.entries.get(base_key.as_slice()) else {
+        return false;
+    };
+    if primary.expires_at < now {
+        return false;
+    }
+    let mut var_ok = true;
+    for (ekey, expected, is_ae) in primary.variant.iter() {
+        let actual_v = if *is_ae {
+            rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL)
+        } else {
+            // Avoid Ruby alloc under read lock: bail on non-Accept-Encoding Vary headers
+            return false;
+        };
+        let actual_b = if exact_str_p(actual_v) {
+            std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
+        } else {
+            b""
+        };
+        if actual_b != expected.as_ref() {
+            var_ok = false;
+            break;
+        }
+    }
+    let item = if var_ok {
+        primary
+    } else {
+        let mut vkey = TcKeyBuf73::new();
+        vkey.push_slice(base_key.as_slice());
+        for (_, _, is_ae) in primary.variant.iter() {
+            if !*is_ae {
+                return false;
+            }
+            let actual_v = rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL);
+            let actual_b = if exact_str_p(actual_v) {
+                std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
+            } else {
+                b""
+            };
+            vkey.push_len_prefixed(actual_b);
+        }
+        let Some(vitem) = cache.entries.get(vkey.as_slice()) else {
+            return false;
+        };
+        if vitem.expires_at < now {
+            return false;
+        }
+        vitem
+    };
+
+    if !item.wire_ok {
+        return false;
+    }
+    let is_304 = match (inm_str, item.etag.as_deref()) {
+        (Some(is), Some(et)) => is.split(',').any(|c| c.trim() == et),
+        _ => false,
+    };
+
+    out_buf.clear();
+    if is_304 {
+        out_buf.extend_from_slice(b"HTTP/1.1 304 Not Modified\r\n");
+        let mut has_date = false;
+        for (k, v) in item.headers.iter() {
+            let kb = k.as_ref();
+            let vb = v.as_ref();
+            if kb == b"content-type"
+                || kb == b"content-length"
+                || kb == b"status"
+                || kb.starts_with(b"rack.")
+            {
+                continue;
+            }
+            if kb == b"date" {
+                has_date = true;
+            }
+            if crate::fast_wave30::illegal_header_key_bytes(kb)
+                || crate::fast_wave30::illegal_header_value_bytes(vb)
+            {
+                continue;
+            }
+            out_buf.extend_from_slice(kb);
+            out_buf.extend_from_slice(b": ");
+            out_buf.extend_from_slice(vb);
+            out_buf.extend_from_slice(b"\r\n");
+        }
+        out_buf.extend_from_slice(b"x-cache: hit\r\n");
+        if date_header_on && !has_date {
+            let d = crate::fast_wave30::cached_http_date_header_bytes();
+            out_buf.extend_from_slice(&d);
+        }
+        if !keep_alive {
+            out_buf.extend_from_slice(b"connection: close\r\n");
+        }
+        out_buf.extend_from_slice(b"\r\n");
+        return true;
+    }
+
+    let (_, body_s) = tc_rb_pool_read(item.rb_slot);
+    let body_b: &[u8] = if nil_p(body_s) {
+        b""
+    } else if !special_const_p(body_s) && rb_type_p(body_s, RUBY_T_STRING) {
+        std::slice::from_raw_parts(rstring_ptr(body_s), rstring_len(body_s) as usize)
+    } else {
+        return false;
+    };
+
+    out_buf.reserve(item.wire_hdrs_11.len() + 96 + if is_head { 0 } else { body_b.len() });
+    out_buf.extend_from_slice(&item.wire_hdrs_11);
+    if date_header_on && !item.wire_has_date {
+        let d = crate::fast_wave30::cached_http_date_header_bytes();
+        out_buf.extend_from_slice(&d);
+    }
+    if !keep_alive {
+        out_buf.extend_from_slice(b"connection: close\r\n");
+    }
+    out_buf.extend_from_slice(b"content-length: ");
+    let mut nbuf = [0u8; 24];
+    out_buf.extend_from_slice(fmt_i64_bytes(body_b.len() as i64, &mut nbuf));
+    out_buf.extend_from_slice(b"\r\n\r\n");
+    if !is_head && !body_b.is_empty() {
+        out_buf.extend_from_slice(body_b);
+    }
+    true
 }
 
 /* ============================================================================
@@ -4639,6 +5291,9 @@ pub unsafe fn install() {
                             rb_intern(c"@has_stale_if_error".as_ptr()),
                         ];
                         IV_CC_EXTRAS67 = rb_intern(c"@extras".as_ptr());
+                        IV_CC_MAX_AGE83 = rb_intern(c"@max_age".as_ptr());
+                        IV_CC_SWR83 = rb_intern(c"@stale_while_revalidate".as_ptr());
+                        IV_CC_SIE83 = rb_intern(c"@stale_if_error".as_ptr());
                     }
                     let id_ccc = rb_intern(c"commit_cache_control!".as_ptr());
                     ID_ORIG_COMMIT_CACHE_CTRL67 = rb_intern(c"_rubun_orig_commit_cache_ctrl67".as_ptr());

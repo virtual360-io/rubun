@@ -1017,3 +1017,38 @@ size_t rubun_shim_set_size(VALUE set) {
     return 0;
 }
 #endif
+
+/* Wave 83: Non-raising raw POSIX fd getter for an open T_FILE IO object (or -1). */
+int rubun_shim_io_fd(VALUE io) {
+    if (RB_SPECIAL_CONST_P(io) || !RB_TYPE_P(io, T_FILE)) return -1;
+    if (RTEST(rb_io_closed_p(io))) return -1;
+    return rb_io_descriptor(io);
+}
+
+/* Wave 83: Single stat()+access(R_OK) check returning full file identity + mtime + size. */
+int rubun_shim_stat_file_full(
+    const char *path,
+    int64_t *sec,
+    int64_t *nsec,
+    uint64_t *dev,
+    uint64_t *ino,
+    int64_t *size,
+    int *is_reg,
+    int *readable
+) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+#if defined(__APPLE__)
+    *sec = (int64_t)st.st_mtimespec.tv_sec;
+    *nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    *sec = (int64_t)st.st_mtim.tv_sec;
+    *nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    *dev = (uint64_t)st.st_dev;
+    *ino = (uint64_t)st.st_ino;
+    *size = (int64_t)st.st_size;
+    *is_reg = S_ISREG(st.st_mode) ? 1 : 0;
+    *readable = (*is_reg && access(path, R_OK) == 0) ? 1 : 0;
+    return 0;
+}

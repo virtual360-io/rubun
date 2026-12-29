@@ -33829,9 +33829,27 @@ unsafe extern "C" fn rubun_router_match_from68(
     table: VALUE,
     start_v: VALUE,
 ) -> VALUE {
+    let path_enc_ok = if exact_str_p(path) {
+        if valid_utf8_or_ascii_str44(path) {
+            true
+        } else if string_encoding_index(path) == rb_ascii8bit_encindex() {
+            let cr = rb_enc_coderange(path);
+            if cr == RUBY_ENC_CODERANGE_7BIT {
+                true
+            } else if cr == RUBY_ENC_CODERANGE_UNKNOWN {
+                let pb = std::slice::from_raw_parts(rstring_ptr(path), rstring_len(path) as usize);
+                pb.is_ascii()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if exact_str_p(method)
-        && exact_str_p(path)
-        && valid_utf8_or_ascii_str44(path)
+        && path_enc_ok
         && exact_ary_p(table)
         && obj_frozen(table)
         && fixnum_p(start_v)
@@ -33892,18 +33910,28 @@ unsafe extern "C" fn rubun_router_match_from68(
                                                     match router_try_verb68(vt_get, path, parts, start) {
                                                         RouterMatchOutcome68::Matched(mr) => return mr,
                                                         RouterMatchOutcome68::NoMatch => return QNIL,
-                                                        RouterMatchOutcome68::Fallback => {}
+                                                        RouterMatchOutcome68::Fallback => {
+                                                            if let Some(v) = crate::fast_router::try_match_from_fast83(method, path, table, start_v, false) {
+                                                                return v;
+                                                            }
+                                                        }
                                                     }
                                                 } else {
                                                     return QNIL;
                                                 }
                                             }
-                                            RouterMatchOutcome68::Fallback => {}
+                                            RouterMatchOutcome68::Fallback => {
+                                                if let Some(v) = crate::fast_router::try_match_from_fast83(method, path, table, start_v, false) {
+                                                    return v;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                    } else if let Some(v) = crate::fast_router::try_match_from_fast83(method, path, table, start_v, true) {
+                        return v;
                     }
                 }
             }
@@ -37993,6 +38021,82 @@ unsafe fn install_wave80_fastpaths() {
             }
         }
     }
+}
+
+/* ============================================================================
+ * Wave 83 Cross-Module Helpers for `fast_wave17` (`find_by` data_version cache)
+ * ============================================================================ */
+
+static mut ID_SQL_FUNCTIONS83: ID = 0;
+static mut IV_RH_HAS_ATTACHED_DB83: ID = 0;
+
+/// Returns `Some((conn, dv, wgen, lwgen))` when the active primary SQLite connection
+/// is clean (not in a transaction or open read snapshot, no attached DBs, no
+/// `SqlFunctions`, no SQL instrumentation) and `PRAGMA data_version` can be read
+/// directly in C (~40ns) without opening a `BEGIN`/`ROLLBACK` snapshot.
+pub(crate) unsafe fn db_xreq_find_by_check83(m_db: VALUE) -> Option<(VALUE, VALUE, VALUE, VALUE)> {
+    if ID_SQL_FUNCTIONS83 == 0 {
+        ID_SQL_FUNCTIONS83 = rb_intern(c"SqlFunctions".as_ptr());
+        IV_RH_HAS_ATTACHED_DB83 = rb_intern(c"@rh_has_attached_db".as_ptr());
+    }
+    if const_ready(rb_cObject, ID_SQL_FUNCTIONS83) {
+        return None;
+    }
+    if db_sql_instrumenting_fast57(m_db) {
+        return None;
+    }
+    let conn = db_current_dbh_fast68(m_db);
+    if special_const_p(conn) || nil_p(C_SQLITE3_DB82) || rbasic_class(conn) != C_SQLITE3_DB82 {
+        return None;
+    }
+    if rtest(rb_attr_get(conn, IV_RH_HAS_ATTACHED_DB83)) {
+        return None;
+    }
+    if IV_RH_SNAPSHOT66 != 0 && rb_attr_get(conn, IV_RH_SNAPSHOT66) == SYM_OPEN66 {
+        return None;
+    }
+    if ID_TXN_ACTIVE_P78 != 0 && rtest(rb_funcallv(conn, ID_TXN_ACTIVE_P78, 0, ptr::null())) {
+        return None;
+    }
+    let dv = match db_conn_data_version_fast82(conn) {
+        Some(v) => v,
+        None => {
+            if ID_FIXED_STMT_FIRST_VAL82 == 0 || nil_p(FSTR_PRAGMA_DV82) || !db_fixed_stmt_stock82() {
+                return None;
+            }
+            let v = rb_funcallv(conn, ID_FIXED_STMT_FIRST_VAL82, 1, &FSTR_PRAGMA_DV82);
+            if !fixnum_p(v) {
+                return None;
+            }
+            v
+        }
+    };
+    let wgen = db_write_generation_fast64();
+    let lwgen_raw = rb_attr_get(conn, IV_RH_LOCAL_WGEN82);
+    let lwgen = if fixnum_p(lwgen_raw) {
+        lwgen_raw
+    } else if nil_p(lwgen_raw) {
+        long2fix(0)
+    } else {
+        return None;
+    };
+    Some((conn, dv, wgen, lwgen))
+}
+
+/// Hydrates a single cached raw SQLite row Array into a fresh ActiveRecord instance
+/// using the existing `FullModelPlan` fast hydration machinery.
+pub(crate) unsafe fn hydrate_single_row_for_model83(model_cls: VALUE, raw_row: VALUE) -> Option<VALUE> {
+    if PROBING_FULL_PLAN46 || !exact_ary_p(raw_row) {
+        return None;
+    }
+    if notif_has_subscriber(FSTR_INST_EVENT) {
+        return None;
+    }
+    let plan = get_full_model_plan(model_cls)?;
+    if rarray_len(raw_row) as usize != plan.ncols {
+        return None;
+    }
+    Some(hydrate_single_full_row46(model_cls, &plan, raw_row, true))
 }
 
 #[cfg(test)]

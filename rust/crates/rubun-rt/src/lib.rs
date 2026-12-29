@@ -17,6 +17,7 @@ mod fast_wave15;
 mod fast_wave17;
 mod fast_wave30;
 mod fast_wave32;
+mod fast_wave33;
 pub mod fast_router;
 pub mod fast_sqlite;
 pub mod fast_sanitizer;

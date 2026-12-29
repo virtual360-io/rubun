@@ -6558,7 +6558,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
 
   # ── Wave 64: xreq qcache finalize tracking, ActiveSupport/AR/Db v64 C hooks, ewi.to_a, squish.length ──
   w64_src = File.join(tmp, "w64_aot.rb")
-  w64_bundle = File.join(tmp, "w64_aot.bundle")
+  w64_bundle = File.join(tmp, "w64_aot.#{RbConfig::CONFIG['DLEXT']}")
   File.write(w64_src, <<~'RUBY')
     module W64Aot
       def self.ewi_to_a_bare(arr)
@@ -7701,7 +7701,7 @@ Dir.mktmpdir("rubun_w63") do |tmp|
         ev_sql.payload[:wrapped] == true &&
         ev_exc.payload[:exception_fb] == true]
 
-      # 2. W67-2 commit_cache_control!
+      # 2. W67-2 + W83 commit_cache_control!
       c_empty = ActionController::Base.new
       c_empty.commit_cache_control!
       c_pub = ActionController::Base.new
@@ -7713,11 +7713,15 @@ Dir.mktmpdir("rubun_w63") do |tmp|
       c_turbo = ActionController::Base.new
       c_turbo.vary_on_turbo_frame = true
       c_turbo.commit_cache_control!
+      c_extra = ActionController::Base.new
+      c_extra.cache_control.extras << "foo=bar"
+      c_extra.commit_cache_control!
       checks << [:w67_cache_control,
         c_empty.instance_variable_get(:@fb_ccc).nil? && c_empty._headers["Cache-Control"].nil? &&
-        c_pub.instance_variable_get(:@fb_ccc) == 1 &&
+        c_pub.instance_variable_get(:@fb_ccc).nil? && c_pub._headers["Cache-Control"] == "public" &&
         c_hdr.instance_variable_get(:@fb_ccc) == 1 &&
-        c_turbo.instance_variable_get(:@fb_ccc) == 1]
+        c_turbo.instance_variable_get(:@fb_ccc) == 1 &&
+        c_extra.instance_variable_get(:@fb_ccc) == 1]
 
       # 3. W67-3 Main.rack_response
       hs = ActionController::HeaderStore.new
