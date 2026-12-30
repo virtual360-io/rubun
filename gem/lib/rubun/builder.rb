@@ -94,6 +94,10 @@ module Rubun
                GemSources.discover(@config.compile_gems, exclude: @config.exclude_gems,
                                    views: @config.include_engine_views?, project_specs: (@config.compile_gems == :auto ? nil : specs))
              end
+      if has_bundle && @config.compile_puma? && !gems.any? { |g| g[:name] == "puma" }
+        puma_gems = GemSources.discover(["puma"], exclude: @config.exclude_gems, views: false)
+        gems.concat(puma_gems)
+      end
       # Vendored path gems can also match the app's default source and view
       # globs. Honor the selection through both discovery paths.
       selected = gems.to_h { |gem| [gem[:name], true] }

@@ -76,7 +76,7 @@ TMPDIR = Dir.mktmpdir("rubun_w83_test_")
 at_exit { FileUtils.rm_rf(TMPDIR) }
 
 dummy_rb = File.join(TMPDIR, "w83_dummy.rb")
-dummy_so = File.join(TMPDIR, "w83_dummy_aot.so")
+dummy_so = File.join(TMPDIR, "w83_dummy_aot.#{RbConfig::CONFIG['DLEXT'] || 'so'}")
 File.write(dummy_rb, <<~RUBY)
   module W83Dummy
     def self.ping(x)

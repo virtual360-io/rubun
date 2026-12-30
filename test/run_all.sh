@@ -48,8 +48,12 @@ echo "=== [11/12] Wave 59 Security, Concurrency & GC.compact suite (test/run_sec
 ruby "$ROOT/test/run_security_thread_safety_tests.rb"
 
 echo ""
-echo "=== [12/12] Wave 83 Puma Wire, Static File, MIME, Unicode & Router suite (test/run_wave83_tests.rb) ==="
+echo "=== [12/13] Wave 83 Puma Wire, Static File, MIME, Unicode & Router suite (test/run_wave83_tests.rb) ==="
 ruby "$ROOT/test/run_wave83_tests.rb"
+
+echo ""
+echo "=== [13/13] Wave 84 Compiled Puma AOT & Native Engine suite (test/run_puma_aot_tests.rb) ==="
+ruby "$ROOT/test/run_puma_aot_tests.rb"
 
 echo ""
 echo "ALL RUBUN REGRESSION SUITES PASSED!"

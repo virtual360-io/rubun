@@ -49,6 +49,7 @@ module Rubun
                   :toolchain_sha256,
                   :rubun_bin,
                   :compile_gems,
+                  :compile_puma,
                   :exclude_gems,
                   :source_paths,
                   :exclude_paths,
@@ -85,6 +86,7 @@ module Rubun
                           ((@toolchain_tag == DEFAULT_TOOLCHAIN_TAG && @toolchain_asset == DEFAULT_TOOLCHAIN_ASSET) ? DEFAULT_TOOLCHAIN_SHA256 : "")
       @rubun_bin = env_present("RUBUN_BIN")
       @compile_gems = env_compile_gems("RUBUN_COMPILE_GEMS", default: :auto)
+      @compile_puma = env_bool("RUBUN_COMPILE_PUMA", default: false)
       @exclude_gems = []
       @source_paths = nil
       @exclude_paths = []
@@ -119,6 +121,10 @@ module Rubun
 
     def auto_build?
       !!@auto_build
+    end
+
+    def compile_puma?
+      !!@compile_puma
     end
 
     def resolved_bundle_name(root_dir)

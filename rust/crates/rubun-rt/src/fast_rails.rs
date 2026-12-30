@@ -5174,6 +5174,7 @@ end
     crate::fast_wave30::install();
     crate::fast_wave32::install();
     crate::fast_wave33::install();
+    crate::fast_wave34::install();
     install_prefork_warmup();
 }
 
@@ -5205,6 +5206,7 @@ pub unsafe fn rubun_install_late_fast_rails() {
     crate::fast_wave30::install();
     crate::fast_wave32::install();
     crate::fast_wave33::install();
+    crate::fast_wave34::install();
     install_prefork_warmup();
 }
 

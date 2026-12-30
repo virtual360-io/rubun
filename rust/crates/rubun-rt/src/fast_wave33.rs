@@ -53,9 +53,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 #[cfg(target_os = "linux")]
-const SEND_NONBLOCK_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+pub(crate) const SEND_NONBLOCK_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
 #[cfg(not(target_os = "linux"))]
-const SEND_NONBLOCK_FLAGS: c_int = libc::MSG_DONTWAIT;
+pub(crate) const SEND_NONBLOCK_FLAGS: c_int = libc::MSG_DONTWAIT;
 
 /* ============================================================================
  * Thread-Local Scratch Buffer (unwind-safe take/drop guard — never panics across FFI)
@@ -66,13 +66,13 @@ thread_local! {
     static TL_HTTPDATE_CACHE83: Cell<(i64, [u8; 29])> = const { Cell::new((-1, [0u8; 29])) };
 }
 
-struct WireBufGuard83 {
+pub(crate) struct WireBufGuard83 {
     buf: Option<Vec<u8>>,
 }
 
 impl WireBufGuard83 {
     #[inline]
-    fn take() -> Self {
+    pub(crate) fn take() -> Self {
         let mut v = TL_WIRE_BUF83
             .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut opt| opt.take()))
             .ok()
@@ -83,7 +83,7 @@ impl WireBufGuard83 {
     }
 
     #[inline]
-    fn get_mut(&mut self) -> &mut Vec<u8> {
+    pub(crate) fn get_mut(&mut self) -> &mut Vec<u8> {
         self.buf.as_mut().unwrap()
     }
 }
@@ -168,36 +168,36 @@ static mut UM_ORIG_PUMA_CLIENT_TRY_FIN83: VALUE = QNIL;
 static mut UM_ORIG_PUMA_CLIENT_PROC_ENV83: VALUE = QNIL;
 static mut UM_ORIG_PUMA_IO_BUF_RESET83: VALUE = QNIL;
 
-static mut C_PUMA_CLIENT83: VALUE = QNIL;
-static mut C_PUMA_IO_BUF83: VALUE = QNIL;
+pub(crate) static mut C_PUMA_CLIENT83: VALUE = QNIL;
+pub(crate) static mut C_PUMA_IO_BUF83: VALUE = QNIL;
 static mut V_PUMA_EMPTY_BODY83: VALUE = QNIL;
-static mut E_PUMA_CONN_ERR83: VALUE = QNIL;
+pub(crate) static mut E_PUMA_CONN_ERR83: VALUE = QNIL;
 static mut E_PUMA_PARSER_ERR83: VALUE = QNIL;
 static mut E_PUMA_PARSER_ERR501_83: VALUE = QNIL;
-static mut C_TCP_SOCKET83: VALUE = QNIL;
+pub(crate) static mut C_TCP_SOCKET83: VALUE = QNIL;
 
-static mut SYM_KEEP_ALIVE83: VALUE = QNIL;
-static mut SYM_CLOSE83: VALUE = QNIL;
-static mut SYM_RUN83: VALUE = QNIL;
-static mut SYM_ANY83: VALUE = QNIL;
+pub(crate) static mut SYM_KEEP_ALIVE83: VALUE = QNIL;
+pub(crate) static mut SYM_CLOSE83: VALUE = QNIL;
+pub(crate) static mut SYM_RUN83: VALUE = QNIL;
+pub(crate) static mut SYM_ANY83: VALUE = QNIL;
 static mut SYM_FULL_HIJACK83: VALUE = QNIL;
 
-static mut IV_PUMA_APP83: ID = 0;
-static mut IV_PUMA_EARLY_HINTS83: ID = 0;
-static mut IV_PUMA_STATUS83: ID = 0;
-static mut IV_PUMA_ENABLE_KA83: ID = 0;
-static mut IV_PUMA_MAX_KA83: ID = 0;
+pub(crate) static mut IV_PUMA_APP83: ID = 0;
+pub(crate) static mut IV_PUMA_EARLY_HINTS83: ID = 0;
+pub(crate) static mut IV_PUMA_STATUS83: ID = 0;
+pub(crate) static mut IV_PUMA_ENABLE_KA83: ID = 0;
+pub(crate) static mut IV_PUMA_MAX_KA83: ID = 0;
 
-static mut IV_CL_IO83: ID = 0;
-static mut IV_CL_ENV83: ID = 0;
+pub(crate) static mut IV_CL_IO83: ID = 0;
+pub(crate) static mut IV_CL_ENV83: ID = 0;
 static mut IV_CL_PROTO_ENV83: ID = 0;
-static mut IV_CL_IO_BUF83: ID = 0;
+pub(crate) static mut IV_CL_IO_BUF83: ID = 0;
 static mut IV_CL_PARSER83: ID = 0;
-static mut IV_CL_READ_HEADER83: ID = 0;
-static mut IV_CL_READ_PROXY83: ID = 0;
+pub(crate) static mut IV_CL_READ_HEADER83: ID = 0;
+pub(crate) static mut IV_CL_READ_PROXY83: ID = 0;
 static mut IV_CL_EXPECT_PROXY83: ID = 0;
-static mut IV_CL_PARSED_BYTES83: ID = 0;
-static mut IV_CL_READY83: ID = 0;
+pub(crate) static mut IV_CL_PARSED_BYTES83: ID = 0;
+pub(crate) static mut IV_CL_READY83: ID = 0;
 static mut IV_CL_BODY83: ID = 0;
 static mut IV_CL_EMPTY_RACK_INPUT83: ID = 0;
 static mut IV_CL_BODY_REMAIN83: ID = 0;
@@ -206,21 +206,21 @@ static mut IV_CL_CHUNKED_BODY83: ID = 0;
 static mut IV_CL_PEERIP83: ID = 0;
 static mut IV_CL_REMOTE_ADDR_HDR83: ID = 0;
 static mut IV_CL_ENV_SET_HTTP_VER83: ID = 0;
-static mut IV_CL_SUPP_METHODS83: ID = 0;
+pub(crate) static mut IV_CL_SUPP_METHODS83: ID = 0;
 static mut IV_CL_IN_LAST_CHUNK83: ID = 0;
 static mut IV_CL_CL_LIMIT_EXC83: ID = 0;
 static mut IV_CL_ERR_STATUS83: ID = 0;
-static mut IV_CL_HEADER_DEADLINE83: ID = 0;
-static mut IV_CL_REQ_SERVED83: ID = 0;
-static mut IV_CL_HIJACKED83: ID = 0;
+pub(crate) static mut IV_CL_HEADER_DEADLINE83: ID = 0;
+pub(crate) static mut IV_CL_REQ_SERVED83: ID = 0;
+pub(crate) static mut IV_CL_HIJACKED83: ID = 0;
 static mut IV_CL_HIJACK_PROC83: ID = 0;
-static mut IV_CL_PENDING_WRITE83: ID = 0;
-static mut IV_CL_BUFFER83: ID = 0;
-static mut IV_CL_BYTES_READ83: ID = 0;
+pub(crate) static mut IV_CL_PENDING_WRITE83: ID = 0;
+pub(crate) static mut IV_CL_BUFFER83: ID = 0;
+pub(crate) static mut IV_CL_BYTES_READ83: ID = 0;
 
 static mut ID_FAST_WRITE_STR83: ID = 0;
-static mut ID_RESET83: ID = 0;
-static mut ID_LENGTH83: ID = 0;
+pub(crate) static mut ID_RESET83: ID = 0;
+pub(crate) static mut ID_LENGTH83: ID = 0;
 static mut ID_PARSER_EXEC83: ID = 0;
 static mut ID_PARSER_EXECUTE_RAW83: ID = 0;
 static mut ID_PARSER_BODY83: ID = 0;
@@ -229,8 +229,8 @@ static mut ID_PROCESS_ENV_BODY83: ID = 0;
 static mut ID_METHOD83: ID = 0;
 static mut ID_TO_PROC83: ID = 0;
 
-static mut FSTR_SERVER_PROTOCOL83: VALUE = QNIL;
-static mut FSTR_HTTP_CONNECTION83: VALUE = QNIL;
+pub(crate) static mut FSTR_SERVER_PROTOCOL83: VALUE = QNIL;
+pub(crate) static mut FSTR_HTTP_CONNECTION83: VALUE = QNIL;
 static mut FSTR_REQUEST_METHOD83: VALUE = QNIL;
 static mut FSTR_REQUEST_URI83: VALUE = QNIL;
 static mut FSTR_REQUEST_PATH83: VALUE = QNIL;
@@ -254,8 +254,8 @@ static mut FSTR_HIJACK_P83: VALUE = QNIL;
 static mut FSTR_HIJACK83: VALUE = QNIL;
 static mut FSTR_RACK_INPUT83: VALUE = QNIL;
 static mut FSTR_RACK_URL_SCHEME83: VALUE = QNIL;
-static mut FSTR_RACK_AFTER_REPLY83: VALUE = QNIL;
-static mut FSTR_RACK_RESP_FINISHED83: VALUE = QNIL;
+pub(crate) static mut FSTR_RACK_AFTER_REPLY83: VALUE = QNIL;
+pub(crate) static mut FSTR_RACK_RESP_FINISHED83: VALUE = QNIL;
 static mut FSTR_PUMA_BODY_WAIT83: VALUE = QNIL;
 static mut FSTR_PORT_80_83: VALUE = QNIL;
 static mut FSTR_PORT_443_83: VALUE = QNIL;
@@ -306,6 +306,20 @@ unsafe fn send_wire_bytes_or_fallback83(
     let s = rb_str_new(wire.as_ptr() as *const c_char, total as c_long);
     let av = [socket, s];
     rb_funcallv(server, ID_FAST_WRITE_STR83, 2, av.as_ptr());
+}
+
+thread_local! {
+    static TL_LAST_REQ_TC_HIT84: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn set_last_req_tc_hit84(v: bool) {
+    TL_LAST_REQ_TC_HIT84.with(|c| c.set(v));
+}
+
+#[inline]
+pub(crate) fn take_last_req_tc_hit84() -> bool {
+    TL_LAST_REQ_TC_HIT84.with(|c| c.replace(false))
 }
 
 unsafe extern "C" fn rubun_puma_handle_request83(
@@ -388,11 +402,11 @@ unsafe extern "C" fn rubun_puma_handle_request83(
                                         );
                                         if written == len as isize {
                                             drop(guard);
-                                            return if keep_alive {
-                                                SYM_KEEP_ALIVE83
-                                            } else {
-                                                SYM_CLOSE83
-                                            };
+                                            if keep_alive {
+                                                set_last_req_tc_hit84(true);
+                                                return SYM_KEEP_ALIVE83;
+                                            }
+                                            return SYM_CLOSE83;
                                         }
                                         // Partial write / EAGAIN / error: copy out before dropping guard & calling Ruby
                                         let rem_str = if written > 0 {
@@ -801,6 +815,19 @@ unsafe extern "C" fn rubun_puma_prepare_response83(
  * 2. Puma::Client#reset & #eagerly_finish Fastpaths
  * ============================================================================ */
 
+#[inline]
+pub(crate) unsafe fn puma_io_buffer_reset_fast83(io_buf: VALUE) {
+    if !special_const_p(io_buf)
+        && rbasic_class(io_buf) == C_PUMA_IO_BUF83
+        && rb_funcallv(io_buf, ID_LENGTH83, 0, ptr::null()) == long2fix(0)
+    {
+        return;
+    }
+    if !nil_p(io_buf) {
+        rb_funcallv(io_buf, ID_RESET83, 0, ptr::null());
+    }
+}
+
 unsafe extern "C" fn rubun_puma_io_buffer_reset83(self_val: VALUE) -> VALUE {
     if !special_const_p(self_val)
         && rbasic_class(self_val) == C_PUMA_IO_BUF83
@@ -811,38 +838,46 @@ unsafe extern "C" fn rubun_puma_io_buffer_reset83(self_val: VALUE) -> VALUE {
     call_orig_um0(UM_ORIG_PUMA_IO_BUF_RESET83, self_val)
 }
 
-unsafe extern "C" fn rubun_puma_client_reset83(self_val: VALUE) -> VALUE {
-    if !special_const_p(self_val) && rbasic_class(self_val) == C_PUMA_CLIENT83 {
-        let proto_env = rb_ivar_get(self_val, IV_CL_PROTO_ENV83);
-        let parser = rb_ivar_get(self_val, IV_CL_PARSER83);
-        let io_buf = rb_ivar_get(self_val, IV_CL_IO_BUF83);
+#[inline]
+pub(crate) unsafe fn puma_client_reset_fast83(client: VALUE) -> bool {
+    if !special_const_p(client) && rbasic_class(client) == C_PUMA_CLIENT83 {
+        let proto_env = rb_ivar_get(client, IV_CL_PROTO_ENV83);
+        let parser = rb_ivar_get(client, IV_CL_PARSER83);
+        let io_buf = rb_ivar_get(client, IV_CL_IO_BUF83);
         if exact_hash_p(proto_env) && !nil_p(parser) && !nil_p(io_buf) {
             rb_funcallv(parser, ID_RESET83, 0, ptr::null());
             if rb_funcallv(io_buf, ID_LENGTH83, 0, ptr::null()) != long2fix(0) {
                 rb_funcallv(io_buf, ID_RESET83, 0, ptr::null());
             }
-            rb_ivar_set(self_val, IV_CL_READ_HEADER83, QTRUE);
-            let exp_proxy = rb_ivar_get(self_val, IV_CL_EXPECT_PROXY83);
-            let req_served = rb_ivar_get(self_val, IV_CL_REQ_SERVED83);
+            rb_ivar_set(client, IV_CL_READ_HEADER83, QTRUE);
+            let exp_proxy = rb_ivar_get(client, IV_CL_EXPECT_PROXY83);
+            let req_served = rb_ivar_get(client, IV_CL_REQ_SERVED83);
             let read_proxy = if rtest(exp_proxy) && req_served == long2fix(0) {
                 QTRUE
             } else {
                 QFALSE
             };
-            rb_ivar_set(self_val, IV_CL_READ_PROXY83, read_proxy);
-            rb_ivar_set(self_val, IV_CL_ENV83, rb_hash_dup(proto_env));
-            rb_ivar_set(self_val, IV_CL_PARSED_BYTES83, long2fix(0));
-            rb_ivar_set(self_val, IV_CL_READY83, QFALSE);
-            rb_ivar_set(self_val, IV_CL_BODY_REMAIN83, long2fix(0));
-            if rtest(rb_ivar_get(self_val, IV_CL_REMOTE_ADDR_HDR83)) {
-                rb_ivar_set(self_val, IV_CL_PEERIP83, QNIL);
+            rb_ivar_set(client, IV_CL_READ_PROXY83, read_proxy);
+            rb_ivar_set(client, IV_CL_ENV83, rb_hash_dup(proto_env));
+            rb_ivar_set(client, IV_CL_PARSED_BYTES83, long2fix(0));
+            rb_ivar_set(client, IV_CL_READY83, QFALSE);
+            rb_ivar_set(client, IV_CL_BODY_REMAIN83, long2fix(0));
+            if rtest(rb_ivar_get(client, IV_CL_REMOTE_ADDR_HDR83)) {
+                rb_ivar_set(client, IV_CL_PEERIP83, QNIL);
             }
-            rb_ivar_set(self_val, IV_CL_IN_LAST_CHUNK83, QFALSE);
-            rb_ivar_set(self_val, IV_CL_CL_LIMIT_EXC83, QNIL);
-            rb_ivar_set(self_val, IV_CL_ERR_STATUS83, QNIL);
-            rb_ivar_set(self_val, IV_CL_HEADER_DEADLINE83, QNIL);
-            return QNIL;
+            rb_ivar_set(client, IV_CL_IN_LAST_CHUNK83, QFALSE);
+            rb_ivar_set(client, IV_CL_CL_LIMIT_EXC83, QNIL);
+            rb_ivar_set(client, IV_CL_ERR_STATUS83, QNIL);
+            rb_ivar_set(client, IV_CL_HEADER_DEADLINE83, QNIL);
+            return true;
         }
+    }
+    false
+}
+
+unsafe extern "C" fn rubun_puma_client_reset83(self_val: VALUE) -> VALUE {
+    if puma_client_reset_fast83(self_val) {
+        return QNIL;
     }
     call_orig_um0(UM_ORIG_PUMA_CLIENT_RESET83, self_val)
 }
@@ -1065,7 +1100,7 @@ unsafe extern "C" fn rubun_puma_client_process_env_body83(self_val: VALUE) -> VA
 ///   Some(QFALSE) -> EAGAIN (nothing readable)
 ///   Some(QTRUE)  -> complete request parsed and ready!
 ///   None         -> EOF / error / partial / complex -> delegate to original Ruby
-unsafe fn puma_client_try_read_and_parse83(client: VALUE) -> Option<VALUE> {
+pub(crate) unsafe fn puma_client_try_read_and_parse83(client: VALUE) -> Option<VALUE> {
     if special_const_p(client) || rbasic_class(client) != C_PUMA_CLIENT83 {
         return None;
     }
@@ -1101,8 +1136,15 @@ unsafe fn puma_client_try_read_and_parse83(client: VALUE) -> Option<VALUE> {
     if n == 0 {
         return None; // EOF is sticky on socket -> original raises EOFError identically
     }
+    puma_client_feed_bytes83(client, &rbuf[..n as usize])
+}
 
-    let data = rb_str_new(rbuf.as_ptr() as *const c_char, n as c_long);
+/// Feeds already-received raw socket bytes into `Puma::Client` (`@bytes_read`, `@buffer`,
+/// `@parser.execute`, `process_env_body`). Used by both `puma_client_try_read_and_parse83`
+/// and Wave 84's zero-allocation Reactor fastpath on cache miss / complex request fallback.
+pub(crate) unsafe fn puma_client_feed_bytes83(client: VALUE, raw_bytes: &[u8]) -> Option<VALUE> {
+    let n = raw_bytes.len();
+    let data = rb_str_new(raw_bytes.as_ptr() as *const c_char, n as c_long);
     let prev_br = rb_ivar_get(client, IV_CL_BYTES_READ83);
     if fixnum_p(prev_br) {
         rb_ivar_set(
