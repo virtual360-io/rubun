@@ -31,6 +31,8 @@ module Rubun
           when "--compile-gems=all" then Rubun.configuration.compile_gems = :all
           when /\A--compile-gems=(.+)\z/ then Rubun.configuration.compile_gems = Regexp.last_match(1).split(",").map(&:strip).reject(&:empty?)
           when "--no-compile-gems" then Rubun.configuration.compile_gems = false
+          when "--compile-puma" then Rubun.configuration.compile_puma = true
+          when "--no-compile-puma" then Rubun.configuration.compile_puma = false
           end
         end
         out = Builder.new(root_dir: Dir.pwd, config: Rubun.configuration).build!
@@ -120,7 +122,8 @@ module Rubun
         Commands:
           install [--force]            Install pinned rubun-rs AOT compiler toolchain
           analyze                      Report per-gem method coverage, source size and estimated cache parts as JSON
-          build [--[no-]compile-gems]  Compile app and bundled gems (default) into rubun/<app>_aot.{so,bundle}
+          build [--[no-]compile-gems] [--compile-puma]
+                                       Compile app and bundled gems (default) into rubun/<app>_aot.{so,bundle}
           test [--yjit|--no-yjit] ...  Run `bin/rails test` enforcing `config.yjit_in_tests` (default: off)
           status                       Show configuration, toolchain, and AOT library status
           clean                        Remove compiled AOT libraries and build cache

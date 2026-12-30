@@ -1319,6 +1319,7 @@ static mut IV_ALERT: ID = 0;
 static mut IV_OTHERS: ID = 0;
 static mut UM_ORIG_CS_RESTORE: VALUE = QNIL;
 static mut UM_ORIG_CS_PAYLOAD: VALUE = QNIL;
+static mut CS_PAYLOAD_STOCK_JSON84: bool = false;
 static mut UM_ORIG_CS_INBOUND_FLASH: VALUE = QNIL;
 static mut UM_ORIG_CS_COMMIT_FLASH: VALUE = QNIL;
 
@@ -1331,11 +1332,38 @@ unsafe extern "C" fn rubun_cs_restore(self_val: VALUE, raw_v: VALUE, name_v: VAL
     call_orig_um2(UM_ORIG_CS_RESTORE, self_val, raw_v, name_v)
 }
 
+unsafe extern "C" fn cs_hash_has_nil_cb84(_k: VALUE, v: VALUE, arg: VALUE) -> c_int {
+    if nil_p(v) {
+        *(arg as *mut bool) = true;
+        return 1;
+    }
+    0
+}
+
 unsafe extern "C" fn rubun_cs_payload(self_val: VALUE, session_v: VALUE) -> VALUE {
     if !special_const_p(session_v) && rbasic_class(session_v) == C_AD_SESSION {
         let data = rb_ivar_get(session_v, IV_DATA);
-        if exact_hash_p(data) && rhash_size(data) == 0 {
-            return rb_utf8_str_new(c"{}".as_ptr(), 2);
+        if exact_hash_p(data) {
+            let sz = rhash_size(data);
+            if sz == 0 {
+                return rb_utf8_str_new(c"{}".as_ptr(), 2);
+            }
+            if CS_PAYLOAD_STOCK_JSON84 && sz <= 32 {
+                let mut has_nil = false;
+                rb_hash_foreach(
+                    data,
+                    cs_hash_has_nil_cb84,
+                    &mut has_nil as *mut bool as VALUE,
+                );
+                if !has_nil {
+                    let r = crate::fast_rails::rubun_simd_json_encode_generic(
+                        data, true, false, 3, true, false, true,
+                    );
+                    if r != QUNDEF {
+                        return r;
+                    }
+                }
+            }
         }
     }
     call_orig_um1(UM_ORIG_CS_PAYLOAD, self_val, session_v)
@@ -4477,6 +4505,11 @@ pub unsafe fn install() {
         if const_ready(m_ad, id_cs) && !nil_p(C_AD_SESSION) {
             let m_cs = rb_const_get_at(m_ad, id_cs);
             let sc = rb_singleton_class(m_cs);
+            if nil_p(UM_ORIG_CS_PAYLOAD) {
+                let id_pl = rb_intern(c"payload".as_ptr());
+                CS_PAYLOAD_STOCK_JSON84 =
+                    crate::fast_rails::stock_method(sc, id_pl, b"cookie_store.rb");
+            }
             for (nm, fptr, arity, slot) in [
                 (b"restore\0".as_slice(), rubun_cs_restore as *const c_void, 2, ptr::addr_of_mut!(UM_ORIG_CS_RESTORE)),
                 (b"payload\0".as_slice(), rubun_cs_payload as *const c_void, 1, ptr::addr_of_mut!(UM_ORIG_CS_PAYLOAD)),

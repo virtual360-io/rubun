@@ -118,6 +118,10 @@ Dir.mktmpdir("rubun_gem_selection") do |tmp|
   out, st = Open3.capture2e(env_off, RUBY_BIN, GEM_EXE, "build", chdir: host)
   check("env_app_only", st.success? && !out.include?("files in") && out.include?("compiling 1 Ruby files"), out)
   out, st = Open3.capture2e(env_off, RUBY_BIN, "-rbundler/setup", GEM_EXE, "build", "--compile-gems", chdir: host)
+  check("compile_puma_config_default_false", cfg.compile_puma? == false, "compile_puma=#{cfg.compile_puma.inspect}")
+  env_puma = env_off.merge("RUBUN_COMPILE_PUMA" => "1")
+  out_puma_cfg, st_puma_cfg = Open3.capture2e(env_puma, RUBY_BIN, "-I#{GEM_LIB}", "-rrubun", "-e", "print Rubun.configuration.compile_puma?")
+  check("compile_puma_env_flag", st_puma_cfg.success? && out_puma_cfg == "true", "out=#{out_puma_cfg.inspect}")
   check("cli_enables_gems_over_env", st.success? && out.match?(/Ruby files in [1-9]\d* gems/), out)
   out, st = Open3.capture2e(env, RUBY_BIN, GEM_EXE, "analyze", chdir: host)
   rows = st.success? ? JSON.parse(out).to_h { |g| [g["name"], g] } : {}

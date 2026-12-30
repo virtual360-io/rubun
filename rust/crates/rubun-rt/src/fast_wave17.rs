@@ -121,84 +121,181 @@ unsafe fn resolve_sym(handle: *mut c_void, name: &[u8]) -> *mut c_void {
     libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char)
 }
 
+unsafe fn load_libcrypto_from_handle(handle: *mut c_void) -> LibCrypto {
+    macro_rules! sym {
+        ($name:literal, $ty:ty) => {{
+            let p = resolve_sym(handle, $name);
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, $ty>(p))
+            }
+        }};
+    }
+    LibCrypto {
+        sha256: sym!(b"SHA256\0", FnSha256),
+        evp_sha256: sym!(b"EVP_sha256\0", FnEvpMd),
+        evp_sha1: sym!(b"EVP_sha1\0", FnEvpMd),
+        hmac: sym!(b"HMAC\0", FnHmac),
+        evp_aes_256_gcm: sym!(b"EVP_aes_256_gcm\0", FnEvpCipher),
+        ctx_new: sym!(b"EVP_CIPHER_CTX_new\0", FnCtxNew),
+        ctx_reset: sym!(b"EVP_CIPHER_CTX_reset\0", FnCtxReset),
+        ctx_free: sym!(b"EVP_CIPHER_CTX_free\0", FnCtxFree),
+        enc_init: sym!(b"EVP_EncryptInit_ex\0", FnCipherInit),
+        enc_update: sym!(b"EVP_EncryptUpdate\0", FnCipherUpdate),
+        enc_final: sym!(b"EVP_EncryptFinal_ex\0", FnCipherFinal),
+        dec_init: sym!(b"EVP_DecryptInit_ex\0", FnCipherInit),
+        dec_update: sym!(b"EVP_DecryptUpdate\0", FnCipherUpdate),
+        dec_final: sym!(b"EVP_DecryptFinal_ex\0", FnCipherFinal),
+        ctx_ctrl: sym!(b"EVP_CIPHER_CTX_ctrl\0", FnCipherCtrl),
+    }
+}
+
+/// 1-time NIST AES-256-GCM round-trip self-test so a stubbed/incompatible
+/// system libcrypto (e.g. macOS dyld-cache LibreSSL) is NEVER accepted.
+unsafe fn aes_256_gcm_selftest(lc: &LibCrypto) -> bool {
+    let (
+        Some(c_fn),
+        Some(c_new),
+        Some(c_reset),
+        Some(c_free),
+        Some(e_init),
+        Some(e_upd),
+        Some(e_fin),
+        Some(d_init),
+        Some(d_upd),
+        Some(d_fin),
+        Some(c_ctrl),
+    ) = (
+        lc.evp_aes_256_gcm,
+        lc.ctx_new,
+        lc.ctx_reset,
+        lc.ctx_free,
+        lc.enc_init,
+        lc.enc_update,
+        lc.enc_final,
+        lc.dec_init,
+        lc.dec_update,
+        lc.dec_final,
+        lc.ctx_ctrl,
+    )
+    else {
+        return false;
+    };
+    let cipher = c_fn();
+    if cipher.is_null() {
+        return false;
+    }
+    let ctx = c_new();
+    if ctx.is_null() {
+        return false;
+    }
+    let key = [b'K'; 32];
+    let iv = [b'I'; 12];
+    let msg = b"hello world";
+    const EXPECTED_TAG: [u8; 16] = [
+        0xa9, 0x88, 0x8b, 0xe6, 0xed, 0x18, 0xdd, 0x54,
+        0xb5, 0x7b, 0x80, 0x63, 0x89, 0x94, 0x68, 0x6f,
+    ];
+    let mut ct = [0u8; 32];
+    let mut dec = [0u8; 32];
+    let mut tag = [0u8; 16];
+    let mut l1: c_int = 0;
+    let mut l2: c_int = 0;
+    let mut dl1: c_int = 0;
+    let mut dl2: c_int = 0;
+    let ok = e_init(ctx, cipher, ptr::null(), ptr::null(), ptr::null()) == 1
+        && c_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, ptr::null_mut()) == 1
+        && e_init(ctx, ptr::null(), ptr::null(), key.as_ptr(), iv.as_ptr()) == 1
+        && e_upd(ctx, ct.as_mut_ptr(), &mut l1, msg.as_ptr(), msg.len() as c_int) == 1
+        && e_fin(ctx, ct.as_mut_ptr().add(l1 as usize), &mut l2) == 1
+        && (l1 + l2) as usize == msg.len()
+        && c_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag.as_mut_ptr() as *mut c_void) == 1
+        && tag == EXPECTED_TAG
+        && c_reset(ctx) == 1
+        && d_init(ctx, cipher, ptr::null(), ptr::null(), ptr::null()) == 1
+        && c_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, ptr::null_mut()) == 1
+        && d_init(ctx, ptr::null(), ptr::null(), key.as_ptr(), iv.as_ptr()) == 1
+        && d_upd(ctx, dec.as_mut_ptr(), &mut dl1, ct.as_ptr(), msg.len() as c_int) == 1
+        && c_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag.as_mut_ptr() as *mut c_void) == 1
+        && d_fin(ctx, dec.as_mut_ptr().add(dl1 as usize), &mut dl2) == 1
+        && (dl1 + dl2) as usize == msg.len()
+        && &dec[..msg.len()] == msg;
+    c_free(ctx);
+    ok
+}
+
 fn libcrypto() -> &'static LibCrypto {
     LIBCRYPTO.get_or_init(|| unsafe {
-        // Resolve ALL symbols from ONE single libcrypto image so macOS never
-        // mixes dyld-cache LibreSSL with Ruby's OpenSSL libcrypto.3/4.dylib.
-        let mut handle: *mut c_void = ptr::null_mut();
+        // Resolve ALL symbols from ONE single self-tested libcrypto image so macOS
+        // never mixes dyld-cache LibreSSL with Ruby's OpenSSL libcrypto.3/4.dylib.
+        let mut best_partial: Option<LibCrypto> = None;
+
         let probe = libc::dlsym(libc::RTLD_DEFAULT, b"EVP_CIPHER_CTX_new\0".as_ptr() as *const c_char);
         if !probe.is_null() {
             let mut info: libc::Dl_info = std::mem::zeroed();
             if libc::dladdr(probe, &mut info) != 0 && !info.dli_fname.is_null() {
-                handle = libc::dlopen(info.dli_fname, libc::RTLD_LAZY | libc::RTLD_NOLOAD);
-            }
-        }
-        if handle.is_null() {
-            #[cfg(target_os = "macos")]
-            let candidates: &[&[u8]] = &[
-                b"libcrypto.4.dylib\0",
-                b"libcrypto.3.dylib\0",
-                b"libcrypto.dylib\0",
-            ];
-            #[cfg(not(target_os = "macos"))]
-            let candidates: &[&[u8]] = &[
-                b"libcrypto.so.3\0",
-                b"libcrypto.so.1.1\0",
-                b"libcrypto.so\0",
-            ];
-            for &c in candidates {
-                handle = libc::dlopen(c.as_ptr() as *const c_char, libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                if !handle.is_null() {
-                    break;
+                let h = libc::dlopen(info.dli_fname, libc::RTLD_LAZY | libc::RTLD_NOLOAD);
+                if !h.is_null() {
+                    let mut lc = load_libcrypto_from_handle(h);
+                    if aes_256_gcm_selftest(&lc) {
+                        return lc;
+                    }
+                    lc.evp_aes_256_gcm = None;
+                    best_partial = Some(lc);
                 }
             }
         }
-        if handle.is_null() {
-            return LibCrypto {
-                sha256: None,
-                evp_sha256: None,
-                evp_sha1: None,
-                hmac: None,
-                evp_aes_256_gcm: None,
-                ctx_new: None,
-                ctx_reset: None,
-                ctx_free: None,
-                enc_init: None,
-                enc_update: None,
-                enc_final: None,
-                dec_init: None,
-                dec_update: None,
-                dec_final: None,
-                ctx_ctrl: None,
-            };
-        }
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                let p = resolve_sym(handle, $name);
-                if p.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute::<*mut c_void, $ty>(p))
+
+        #[cfg(target_os = "macos")]
+        let candidates: &[&[u8]] = &[
+            b"libcrypto.4.dylib\0",
+            b"libcrypto.3.dylib\0",
+            b"/opt/homebrew/opt/openssl@4/lib/libcrypto.4.dylib\0",
+            b"/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib\0",
+            b"/opt/homebrew/lib/libcrypto.dylib\0",
+            b"/usr/local/opt/openssl@4/lib/libcrypto.4.dylib\0",
+            b"/usr/local/opt/openssl@3/lib/libcrypto.3.dylib\0",
+            b"/usr/local/lib/libcrypto.dylib\0",
+            b"libcrypto.dylib\0",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let candidates: &[&[u8]] = &[
+            b"libcrypto.so.3\0",
+            b"libcrypto.so.1.1\0",
+            b"libcrypto.so\0",
+        ];
+        for &c in candidates {
+            let h = libc::dlopen(c.as_ptr() as *const c_char, libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if !h.is_null() {
+                let mut lc = load_libcrypto_from_handle(h);
+                if aes_256_gcm_selftest(&lc) {
+                    return lc;
                 }
-            }};
+                if best_partial.is_none() {
+                    lc.evp_aes_256_gcm = None;
+                    best_partial = Some(lc);
+                }
+            }
         }
-        LibCrypto {
-            sha256: sym!(b"SHA256\0", FnSha256),
-            evp_sha256: sym!(b"EVP_sha256\0", FnEvpMd),
-            evp_sha1: sym!(b"EVP_sha1\0", FnEvpMd),
-            hmac: sym!(b"HMAC\0", FnHmac),
-            evp_aes_256_gcm: sym!(b"EVP_aes_256_gcm\0", FnEvpCipher),
-            ctx_new: sym!(b"EVP_CIPHER_CTX_new\0", FnCtxNew),
-            ctx_reset: sym!(b"EVP_CIPHER_CTX_reset\0", FnCtxReset),
-            ctx_free: sym!(b"EVP_CIPHER_CTX_free\0", FnCtxFree),
-            enc_init: sym!(b"EVP_EncryptInit_ex\0", FnCipherInit),
-            enc_update: sym!(b"EVP_EncryptUpdate\0", FnCipherUpdate),
-            enc_final: sym!(b"EVP_EncryptFinal_ex\0", FnCipherFinal),
-            dec_init: sym!(b"EVP_DecryptInit_ex\0", FnCipherInit),
-            dec_update: sym!(b"EVP_DecryptUpdate\0", FnCipherUpdate),
-            dec_final: sym!(b"EVP_DecryptFinal_ex\0", FnCipherFinal),
-            ctx_ctrl: sym!(b"EVP_CIPHER_CTX_ctrl\0", FnCipherCtrl),
-        }
+
+        best_partial.unwrap_or(LibCrypto {
+            sha256: None,
+            evp_sha256: None,
+            evp_sha1: None,
+            hmac: None,
+            evp_aes_256_gcm: None,
+            ctx_new: None,
+            ctx_reset: None,
+            ctx_free: None,
+            enc_init: None,
+            enc_update: None,
+            enc_final: None,
+            dec_init: None,
+            dec_update: None,
+            dec_final: None,
+            ctx_ctrl: None,
+        })
     })
 }
 
@@ -2895,6 +2992,7 @@ unsafe extern "C" fn rubun_ar_sum(argc: c_int, argv: *mut VALUE, self_val: VALUE
 
 static mut ID_ORIG_GZIP_CALL: ID = 0;
 static mut ID_ORIG_TC_CALL: ID = 0;
+static mut ID_ORIG_TC_CLEAR: ID = 0;
 static mut ID_TC_ENABLED_P: ID = 0;
 static mut FSTR_HTTP_ACCEPT_ENCODING: VALUE = QNIL;
 static mut FSTR_REQUEST_METHOD: VALUE = QNIL;
@@ -3837,6 +3935,30 @@ unsafe extern "C" fn rubun_thruster_cache_call(self_val: VALUE, app: VALUE, env:
     rb_ary_new_from_values(3, out_elts.as_ptr())
 }
 
+unsafe extern "C" fn rubun_thruster_cache_clear(self_val: VALUE) -> VALUE {
+    let mut freed: Vec<u32> = Vec::new();
+    {
+        let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+        if let Some(cache) = guard.as_mut() {
+            freed.reserve(cache.entries.len());
+            for item in cache.entries.values() {
+                freed.push(item.rb_slot);
+            }
+            cache.entries.clear();
+            cache.total_size = 0;
+        }
+        NATIVE_HTTP_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
+    }
+    if !freed.is_empty() {
+        tc_rb_pool_clear_slots(&freed);
+        let mut guard = NATIVE_HTTP_CACHE.write().unwrap();
+        if let Some(cache) = guard.as_mut() {
+            cache.free_slots.extend_from_slice(&freed);
+        }
+    }
+    rb_funcallv(self_val, ID_ORIG_TC_CLEAR, 0, ptr::null())
+}
+
 /// Wave 83: Returns true if `app` is the stock `ThrusterCache::Middleware` and
 /// `NATIVE_HTTP_CACHE` is enabled and non-empty.
 #[inline]
@@ -3855,65 +3977,24 @@ pub(crate) unsafe fn tc_is_stock_middleware_nonempty83(app: VALUE) -> bool {
         )
 }
 
-/// Wave 83: Fast zero-Ruby-allocation HTTP/1.1 wire lookup into `NATIVE_HTTP_CACHE`
-/// for `Puma::Response#handle_request`. Writes the complete HTTP/1.1 wire bytes
-/// (status line + headers + date + connection + content-length + CRLF + body)
-/// into `out_buf` and returns `true` on hit; returns `false` on miss, bypass,
-/// expiry, or non-wire-eligible entry so caller falls back cleanly to standard Puma.
-pub(crate) unsafe fn tc_try_puma_wire_hit83(
-    env: VALUE,
+/// Wave 84: Pure byte-slice zero-Ruby-allocation HTTP/1.1 wire lookup into `NATIVE_HTTP_CACHE`.
+/// Used both by `Puma::Server#reactor_wakeup` (directly from raw `recv` bytes!) and by
+/// `tc_try_puma_wire_hit83` (from Rack `env`).
+pub(crate) unsafe fn tc_try_raw_wire_hit84(
+    mb: &[u8],
+    pb: &[u8],
+    qb: &[u8],
+    hb: &[u8],
+    inm_b: &[u8],
+    ae_b: &[u8],
     date_header_on: bool,
     keep_alive: bool,
     out_buf: &mut Vec<u8>,
 ) -> bool {
-    let method_v = rb_hash_lookup2(env, FSTR_REQUEST_METHOD, QNIL);
-    if !exact_str_p(method_v) {
-        return false;
-    }
-    let mb = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
     let is_head = mb == b"HEAD";
     if mb != b"GET" && !is_head {
         return false;
     }
-    let upg = rb_hash_lookup2(env, FSTR_HTTP_UPGRADE, QNIL);
-    if exact_str_p(upg) {
-        let b = std::slice::from_raw_parts(rstring_ptr(upg), rstring_len(upg) as usize);
-        if b.eq_ignore_ascii_case(b"websocket") {
-            return false;
-        }
-    }
-    let conn = rb_hash_lookup2(env, FSTR_HTTP_CONNECTION, QNIL);
-    if exact_str_p(conn) {
-        let b = std::slice::from_raw_parts(rstring_ptr(conn), rstring_len(conn) as usize);
-        if b == b"Upgrade" {
-            return false;
-        }
-    }
-    let rng = rb_hash_lookup2(env, FSTR_HTTP_RANGE, QNIL);
-    if exact_str_p(rng) && rstring_len(rng) > 0 {
-        return false;
-    }
-
-    let path_v = rb_hash_lookup2(env, FSTR_PATH_INFO, FSTR_EMPTY);
-    let qs_v = rb_hash_lookup2(env, FSTR_QUERY_STRING, FSTR_EMPTY);
-    let host_v = rb_hash_lookup2(env, FSTR_HTTP_HOST, FSTR_EMPTY);
-    if !exact_str_p(path_v)
-        || (!nil_p(qs_v) && !exact_str_p(qs_v))
-        || (!nil_p(host_v) && !exact_str_p(host_v))
-    {
-        return false;
-    }
-    let pb = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
-    let qb = if exact_str_p(qs_v) {
-        std::slice::from_raw_parts(rstring_ptr(qs_v), rstring_len(qs_v) as usize)
-    } else {
-        b""
-    };
-    let hb = if exact_str_p(host_v) {
-        std::slice::from_raw_parts(rstring_ptr(host_v), rstring_len(host_v) as usize)
-    } else {
-        b""
-    };
     let uri_len = pb.len() + if qb.is_empty() { 0 } else { 1 + qb.len() };
     if uri_len >= 2048 || hb.len() > 512 {
         return false;
@@ -3926,10 +4007,8 @@ pub(crate) unsafe fn tc_try_puma_wire_hit83(
     base_key.push_len_prefixed(hb);
 
     let now = monotonic_secs();
-    let inm = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
-    let inm_str: Option<&str> = if exact_str_p(inm) && rstring_len(inm) > 0 {
-        let ib = std::slice::from_raw_parts(rstring_ptr(inm), rstring_len(inm) as usize);
-        std::str::from_utf8(ib).ok()
+    let inm_str: Option<&str> = if !inm_b.is_empty() {
+        std::str::from_utf8(inm_b).ok()
     } else {
         None
     };
@@ -3945,19 +4024,12 @@ pub(crate) unsafe fn tc_try_puma_wire_hit83(
         return false;
     }
     let mut var_ok = true;
-    for (ekey, expected, is_ae) in primary.variant.iter() {
-        let actual_v = if *is_ae {
-            rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL)
-        } else {
+    for (_ekey, expected, is_ae) in primary.variant.iter() {
+        if !*is_ae {
             // Avoid Ruby alloc under read lock: bail on non-Accept-Encoding Vary headers
             return false;
-        };
-        let actual_b = if exact_str_p(actual_v) {
-            std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
-        } else {
-            b""
-        };
-        if actual_b != expected.as_ref() {
+        }
+        if ae_b != expected.as_ref() {
             var_ok = false;
             break;
         }
@@ -3971,13 +4043,7 @@ pub(crate) unsafe fn tc_try_puma_wire_hit83(
             if !*is_ae {
                 return false;
             }
-            let actual_v = rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL);
-            let actual_b = if exact_str_p(actual_v) {
-                std::slice::from_raw_parts(rstring_ptr(actual_v), rstring_len(actual_v) as usize)
-            } else {
-                b""
-            };
-            vkey.push_len_prefixed(actual_b);
+            vkey.push_len_prefixed(ae_b);
         }
         let Some(vitem) = cache.entries.get(vkey.as_slice()) else {
             return false;
@@ -4063,6 +4129,79 @@ pub(crate) unsafe fn tc_try_puma_wire_hit83(
     true
 }
 
+/// Wave 83: Fast zero-Ruby-allocation HTTP/1.1 wire lookup into `NATIVE_HTTP_CACHE`
+/// for `Puma::Response#handle_request`. Writes the complete HTTP/1.1 wire bytes
+/// (status line + headers + date + connection + content-length + CRLF + body)
+/// into `out_buf` and returns `true` on hit; returns `false` on miss, bypass,
+/// expiry, or non-wire-eligible entry so caller falls back cleanly to standard Puma.
+pub(crate) unsafe fn tc_try_puma_wire_hit83(
+    env: VALUE,
+    date_header_on: bool,
+    keep_alive: bool,
+    out_buf: &mut Vec<u8>,
+) -> bool {
+    let method_v = rb_hash_lookup2(env, FSTR_REQUEST_METHOD, QNIL);
+    if !exact_str_p(method_v) {
+        return false;
+    }
+    let mb = std::slice::from_raw_parts(rstring_ptr(method_v), rstring_len(method_v) as usize);
+    if mb != b"GET" && mb != b"HEAD" {
+        return false;
+    }
+    let upg = rb_hash_lookup2(env, FSTR_HTTP_UPGRADE, QNIL);
+    if exact_str_p(upg) {
+        let b = std::slice::from_raw_parts(rstring_ptr(upg), rstring_len(upg) as usize);
+        if b.eq_ignore_ascii_case(b"websocket") {
+            return false;
+        }
+    }
+    let conn = rb_hash_lookup2(env, FSTR_HTTP_CONNECTION, QNIL);
+    if exact_str_p(conn) {
+        let b = std::slice::from_raw_parts(rstring_ptr(conn), rstring_len(conn) as usize);
+        if b == b"Upgrade" {
+            return false;
+        }
+    }
+    let rng = rb_hash_lookup2(env, FSTR_HTTP_RANGE, QNIL);
+    if exact_str_p(rng) && rstring_len(rng) > 0 {
+        return false;
+    }
+
+    let path_v = rb_hash_lookup2(env, FSTR_PATH_INFO, FSTR_EMPTY);
+    let qs_v = rb_hash_lookup2(env, FSTR_QUERY_STRING, FSTR_EMPTY);
+    let host_v = rb_hash_lookup2(env, FSTR_HTTP_HOST, FSTR_EMPTY);
+    if !exact_str_p(path_v)
+        || (!nil_p(qs_v) && !exact_str_p(qs_v))
+        || (!nil_p(host_v) && !exact_str_p(host_v))
+    {
+        return false;
+    }
+    let pb = std::slice::from_raw_parts(rstring_ptr(path_v), rstring_len(path_v) as usize);
+    let qb = if exact_str_p(qs_v) {
+        std::slice::from_raw_parts(rstring_ptr(qs_v), rstring_len(qs_v) as usize)
+    } else {
+        b""
+    };
+    let hb = if exact_str_p(host_v) {
+        std::slice::from_raw_parts(rstring_ptr(host_v), rstring_len(host_v) as usize)
+    } else {
+        b""
+    };
+    let inm_v = rb_hash_lookup2(env, FSTR_HTTP_IF_NONE_MATCH, QNIL);
+    let inm_b = if exact_str_p(inm_v) {
+        std::slice::from_raw_parts(rstring_ptr(inm_v), rstring_len(inm_v) as usize)
+    } else {
+        b""
+    };
+    let ae_v = rb_hash_lookup2(env, FSTR_HTTP_ACCEPT_ENCODING, QNIL);
+    let ae_b = if exact_str_p(ae_v) {
+        std::slice::from_raw_parts(rstring_ptr(ae_v), rstring_len(ae_v) as usize)
+    } else {
+        b""
+    };
+    tc_try_raw_wire_hit84(mb, pb, qb, hb, inm_b, ae_b, date_header_on, keep_alive, out_buf)
+}
+
 /* ============================================================================
  * 8. Wave 19: PublicFiles.lookup, Rack::Static Plain-Miss, RequestId.make,
  *             MessageEncryptor.encrypt & AuthenticityToken.masked/masked_for
@@ -4077,6 +4216,7 @@ static mut IV_RS_URLS: ID = 0;
 static mut IV_RS_INDEX: ID = 0;
 static mut ID_ORIG_REQID_MAKE: ID = 0;
 static mut ID_ORIG_ME_ENCRYPT: ID = 0;
+static mut ID_ORIG_ME_DEC_JSON: ID = 0;
 static mut ID_ME_DERIVE_KEY: ID = 0;
 static mut UM_ORIG_AT_MASKED: VALUE = QNIL;
 static mut UM_ORIG_AT_MASKED_FOR: VALUE = QNIL;
@@ -4422,6 +4562,260 @@ unsafe extern "C" fn rubun_me_encrypt(
     }
     let av = [secret_v, msg_json_v, purpose_v, exp_v];
     rb_funcallv(self_val, ID_ORIG_ME_ENCRYPT, 4, av.as_ptr())
+}
+
+struct MeDecCacheEntry84 {
+    json: Box<[u8]>,
+    exp_iso: Option<Box<[u8]>>,
+    seq: u64,
+}
+
+struct MeDecCache84 {
+    entries: HashMap<Box<[u8]>, MeDecCacheEntry84>,
+    seq: u64,
+}
+
+static ME_DEC_CACHE84: RwLock<Option<MeDecCache84>> = RwLock::new(None);
+
+#[inline]
+fn utc_iso8601_ms_now84() -> [u8; 24] {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = ts.tv_sec as libc::time_t;
+    unsafe { libc::gmtime_r(&t, &mut tm) };
+    let year = tm.tm_year + 1900;
+    let mon = tm.tm_mon + 1;
+    let mday = tm.tm_mday;
+    let hour = tm.tm_hour;
+    let min = tm.tm_min;
+    let sec = tm.tm_sec;
+    let ms = (ts.tv_nsec / 1_000_000).clamp(0, 999);
+    let mut out = [0u8; 24];
+    out[0] = b'0' + (((year / 1000) % 10) as u8);
+    out[1] = b'0' + (((year / 100) % 10) as u8);
+    out[2] = b'0' + (((year / 10) % 10) as u8);
+    out[3] = b'0' + ((year % 10) as u8);
+    out[4] = b'-';
+    out[5] = b'0' + ((mon / 10) as u8);
+    out[6] = b'0' + ((mon % 10) as u8);
+    out[7] = b'-';
+    out[8] = b'0' + ((mday / 10) as u8);
+    out[9] = b'0' + ((mday % 10) as u8);
+    out[10] = b'T';
+    out[11] = b'0' + ((hour / 10) as u8);
+    out[12] = b'0' + ((hour % 10) as u8);
+    out[13] = b':';
+    out[14] = b'0' + ((min / 10) as u8);
+    out[15] = b'0' + ((min % 10) as u8);
+    out[16] = b':';
+    out[17] = b'0' + ((sec / 10) as u8);
+    out[18] = b'0' + ((sec % 10) as u8);
+    out[19] = b'.';
+    out[20] = b'0' + (((ms / 100) % 10) as u8);
+    out[21] = b'0' + (((ms / 10) % 10) as u8);
+    out[22] = b'0' + ((ms % 10) as u8);
+    out[23] = b'Z';
+    out
+}
+
+#[inline]
+fn me_extract_quoted84<'a>(env: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let at = env.windows(prefix.len()).position(|w| w == prefix)?;
+    let start = at + prefix.len();
+    let end = env[start..].iter().position(|&b| b == b'"')?;
+    Some(&env[start..start + end])
+}
+
+fn me_try_envelope84(plain: &[u8], expected_purpose: &[u8]) -> Option<(Vec<u8>, Option<Box<[u8]>>)> {
+    let pur = me_extract_quoted84(plain, b"\"pur\":\"").unwrap_or(b"");
+    if pur != expected_purpose {
+        return None;
+    }
+    let exp_opt = me_extract_quoted84(plain, b"\"exp\":\"").filter(|e| !e.is_empty());
+    if let Some(exp) = exp_opt {
+        let now_iso = utc_iso8601_ms_now84();
+        if exp <= &now_iso[..] {
+            return None;
+        }
+    }
+    let msg_b64 = me_extract_quoted84(plain, b"\"message\":\"")?;
+    if msg_b64.is_empty() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity((msg_b64.len() / 4) * 3 + 3);
+    if !b64_decode_strict_into(msg_b64, false, false, &mut decoded) {
+        return None;
+    }
+    Some((decoded, exp_opt.map(|e| e.to_vec().into_boxed_slice())))
+}
+
+unsafe extern "C" fn rubun_me_decrypted_json84(
+    self_val: VALUE,
+    secret_v: VALUE,
+    value_v: VALUE,
+    purpose_v: VALUE,
+) -> VALUE {
+    if exact_str_p(secret_v) && exact_str_p(value_v) && exact_str_p(purpose_v) {
+        let sb = std::slice::from_raw_parts(rstring_ptr(secret_v), rstring_len(secret_v) as usize);
+        let vb = std::slice::from_raw_parts(rstring_ptr(value_v), rstring_len(value_v) as usize);
+        let pb = std::slice::from_raw_parts(rstring_ptr(purpose_v), rstring_len(purpose_v) as usize);
+        if sb.len() <= 512 && pb.len() <= 256 && vb.len() <= 8192 {
+            // Fast structural check before cache/crypto (matches MessageEncryptor.decrypt)
+            let n = vb.len();
+            if n < 44 {
+                return rb_utf8_str_new(c"".as_ptr(), 0);
+            }
+            let tag_at = n - 24;
+            if &vb[tag_at - 2..tag_at] != b"--" {
+                return rb_utf8_str_new(c"".as_ptr(), 0);
+            }
+            let iv_at = tag_at - 2 - 16;
+            if &vb[iv_at - 2..iv_at] != b"--" {
+                return rb_utf8_str_new(c"".as_ptr(), 0);
+            }
+
+            // Build bounded cache key: len-prefixed (secret, purpose, value)
+            let mut kbuf = Vec::with_capacity(sb.len() + pb.len() + vb.len() + 12);
+            kbuf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+            kbuf.extend_from_slice(sb);
+            kbuf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+            kbuf.extend_from_slice(pb);
+            kbuf.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+            kbuf.extend_from_slice(vb);
+
+            // 1. Fast read-lock cache lookup (zero Ruby alloc under lock!)
+            enum CacheHit84 {
+                Valid(Vec<u8>),
+                Expired,
+                Miss,
+            }
+            let hit_res = {
+                let guard = ME_DEC_CACHE84.read().unwrap();
+                if let Some(cache) = guard.as_ref() {
+                    if let Some(entry) = cache.entries.get(kbuf.as_slice()) {
+                        if let Some(ref exp_iso) = entry.exp_iso {
+                            let now_iso = utc_iso8601_ms_now84();
+                            if exp_iso.as_ref() <= &now_iso[..] {
+                                CacheHit84::Expired
+                            } else {
+                                CacheHit84::Valid(entry.json.to_vec())
+                            }
+                        } else {
+                            CacheHit84::Valid(entry.json.to_vec())
+                        }
+                    } else {
+                        CacheHit84::Miss
+                    }
+                } else {
+                    CacheHit84::Miss
+                }
+            };
+            match hit_res {
+                CacheHit84::Valid(json) => {
+                    return rb_str_new(json.as_ptr() as *const c_char, json.len() as c_long);
+                }
+                CacheHit84::Expired => {
+                    let mut guard = ME_DEC_CACHE84.write().unwrap();
+                    if let Some(cache) = guard.as_mut() {
+                        cache.entries.remove(kbuf.as_slice());
+                    }
+                    return rb_utf8_str_new(c"".as_ptr(), 0);
+                }
+                CacheHit84::Miss => {}
+            }
+
+            // 2. Cache miss: derive key (cached in Ruby) + native AES-256-GCM decrypt + envelope parse
+            let key_v = rb_funcallv(self_val, ID_ME_DERIVE_KEY, 1, &secret_v);
+            if exact_str_p(key_v) && rstring_len(key_v) == 32 && exact_str_p(value_v) && exact_str_p(purpose_v) {
+                // Re-fetch slices after rb_funcallv for strict GC.compact safety.
+                let vb = std::slice::from_raw_parts(rstring_ptr(value_v), rstring_len(value_v) as usize);
+                let pb = std::slice::from_raw_parts(rstring_ptr(purpose_v), rstring_len(purpose_v) as usize);
+                if vb.len() != n {
+                    let av = [secret_v, value_v, purpose_v];
+                    return rb_funcallv(self_val, ID_ORIG_ME_DEC_JSON, 3, av.as_ptr());
+                }
+                let kb = std::slice::from_raw_parts(rstring_ptr(key_v), 32);
+                let ct_b64 = &vb[..iv_at - 2];
+                let iv_b64 = &vb[iv_at..iv_at + 16];
+                let tag_b64 = &vb[tag_at..tag_at + 24];
+
+                let mut ct = Vec::with_capacity((ct_b64.len() / 4) * 3 + 3);
+                let mut iv = Vec::with_capacity(16);
+                let mut tag = Vec::with_capacity(20);
+                if !b64_decode_strict_into(ct_b64, false, false, &mut ct)
+                    || ct.is_empty()
+                    || !b64_decode_strict_into(iv_b64, false, false, &mut iv)
+                    || iv.len() != 12
+                    || !b64_decode_strict_into(tag_b64, false, false, &mut tag)
+                    || tag.len() != 16
+                {
+                    return rb_utf8_str_new(c"".as_ptr(), 0);
+                }
+                if let Some(dec_res) = aes_256_gcm_decrypt_bytes(kb, &iv, &ct, &tag) {
+                    let Ok(plain) = dec_res else {
+                        // Auth failure / tampered cookie -> reject without caching!
+                        return rb_utf8_str_new(c"".as_ptr(), 0);
+                    };
+                    if plain.is_empty() {
+                        return rb_utf8_str_new(c"".as_ptr(), 0);
+                    }
+                    let parsed: Option<(Vec<u8>, Option<Box<[u8]>>)> =
+                        if plain.starts_with(b"{\"_rails\":{\"message\":") {
+                            me_try_envelope84(&plain, pb).or_else(|| {
+                                if !pb.is_empty() {
+                                    me_try_envelope84(&plain, b"")
+                                } else {
+                                    None
+                                }
+                            })
+                        } else if plain.starts_with(b"{\"_rails\":") {
+                            None
+                        } else {
+                            Some((plain, None))
+                        };
+                    let Some((json, exp_iso)) = parsed else {
+                        return rb_utf8_str_new(c"".as_ptr(), 0);
+                    };
+                    if json.is_empty() {
+                        return rb_utf8_str_new(c"".as_ptr(), 0);
+                    }
+                    // Store only valid non-empty decrypted messages in bounded 256-entry LRU
+                    if json.len() <= 8192 {
+                        let mut guard = ME_DEC_CACHE84.write().unwrap();
+                        let cache = guard.get_or_insert_with(|| MeDecCache84 {
+                            entries: HashMap::with_capacity(64),
+                            seq: 0,
+                        });
+                        if cache.entries.len() >= 256 && !cache.entries.contains_key(kbuf.as_slice())
+                        {
+                            if let Some(oldest_k) = cache
+                                .entries
+                                .iter()
+                                .min_by_key(|(_, v)| v.seq)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.entries.remove(&oldest_k);
+                            }
+                        }
+                        cache.seq = cache.seq.wrapping_add(1);
+                        let seq = cache.seq;
+                        cache.entries.insert(
+                            kbuf.into_boxed_slice(),
+                            MeDecCacheEntry84 {
+                                json: json.clone().into_boxed_slice(),
+                                exp_iso,
+                                seq,
+                            },
+                        );
+                    }
+                    return rb_str_new(json.as_ptr() as *const c_char, json.len() as c_long);
+                }
+            }
+        }
+    }
+    let av = [secret_v, value_v, purpose_v];
+    rb_funcallv(self_val, ID_ORIG_ME_DEC_JSON, 3, av.as_ptr())
 }
 
 static mut M_AT_W17: VALUE = QNIL;
@@ -5167,6 +5561,23 @@ pub unsafe fn install() {
                 rb_define_singleton_method(m_me, c"encrypt".as_ptr(), rubun_me_encrypt as *const c_void, 4);
                 rubun_rt_protect_method(sc_me, id_enc);
             }
+            let id_dec_json = rb_intern(c"decrypted_json".as_ptr());
+            ID_ORIG_ME_DEC_JSON = rb_intern(c"_rubun_orig_me_decrypted_json".as_ptr());
+            if !fast_skipped("w84_me_decrypted_json")
+                && rb_method_boundp(sc_me, id_dec_json, 0) != 0
+                && rb_method_boundp(sc_me, ID_ME_DERIVE_KEY, 0) != 0
+                && rb_method_boundp(sc_me, ID_ORIG_ME_DEC_JSON, 0) == 0
+                && crate::fast_rails::stock_method(sc_me, id_dec_json, b"message_encryptor.rb")
+            {
+                rubun_alias_once(sc_me, ID_ORIG_ME_DEC_JSON, id_dec_json);
+                rb_define_singleton_method(
+                    m_me,
+                    c"decrypted_json".as_ptr(),
+                    rubun_me_decrypted_json84 as *const c_void,
+                    3,
+                );
+                rubun_rt_protect_method(sc_me, id_dec_json);
+            }
         }
         // AuthenticityToken.masked & .masked_for
         let id_at = rb_intern(c"AuthenticityToken".as_ptr());
@@ -5468,6 +5879,20 @@ pub unsafe fn install() {
             ID_TC_CALL79 = id_call;
             TC_CALL_EP79 = rubun_epoch_for_id(id_call);
             TC_CALL_OK79 = true;
+            let id_clear = rb_intern(c"clear!".as_ptr());
+            ID_ORIG_TC_CLEAR = rb_intern(c"_rubun_orig_tc_clear".as_ptr());
+            if rb_method_boundp(sc, id_clear, 0) != 0
+                && rb_method_boundp(sc, ID_ORIG_TC_CLEAR, 0) == 0
+            {
+                rubun_alias_once(sc, ID_ORIG_TC_CLEAR, id_clear);
+                rb_define_singleton_method(
+                    m_tc,
+                    c"clear!".as_ptr(),
+                    rubun_thruster_cache_clear as *const c_void,
+                    0,
+                );
+                rubun_rt_protect_method(sc, id_clear);
+            }
         }
         let id_mw = rb_intern(c"Middleware".as_ptr());
         if !fast_skipped("w79_tc_mw")
@@ -5535,5 +5960,46 @@ mod tests_w57_hmac {
         let key2 = [0xabu8; 32];
         assert_eq!(hmac_sha256_key32_cached(&key2, msg1), ref_hmac(&key2, msg1));
         assert_eq!(hmac_sha256_key32_cached(&key1, msg1), ref_hmac(&key1, msg1));
+    }
+
+    #[test]
+    fn test_w84_libcrypto_aes256_gcm_and_envelope() {
+        let key = [0x42u8; 32];
+        let iv = [0x24u8; 12];
+        let msg = b"{\"session_id\":\"abc123\",\"sso_email\":\"u@example.com\"}";
+        let mut plain = Vec::new();
+        plain.extend_from_slice(b"{\"_rails\":{\"message\":\"");
+        b64_encode_into(msg, B64_STD, true, &mut plain);
+        plain.extend_from_slice(b"\",\"exp\":null,\"pur\":\"cookie._app_session\"}}");
+
+        let mut sealed = Vec::new();
+        assert!(unsafe { aes_256_gcm_encrypt_into(&key, &iv, &plain, &mut sealed) });
+        assert_eq!(sealed.len(), plain.len() + 16);
+        let n = sealed.len() - 16;
+        let dec = unsafe { aes_256_gcm_decrypt_bytes(&key, &iv, &sealed[..n], &sealed[n..]) }
+            .expect("libcrypto must be available")
+            .expect("valid ciphertext must decrypt");
+        assert_eq!(dec, plain);
+
+        // Tampered tag must fail authentication
+        let mut bad_tag = sealed[n..].to_vec();
+        bad_tag[0] ^= 0x01;
+        assert!(unsafe { aes_256_gcm_decrypt_bytes(&key, &iv, &sealed[..n], &bad_tag) }
+            .expect("libcrypto available")
+            .is_err());
+
+        // Envelope purpose & expiry verification
+        let (decoded, exp) = me_try_envelope84(&dec, b"cookie._app_session").expect("purpose match");
+        assert_eq!(decoded, msg);
+        assert!(exp.is_none());
+        assert!(me_try_envelope84(&dec, b"cookie._other").is_none());
+
+        // Unpurposed ("pur":null) matches empty purpose ""
+        let mut unpur = Vec::new();
+        unpur.extend_from_slice(b"{\"_rails\":{\"message\":\"");
+        b64_encode_into(msg, B64_STD, true, &mut unpur);
+        unpur.extend_from_slice(b"\",\"exp\":null,\"pur\":null}}");
+        let (u_dec, _) = me_try_envelope84(&unpur, b"").expect("unpurposed match");
+        assert_eq!(u_dec, msg);
     }
 }
